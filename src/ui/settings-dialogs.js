@@ -39,6 +39,7 @@ import {
 } from "./settings-model.js";
 import { ModelRefresh, useRefreshableModels, mw } from "./model-picker.js";
 import "./settings-codex-copy.js";   // M-2446: the Speed field's words (a retained old settings-strings lacks them)
+import { LibrarySkillsField, libraryCardTitle } from "./library-mount-field.js";   // AGEND-244: its own module and words (never a stale named import)
 import { AccountSelect } from "./accounts-view.js";   // #3212: the Account field (a new module: never a stale named import)
 import { capsOf } from "./cli-caps.js";
 /** M-2446: Codex speed choices (backend_options.codex.speed); "" = unset. Local, not imported: a stale tab may keep an
@@ -499,6 +500,7 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
             onChange=${(e) => set("lightweight")(e.target.checked)} /><span>${pt("checkEnable")}</span></label></${Override}></div>
     </div>${windows ? null : html`<${AgentConnectorsRow} fleet=${ctx.fleet} inst=${inst} f=${f} set=${set} live=${ctx.live && ctx.live[name]} idPrefix=${idPrefix} />`}</${Card}>
     ${/* M-4302: the agent's secrets — their own reads and writes, not this form's. */ ""}
+    ${windows ? null : html`<${Card} title=${libraryCardTitle()} span=${true}><${LibrarySkillsField} m=${m} L=${L} /></${Card}>`}
     ${windows || inst.machine_id ? null : html`<${Card} title=${sx("title")} span=${true}><${AgentSecrets} name=${name} /></${Card}>`}</div>`;
   if (cat === "channel") {
     const channel = f.channel_id || ids[0] || null;
