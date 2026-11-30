@@ -362,6 +362,12 @@ export interface FleetDefaults extends Partial<InstanceConfig> {
      * agent's main task needs nobody's confirmation); read when a main task is opened, so a change applies to the next one.
      */
     person_confirms_main?: boolean;
+    /**
+     * The person is told when a board main task finishes by itself (nobody had to confirm it) or waits for their confirmation:
+     * a Notice on a web-only fleet, a line in General on a chat fleet (docs/design/task-board.md, "The person is told"). Default
+     * true; `false` sends none of it. Read at each write.
+     */
+    person_news?: boolean;
   };
   webhooks?: WebhookConfig[];
 }
