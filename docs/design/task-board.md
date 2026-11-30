@@ -65,12 +65,16 @@ or the board itself.
   the confirmation: the card keeps an instance dispatcher (or none), so its sub tasks are still handed out, blocked
   questions answered and confirmed by the instance that opened them, a blocked main task is still no question for the person, and
   nobody is woken to confirm it (`to_confirm`, `confirm_own`) — its owner still gets the wrap-up notice. An agent cannot clear its
-  review (`personReviews`, like `personConfirms` for one the person handed out), nor take the mark off, and cannot cancel it while it waits in
-  review (`checkNotWaitingForPerson`: that would take it out of the person's queue; before review its opener may cancel it as ever; only
-  `person_review`, so a card the person handed out is cancelled by its opener as before); the person can turn the
-  review off on the card (it then finishes by itself) and on again. A card keeps what it was opened with when the switch is
-  turned off, and one opened before it is turned on is never touched (the switch is not retroactive). A main task the person opens, a sub task and the task tool's plain
-  tasks are not marked.
+  review (`personReviews`, like `personConfirms` for one the person handed out), nor take the mark off. Once it waits in review, only the
+  person sends it back or cancels it (`checkNotTakenFromPerson`): its owner cannot take it back from review, and no instance reopens it
+  with a new sub task — either would take it out of the person's queue; the agent is told to ask them in a comment on the card. And once it
+  has gone to review (`submitted_at`), no instance cancels it, whatever way it left review since (`checkNotWaitingForPerson`); before its
+  first review its opener may cancel it as ever. Only `person_review`, so a card the person handed out is moved and cancelled by agents as
+  before, and with the switch off nothing changes. The person can turn the review off on the card (it then finishes by itself, and is
+  the agent's to cancel again) and on again. A card keeps what it was opened with when the switch is
+  turned off, and one opened before it is turned on is never touched (the switch is not retroactive). The task tool's plain main task
+  (`task create` with no board field, on a board without projects: `legacyCreate`) is marked the same way, as that is how an agent opens
+  most work there; it is then held to the board's rules (`needs_review`). A main task the person opens and a sub task are not marked.
 - **Main tasks follow their sub tasks.** With sub tasks (not cancelled), a main task is `open` until one starts,
   `claimed` while they run, and `review` (or `done`, when it skips review) when all are done. An instance moves the
   sub tasks, not the main task: it may block it, resubmit it after a send-back with a result, or cancel one it opened.
