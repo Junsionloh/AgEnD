@@ -22,3 +22,6 @@ The ▯ in front of a notice is its emoji, which this headless browser has no fo
 is in the fleet's language (English here); the page around it is in the page's. The fixture's own sign-in notices (a random session
 id each) are left out of the Notices page so that a pair differs only by the change. `*/receipt.json` lists each run's source
 commit, its checks and every picture's SHA-256.
+
+`confirm/after/*-en-settings.png` were taken again after the setting's English hint was changed to say *To confirm* (the status's
+name in the English interface); `confirm/after/receipt-en-settings.json` is that run's receipt. The other pictures did not change.
