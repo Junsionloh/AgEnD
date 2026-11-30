@@ -1,0 +1,107 @@
+{
+  "feature": "news",
+  "phase": "after",
+  "sourceHead": "70f4d9ed91288fe4a07093dc15cccdc125506983",
+  "dirty": [],
+  "checks": [
+    {
+      "name": "desk-light-en: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: the switch is drawn after the wake switches, on (the default)",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: no page errors",
+      "ok": true
+    }
+  ],
+  "pictures": [
+    {
+      "path": "desk-light-en-settings.png",
+      "sha256": "dd6206f97cbb5718c6fa6904ee5d3b077f4c1f4df7c9ef58df74c6f49903bd9f"
+    },
+    {
+      "path": "desk-light-zh-TW-settings.png",
+      "sha256": "df5dba9f7bdfa1574a41e27e0ca45d19219cea9190b2d96c24b5cebefe14738c"
+    },
+    {
+      "path": "desk-dark-en-settings.png",
+      "sha256": "a9a3cfd16af5dca50f28b94ac202d6bb8816998ef483c9cb5db3c0bb9c5055af"
+    },
+    {
+      "path": "desk-dark-zh-TW-settings.png",
+      "sha256": "44dacf8faf6b88caee3f7f2ac100e15d073d9d28a0c4190f416c96f0f228dd0c"
+    },
+    {
+      "path": "phone-light-en-settings.png",
+      "sha256": "e0b7767934db75b89196916d913b510742d871b358f64a8edf2995fba288d1b8"
+    },
+    {
+      "path": "phone-light-zh-TW-settings.png",
+      "sha256": "df8b136f33e6974429d02405a0799dc251d1a726a122a776029b2384731e10bc"
+    },
+    {
+      "path": "phone-dark-en-settings.png",
+      "sha256": "d6604ede0212c91f59018834a1a546d6ebfc31719ac8ec46f865df80ddc3cc0d"
+    },
+    {
+      "path": "phone-dark-zh-TW-settings.png",
+      "sha256": "3fb24d5d63665e84ab298b40c917c36a7131c1840582bf666495fd7c85a7011f"
+    }
+  ],
+  "summary": "16/16"
+}

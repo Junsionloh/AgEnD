@@ -5,6 +5,8 @@
  * FEATURE=confirm: Settings › Shared agent settings › Advanced (the switch), and the Tasks page after an agent's main task's last sub
  *   task is done (after: it waits under Waiting for you; before: it finished by itself). PHASE=after turns the switch on in fleet.yaml.
  * FEATURE=notice: the Notices page and the Tasks page after the same moves (after: a Task notice, and the unread strip's "Finished").
+ * FEATURE=news: Settings › Shared agent settings › Advanced only (the #4626 review's off switch "Tell me when main tasks finish", as
+ *   drawn by default: on). Before: no switch.
  * Both phases make the same moves, so a pair is one file name in two folders.
  */
 import { createHash } from "node:crypto";
@@ -13,7 +15,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 
 const OUT = process.env.OUT!, REPO = process.env.REPO!, PHASE = process.env.PHASE === "before" ? "before" : "after";
-const FEATURE = process.env.FEATURE === "notice" ? "notice" : "confirm";
+const FEATURE = process.env.FEATURE === "notice" ? "notice" : process.env.FEATURE === "news" ? "news" : "confirm";
 const { bootFixture, matrix } = await import(REPO + "/scripts/manual/smoke-fixture/index.mts");
 mkdirSync(OUT, { recursive: true });
 const git = (...a: string[]) => execFileSync("git", ["-C", REPO, ...a], { encoding: "utf8" }).trim();
@@ -59,7 +61,7 @@ try {
   board.moveCard(as("qa"), links.code, "done", { result: "All links answer 200" });
   await sleep(800);
   const status = board.findCard(main.code)?.status;
-  check(`the main task is ${FEATURE === "confirm" && PHASE === "after" ? "in review" : "done"}`, status === (FEATURE === "confirm" && PHASE === "after" ? "review" : "done"), status);
+  if (FEATURE !== "news") check(`the main task is ${FEATURE === "confirm" && PHASE === "after" ? "in review" : "done"}`, status === (FEATURE === "confirm" && PHASE === "after" ? "review" : "done"), status);
   if (FEATURE === "notice") {
     const task = (notices()?.view().items ?? []).filter((n: any) => n.kind === "task");
     check(`${PHASE === "after" ? "one" : "no"} Task notice`, task.length === (PHASE === "after" ? 1 : 0), task);
@@ -79,6 +81,20 @@ try {
       await p.page.emulateMedia({ reducedMotion: "reduce" });
       return p;
     };
+    if (FEATURE === "news") {
+      const p = await open("/settings/agent-defaults"), page = p.page;
+      await page.locator("#g-wakes").waitFor({ state: "attached", timeout: 20000 });
+      await page.evaluate(() => { const d = document.querySelector("#g-wakes")?.closest("details") as HTMLDetailsElement | null; if (d) d.open = true; });
+      await page.waitForTimeout(500);
+      await page.evaluate(() => { const el = document.querySelector("#g-news") ?? document.querySelector("#g-archive"); el?.scrollIntoView({ block: "center" }); });
+      if (PHASE === "after") {
+        check(`${tag}: the switch is drawn after the wake switches, on (the default)`, (await page.locator("#g-news-main").isChecked()) && (await page.locator("#g-wakes + #g-news").count()) === 1);
+      } else check(`${tag}: no switch before`, (await page.locator("#g-news").count()) === 0);
+      await shot(page, "settings");
+      await p.ctx.close();
+      check(`${tag}: no page errors`, errors.length === 0, errors);
+      continue;
+    }
     if (FEATURE === "confirm") {
       const p = await open("/settings/agent-defaults"), page = p.page;
       await page.locator("#g-archive").waitFor({ state: "attached", timeout: 20000 });

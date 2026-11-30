@@ -18,6 +18,10 @@ hands out two sub tasks to `dev` and `qa`, and both are done.
     what is still missing, who is asked to fill it in — with *Open the card* and the owner's chat.
   - `*-tasks.png`: the Tasks page. After: the unread strip lists the main task as *Finished by itself, set off by qa*.
 
+- `news/` — the #4626 review's off switch for the person's task news.
+  - `*-settings.png`: Settings › Shared agent settings › Advanced. Before (`3501e05a8`): no switch. After: *Tell me when main tasks
+    finish* after the task board's wake switches, as drawn by default (on), with its one-line explanation.
+
 The ▯ in front of a notice is its emoji, which this headless browser has no font for; a real browser draws it. A notice's sentence
 is in the fleet's language (English here); the page around it is in the page's. The fixture's own sign-in notices (a random session
 id each) are left out of the Notices page so that a pair differs only by the change. `*/receipt.json` lists each run's source
