@@ -351,6 +351,11 @@ export interface FleetDefaults extends Partial<InstanceConfig> {
      */
     leader?: string;
     /**
+     * The person is told of a main task that finished by itself, or that waits for them (docs/design/task-board.md, "The person is
+     * told"): a line in General, or a Notice on a web-only fleet. Default true; `false` sends neither (read at each board write).
+     */
+    person_news?: boolean;
+    /**
      * M-3668: the dashboard archives a finished main task (done or cancelled) this many days after it finished: it leaves
      * the board's columns and the projects' numbers, and is found in the project's Archive list, by search and by its
      * number; moving it to To do reopens it. A view rule only (nothing is deleted). Whole days 0–3650; 0 = never; default 3.

@@ -21812,12 +21812,21 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /**
+   * A line for the person where fleet notices go (General; its fallbacks; a web-only fleet's Notices): information, not an alert —
+   * notifyFleetError's path under a name that does not read as one. Not throttled (the caller says each thing once), and no mention in it
+   * is parsed: its words may be an agent's (a card's title), so an `@everyone`, `@here`, role or user mention in them pings nobody.
+   */
+  tellPersonInGeneral(text: string): boolean {
+    return this.notifyFleetError(text, { throttle: false, send: { allowedMentions: { parse: [] } } });
+  }
+
+  /**
    * Returns whether the notice was dispatched. `throttle: false` is for a
    * caller that does its own de-duplication (one notice per failure streak):
    * the shared 10-minute text throttle would otherwise swallow the next
    * streak's notice, and it is neither consulted nor recorded.
    */
-  notifyFleetError(text: string, opts: { throttle?: boolean; ack?: (delivered: boolean) => void } = {}): boolean {
+  notifyFleetError(text: string, opts: { throttle?: boolean; ack?: (delivered: boolean) => void; send?: import("./channel/types.js").SendOpts } = {}): boolean {
     const throttled = opts.throttle !== false;
     const now = Date.now();
     const key = text.slice(0, 200);
@@ -21850,14 +21859,14 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       this.emitSseEvent("message", { instance: general, role: "status", sender: "AgEnD", text: body, ts: new Date().toISOString() });
     }
     if (general && !(opts.ack && generalIsNative)) {
-      dispatched = this.notifyInstanceTopic(general, body, undefined, opts.ack);
+      dispatched = this.notifyInstanceTopic(general, body, opts.send, opts.ack);
     } else {
       // No General instance — fall back to the primary channel's own notice
       // target. Posting to the bare group id looked right but is a guild id on
       // Discord, so every such fallback failed inside the catch handler.
       const target = this.fleetNoticeTarget();
       if (this.adapter && target) {
-        const out = this.renderPlaces(this.getPrimaryAdapterId(), body, target.opts);
+        const out = this.renderPlaces(this.getPrimaryAdapterId(), body, { ...target.opts, ...opts.send });
         this.adapter.sendText(target.chatId, out.text, out.opts)
           .then(() => { this.logger.info({ notice: noticePreview(body) }, "Fleet notice delivered"); opts.ack?.(true); },
             err => { this.logger.warn({ err }, "Failed to send fleet error notification"); opts.ack?.(false); });
@@ -28102,17 +28111,19 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * confirm it, or it went to review for them. On a web-only fleet that is a Notice (`task`, with the card to open); on a chat fleet it
    * is said in General, as the daily summary is. A card that waits for them is left to Needs you wherever the fleet asked for it there
    * (needs_you.task_board, web-only or chat: the web Needs you page lists it as well), which lists it with its buttons: it is not said
-   * twice. Not throttled (notifyFleetError's `throttle: false`): each notice is its own card's, and a main task is one per many sub tasks,
-   * so many finishing at once is not a flood.
+   * twice. Not throttled (tellPersonInGeneral): each notice is its own card's, and a main task is one per many sub tasks,
+   * so many finishing at once is not a flood. The card's title is an agent's words: said with no mention parsed (tellPersonInGeneral).
+   * `defaults.task_board.person_news: false` (Settings › Advanced) switches all of it off — neither General nor a Notice; read at each write.
    */
   private tellPersonTaskNews(news: readonly PersonNews[]): void {
+    if (this.fleetConfig?.defaults?.task_board?.person_news === false) return;
     const web = !!this.webOnlyPromptPlace();
     for (const n of news) {
       try {
         if (n.kind === "review" && this.fleetConfig?.needs_you?.task_board === true) continue;
         const text = this.taskNewsText(n);
         if (web) this.recordWebNotice("task", text, n.assignee ?? undefined, n.code);
-        else this.notifyFleetError(`${text}${t("tasks.news_sep")}${t("tasks.news_open")}`, { throttle: false });
+        else this.tellPersonInGeneral(`${text}${t("tasks.news_sep")}${t("tasks.news_open")}`);
       } catch (err) {
         this.logger.warn({ err: (err as Error)?.message, card: n.code }, "A main task's news for the person was not delivered");
       }

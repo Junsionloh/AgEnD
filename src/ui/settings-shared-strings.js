@@ -58,6 +58,9 @@ register("settings", {
     wakesLeader: "Board leader",
     wakesLeaderNone: "No leader",
     wakesLeaderGone: "{0} (not an agent of this fleet)",
+    // Whether the person is told of a main task that finished by itself or waits for them.
+    personNewsTitle: "Tell me when a main task finishes or waits for me",
+    personNewsHint: "On: when a main task finishes by itself (its last sub task is done) or goes to To confirm for you, a line says so in General (on a fleet without chat, a Notice). Off: neither is sent; the card still shows it, and Waiting for you still lists what waits for you.",
     // M-3668: when finished cards leave the board.
     archiveTitle: "Archive finished cards after",
     archiveUnit: "days (0 = never)",
@@ -145,6 +148,8 @@ register("settings", {
     wakesLeader: "看板負責人",
     wakesLeaderNone: "不指定",
     wakesLeaderGone: "{0}（不是這個 Fleet 的 Agent）",
+    personNewsTitle: "主任務完成或等我確認時通知我",
+    personNewsHint: "開啟：主任務自動完成（最後一張子任務完成）或進入「待確認」等你時，會在 General 發一則訊息（沒有聊天連線的 Fleet 則是一則通知）。關閉：兩者都不送；卡片上照樣看得到，「待你處理」也照樣列出等你的卡。",
     archiveTitle: "完成的卡片封存於",
     archiveUnit: "天後（0 = 不封存）",
     archiveHint: "完成或取消的主任務，完成這麼多天後就離開專案看板，移到專案的封存清單；搜尋仍找得到，移回「待辦」即可重新開啟，不會刪除任何卡片。設為 0 時，完成的卡片都留在看板上。",

@@ -179,7 +179,9 @@ describe("4. Settings → Shared agent settings: when finished cards are archive
   it("is drawn in the Advanced drawer after the wake switches: a number of days, 3 unless set, with a line on what it does", async () => {
     await show();
     const card = $("#g-archive");
-    expect([!!card, !!card.closest("details"), card.previousElementSibling?.id ?? card.previousSibling?.id]).toEqual([true, true, "g-wakes"]);
+    // After the wake switches and the switch for the person's task news (#4626), which follows them.
+    expect([!!card, !!card.closest("details"), card.previousElementSibling?.id ?? card.previousSibling?.id]).toEqual([true, true, "g-news"]);
+    expect($("#g-news").previousElementSibling?.id ?? $("#g-news").previousSibling?.id).toBe("g-wakes");
     expect(text(card.querySelector(".s-lab label"))).toBe("Archive finished cards after");
     const input = $("#g-archive-days");
     expect([input.getAttribute("type"), input.getAttribute("min"), input.getAttribute("max"), input.value]).toEqual(["number", "0", "3650", "3"]);

@@ -8,6 +8,9 @@
  *      is still missing and who is asked to fill it in, in English and 繁體中文.
  *   3. A chat fleet says it in General; a card that waits for the person is left to Needs you when the fleet asked for it there.
  *   4. The store keeps the card with the notice, and does not believe a card that is not a card number.
+ *   5. `defaults.task_board.person_news: false` (Settings › Advanced) sends nothing: no Notice, no line in General. Unset or true: on.
+ *   6. The card's title is an agent's words: the line in General is sent with no mention parsed (`allowedMentions: { parse: [] }`),
+ *      so an `@everyone`, `@here` or role mention in it pings nobody — in General and where fleet notices go without one.
  *
  * Isolation: every database and fleet home is a temp dir.
  */
@@ -264,7 +267,8 @@ describe("3. a chat fleet: said in General; what Needs you lists is left to it",
     expect(said).toHaveBeenCalledTimes(1);
     expect(said.mock.calls[0]![0]).toContain(`✅ ${p.main.code} "Publish the report" finished by itself`);
     expect(said.mock.calls[0]![0]).toContain("Open it in Fleet › Tasks.");
-    expect(said.mock.calls[0]![1]).toEqual({ throttle: false });
+    // Not throttled, and no mention in it is parsed (the title is an agent's words): tellPersonInGeneral.
+    expect(said.mock.calls[0]![1]).toEqual({ throttle: false, send: { allowedMentions: { parse: [] } } });
     expect(f.fm.webNoticesFeed()).toBeNull();
   });
 
@@ -289,5 +293,88 @@ describe("3. a chat fleet: said in General; what Needs you lists is left to it",
     const p = plan(f.board);
     expect(() => finishBoth(f.board, p)).not.toThrow();
     expect(f.board.getCard(p.main.code).status).toBe("done");
+  });
+});
+
+describe("5. the switch: defaults.task_board.person_news", () => {
+  it("off: a web-only fleet keeps no Notice and pushes none, for a main task that finished by itself or waits for the person", () => {
+    const f = fleet({ defaults: { task_board: { person_news: false } } });
+    finishBoth(f.board, plan(f.board));
+    finishBoth(f.board, plan(f.board, ANN));
+    expect(f.notices()).toEqual([]);
+    expect(f.sse.filter(([e]) => e === "notice")).toEqual([]);
+  });
+
+  it("off: a chat fleet says nothing in General", () => {
+    const f = fleet({ ...CHAT, defaults: { task_board: { person_news: false } } });
+    const said = vi.spyOn(f.fm, "notifyFleetError").mockReturnValue(true);
+    const told = vi.spyOn(f.fm, "tellPersonInGeneral");
+    finishBoth(f.board, plan(f.board));
+    finishBoth(f.board, plan(f.board, ANN));
+    expect(told).not.toHaveBeenCalled();
+    expect(said).not.toHaveBeenCalled();
+  });
+
+  it("off changes only the telling: the cards move as ever, and the person's unread still lists what finished by itself", () => {
+    const f = fleet({ defaults: { task_board: { person_news: false } } });
+    f.board.unreadFor("Ann");                                          // the person's floor: what follows is news
+    const p = plan(f.board);
+    finishBoth(f.board, p);
+    expect(f.board.getCard(p.main.code).status).toBe("done");
+    expect(f.board.unreadFor("Ann").cards.map((u) => [u.id, u.reasons])).toEqual([[p.main.code, ["finished"]]]);
+  });
+
+  it("read at each write: turned off, nothing; turned back on (true, or the key gone), told again", () => {
+    const f = fleet({ defaults: { task_board: { person_news: false } } });
+    finishBoth(f.board, plan(f.board));
+    expect(f.notices()).toEqual([]);
+    (f.fm.fleetConfig as any).defaults.task_board.person_news = true;
+    const second = plan(f.board);
+    finishBoth(f.board, second);
+    expect(f.notices().map((n) => n.card)).toEqual([second.main.code]);
+    delete (f.fm.fleetConfig as any).defaults.task_board.person_news;
+    const third = plan(f.board);
+    finishBoth(f.board, third);
+    expect(f.notices().map((n) => n.card)).toEqual([third.main.code, second.main.code]);
+  });
+});
+
+describe("6. a card's title pings nobody", () => {
+  const TITLE = "@everyone @here <@&1234567890> ship it";
+  /** A chat fleet whose General has a topic, with a recording adapter: what reaches the platform, and with what. */
+  function chatWithGeneral(general = true) {
+    const f = fleet({ ...CHAT, instances: { lead: { working_directory: "/w" }, "dev-a": { working_directory: "/w" }, qa: { working_directory: "/w" },
+      ...(general ? { general: { working_directory: "/w", general_topic: true, topic_id: 7 } } : {}) } });
+    const sent: Array<{ chatId: string; text: string; opts: any }> = [];
+    const adapter = { type: "discord", sendText: vi.fn(async (chatId: string, text: string, opts?: unknown) => { sent.push({ chatId, text, opts }); return { messageId: "1", chatId }; }) };
+    f.any.adapter = adapter;
+    vi.spyOn(f.any, "getAdapterForInstance").mockReturnValue(adapter);
+    vi.spyOn(f.any, "fleetNoticeTarget").mockReturnValue({ chatId: "-100", opts: { threadId: "9" } });
+    return { ...f, sent };
+  }
+
+  it("in General: the line keeps the words, and is sent with no mention parsed", async () => {
+    const f = chatWithGeneral();
+    finishBoth(f.board, plan(f.board, LEAD, { title: TITLE }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]!.text).toContain(TITLE);
+    expect(f.sent[0]!.opts).toMatchObject({ threadId: "7", allowedMentions: { parse: [] } });
+  });
+
+  it("without a General instance, where fleet notices go: the same", async () => {
+    const f = chatWithGeneral(false);
+    finishBoth(f.board, plan(f.board, ANN, { title: TITLE }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]!.text).toContain(TITLE);
+    expect(f.sent[0]!.opts).toMatchObject({ threadId: "9", allowedMentions: { parse: [] } });
+  });
+
+  it("a fleet error is still sent as before (its mentions untouched): only the person's task news drops them", async () => {
+    const f = chatWithGeneral();
+    f.fm.notifyFleetError("fleet trouble", { throttle: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.sent.map((m) => [m.text, m.opts?.allowedMentions])).toEqual([["fleet trouble", undefined]]);
   });
 });

@@ -657,6 +657,10 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
       if (isObj(config.defaults.task_board) && config.defaults.task_board.comment_wakes !== undefined && typeof config.defaults.task_board.comment_wakes !== "boolean") {
         err("defaults.task_board.comment_wakes", "must be true or false");
       }
+      // The person is told of a main task that finished by itself or waits for them: on unless false.
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.person_news !== undefined && typeof config.defaults.task_board.person_news !== "boolean") {
+        err("defaults.task_board.person_news", "must be true or false");
+      }
       // Following a card (docs/design/task-board.md, "Following a card"): on unless false; the board's leader is an instance.
       if (isObj(config.defaults.task_board) && config.defaults.task_board.progress_wakes !== undefined && typeof config.defaults.task_board.progress_wakes !== "boolean") {
         err("defaults.task_board.progress_wakes", "must be true or false");

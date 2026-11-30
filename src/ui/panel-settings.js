@@ -1104,6 +1104,9 @@ function taskBoardDefaults(d, f) {
     if (w[field] === false || hasOwn(tb, key)) out[key] = w[field]; else delete out[key];
   }
   if (w.wakeLeader !== saved.wakeLeader) { if (w.wakeLeader) out.leader = w.wakeLeader; else delete out.leader; }
+  // The person told of a main task that finished by itself or waits for them: kept as saved unless changed (on is the default: back on, the key goes).
+  const news = f ? f.personNews : newsForm(d).personNews;
+  if (news !== newsForm(d).personNews) { if (!news) out.person_news = false; else delete out.person_news; }
   // M-3668: the archive age is kept as saved unless changed (nothing saved stays absent: the form shows the default).
   const days = f ? f.archiveDays : archiveForm(d).archiveDays;
   if (Number(days) !== Number(archiveForm(d).archiveDays)) out.archive_after_days = Number(days);
@@ -1116,6 +1119,10 @@ function taskBoardDefaults(d, f) {
 function wakesForm(d) {
   const tb = d.task_board || {};
   return { wakeComment: tb.comment_wakes !== false, wakeProgress: tb.progress_wakes !== false, wakeLeader: typeof tb.leader === "string" ? tb.leader.trim() : "" };
+}
+/** `defaults.task_board.person_news` as the form holds it: on unless it is exactly false. */
+function newsForm(d) {
+  return { personNews: (d.task_board || {}).person_news !== false };
 }
 /** M-3668: `defaults.task_board.archive_after_days` as the form holds it (unset or not a whole number 0–3650: the default, 3). */
 const ARCHIVE_DAYS_DEFAULT = 3;
@@ -1141,6 +1148,8 @@ function generalForm(d, c, fleet = {}, schema = {}) {
     ...livenessForm(d),
     // Which task board news wakes an agent.
     ...wakesForm(d),
+    // Whether the person is told of a main task that finished by itself or waits for them.
+    ...newsForm(d),
     // M-3668: when a finished card leaves the board.
     ...archiveForm(d),
     // #2347 §10 review: unset startup concurrency is automatic (deriveSpawnConcurrency: 2–10 by free memory and cores),
@@ -1263,6 +1272,7 @@ function General({ ctx, part = "all" }) {
       return { liveOn: !hasOwn(lv, "enabled"), liveQuiet: !hasOwn(lv, "quiet_minutes"), livePrompt: !hasOwn(lv, "prompt_minutes"), liveCrash: !hasOwn(lv, "crash_grace_minutes") }; })(),
     // Each wake switch nobody set is the built-in default (on; no leader).
     wakeComment: !hasOwn(d.task_board || {}, "comment_wakes"), wakeProgress: !hasOwn(d.task_board || {}, "progress_wakes"), wakeLeader: !hasOwn(d.task_board || {}, "leader"),
+    personNews: !hasOwn(d.task_board || {}, "person_news"),
     archiveDays: !hasOwn(d.task_board || {}, "archive_after_days"),
   };
   const fromDefaults = (k, value, target) => ({ text: valueText(value, k), builtin: !hasOwn(d, k), from: inAgentDefaults(target) });

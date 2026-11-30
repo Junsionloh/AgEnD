@@ -854,6 +854,9 @@ html:has(.shell), html:has(.shell) body { overflow: hidden; }
   /* The bar on a phone: the app's 16 px gutter, and Discard / Save a full tap target. */
   .p-settings > .s-pending { padding-left: var(--s-4); padding-right: var(--s-4); }
   .p-settings > .s-pending .btn { min-height: var(--tap); }
+  /* "Tell me when a main task finishes or waits for me" is a phone tap target (style guide rule 7), as the switches below. */
+  .p-settings #g-news .s-switch { min-height: var(--tap); }
+  .p-settings #g-news .s-switch input[type="checkbox"] { width: var(--tap); }
   /* #3647: the "When an assignee stops" minutes are phone tap targets (style guide rule 7). */
   .p-settings #g-liveness input { min-height: var(--tap); }
   .p-settings #g-liveness .s-switch { min-height: var(--tap); }
