@@ -1,7 +1,7 @@
 {
   "feature": "confirm",
   "phase": "after",
-  "sourceHead": "ca08c654bc13703c239f42e4bef938af7e996285",
+  "sourceHead": "3be3ffe2d2b39c0cee1f519bd7d9783e6e3ac2c2",
   "dirty": [],
   "checks": [
     {
@@ -112,67 +112,67 @@
   "pictures": [
     {
       "path": "desk-light-en-settings.png",
-      "sha256": "1c5a6af799b6d21c2c1158254af9c1b43d62d67e0b6a31f31b92af0825dc9b22"
+      "sha256": "1dad4963b54b14860360b3616a4178370396ab0c1b657c2545e34191659a3862"
     },
     {
       "path": "desk-light-en-tasks.png",
-      "sha256": "13fc0eb37c4742f16230f8b2ff754b42b5f65386d257eec81b9db8b5b0ec981e"
+      "sha256": "31e4661b1afa70fb691fd9a3d56f9e1ceb73b9eee1ad30e333ed0372e5a583a1"
     },
     {
       "path": "desk-light-zh-TW-settings.png",
-      "sha256": "490a8ddf7325ea091104fbe10fc598b52a908348712e8af008e7c55dd9d16dee"
+      "sha256": "6a870fb4ccd911c84b3605e4977e8d532ea5870a556fcf5829b79648b12d33bd"
     },
     {
       "path": "desk-light-zh-TW-tasks.png",
-      "sha256": "9edef9e606be5f084ebf613c2885683c30df32bb33b2c44fcc20813a931d295a"
+      "sha256": "29f51f4d21e29235288cd8fb621f6695af9638800a975661bbf5261b4e8a5262"
     },
     {
       "path": "desk-dark-en-settings.png",
-      "sha256": "4c4fc09b4390f91a08337cd9a6aaffb3eacd3fbafda025d0a0b99063ee3a39d6"
+      "sha256": "208f0123a93fbcf035dcd12129d113a6e51e36b4e0c8bbb5c128b2d6031bec19"
     },
     {
       "path": "desk-dark-en-tasks.png",
-      "sha256": "b42f3cb69848dbe88c8a119a053c6c7ff9c1dd151bf500bca39a7743ae20d7ec"
+      "sha256": "420b5585991660c33886a69755623ca790debcc93ea43d8e5ef4623cbaa58443"
     },
     {
       "path": "desk-dark-zh-TW-settings.png",
-      "sha256": "ce629075cb5e6ad9ff6985806140891072999844a43f10e9131543355e1688f0"
+      "sha256": "f808bf7a3e628433f94ddddf2185350f354e0c6d33d8c4c0a30c7823937a3d5c"
     },
     {
       "path": "desk-dark-zh-TW-tasks.png",
-      "sha256": "220873ff9756da58665f239773d594143de6bf7fe3fa4bb69982542b51d8f9a7"
+      "sha256": "7e3ed2af6b87ef54ee5cec1870695096ce602cfd5b5b1bc67d05d69795237a81"
     },
     {
       "path": "phone-light-en-settings.png",
-      "sha256": "04464987b499d5f296ffebccaa73344905583735ba2367b56e21c918922e3326"
+      "sha256": "9cdcdb9efe87e5894af11953c73d33b5dc525cc1dd006669a276340ff8369066"
     },
     {
       "path": "phone-light-en-tasks.png",
-      "sha256": "c0be4ac541c20fa2e59c4b249b0af88e2e097d96ec337a00aa28d454c29d6a9a"
+      "sha256": "83ce5088a9f7d008d40f011b497bf2c4f3655bd918c52b0329354b8054a1eae6"
     },
     {
       "path": "phone-light-zh-TW-settings.png",
-      "sha256": "eb6d3cd97f4812a34c3a1694b1613d224cc2a7e7d27a3b894ef98d155cf384d3"
+      "sha256": "4202bcc9eeaebfc216426b2f065fdbda09cbd7272ecd1f9f71b8ffac1d77f938"
     },
     {
       "path": "phone-light-zh-TW-tasks.png",
-      "sha256": "31ff463f2e6c1aaefa0177f77ece605763f8a797188971918f115b80e2c6016e"
+      "sha256": "40a012cdbfa684675e4af31465aa655b918245ed7e83a9af4e124927e414805f"
     },
     {
       "path": "phone-dark-en-settings.png",
-      "sha256": "15738a0428e882aabdba6a8c97212511a32ed14504b7b02f6e6731e02ff4b942"
+      "sha256": "ac6fbb672f66133a40b73a407e7a348b16e085315083a1178f86153a33c36c00"
     },
     {
       "path": "phone-dark-en-tasks.png",
-      "sha256": "a4296342096e6190da16327d04a9de91c06d4a053d6541e48fa109cf8f3ac88f"
+      "sha256": "c8fd12031127f984f288af623be7c6cf39a8165d88dd9956ca9d99bb628a9f77"
     },
     {
       "path": "phone-dark-zh-TW-settings.png",
-      "sha256": "fdb9485037008e8a34606d703279affe7c198716365b2aee649141bf43c73bcb"
+      "sha256": "41397626d2214a4ba445166938f0652ccad366e3a7e89a537bf6ac125f90c271"
     },
     {
       "path": "phone-dark-zh-TW-tasks.png",
-      "sha256": "6c3a1822b8179fd429557db5b2f6f22f17ded9739135ef7af64e2b46834adffe"
+      "sha256": "e63eca5a21d987a97e60b80207f033a5c4e49c5eaa9a509b7e356c1ce6ebe266"
     }
   ],
   "summary": "26/26"

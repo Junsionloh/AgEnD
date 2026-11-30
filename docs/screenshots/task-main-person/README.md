@@ -23,5 +23,5 @@ is in the fleet's language (English here); the page around it is in the page's. 
 id each) are left out of the Notices page so that a pair differs only by the change. `*/receipt.json` lists each run's source
 commit, its checks and every picture's SHA-256.
 
-`confirm/after/*-en-settings.png` were taken again after the setting's English hint was changed to say *To confirm* (the status's
-name in the English interface); `confirm/after/receipt-en-settings.json` is that run's receipt. The other pictures did not change.
+`confirm/after/` was taken again in full at the #4625 review fix (the switch's row is a phone tap target now, so the phone
+Settings pictures changed; the English hint says *To confirm*); `confirm/after/receipt.json` is that run's receipt.
