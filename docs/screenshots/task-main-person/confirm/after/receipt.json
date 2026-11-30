@@ -1,0 +1,179 @@
+{
+  "feature": "confirm",
+  "phase": "after",
+  "sourceHead": "ca08c654bc13703c239f42e4bef938af7e996285",
+  "dirty": [],
+  "checks": [
+    {
+      "name": "the switch is on in fleet.yaml",
+      "ok": true
+    },
+    {
+      "name": "the main task is in review",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: the switch is drawn after the archive field, on",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: the main task waits under Waiting for you",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: no page errors",
+      "ok": true
+    }
+  ],
+  "pictures": [
+    {
+      "path": "desk-light-en-settings.png",
+      "sha256": "1c5a6af799b6d21c2c1158254af9c1b43d62d67e0b6a31f31b92af0825dc9b22"
+    },
+    {
+      "path": "desk-light-en-tasks.png",
+      "sha256": "13fc0eb37c4742f16230f8b2ff754b42b5f65386d257eec81b9db8b5b0ec981e"
+    },
+    {
+      "path": "desk-light-zh-TW-settings.png",
+      "sha256": "490a8ddf7325ea091104fbe10fc598b52a908348712e8af008e7c55dd9d16dee"
+    },
+    {
+      "path": "desk-light-zh-TW-tasks.png",
+      "sha256": "9edef9e606be5f084ebf613c2885683c30df32bb33b2c44fcc20813a931d295a"
+    },
+    {
+      "path": "desk-dark-en-settings.png",
+      "sha256": "4c4fc09b4390f91a08337cd9a6aaffb3eacd3fbafda025d0a0b99063ee3a39d6"
+    },
+    {
+      "path": "desk-dark-en-tasks.png",
+      "sha256": "b42f3cb69848dbe88c8a119a053c6c7ff9c1dd151bf500bca39a7743ae20d7ec"
+    },
+    {
+      "path": "desk-dark-zh-TW-settings.png",
+      "sha256": "ce629075cb5e6ad9ff6985806140891072999844a43f10e9131543355e1688f0"
+    },
+    {
+      "path": "desk-dark-zh-TW-tasks.png",
+      "sha256": "220873ff9756da58665f239773d594143de6bf7fe3fa4bb69982542b51d8f9a7"
+    },
+    {
+      "path": "phone-light-en-settings.png",
+      "sha256": "04464987b499d5f296ffebccaa73344905583735ba2367b56e21c918922e3326"
+    },
+    {
+      "path": "phone-light-en-tasks.png",
+      "sha256": "c0be4ac541c20fa2e59c4b249b0af88e2e097d96ec337a00aa28d454c29d6a9a"
+    },
+    {
+      "path": "phone-light-zh-TW-settings.png",
+      "sha256": "eb6d3cd97f4812a34c3a1694b1613d224cc2a7e7d27a3b894ef98d155cf384d3"
+    },
+    {
+      "path": "phone-light-zh-TW-tasks.png",
+      "sha256": "31ff463f2e6c1aaefa0177f77ece605763f8a797188971918f115b80e2c6016e"
+    },
+    {
+      "path": "phone-dark-en-settings.png",
+      "sha256": "15738a0428e882aabdba6a8c97212511a32ed14504b7b02f6e6731e02ff4b942"
+    },
+    {
+      "path": "phone-dark-en-tasks.png",
+      "sha256": "a4296342096e6190da16327d04a9de91c06d4a053d6541e48fa109cf8f3ac88f"
+    },
+    {
+      "path": "phone-dark-zh-TW-settings.png",
+      "sha256": "fdb9485037008e8a34606d703279affe7c198716365b2aee649141bf43c73bcb"
+    },
+    {
+      "path": "phone-dark-zh-TW-tasks.png",
+      "sha256": "6c3a1822b8179fd429557db5b2f6f22f17ded9739135ef7af64e2b46834adffe"
+    }
+  ],
+  "summary": "26/26"
+}

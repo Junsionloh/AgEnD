@@ -1,0 +1,179 @@
+{
+  "feature": "notice",
+  "phase": "after",
+  "sourceHead": "e56da34f8d21489233525a47bfbd55eaa26abb9a",
+  "dirty": [],
+  "checks": [
+    {
+      "name": "the main task is done",
+      "ok": true
+    },
+    {
+      "name": "one Task notice",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "desk-light-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "desk-light-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "desk-dark-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "phone-light-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "phone-light-zh-TW: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-en: no page errors",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: the unread strip says it finished by itself",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: the Task notice, with Open the card",
+      "ok": true
+    },
+    {
+      "name": "phone-dark-zh-TW: no page errors",
+      "ok": true
+    }
+  ],
+  "pictures": [
+    {
+      "path": "desk-light-en-tasks.png",
+      "sha256": "30b2639022b00ab3368d34070dc2ddc42788e1e67c96ad3be4fc2c38a139750e"
+    },
+    {
+      "path": "desk-light-en-notices.png",
+      "sha256": "d0a93b6c0b8b2b97e6398b317b6f9b664ca9baab4589a396fc8938f7915de637"
+    },
+    {
+      "path": "desk-light-zh-TW-tasks.png",
+      "sha256": "4e7d76bac2cfdf6bcbc408bcca2b8008e5cd6e2bcd3027f6cfcc32748d2b5dac"
+    },
+    {
+      "path": "desk-light-zh-TW-notices.png",
+      "sha256": "7153a3f49e4738978ce4651f7174729756315a888cb8568a285305265a672c78"
+    },
+    {
+      "path": "desk-dark-en-tasks.png",
+      "sha256": "fda17ef03ba8b24191d42b82e3ba43ee00c96db08c6b43341c5223d8438f6c4c"
+    },
+    {
+      "path": "desk-dark-en-notices.png",
+      "sha256": "6d9a49890f696d8a623b053c11ed9eee65c354f3aedb5e76e7e5fd037199a56a"
+    },
+    {
+      "path": "desk-dark-zh-TW-tasks.png",
+      "sha256": "88bee47d3a67b91b2e3d8333e37621d9c43c1b1a02333bcf79e1f33ffbe90dde"
+    },
+    {
+      "path": "desk-dark-zh-TW-notices.png",
+      "sha256": "0531cdae1954f4a83318bde38b25ab9a61f11e5c85aa0409f53e82c148a13f45"
+    },
+    {
+      "path": "phone-light-en-tasks.png",
+      "sha256": "755d9fd28152f453595e45643dfeafdec8ea234f8c504a80467ca71d1f3da6c5"
+    },
+    {
+      "path": "phone-light-en-notices.png",
+      "sha256": "f74be233a170630399c8691e002a7c39f76f905408df8e1e9ae18de1d4d25fe7"
+    },
+    {
+      "path": "phone-light-zh-TW-tasks.png",
+      "sha256": "10696a548c522dd2c2fec6a6929cc5f80d127d1c50bf504b57b1f44fd0005f06"
+    },
+    {
+      "path": "phone-light-zh-TW-notices.png",
+      "sha256": "6a2492743fca35c5fabc70711a1b7b9a61560991201f919c89e86f89bb4dddc0"
+    },
+    {
+      "path": "phone-dark-en-tasks.png",
+      "sha256": "73db621009fa7f323a94ca168d4ebd2d0e411cad292d1ea44eef356fe5c0c976"
+    },
+    {
+      "path": "phone-dark-en-notices.png",
+      "sha256": "e0ddcc400f0edae32a5cc81ebf33aa661d4c361017b195c4d53fe5fe16aa3a03"
+    },
+    {
+      "path": "phone-dark-zh-TW-tasks.png",
+      "sha256": "ad2d0bd2818ebb78fd45ae22539abc8ff73343b19a4773e995808cdce2df2d80"
+    },
+    {
+      "path": "phone-dark-zh-TW-notices.png",
+      "sha256": "4e4c4b75024f905b6bb6c02e9eab3857be38752e221e5ceda7fc953d1b671477"
+    }
+  ],
+  "summary": "26/26"
+}
