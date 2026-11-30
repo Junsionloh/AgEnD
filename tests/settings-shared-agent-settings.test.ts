@@ -626,7 +626,7 @@ describe("the words", () => {
     await open();
     expect(text($(".s-page-lead"))).toBe("設定會套用到所有未自行設定的 Agent，包括之後新增的。");
     expect(p.root.querySelectorAll(".s-shared .s-group").map((c: any) => text(c.querySelector("h3")))).toEqual(["Agent 共用設定", "系統與頻道", "Agent 共用設定", "系統與頻道"]);
-    expect(text($("details.drawer summary"))).toBe("進階設定（14 項）");
+    expect(text($("details.drawer summary"))).toBe("進階設定（15 項）");
     expect(p.root.querySelectorAll(".s-shared .s-group").map((c: any) => text(c.querySelector("p.note")))).toEqual(["個別 Agent 可以自己改掉", "整個 Fleet 一起，不能個別改",
       "個別 Agent 可以自己改掉", "整個 Fleet 一起，不能個別改；只有卡住偵測可以另外在個別 Agent 設定"]);
     expect(pill("g-dash")).toBe("6/6 套用中 · ops 部分自訂");
