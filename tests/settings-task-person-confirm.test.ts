@@ -120,7 +120,7 @@ describe("the switch", () => {
     (await import("/assets/app-i18n.js")).setLang("zh-TW");
     await open();
     expect(text($("#g-confirm").querySelector(".s-lab-text"))).toBe("主任務要等你確認");
-    expect(text($("#g-confirm").querySelector(".s-info"))).toContain("Agent 開的主任務，最後一張子任務完成後會進入「審查」");
+    expect(text($("#g-confirm").querySelector(".s-info"))).toContain("Agent 開的主任務，最後一張子任務完成後會進入「待確認」，列在「待你處理」");
   });
 });
 

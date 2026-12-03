@@ -112,7 +112,7 @@ describe("the page", () => {
     expect(text(drawer.querySelector("summary"))).toBe("Advanced (15)");
     // The first two cards are the main view, the last two are in the drawer.
     expect(cards.map((c: any) => !!c.closest("details"))).toEqual([false, false, true, true]);
-    expect(cards.map((c: any) => c.querySelectorAll(".field").length)).toEqual([4, 3, 7, 8]);   // M-3668: + when finished cards are archived; + whether the person confirms the main tasks agents open; #4626: + whether the person is told of their main tasks
+    expect(cards.map((c: any) => c.querySelectorAll(".field").length)).toEqual([4, 3, 7, 8]);
     expect(drawer.querySelectorAll(".field").length).toBe(15);
     expect(text($(".s-back-here") ?? $(".s-nav .active"))).toContain("Shared agent settings");
   });
