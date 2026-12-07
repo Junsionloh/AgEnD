@@ -239,7 +239,7 @@ export class AcpRunner extends EventEmitter {
   // fleet requests
   private readonly pending = new Map<string, (msg: Msg) => void>();
   /** The permission cards posted in the chat (`skipPermissions: false`): card identity → the request and what each option does. */
-  private readonly permissionCards = new Map<string, { requestId: string; choices: Map<number, "allow" | "deny" | "cancel"> }>();
+  private readonly permissionCards = new Map<string, { stepId: string; choices: Map<number, "allow" | "deny" | "cancel"> }>();
   private fleetSeq = 0;
   private readonly sessionNames = new Map<Socket, string>();
 
@@ -360,7 +360,7 @@ export class AcpRunner extends EventEmitter {
    */
   async answerRemoteCard(identity: string, action: RemoteCardAction): Promise<RemoteCardOutcome> {
     const card = this.permissionCards.get(identity);
-    const pending = card ? this.steps.pendingPermissions().find(p => p.requestId === card.requestId) : undefined;
+    const pending = card ? this.steps.pendingPermissions().find(p => p.stepId === card.stepId) : undefined;
     if (!card || !pending) return { outcome: "stale" };
     if (action.kind !== "option") return { outcome: "refused", reason: "a permission request is answered with its buttons" };
     const decision = card.choices.get(action.n);
@@ -580,6 +580,8 @@ export class AcpRunner extends EventEmitter {
 
   private async launch(admission?: () => void): Promise<void> {
     this.spawnGeneration++;
+    // A request an earlier agent process asked can no longer be answered: that process is gone, and the new one numbers its own from the start.
+    this.steps.dropPermissionsOtherThan(this.spawnGeneration);
     this.stuck = false;
     try {
       await this.adapter.start({ admission });
@@ -608,6 +610,7 @@ export class AcpRunner extends EventEmitter {
     if (info.expected || this.stopping) return;
     this.log.warn({ name: this.name, ...info }, "acp: the agent process ended unexpectedly");
     void this.settleOnStop("crashed");
+    this.steps.dropPermissionsOtherThan(-1);
     this.steps.error("The agent process ended unexpectedly.");
     this.setBusy(false);
     const at = this.now();
@@ -1200,7 +1203,7 @@ export class AcpRunner extends EventEmitter {
     if (p.options.some(o => o.kind === "allow_once")) add("Allow once", "allow");
     add("Deny", "deny");
     add("Cancel the turn", "cancel");
-    this.permissionCards.set(identity, { requestId: p.requestId, choices });
+    this.permissionCards.set(identity, { stepId: p.stepId, choices });
     this.emit("remote_card", { name: this.name, card: {
       kind: "question", identity, title: "Permission", question: permissionQuestion(p.tool), page: "options", options, freeText: false,
       cursor: null, typed: null, rowWidth: 0, noSkip: true, webOnly: true, acpPermission: true,
@@ -1217,34 +1220,38 @@ export class AcpRunner extends EventEmitter {
       this.emit("steps_changed");
       return;
     }
-    this.steps.apply(e);
+    this.steps.apply(e, this.spawnGeneration);
     this.emit("steps_changed");
   }
 
   /**
-   * A person's answer, from the web. `allow` / `deny` choose the one-shot options only; `cancel` cancels the turn.
-   * Returns an error text, or null when it was applied.
+   * A person's answer, from the web (`POST /ui/permission`) or a chat card (`answerRemoteCard`), both admin-only. `allow` / `deny` choose
+   * the one-shot options only; `cancel` cancels the turn. Returns an error text, or null when it was applied.
+   *
+   * The request is named by the step id AgEnD gave it, never by the agent's JSON-RPC request id: those ids restart with every agent
+   * process, so a stale page or a replayed POST naming an old raw id could otherwise answer a newer request that happens to have the
+   * same one. The step must still wait, belong to this instance's step store, and have been asked by the agent process running now.
    */
-  answerPermissionByUser(rawId: string, decision: "allow" | "deny" | "cancel"): string | null {
-    // The page names the request by its step's id; the agent's own request id works as well.
-    const pending = this.steps.pendingPermissions().find(p => p.stepId === rawId || p.requestId === rawId);
+  answerPermissionByUser(stepId: string, decision: "allow" | "deny" | "cancel"): string | null {
+    const pending = this.steps.pendingPermissions().find(p => p.stepId === stepId);
     if (!pending) return "no such permission request is waiting";
+    if (pending.generation !== this.spawnGeneration || this.adapter.health().process !== "running") return "the agent process that asked has ended; the request is no longer waiting";
     const requestId = pending.requestId;
     if (decision === "cancel") {
       void this.adapter.cancel();
-      this.steps.resolvePermission(requestId, "cancelled");
+      this.steps.resolvePermission(pending.stepId, "cancelled");
       return null;
     }
     const option = pending.options.find(o => o.kind === (decision === "allow" ? "allow_once" : "reject_once"));
     if (!option) {
       if (decision === "deny") {
         // No refuse option offered: refusing is cancelling this request.
-        if (this.adapter.answerPermission(requestId, { cancelled: true })) { this.steps.resolvePermission(requestId, "denied"); return null; }
+        if (this.adapter.answerPermission(requestId, { cancelled: true })) { this.steps.resolvePermission(pending.stepId, "denied"); return null; }
       }
       return `the agent offered no "${decision}" option for this request`;
     }
     if (!this.adapter.answerPermission(requestId, { optionId: option.id })) return "the request is no longer waiting";
-    this.steps.resolvePermission(requestId, option.name);
+    this.steps.resolvePermission(pending.stepId, option.name);
     return null;
   }
 

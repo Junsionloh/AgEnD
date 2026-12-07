@@ -35,6 +35,11 @@ export interface PermissionStepInfo {
   readonly stepId: string;
   readonly options: readonly { id: string; name: string; kind: string }[];
   readonly tool: unknown;
+  /**
+   * The agent process that asked (the runner's spawn generation when the request arrived). An answer is applied only while that same
+   * process runs: its JSON-RPC ids are its own, and a new process numbers its requests from the start again.
+   */
+  readonly generation: number;
 }
 
 export interface StepsAnswer {
@@ -65,6 +70,7 @@ export class AcpStepStore {
   private open: { kind: "thinking" | "assistant"; id: string } | null = null;
   private lines = 0;
   private readonly listeners = new Set<() => void>();
+  /** Waiting permission requests by their step id (the agent's own request ids repeat across its processes). */
   private readonly permissions = new Map<string, PermissionStepInfo>();
 
   /**
@@ -161,14 +167,14 @@ export class AcpStepStore {
   }
 
   /** Fold one adapter event into the timeline. Events with no place in it (usage, quota, user echo) are ignored. */
-  apply(event: AdapterEvent): void {
+  apply(event: AdapterEvent, generation = 0): void {
     switch (event.kind) {
       case "thought": return this.chunk("thinking", event.text);
       case "message": return this.chunk("assistant", event.text);
       case "notice": return this.notice(event.code, event.text, event.more === true);
       case "tool": return this.tool(event);
       case "plan": return this.plan(event.entries);
-      case "permission": return this.permission(event);
+      case "permission": return this.permission(event, generation);
       case "turn_end": return this.endTurn(event.stopReason);
       default: return;
     }
@@ -201,9 +207,9 @@ export class AcpStepStore {
   }
 
   /** A permission step's outcome: its buttons are gone, `note` says what was chosen. */
-  resolvePermission(requestId: string, note: string): void {
-    const step = this.byId.get(this.permissions.get(requestId)?.stepId ?? `perm-${requestId}`);
-    this.permissions.delete(requestId);
+  resolvePermission(stepId: string, note: string): void {
+    const step = this.byId.get(stepId);
+    this.permissions.delete(stepId);
     if (!step || step.status !== "running") return;
     step.status = note === "cancelled" ? "interrupted" : "done";
     step.note = note;
@@ -222,6 +228,21 @@ export class AcpStepStore {
     if (step.auto) return;
     step.auto = true;
     this.put(step, step.status !== "running");
+  }
+
+  /**
+   * The agent process of `generation` is gone: its requests can no longer be answered (the process that asked is not there to read
+   * the answer). Their steps say so; nothing is sent anywhere.
+   */
+  dropPermissionsOtherThan(generation: number): void {
+    for (const [stepId, info] of [...this.permissions]) {
+      if (info.generation === generation) continue;
+      this.permissions.delete(stepId);
+      const step = this.byId.get(info.stepId);
+      if (!step || step.status !== "running") continue;
+      step.status = "interrupted"; step.note ??= "cancelled"; delete step.options;
+      this.put(step, true);
+    }
   }
 
   /** Pending permission requests (what the page may answer). */
@@ -339,7 +360,7 @@ export class AcpStepStore {
     this.put(step, true);
   }
 
-  private permission(e: Extract<AdapterEvent, { kind: "permission" }>): void {
+  private permission(e: Extract<AdapterEvent, { kind: "permission" }>, generation: number): void {
     this.closeOpen();
     const tool = e.tool && typeof e.tool === "object" ? e.tool as Record<string, unknown> : {};
     const title = typeof tool.title === "string" ? tool.title : "tool";
@@ -353,7 +374,7 @@ export class AcpStepStore {
     stepBody(step, title, 600);
     // Never offer a choice that changes the CLI's own stored policy: only the one-shot answers reach the page.
     step.options = e.options.filter(o => o.kind === "allow_once" || o.kind === "reject_once").map(o => ({ id: o.id, name: o.name.slice(0, 80), kind: o.kind as "allow_once" | "reject_once" }));
-    this.permissions.set(e.requestId, { requestId: e.requestId, stepId, options: e.options, tool: e.tool });
+    this.permissions.set(stepId, { requestId: e.requestId, stepId, options: e.options, tool: e.tool, generation });
     this.put(step, false);
   }
 
@@ -391,7 +412,7 @@ export class AcpStepStore {
     for (const step of this.steps) {
       if (step.turn !== this.turn || step.status !== "running") continue;
       if (step.kind === "permission") {
-        for (const [req, info] of this.permissions) if (info.stepId === step.id) this.permissions.delete(req);
+        this.permissions.delete(step.id);
         step.note ??= "cancelled"; delete step.options; step.status = "interrupted";
       }
       else if (step.kind === "tool") step.status = "interrupted";

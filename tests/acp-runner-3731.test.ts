@@ -176,7 +176,7 @@ describe("permissions", () => {
     const h = await boot();
     h.fleet.send(person("#tool"));
     await until(() => h.runner.steps.pendingPermissions().length === 1);
-    const id = h.runner.steps.pendingPermissions()[0]!.requestId;
+    const id = h.runner.steps.pendingPermissions()[0]!.stepId;
     expect(h.runner.answerPermissionByUser(id, "allow")).toBeNull();
     await idle(h);
     expect(calls(h.state).find(l => l.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "selected", optionId: "allow-once" });
@@ -200,7 +200,7 @@ describe("permissions", () => {
     const h = await boot();
     h.fleet.send(person("#tool"));
     await until(() => h.runner.steps.pendingPermissions().length === 1);
-    expect(h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.requestId, "deny")).toBeNull();
+    expect(h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.stepId, "deny")).toBeNull();
     await idle(h);
     expect(calls(h.state).find(l => l.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "selected", optionId: "reject-once" });
     expect(steps(h).find(s => s.kind === "tool")).toMatchObject({ status: "failed" });
@@ -236,7 +236,7 @@ describe("permissions", () => {
     expect(steps(h).find(s => s.kind === "permission")).toMatchObject({ status: "running" });
     expect(steps(h).find(s => s.kind === "permission")!.options!.map(o => o.kind)).toEqual(["reject_once"]);   // never an *_always on the page
     expect(written(h)).toEqual([]);
-    expect(h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.requestId, "deny")).toBeNull();
+    expect(h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.stepId, "deny")).toBeNull();
     await idle(h);
     expect(written(h)).toEqual([{ outcome: "selected", optionId: "reject-once" }]);
   });
@@ -246,7 +246,7 @@ describe("permissions", () => {
     for (const n of [1, 2]) {
       h.fleet.send(person("#tool", `m-${n}`));
       await until(() => h.runner.steps.pendingPermissions().length === 1, 4000, `request ${n}`);
-      h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.requestId, "allow");
+      h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.stepId, "allow");
       await until(() => steps(h).filter(s => s.kind === "turn_end").length === n, 5000, `turn ${n}`);
     }
     expect(calls(h.state).filter(l => l.permissionOutcome)).toHaveLength(2);
@@ -321,7 +321,7 @@ describe("cancel", () => {
     const h = await boot();
     h.fleet.send(person("#tool"));
     await until(() => h.runner.steps.pendingPermissions().length === 1);
-    expect(h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.requestId, "cancel")).toBeNull();
+    expect(h.runner.answerPermissionByUser(h.runner.steps.pendingPermissions()[0]!.stepId, "cancel")).toBeNull();
     await until(() => steps(h).some(s => s.kind === "turn_end"), 4000);
     expect(calls(h.state).find(l => l.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "cancelled" });
   });
@@ -448,6 +448,71 @@ describe("request ids restart with every agent process", () => {
     expect(perms[1]!.options).toHaveLength(2);
     expect(h2.runner.answerPermissionByUser(perms[1]!.id, "allow")).toBeNull();
     await until(() => steps(h2).filter(s => s.kind === "turn_end").length === 2);
+  });
+});
+
+describe("a permission answer names AgEnD's step id, bound to this instance and the agent process that asked (#3731 review, must-fix 2)", () => {
+  it("the agent's own JSON-RPC request id is never accepted, even while that request waits", async () => {
+    const h = await boot();
+    h.fleet.send(person("#tool"));
+    await until(() => h.runner.steps.pendingPermissions().length === 1);
+    const pending = h.runner.steps.pendingPermissions()[0]!;
+    expect(pending.requestId).toBe("n0");
+    expect(h.runner.answerPermissionByUser(pending.requestId, "allow")).toMatch(/no such permission request/);
+    expect(h.runner.answerPermissionByUser("0", "allow")).toMatch(/no such permission request/);
+    expect(h.runner.steps.pendingPermissions()).toHaveLength(1);
+    expect(calls(h.state).some(l => l.permissionOutcome)).toBe(false);
+  });
+
+  it("an answer from before a respawn is refused, and is not applied to the new request that has the same raw id", async () => {
+    const h = await boot({ runner: { respawnDelaysMs: [30] } });
+    h.fleet.send(person("#tool"));
+    await until(() => h.runner.steps.pendingPermissions().length === 1);
+    const before = h.runner.steps.pendingPermissions()[0]!;
+    process.kill(h.adapter.pid!, "SIGKILL");
+    await until(() => (h.events.crash_respawn ?? []).length === 1, 6000, "the respawn");
+    expect(h.runner.steps.pendingPermissions()).toHaveLength(0);
+    h.fleet.send(person("#tool", "m-2"));
+    await until(() => h.runner.steps.pendingPermissions().length === 1, 5000, "the new process's request");
+    const after = h.runner.steps.pendingPermissions()[0]!;
+    expect(after.requestId).toBe(before.requestId);                 // the new process numbers its requests from the start again
+    expect(after.stepId).not.toBe(before.stepId);
+    // A stale page (or a replayed POST /ui/permission) names the old step, or the raw id: neither answers anything.
+    expect(h.runner.answerPermissionByUser(before.stepId, "allow")).toMatch(/no such permission request/);
+    expect(h.runner.answerPermissionByUser(before.requestId, "allow")).toMatch(/no such permission request/);
+    await sleep(100);
+    expect(calls(h.state).some(l => l.permissionOutcome)).toBe(false);
+    expect(h.runner.steps.pendingPermissions().map(p => p.stepId)).toEqual([after.stepId]);
+    expect(steps(h).find(s => s.id === before.stepId)).toMatchObject({ status: "interrupted" });
+    // The new request is answered by its own step id only.
+    expect(h.runner.answerPermissionByUser(after.stepId, "allow")).toBeNull();
+    await until(() => calls(h.state).some(l => l.permissionOutcome), 4000, "the answer on the wire");
+  });
+
+  it("a waiting step recorded under an earlier agent process is refused, even when its raw id matches a live request of the current one", async () => {
+    const h = await boot();
+    h.fleet.send(person("#tool"));
+    await until(() => h.runner.steps.pendingPermissions().length === 1);
+    const live = h.runner.steps.pendingPermissions()[0]!;
+    // A step left from the previous process with the same raw id (as a step store restored from before a respawn would hold it).
+    h.runner.steps.apply({ kind: "permission", requestId: live.requestId, tool: { title: "old", kind: "other" }, options: live.options.map(o => ({ ...o })) }, live.generation - 1);
+    const stale = h.runner.steps.pendingPermissions().find(p => p.generation !== live.generation)!;
+    expect(stale.requestId).toBe(live.requestId);
+    expect(h.runner.answerPermissionByUser(stale.stepId, "allow")).toMatch(/agent process that asked has ended/);
+    await sleep(100);
+    expect(calls(h.state).some(l => l.permissionOutcome)).toBe(false);
+    expect(h.runner.steps.pendingPermissions().map(p => p.stepId)).toContain(live.stepId);
+  });
+
+  it("another instance's step id answers nothing here", async () => {
+    const a = await boot(), b = await boot();
+    a.fleet.send(person("#tool"));
+    b.fleet.send(person("#tool"));
+    await until(() => a.runner.steps.pendingPermissions().length === 1 && b.runner.steps.pendingPermissions().length === 1);
+    const fromA = a.runner.steps.pendingPermissions()[0]!.stepId;
+    expect(b.runner.steps.pendingPermissions()[0]!.stepId).not.toBe(fromA);
+    expect(b.runner.answerPermissionByUser(fromA, "allow")).toMatch(/no such permission request/);
+    expect(calls(b.state).some(l => l.permissionOutcome)).toBe(false);
   });
 });
 
