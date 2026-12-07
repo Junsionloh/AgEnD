@@ -2,6 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AcpClient, AcpRpcError, AcpTransportError, type PermissionRequest } from "./client.js";
 import { UpdateTranslator } from "./translate.js";
+import { clearChildRecord, retireLeftover, writeChildRecord, type ProcessPorts } from "./child-record.js";
 import { behaviourGate, buildChildEnv, checkVersion, unverifiedBehaviours, type AcpProfile, type BehaviourGate, type GatedBehaviour } from "./profiles.js";
 import type {
   AdapterCapabilities, AdapterEvent, AdapterHealth, AdapterStartContext, CliAdapter, InstanceRunner,
@@ -59,8 +60,9 @@ export interface AcpAdapterOptions {
   readonly makeRunner: (adapter: AcpAdapter) => InstanceRunner;
   /** Receives every wire frame (debugging; the frames carry thinking text and file contents, so it is never on by default). */
   readonly trace?: (direction: "in" | "out", line: string) => void;
-  /** Test seam. */
+  /** Test seams. */
   readonly spawn?: ConstructorParameters<typeof AcpClient>[0]["spawn"];
+  readonly processes?: ProcessPorts;
 }
 
 export interface TurnResult { readonly stopReason: string }
@@ -164,6 +166,11 @@ export class AcpAdapter implements CliAdapter {
     this.stopping = false;
     ctx.admission?.();
     const { profile } = this.opts;
+    // #3731 review, must-fix 5: what the previous agent process of this instance left (a daemon that was killed could not stop it) is stopped
+    // before a new one opens or resumes the session; a process that is alive and cannot be verified refuses the start.
+    const leftover = await retireLeftover(this.opts.instanceDir, this.opts.processes);
+    if (leftover !== "none") this.opts.logger.warn({ leftover, instanceDir: this.opts.instanceDir }, leftover === "stopped" ? "acp: stopped this instance's previous agent process (and its tool processes) left by a daemon that did not stop it" : "acp: the recorded previous agent process is gone; its pid now belongs to another process, left alone");
+    ctx.admission?.();
     const client = new AcpClient({
       command: this.opts.command,
       args: [...(this.opts.account?.args ?? []), ...profile.args({ model: this.opts.model, effort: this.opts.effort, skipPermissions: this.opts.skipPermissions })],
@@ -174,9 +181,12 @@ export class AcpAdapter implements CliAdapter {
       onPermissionRequest: request => this.onPermission(request),
       trace: this.opts.trace,
       onWarning: (message, detail) => this.opts.logger.warn({ ...detail }, `acp: ${message}`),
+      ...(this.opts.processes ? { processes: this.opts.processes } : {}),
     });
     this.client = client;
+    let recorded: number | undefined;
     client.on("exit", ({ code, signal }: { code: number | null; signal: NodeJS.Signals | null }) => {
+      if (recorded !== undefined) clearChildRecord(this.opts.instanceDir, recorded);
       if (this.client !== client) return;
       const expected = this.stopping;
       this.client = null;
@@ -185,6 +195,10 @@ export class AcpAdapter implements CliAdapter {
     });
     try {
       await client.start();
+      if (client.pid) {
+        try { writeChildRecord(this.opts.instanceDir, client.pid, this.opts.command, this.opts.processes); recorded = client.pid; }
+        catch (err) { this.opts.logger.warn({ error: (err as Error).message }, "acp: could not record the agent process (a daemon crash could leave it running)"); }
+      }
       ctx.admission?.();
       const init = await client.request<Record<string, unknown>>("initialize", { protocolVersion: 1, clientCapabilities: {} }, { timeoutMs: INIT_TIMEOUT_MS });
       ctx.admission?.();

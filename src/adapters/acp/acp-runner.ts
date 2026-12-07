@@ -20,6 +20,7 @@ import type { WorkingStateObservation } from "../../working-state-journal.js";
 import type { RecoveryLive } from "../../working-recovery.js";
 import { AcpAuthRequiredError, AcpVersionRefusedError, type AcpAdapter } from "./acp-adapter.js";
 import { AcpStepStore, type PermissionStepInfo } from "./steps.js";
+import { AcpLeftoverError } from "./child-record.js";
 import type { RemoteCardAction, RemoteCardOutcome } from "../../remote-card-answer.js";
 import type { RemoteCardOption, RemoteQuestionCard } from "../../backend/types.js";
 import { ACP_MCP_SERVER_NAME } from "./profiles.js";
@@ -612,7 +613,7 @@ export class AcpRunner extends EventEmitter {
   private noteStartFailure(err: unknown): void {
     const message = (err as Error).message;
     this.errorCause = "error_detected";
-    this.lastError = err instanceof AcpAuthRequiredError ? "auth" : err instanceof AcpVersionRefusedError ? "version" : "start";
+    this.lastError = err instanceof AcpAuthRequiredError ? "auth" : err instanceof AcpVersionRefusedError ? "version" : err instanceof AcpLeftoverError ? "leftover" : "start";
     this.log.error({ name: this.name, error: message, kind: this.lastError }, "acp: the agent did not start");
     // Shown in the topic and kept in the event log by the lifecycle's launch-warning handler.
     this.emit("backend_launch_warning", { name: this.name, message });
@@ -651,7 +652,7 @@ export class AcpRunner extends EventEmitter {
         this.emit("crash_respawn");
       }).catch(err => {
         // A refusal (version, sign-in) does not get better by trying again: stay down and say why.
-        if (err instanceof AcpVersionRefusedError || err instanceof AcpAuthRequiredError) return;
+        if (err instanceof AcpVersionRefusedError || err instanceof AcpAuthRequiredError || err instanceof AcpLeftoverError) return;
         this.crashTimes.push(this.now());
         this.scheduleRespawn(this.crashTimes.length);
       });

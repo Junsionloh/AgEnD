@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { spawn as nodeSpawn } from "../../child-process.js";
 import { EventEmitter } from "node:events";
 import { LineFramer, decodeFrame, type JsonRpcId } from "./frames.js";
+import { hostProcesses, type ProcessPorts } from "./child-record.js";
 
 /** A JSON-RPC error answered by the agent (the request was understood and refused). */
 /** A child spawned with all three stdio pipes. */
@@ -51,6 +52,12 @@ export interface AcpClientOptions {
   readonly onWarning?: (message: string, detail?: Record<string, unknown>) => void;
   /** Every frame in either direction, as it is on the wire (a debugging aid; off unless the adapter is given a sink). */
   readonly trace?: (direction: "in" | "out", line: string) => void;
+  /**
+   * The child gets a process group of its own (default on POSIX), so its tool subprocesses are in it, and stopping it stops the whole group
+   * (#3731 review, must-fix 5). Off: a lone process (Windows, or a test double without a pid).
+   */
+  readonly processGroup?: boolean;
+  readonly processes?: ProcessPorts;
 }
 
 const STDERR_KEEP = 4096;
@@ -86,6 +93,13 @@ export class AcpClient extends EventEmitter {
   }
 
   get pid(): number | undefined { return this.child?.pid; }
+  private get grouped(): boolean { return (this.opts.processGroup ?? process.platform !== "win32") && !!this.child?.pid; }
+  private signal(sig: NodeJS.Signals): void {
+    const child = this.child;
+    if (!child) return;
+    if (this.grouped) (this.opts.processes ?? hostProcesses).killGroup(child.pid!, sig);
+    else { try { child.kill(sig); } catch { /* already gone */ } }
+  }
   get isRunning(): boolean { return !!this.child && !this.exited; }
   /** Time of the last well-formed frame from the agent (ms since epoch), 0 before any. */
   get lastActivityAt(): number { return this.lastFrameAt; }
@@ -100,6 +114,7 @@ export class AcpClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       const child = spawnFn(this.opts.command, [...this.opts.args], {
         cwd: this.opts.cwd, env: { ...this.opts.env }, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true,
+        detached: this.opts.processGroup ?? process.platform !== "win32",
       }) as ChildProcessPipes;
       this.child = child;
       let settled = false;
@@ -156,15 +171,15 @@ export class AcpClient extends EventEmitter {
     return keys;
   }
 
-  /** End the child: SIGTERM, then SIGKILL after `graceMs`. Resolves when it has exited. */
+  /** End the child and its process group: SIGTERM, then SIGKILL after `graceMs`. Resolves when the child has exited. */
   close(graceMs = 3000): Promise<void> {
     const child = this.child;
     if (!child || this.exited) return Promise.resolve();
     return new Promise(resolve => {
       this.once("exit", () => { clearTimeout(kill); resolve(); });
       try { child.stdin.end(); } catch { /* already closed */ }
-      try { child.kill("SIGTERM"); } catch { /* already gone */ }
-      const kill = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } }, graceMs);
+      this.signal("SIGTERM");
+      const kill = setTimeout(() => this.signal("SIGKILL"), graceMs);
       kill.unref?.();
     });
   }
@@ -238,6 +253,11 @@ export class AcpClient extends EventEmitter {
       entry.reject(err);
     }
     this.permissions.clear();
+    // The agent process is gone: what it started (a tool still running) goes with it, never outliving it in its group.
+    if (this.grouped) {
+      const ports = this.opts.processes ?? hostProcesses, pgid = this.child!.pid!;
+      if (ports.groupAlive(pgid)) { ports.killGroup(pgid, "SIGTERM"); const t = setTimeout(() => { if (ports.groupAlive(pgid)) ports.killGroup(pgid, "SIGKILL"); }, 2000); t.unref?.(); }
+    }
     this.emit("exit", { code, signal });
   }
 }

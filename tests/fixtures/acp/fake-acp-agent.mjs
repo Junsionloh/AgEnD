@@ -1,10 +1,11 @@
 // A small ACP agent for tests: speaks the protocol on stdio, driven by keywords in the prompt text.
-// Keywords in the prompt text (written with a leading #: #crash #split #ordering #fsprobe #tool #onlyalways #owntool #spoof #slow #linger #malformed) pick the behaviour.
+// Keywords in the prompt text (written with a leading #: #bgsleep #crash #split #ordering #fsprobe #tool #onlyalways #owntool #spoof #slow #linger #malformed) pick the behaviour.
 // Environment: FAKE_ACP_VERSION (agentInfo.version), FAKE_ACP_STATE (a directory: known sessions + a call log),
 // FAKE_ACP_GROK_CONTEXT=<a grok-1.0.77-context.json>: session/new also answers grok's `models`, and each turn ends its model call with grok's `response_completed` notification (the real one, for the session).
 // FAKE_ACP_AUTH=1 (session/new answers -32000), FAKE_ACP_CONFIG=1 (session/new and session/load list `configOptions`: a `model` and a
 // `thought_level` select, as grok and agy do (FAKE_ACP_MODELS=a,b lists those models instead of m1,m2: agy offers `gemini-4-hydrogen`, never a slug with a level), and session/set_config_option changes them or answers -32602 for a value not listed).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 
 const state = process.env.FAKE_ACP_STATE;
@@ -128,6 +129,13 @@ async function turn(id, sessionId, text) {
     // agy's own notice about a malformed tool call, as it was captured on the wire (agy-malformed-call-update.json), then the agent's plain answer.
     update(sessionId, JSON.parse(readFileSync(new URL("./agy-malformed-call-update.json", import.meta.url), "utf8")));
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+  } else if (text.includes("#bgsleep")) {
+    // A tool that runs a subprocess (as a shell tool runs `sleep 30`): it is in the agent's process group, and its pid is logged.
+    const tool = spawn("sleep", ["30"], { stdio: "ignore" });
+    log({ toolPid: tool.pid, agentPid: process.pid });
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: "bg1", title: "sleep 30", kind: "execute", status: "in_progress", rawInput: { command: "sleep 30" } });
+    await new Promise(r => { cancelWake = r; setTimeout(r, 30000); });
+    if (cancelled) { turnActive = false; answerTurn({ stopReason: "cancelled" }); return; }
   } else if (text.includes("#slow")) {
     update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking " } });
     update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "slowly" } });
