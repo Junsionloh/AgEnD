@@ -2,11 +2,12 @@
 import { html } from "./app-html.js";
 import { Icon } from "./ui-icons.js";
 import { t } from "./app-i18n.js";
+import { assetUrl } from "./asset-url.js";
 
 // Lazy panels can arrive in a shell with an older app.css. Keep the loading shapes in their own public stylesheet.
 function loadingStyles() {
-  if (typeof document === "undefined" || !document.head || document.querySelector('link[href="/assets/loading.css"]')) return;
-  const link = document.createElement("link"); link.setAttribute("rel", "stylesheet"); link.setAttribute("href", "/assets/loading.css");
+  if (typeof document === "undefined" || !document.head || document.querySelector(`link[href="${assetUrl("/assets/loading.css")}"]`)) return;
+  const link = document.createElement("link"); link.setAttribute("rel", "stylesheet"); link.setAttribute("href", assetUrl("/assets/loading.css"));
   document.head.appendChild(link);
 }
 /** Initial data only: retain populated content on refresh. Existing callers still get simple text lines. */
@@ -19,13 +20,19 @@ export function Skeleton({ lines = 3, variant = "lines", label }) {
   </div>`;
 }
 
+/** A neutral first frame, shared by module loading and the initial session read. */
+export function SessionLoading() {
+  loadingStyles();
+  return html`<main id="main" class="session-loading-page" role="status" aria-busy="true" aria-label=${t("app.loading")}><div class="skeleton sk-inline" aria-hidden="true"><div class="sk-line"></div></div></main>`;
+}
+
 export function Empty({ icon = "info", title, hint, action }) {
   return html`<div class="empty"><${Icon} name=${icon} size=${32} cls="empty-icon" />
     <p class="empty-title">${title}</p>${hint ? html`<p class="empty-hint">${hint}</p>` : null}${action || null}</div>`;
 }
 
-export function ErrorState({ message, onRetry }) {
+export function ErrorState({ message, onRetry, retryLabel }) {
   return html`<div class="error-state" role="alert"><${Icon} name="alert" size=${24} />
     <p>${message || t("app.loadFailed")}</p>
-    ${onRetry ? html`<button type="button" class="btn" onClick=${onRetry}>${t("app.retry")}</button>` : null}</div>`;
+    ${onRetry ? html`<button type="button" class="btn" onClick=${onRetry}>${retryLabel || t("app.retry")}</button>` : null}</div>`;
 }

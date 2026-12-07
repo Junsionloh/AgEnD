@@ -1,3 +1,4 @@
+import type { ClaudeCredentialMetadata } from "./claude-credential-vault.js";
 /**
  * #3212 PR 1: Settings → Agents → **Accounts**, one card per CLI. Each card lists the CLI's default sign-in and its named
  * credential profiles — the ones agents use AND the ones only on disk (a profile added but not used yet) — with its
@@ -9,9 +10,11 @@
  * `{ kind: "machine", … }` (Claude Code first), as rows, never by reshaping these. An older page ignores a scope it does not know.
  * A machine row's `scope.readOnlyReason` is a CODE (`MachineReadOnlyReason`), which the page turns into words and the command to run on that computer.
  *
- * Read-only and admin-only (web-api.ts serves it to the fleet's local admin session). No credential, path or full
- * e-mail is in it: names, states, the masked identity and a host command for what the dashboard cannot sign in.
+ * Read-only and admin-only (web-api.ts serves it to the fleet's local admin session). No credential or full e-mail is in it: names,
+ * states, the masked identity and a host command for what the dashboard cannot sign in. M-3307: the one folder it may name (an npm copy of
+ * Claude Code) is shown `~`-abbreviated (claude-install-kind.ts displayHostPath), never with a user's name.
  */
+import type { ClaudeInstall } from "./claude-install-kind.js";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { hostFacts, hostIds, hostIdsByRank, runtimeFacts, runtimeIds } from "./cli-registry.js";
@@ -19,6 +22,7 @@ import type { UsageWindowKind } from "./cli-capability.js";
 import type { AccountIdentity } from "./claude-auth-status.js";
 import { cliUpdateView, versionOf, type CliUpdateView } from "./cli-audited.js";
 import type { SignInTarget } from "./web-backend-login.js";
+import { isSharedCredentialProfile } from "./backend/credential-profile.js";
 
 /** The CLIs the Accounts view shows, in its order (cli-registry.ts: `host.accountCard`). */
 export const ACCOUNT_CLIS = Object.freeze(hostIdsByRank("accountCard"));
@@ -74,6 +78,8 @@ export interface AccountUsageStale { cause: "expired" | "transient" | "error"; c
 /** Everything an account reports about its limits: every pool and every window, none picked over another. `stale`: the last known numbers, the live read failed (`staleInfo`: why, and when they were read). */
 export interface AccountUsage { groups: AccountUsageGroup[]; stale?: true; staleInfo?: AccountUsageStale }
 export interface AccountRow {
+  credential?: ClaudeCredentialMetadata;
+  credentialUnavailable?: boolean;
   scope: AccountScope;
   /** AGEND-124: the computer's OWN login row of a CLI whose Runtime signs it out (Antigravity): the Sign out button is offered on it (never on Claude Code's, #3212 Q3). Only on such a row. */
   signOutOwn?: true;
@@ -91,6 +97,13 @@ export interface AccountRow {
   version?: string;
   /** AGEND-136: where that version stands against AgEnD's audited release (cli-audited.ts), and whether the dashboard can update it (`button`). `via`: "dashboard", or "self" for a CLI that updates itself. */
   cliUpdate?: CliUpdateInfo;
+  /**
+   * M-3307 (#4146): the host's Claude Code is an npm-global install. The page offers "Switch to Claude's native install" (the audited release through
+   * claude.ai/install.sh), and afterwards a separate removal of this npm copy. `npmPackageDir` is what that removal deletes. Only on the host's default claude-code row.
+   */
+  nativeSwitch?: { npmPackageDir: string };
+  /** M-3307 (Fable note 1 on #4163): Claude Code runs from the native install but an npm copy is still on this computer: the page offers its removal. The folder is shown `~`-abbreviated. */
+  npmLeftover?: { dir: string };
   usedBy: { agents: string[]; classic: string[]; fleetDefault: boolean };
   /**
    * Every pool and every window the account reports (see `accountUsage`), as the page draws them: it is the page's to lay out, not the server's to pick from. A page that predates this field
@@ -173,6 +186,8 @@ export interface AccountsInput {
   installShown?: string | null;
   /** AGEND-136: what the binary probe printed for each installed host CLI's `--version`, by backend (the availability snapshot's own reading). */
   versions?: ReadonlyMap<string, string | null>;
+  /** M-3307: the kind of the host's Claude Code install (claude-install-kind.ts), read from the real path of the `claude` the fleet resolves. Absent: not read. */
+  claudeInstall?: ClaudeInstall | null;
 }
 
 const key = (backend: string, profile: string | null) => `${backend}\0${profile ?? ""}`;
@@ -267,6 +282,8 @@ export function buildAccountsView(input: AccountsInput): AccountsView {
       ...(def?.identity ? { identity: def.identity } : {}), ...(def?.hostCommand ? { hostCommand: def.hostCommand } : {}),
       ...(def?.install ? { install: def.install } : {}), ...(def?.update ? { update: def.update } : {}), ...(def?.reconnect ? { reconnect: true as const } : {}),
       ...(installed && versionOf(printed) ? { version: versionOf(printed)! } : {}), ...(cliUpdate ? { cliUpdate } : {}),
+      ...(backend === "claude-code" && installed && input.claudeInstall?.kind === "npm-global" && input.claudeInstall.npmPackageDir ? { nativeSwitch: { npmPackageDir: input.claudeInstall.npmPackageDir } } : {}),
+      ...(backend === "claude-code" && installed && input.claudeInstall?.kind === "native" && input.claudeInstall.npmLeftover ? { npmLeftover: { dir: input.claudeInstall.npmLeftover } } : {}),
       usedBy: usedBy(null), ...usageOf(null), ...keepAlive(null),
     });
     if (hostRelevant && PROFILE_CLIS.has(backend)) {
@@ -298,7 +315,7 @@ export function buildAccountsView(input: AccountsInput): AccountsView {
  * The named profiles in `<AGEND_HOME>/credential-profiles/<backend>/`: real directories (never a symlink) with a valid
  * profile name. Anything else there is ignored. Never throws.
  */
-export function profilesOnDisk(dataDir: string, backend: string): string[] {
+function profileFoldersOnDisk(dataDir: string, backend: string): string[] {
   if (!PROFILE_CLIS.has(backend)) return [];
   const root = join(dataDir, "credential-profiles", backend);
   try {
@@ -306,6 +323,16 @@ export function profilesOnDisk(dataDir: string, backend: string): string[] {
     if (!rootSt.isDirectory() || rootSt.isSymbolicLink()) return [];
     return sorted(readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && !e.isSymbolicLink() && PROFILE_NAME.test(e.name)).map(e => e.name));
   } catch { return []; }
+}
+
+export function profilesOnDisk(dataDir: string, backend: string): string[] {
+  return profileFoldersOnDisk(dataDir, backend).filter(name => !isSharedCredentialProfile(name));
+}
+
+/** Old folders are visible in startup diagnostics without reading or modifying their contents. */
+export function straySharedProfileFolders(dataDir: string): Array<{ backend: string; name: string }> {
+  return [...PROFILE_CLIS].flatMap(backend => profileFoldersOnDisk(dataDir, backend)
+    .filter(isSharedCredentialProfile).map(name => ({ backend, name })));
 }
 
 const TWO_DAYS = 2 * 86_400_000, TEN_DAYS = 10 * 86_400_000;

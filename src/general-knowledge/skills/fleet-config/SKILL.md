@@ -1,6 +1,6 @@
 ---
 name: fleet-config
-description: fleet.yaml and classicBot.yaml structure, validation, common mistakes
+description: fleet.yaml and classicBot.yaml structure, access modes, validation, common mistakes
 roles: [general]
 ---
 
@@ -35,13 +35,13 @@ templates:        # Reusable fleet deployment templates
 
 Use `get_fleet_config({ scope: "instance", name })` or `scope: "defaults"` to inspect the current configuration, and `list_deployments` to inspect deployed groups. These read-only tools and `validate_config` are in General’s default profile.
 
-As General, set another agent’s profile directly, without asking for a confirmation card:
+Set a new agent's profile directly, without a confirmation card. Any creator may set a profile at or below its own resolved profile on `create_instance` and `deploy_template`. The order, highest privilege first, is `full`, `general`, `coordinator`, `worker`, `standard`, `minimal`. A non-General creator cannot grant `full` or `general` (those creators are capped at `coordinator`). General may set any writable profile. Above the cap is refused, and the refusal names the cap. The new agent starts on that profile; do not reload. Changing an existing agent's `tool_set` through `update_instance_config` stays General-only.
 
 ```js
-update_instance_config({ name: "worker", config: { tool_set: "worker" } })
+update_instance_config({ name: "worker", config: { tool_set: "worker" } }) // General only
 create_instance({ topic_name: "new-worker", tool_set: "worker" })
 ```
-Writable values: `full`, `standard`, `worker`, `coordinator`, `minimal`. `general` is assigned by role and cannot be written. Other callers (including coordinators and non-General `full` agents) remain refused under #804/#814. Both tools refuse `skipPermissions` for everyone, including General; do not pass it. Sensitive Settings changes (tokens, access and admin membership) still use their existing confirmation. An explicitly narrowed General remains narrowed. General cannot change its own `tool_set` through either tool, including a create operation that resolves to the existing General; a person may still change it in Settings or fleet.yaml. This direct exception covers portable/local agents only. Native Windows keeps its separate admin request for creation and for display name, description or model changes; set its `tool_set` in Settings on the host.
+Writable values: `full`, `standard`, `worker`, `coordinator`, `minimal`. `general` is assigned by role and cannot be written. Both tools refuse `skipPermissions` for everyone, including General; do not pass it. Sensitive Settings changes (tokens, access and admin membership) still use their existing confirmation. An explicitly narrowed General remains narrowed. Nobody can change their own `tool_set` through a create that resolves to the existing agent, or through General's own update; a person may still change it in Settings or fleet.yaml. This direct path covers portable/local agents only. Native Windows keeps its separate admin request for creation and for display name, description or model changes; set its `tool_set` in Settings on the host.
 
 ## kiro-cli UI mode (kiro_ui)
 
@@ -82,6 +82,26 @@ defaults`. Both `reply_completion_guard` and `tool_progress` use that chain and
 hot-reload without restarting the agent. The switch only enables or disables
 recovery; it does not change which trusted human messages require a reply, and
 it does not turn tool-call text into proof that the reply reached the channel.
+
+## Access modes
+
+`channel.access.mode` in fleet.yaml decides who may talk to the bot:
+
+| Mode | Who can interact | Use it for |
+|------|------------------|------------|
+| `locked` | Only the allowlist (`allowed_users`) | Production, a private bot, anything sensitive |
+| `open` | Everyone in the channel | A public demo, a shared team bot, testing |
+
+`pairing` is an older name for `locked` that configurations may still carry; write `locked` in new ones.
+
+```yaml
+channel:
+  access:
+    mode: locked
+    allowed_users: [123456789]   # used in locked mode
+```
+
+Add allowed users in Settings → Chat & connections → Chat connections → the bot → Allowed users (primary bot), through its usual confirmation. Runtime and Hub pairing are separate.
 
 ## Config Validation
 

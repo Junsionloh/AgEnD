@@ -6,11 +6,12 @@ roles: [general, worker]
 
 ## Omit the model unless you have a reason
 
-Precedence: **explicit arg > `fleet.defaults.model` > CLI/account default**
+Precedence: **explicit arg > `fleet.defaults.model` for the same effective backend as `fleet.defaults.backend` (Claude Code when unset) > CLI/account default**
 
 Omitting is the default answer. It inherits the fleet default, or the CLI's own —
 which is the account's current best model and stays right as the vendor ships new
-ones. A model you pin today is a model someone has to un-pin later.
+ones. A Claude default never supplies a model to a Codex, Grok or Muse agent.
+ClassicBot model defaults likewise belong to their declaring backend. A model you pin today is a model someone has to un-pin later.
 
 Pass a model only when: the user named one, the instance needs a *specific*
 capability (cheap/fast vs deep reasoning), or the backend needs one to behave
@@ -78,3 +79,7 @@ agy starts on **another model**, with a warning in its pane.
 then handed to the CLI anyway. So a name missing from `list_models` may still be
 valid, and a typo fails *in the CLI at launch*, not at config time — if an
 instance won't start after a model change, suspect the name first.
+
+On agy 1.4.7 or later, AgEnD first tries a model/effort change in the running session while idle and verifies a new CLI confirmation. It resolves the same catalog effort variant a restart would launch. Older/unknown running versions, a missing model catalog, picker or unverified result keep restart fallback. The saved Fleet setting survives restart.
+
+Grok 1.0.70 and later can apply a model or effort in the idle session when its own fresh response verifies the target. Older or unknown running versions and unconfirmed/picker results keep the saved target and restart.

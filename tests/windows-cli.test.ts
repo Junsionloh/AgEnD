@@ -51,6 +51,19 @@ let child: FakeChild;
 beforeEach(() => { vi.clearAllMocks(); child = new FakeChild(); vi.mocked(spawn).mockReturnValue(child as never); });
 async function launched() { await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1)); }
 
+describe("a transport's cwd (the daemon's own was deleted) reaches the worker spawn",()=>{
+  const fromRoot=async()=>({executable:"/native/node.exe",args:["C:\\AgEnD\\worker.js"],cwd:"/"});
+  it("a task's worker starts from it",async()=>{
+    const service=new WindowsCliBridge(fromRoot,DETECTED);service.start(input);await launched();
+    expect(spawn).toHaveBeenCalledWith("/native/node.exe",["C:\\AgEnD\\worker.js"],{stdio:["pipe","pipe","pipe"],cwd:"/"});
+    child.send({type:"finished",code:1});child.close();
+  });
+  it("a detection / workspace worker starts from it",async()=>{
+    const service=new WindowsCliBridge(fromRoot),pending=service.prepareWorkspace(input.requestId).catch(()=>null);await launched();
+    expect(spawn).toHaveBeenCalledWith("/native/node.exe",["C:\\AgEnD\\worker.js"],{stdio:["pipe","pipe","pipe"],cwd:"/"});
+    child.close();await pending;
+  });
+});
 describe("trusted native execution metadata",()=>{
   it("forwards a scoped MCP capability and task context only to the worker pipe",async()=>{
     const service=new WindowsCliBridge(launcher,DETECTED),mcp={endpoint:"http://127.0.0.1:19280/agent",token:"a".repeat(64),tools:["query_task"]},context="trusted task context";
@@ -329,6 +342,65 @@ describe("one Windows task at a time", () => {
   });
 });
 
+describe("personal-agent worker boundary", () => {
+  it("takes the readiness folder from the local binding rather than a server request",async()=>{
+    const service=new WindowsCliBridge(launcher,undefined,undefined,true,input.cwd),pending=service.probe({force:true});await launched();
+    expect(JSON.parse(child.stdin.read().toString())).toEqual({op:"probe",personal:true,folder:input.cwd});
+    child.send({type:"probe",clis:[],home:"C:\\User"});child.close();
+    expect((await pending).clis).toEqual([]);
+  });
+  it("keeps preview output empty and waits for physical exit before publishing a final answer", async () => {
+    const service = new WindowsCliBridge(launcher, DETECTED, undefined, true);
+    service.start(input, () => true, { personal: true }); await launched();
+    expect(JSON.parse(child.stdin.read().toString())).toEqual({ op: "run", task: input, personal: true });
+    child.send({ type: "stdout", text: "private tool output must not be retained" });
+    child.send({ type: "stderr", text: "private diagnostic must not be retained" });
+    child.send({ type: "finished", code: 0, personal: { ok: true, answer: "Final answer." } });
+    expect(service.get(input.requestId)).toMatchObject({ status: "running", output: "" });
+    expect(service.get(input.requestId)?.answer).toBeUndefined();
+    child.close();
+    expect(service.get(input.requestId)).toMatchObject({ status: "completed", output: "", answer: "Final answer.", outcomeConfirmed: true });
+    expect(JSON.stringify(service.list())).not.toContain("private");
+  });
+  it("does not promote the ordinary provider stream or exit code into a personal answer", async () => {
+    const service = new WindowsCliBridge(launcher, DETECTED);
+    service.start(input, () => true, { personal: true }); await launched();
+    child.send({ type: "stdout", text: JSON.stringify({ type: "turn.completed" }) + "\n" });
+    child.send({ type: "finished", code: 0 }); child.close();
+    expect(service.get(input.requestId)).toMatchObject({ status: "failed", personalFailure: "protocol", output: "" });
+    expect(service.get(input.requestId)?.answer).toBeUndefined();
+  });
+  it("preserves a bounded personal failure without raw diagnostics", async () => {
+    const service = new WindowsCliBridge(launcher, DETECTED);
+    service.start(input, () => true, { personal: true }); await launched();
+    child.send({ type: "error", terminal: true, reason: "authentication-unavailable", message: "private auth details" }); child.close();
+    expect(service.get(input.requestId)).toMatchObject({ status: "failed", personalFailure: "authentication-unavailable", error: "Personal agent: authentication-unavailable" });
+    expect(JSON.stringify(service.list())).not.toContain("private auth");
+  });
+  it("does not publish an answer after the personal worker has failed", async () => {
+    const service = new WindowsCliBridge(launcher, DETECTED);
+    service.start(input, () => true, { personal: true }); await launched();
+    child.send({ type: "error", reason: "timeout", message: "Timed out" });
+    child.send({ type: "finished", code: 0, personal: { ok: true, answer: "A late result" } }); child.close();
+    expect(service.get(input.requestId)).toMatchObject({ status: "failed", personalFailure: "timeout" });
+    expect(service.get(input.requestId)?.answer).toBeUndefined();
+  });
+  it("rejects broad permissions, tools, resume, alternate profiles and normal runs before launch", () => {
+    const service = new WindowsCliBridge(launcher, DETECTED, undefined, true);
+    expect(() => service.start(input)).toThrow(/personal-agent/);
+    expect(() => service.start({ ...input, sandbox: "workspace-write" }, () => true, { personal: true })).toThrow();
+    expect(() => service.start(input, () => true, { personal: true, resumeSessionId: conversationId })).toThrow();
+    expect(() => service.start(input, () => true, { personal: true, credentialHome: "C:\\Other" })).toThrow();
+    expect(() => service.start(input, () => true, { personal: true, context: "extra instructions" })).toThrow();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+  it("binds an idempotent job id to its launch profile", async () => {
+    const service = new WindowsCliBridge(launcher, DETECTED); service.start(input, () => true, { personal: true });
+    expect(() => service.start(input)).toThrow(/another task/); await launched();
+    child.send({ type: "finished", code: 1, personal: { ok: false, reason: "failed" } }); child.close();
+  });
+});
+
 describe.each(providerCases)("$cli task orchestration", ({ cli, model, output, success, failure }) => {
   const nativeInput = { ...input, cli, model, sandbox: "workspace-write" } as const;
   const stdout = (events: unknown[], trailingNewline = true): void => {
@@ -372,4 +444,13 @@ describe.each(providerCases)("$cli task orchestration", ({ cli, model, output, s
     child.send({ type: "stdout", text: wire.slice(19) }); finish();
     expect(service.get(input.requestId)).toMatchObject({ status: "completed", threadId: conversationId, output });
   });
+});
+
+describe("S-230 physical native factory retirement",()=>{
+ it("a worker's terminal line does not retire its factory before actual child close",async()=>{
+  const service=new WindowsCliBridge(launcher,DETECTED);service.start(input);await launched();
+  child.send({type:"finished",code:1});expect(()=>service.retireForRequestContext()).toThrow("not physically idle");
+  child.close();await vi.waitFor(()=>expect(service.idleForRequestContext()).toBe(true));service.retireForRequestContext();
+  expect(()=>service.start({...input,requestId:conversationId})).toThrow("factory is retired");await expect(service.probe({force:true})).rejects.toThrow("factory is retired");expect(spawn).toHaveBeenCalledOnce();
+ });
 });

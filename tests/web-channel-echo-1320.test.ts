@@ -28,17 +28,33 @@ vi.mock("node:child_process", async importOriginal => {
 });
 
 
-const TOKEN = "t".repeat(48), dirs: string[] = [], managers: FleetManager[] = [];
+const TOKEN = "t".repeat(48), dirs: string[] = [], managers: FleetManager[] = [], adapters: Array<{ adapter: TelegramAdapter | DiscordAdapter; dir: string }> = [];
 const OPEN = { mode: "open" as const, allowed_users: [] as string[], max_pending_codes: 0, code_expiry_minutes: 0 };
 const flush = () => new Promise<void>(r => setImmediate(r));
 function deferred<T = void>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
-afterEach(() => {
-  for (const fm of managers.splice(0)) {
-    const s = fm as any;
-    for (const key of ["sessionPruneTimer", "replyObligationTimer"]) clearInterval(s[key]);
+afterEach(async () => {
+  // M-4178: a Telegram adapter persists its update-id floor (telegram-<id>-last-update-id, an atomic temp + rename) on a
+  // setImmediate after each update. Unstopped, that write could land inside rmSync below (ENOTEMPTY on release CI). stop()
+  // flushes the pending write and closes the writer, so nothing is written into the dir after it resolves.
+  // This test's lists are detached first, so a failure here never carries into the next test's teardown; the clock is
+  // real before the drain (the Telegram drain timeout must not wait on faked timers); global state is restored even when
+  // a stop rejects; and a dir is removed only when its adapter's shutdown was confirmed.
+  const own = adapters.splice(0), ownManagers = managers.splice(0), ownDirs = dirs.splice(0);
+  vi.useRealTimers();
+  let stops: PromiseSettledResult<void>[] = [];
+  try {
+    stops = await Promise.allSettled(own.map(({ adapter }) => adapter.stop()));
+  } finally {
+    for (const fm of ownManagers) {
+      const s = fm as any;
+      for (const key of ["sessionPruneTimer", "replyObligationTimer"]) clearInterval(s[key]);
+    }
+    vi.restoreAllMocks(); vi.unstubAllEnvs(); setLocale("en");
   }
-  vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); setLocale("en");
-  dirs.splice(0).forEach(dir => rmSync(dir, { recursive: true, force: true }));
+  const failed = own.flatMap(({ dir }, i) => { const r = stops[i]; return r?.status === "rejected" ? [{ dir, reason: r.reason }] : []; });
+  const kept = new Set(failed.map(({ dir }) => dir));
+  ownDirs.filter(dir => !kept.has(dir)).forEach(dir => rmSync(dir, { recursive: true, force: true }));
+  if (failed.length) throw new AggregateError(failed.map(({ reason }) => reason), `adapter stop rejected; scratch dir kept: ${[...kept].join(", ")}`);
 });
 
 async function harness(type: "telegram" | "discord", botId = "777") {
@@ -84,6 +100,7 @@ async function harness(type: "telegram" | "discord", botId = "777") {
       await flush(); await flush();
     };
   }
+  adapters.push({ adapter, dir });
   const primary = { id: "primary", type, getBotUserId: (): string | undefined => peerId, sendText: vi.fn(async () => { throw new Error("wrong world"); }) };
   s.fleetConfig = { defaults: {}, channels: [{ id: "primary", type, group_id: type === "telegram" ? "-100111" : "wrong-guild", access: OPEN }, { id: "owner", type, group_id: chatId, access: OPEN }], instances: { worker: { working_directory: dir, channel_id: "owner", topic_id: topic } } };
   s.adapter = primary; vi.spyOn(s, "webToken", "get").mockReturnValue(TOKEN);
@@ -93,7 +110,7 @@ async function harness(type: "telegram" | "discord", botId = "777") {
   s.lifecycle.isPaused = vi.fn(() => false);
   s.getInstanceIdle = () => true; s.clearCancelButton = () => {}; s.reactDone = () => {};
   s.sendCancelButton = vi.fn(async () => {}); s.setTopicIcon = vi.fn(); s.reactMessageStatus = vi.fn();
-  s.warnIfRateLimited = vi.fn(); s.afterReplyRouted = vi.fn();
+  s.warnIfRateLimited = vi.fn(); s.afterReplyRouted = vi.fn().mockResolvedValue(undefined);
   s.topicCommands.handleInstanceCommand = vi.fn(async () => false); s.topicCommands.handleGeneralCommand = vi.fn(async () => false);
   s.logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() };
   s.emitSseEvent = vi.fn();
@@ -398,7 +415,7 @@ describe("fleet-topic web echo (#1320 A)", () => {
     expect((await send(h.fm, "/a ".repeat(166), ["a".repeat(32)])).status).toBe(200); await flush();
     expect(h.discordPayloads).toHaveLength(1); expect(h.sent[0].text.length).toBeLessThanOrEqual(1800);
     expect(h.sent[0].text.startsWith(WEB_ECHO_PREFIX)).toBe(true);
-    expect(h.sent[0].text).toContain(locale === "en" ? "full text in web chat" : "完整內容請看 web chat");
+    expect(h.sent[0].text).toContain(locale === "en" ? "full text in web chat" : "完整內容請看網頁聊天室");
   });
   it("Telegram rich-only own messages are dropped before either ingress middleware", async () => {
     const h = await harness("telegram"); await h.feed("web echo", "self", true); expect(h.ingress).toEqual([]); expect(h.received).toEqual([]);
@@ -437,6 +454,6 @@ describe("fleet-topic web echo (#1320 A)", () => {
     const h = await harness("telegram");
     h.s.webFiles = { takeForMessage: () => ({ ok: true, entries: [{ id: "a".repeat(32), name: "report.txt", path: "/private/secret/opaque-upload-id", kind: "document", mime: "text/plain", size: 3 }] }), commit: vi.fn(), release: vi.fn() };
     expect((await send(h.fm, "x".repeat(16000), ["a".repeat(32)])).status).toBe(200); await flush();
-    expect(h.sent[0].text).toContain("x".repeat(500)); expect(h.sent[0].text).toContain("report.txt"); expect(h.sent[0].text).not.toContain("/private/"); expect(h.sent[0].text).toContain(locale === "en" ? "full text in web chat" : "完整內容請看 web chat"); expect(h.sent[0].text.length).toBeLessThan(1600);
+    expect(h.sent[0].text).toContain("x".repeat(500)); expect(h.sent[0].text).toContain("report.txt"); expect(h.sent[0].text).not.toContain("/private/"); expect(h.sent[0].text).toContain(locale === "en" ? "full text in web chat" : "完整內容請看網頁聊天室"); expect(h.sent[0].text.length).toBeLessThan(1600);
   });
 });

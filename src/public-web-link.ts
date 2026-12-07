@@ -19,7 +19,7 @@ export const PUBLIC_LINK_MAX_MINUTES = 480;
 /** With a fixed hostname (named tunnel): up to 7 days, or `0` = no expiry (open until closed or the fleet stops). */
 export const PUBLIC_LINK_NAMED_MAX_MINUTES = 10_080;
 export const PUBLIC_LINK_NO_EXPIRY = 0;
-const PUBLIC_LINK_KEYS = ["allow_public", "ttl_minutes", "protocol", "hostname", "tunnel_token_env", "origin_port", "auto_open"];
+const PUBLIC_LINK_KEYS = ["allow_public", "ttl_minutes", "protocol", "hostname", "tunnel_token_env", "origin_port", "auto_open", "preview_hostname"];
 /** Named mode: a usable fixed hostname is configured (what the longer lifetime and auto_open hang on). */
 export function publicLinkNamedHostname(web: WebConfig | undefined): boolean {
   return publicTunnelHostname(web?.public_link?.hostname) !== null;
@@ -54,6 +54,7 @@ export function publicLinkPatchShape(value: unknown): value is NonNullable<WebCo
     && (v.auto_open === undefined || typeof v.auto_open === "boolean")
     && (v.ttl_minutes === undefined || (Number.isInteger(v.ttl_minutes) && Number(v.ttl_minutes) >= 0 && Number(v.ttl_minutes) <= PUBLIC_LINK_NAMED_MAX_MINUTES))
     && (v.hostname === undefined || v.hostname === "" || publicTunnelHostname(v.hostname) !== null)
+    && (v.preview_hostname === undefined || v.preview_hostname === "" || publicTunnelHostname(v.preview_hostname) !== null)
     && (v.tunnel_token_env === undefined || v.tunnel_token_env === "" || v.tunnel_token_env === PUBLIC_TUNNEL_TOKEN_ENV)
     && (v.origin_port === undefined || Number.isInteger(v.origin_port) && Number(v.origin_port) >= 1024 && Number(v.origin_port) <= 65535)
     && (v.protocol === undefined || (typeof v.protocol === "string" && ["http2", "quic", "auto"].includes(v.protocol)));
@@ -62,14 +63,27 @@ export function publicLinkPatchShape(value: unknown): value is NonNullable<WebCo
  * What is wrong with a whole `web.public_link` for its mode, or null. Quick tunnel (no hostname): 1..480 minutes and no
  * auto_open. Fixed hostname: 1..10080 minutes or 0 (no expiry); auto_open allowed.
  */
-export function publicLinkModeProblem(value: NonNullable<WebConfig["public_link"]>): { key: "ttl_minutes" | "auto_open"; message: string } | null {
+export function publicLinkModeProblem(value: NonNullable<WebConfig["public_link"]>): { key: "ttl_minutes" | "auto_open" | "preview_hostname"; message: string } | null {
   const named = publicTunnelHostname(value.hostname) !== null;
+  const preview = publicTunnelHostname(value.preview_hostname);
+  if (preview && !named) return { key: "preview_hostname", message: "needs web.public_link.hostname: the preview address is a second route on the same named tunnel" };
+  if (preview && preview === publicTunnelHostname(value.hostname)) return { key: "preview_hostname", message: "must be a different host name from web.public_link.hostname: a preview on the dashboard's own name could use its sign-in" };
   const ttl = value.ttl_minutes;
   if (!named && ttl !== undefined && (ttl < 1 || ttl > PUBLIC_LINK_MAX_MINUTES)) {
     return { key: "ttl_minutes", message: `must be 1..${PUBLIC_LINK_MAX_MINUTES} minutes for a quick tunnel; 0 (no expiry) or up to ${PUBLIC_LINK_NAMED_MAX_MINUTES} needs web.public_link.hostname` };
   }
   if (!named && value.auto_open === true) return { key: "auto_open", message: "needs web.public_link.hostname (a named tunnel); a quick tunnel is never opened automatically" };
   return null;
+}
+/**
+ * M-3814: the fixed preview address — `web.public_link.preview_hostname`, a second published route on the same named
+ * tunnel to the preview port — or null: no fixed hostname, none set, or the dashboard's own name. With it, a fixed
+ * link's pages frame `https://<it>/frame` and no quick tunnel is started for previews.
+ */
+export function publicLinkPreviewHostname(web: Pick<WebConfig, "public_link"> | undefined): string | null {
+  const host = publicTunnelHostname(web?.public_link?.preview_hostname);
+  const named = publicTunnelHostname(web?.public_link?.hostname);
+  return host && named && host !== named ? host : null;
 }
 /** A whole `web.public_link` (the validator's view): its shape, then its mode's ranges. */
 export function validPublicLinkPatch(value: unknown): value is NonNullable<WebConfig["public_link"]> {
@@ -162,7 +176,13 @@ export class PublicWebLink {
     permitted(owner: LoginCodeOwner): boolean;
     reserve(id: string): TunnelReservation | null;
     createGateway(id: string, current: () => boolean, open: () => boolean, failed: () => void, named?: { hostname: string; port: number }): PublicGateway;
-    revoke(id: string): void;
+    /**
+     * The link's sessions end (and its sign-in codes). M-3399: `keep.keepSessions` — a fixed link closing because the fleet
+     * stops (a restart, an update): its sessions are kept for the same link to take back when it opens again (`opened`).
+     */
+    revoke(id: string, keep?: { keepSessions: true; configuration: string }): void;
+    /** M-3399: a fixed link is open — `configuration` is its identity (hostname, token, port, protocol): kept sessions of it rejoin. */
+    opened?(id: string, configuration: string): void;
     /** `detail` (#1767): why, in words fit for daemon.log (logDetail) — never a URL. */
     log(event: string, id: string, detail?: string): void;
     onCleanupUnconfirmed?(result: TunnelStopResult, owner: LoginCodeOwner): void;
@@ -215,6 +235,16 @@ export class PublicWebLink {
     return e && e.phase === "open" && e.url && this.current(e) ? new URL(e.url).origin : null;
   }
   /**
+   * M-3814: the fixed preview address for exposure `exposureId` (or, with no id, the open one) — only while that is the
+   * open fixed link and `web.public_link.preview_hostname` is set; else null. What the preview listener answers to, and
+   * what that link's pages frame, follow it.
+   */
+  fixedPreviewHost(exposureId?: string): string | null {
+    const e = this.entry;
+    if (!e || (exposureId !== undefined && e.id !== exposureId) || e.phase !== "open" || e.configuration === "quick" || !this.current(e)) return null;
+    return publicLinkPreviewHostname(this.deps.web());
+  }
+  /**
    * #1723: the preview of exposure `exposureId`, as a page of it may use it — null when that exposure is not the open
    * one, or has no preview.
    */
@@ -224,6 +254,11 @@ export class PublicWebLink {
     return e.preview.status();
   }
   /** The wall-clock end of this link (null: no expiry, or not the link open now): a session made over it ends by then. */
+  /** M-3399: the open fixed link's identity (configurationKey), or null for a quick link or another exposure. */
+  keyOf(exposureId: string): string | null {
+    const e = this.entry;
+    return e && e.id === exposureId && e.configuration !== "quick" ? e.configuration : null;
+  }
   endOf(exposureId: string): number | null {
     const e = this.entry;
     return e && e.id === exposureId ? e.expiresAt : null;
@@ -407,6 +442,7 @@ export class PublicWebLink {
       e.phase = "open";
       e.progress.complete();
       this.deps.log("opened", e.id);
+      if (e.configuration !== "quick") { try { this.deps.opened?.(e.id, e.configuration); } catch { /* sign-ins start afresh */ } }
     } catch (err) {
       const reason: PublicLinkFailure = err instanceof StartFailure ? err.reason : err instanceof CloudflaredInstallError ? failureOf(err.kind)
         : this.current(e) ? "unknown" : "closed";
@@ -418,7 +454,13 @@ export class PublicWebLink {
       throw new Error("public link unavailable");
     }
   }
-  close(reason: string, expectedId?: string): Promise<TunnelStopResult> {
+  /**
+   * M-3399: `opts.keepNamedSessions` — the fleet is stopping (a restart, an update), not a person closing the link: a fixed
+   * link's sessions are kept (revoke is told so) to rejoin it when it opens again on the same hostname and token. A quick
+   * link's never are (its next hostname is a new one). Every other close — Close, /web revoke, expiry, a policy, hostname or
+   * token change, a tunnel lost — revokes as before.
+   */
+  close(reason: string, expectedId?: string, opts?: { keepNamedSessions?: boolean }): Promise<TunnelStopResult> {
     const e = this.entry;
     if (!e || (expectedId && expectedId !== e.id)) return Promise.resolve({ confirmed: true });
     if (e.closing) return e.closing;
@@ -427,7 +469,8 @@ export class PublicWebLink {
     e.abort.abort();
     if (e.timer) clearTimeout(e.timer);
     e.unsubscribe?.();
-    this.deps.revoke(e.id);
+    if (opts?.keepNamedSessions && e.configuration !== "quick") this.deps.revoke(e.id, { keepSessions: true, configuration: e.configuration });
+    else this.deps.revoke(e.id);
     e.gateway?.setHost(null); e.gateway?.close();
     try { this.deps.onClose?.(e.owner, reason); } catch { /* a listener's failure never keeps a link open */ }
     // #1723: the preview is fenced now too (its own stop fences synchronously), and its tunnel ends with this one.

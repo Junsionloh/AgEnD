@@ -26,6 +26,10 @@ import { ACP_MCP_SERVER_NAME } from "./profiles.js";
 import { splitAcpModel } from "./model-id.js";
 import type { LiveSteps } from "../../log-service.js";
 import type { AdapterEvent } from "../types.js";
+import type { RequestContextAdmissionPort } from "../../request-context-admission.js";
+import type { RequestContextLaunchIdle, RequestContextLaunchRetirement } from "../../request-context-retirement.js";
+import type { RequestContextRuntimeOwner, RequestContextTurnSnapshot } from "../../request-context-turns.js";
+import type { RequestContextLocalCall } from "../../request-context-call.js";
 
 type Logger = { info(o: object, m?: string): void; warn(o: object, m?: string): void; error(o: object, m?: string): void; debug(o: object, m?: string): void };
 type Socket = import("node:net").Socket;
@@ -400,6 +404,63 @@ export class AcpRunner extends EventEmitter {
   async reconcileNativeDeliveries(): Promise<boolean> { return false; }
   async generalHostOwner(): Promise<never> { throw new Error("General host owner is unavailable: an ACP instance has no terminal pane"); }
   noteHumanReceiptSettlement(): void { /* no human-receipt reminders for an ACP runner */ }
+
+  // ───────────────────────────────────────────────────────────────── request context (#3731 review, must-fix 1)
+  //
+  // An ACP instance is never an owned request-context launch. With request context off (the only mode this release can be in, and
+  // the default) a turn here is under exactly the rules a tmux turn is under then: the same tool list, the fleet's per-instance tool
+  // and contact checks, a restricted room's origin, guests' limits — all applied by the fleet whatever the runner. What a tmux runner
+  // adds itself is refused here instead of skipped: a Hub question is not delivered (the fleet refuses it, `registerHubContactAdmission`
+  // throws as the backstop) and a restricted Classic room does not start an ACP instance (`setClassicRestriction`). With request context
+  // installed, an ACP start is refused (`setRequestContextLocalLifecycle`, `bindRequestContextPolicy`), and its first activation cannot
+  // proceed while an ACP instance runs (`captureRequestContextIdle` is null). Nothing here grants anything.
+
+  private requestContextAdmissionPort: RequestContextAdmissionPort | undefined;
+  /** Kept for the same owner check the tmux runner does; an ACP runner admits nothing differently while the port is held. */
+  setRequestContextAdmission(port: RequestContextAdmissionPort): void {
+    if (this.requestContextAdmissionPort && this.requestContextAdmissionPort !== port) throw Error("Request-context admission owner differs");
+    this.requestContextAdmissionPort = port;
+  }
+  /** Request context installed: an ACP instance is not started under it (its turns are not bound to a context yet). */
+  setRequestContextLocalLifecycle(): never { throw new Error(`"${this.name}" runs over ACP, which does not support request context yet: it is not started while request context is installed. Set its execution mode to Terminal to run it.`); }
+  bindRequestContextPolicy(): never { this.setRequestContextLocalLifecycle(); }
+  /**
+   * A restricted Classic room limits the agent's agend tools (the tmux runner hands the allowed list to its MCP server and checks the
+   * CLI's own guard): an ACP instance has neither yet, so it is not started in one. A legacy (unrestricted) room changes nothing.
+   */
+  setClassicRestriction(input: { mode?: unknown }): void {
+    if (input?.mode === "restricted") throw new Error(`"${this.name}" runs over ACP, which cannot apply a restricted room's tool limits yet: it is not started in a restricted room.`);
+  }
+  /** No call of this runner is ever covered by a request context (none is bound), exactly as a tmux runner with request context off. */
+  requestContextCallsRequired(): boolean { return false; }
+  requestContextCall(_callId: string): RequestContextLocalCall | null { return null; }
+  requestContextTurnSnapshot(): RequestContextTurnSnapshot | null { return null; }
+  requestContextTurnCurrent(_snapshot: RequestContextTurnSnapshot): boolean { return false; }
+  captureRequestContextOwner(): Readonly<RequestContextRuntimeOwner> | null { return null; }
+  requestContextHelperReadiness(): Readonly<{ version: 1; generation: string; ready: boolean }> | null { return null; }
+  /** Never an idle proof: the first activation of request context waits (refuses) while an ACP instance runs. */
+  async captureRequestContextIdle(): Promise<RequestContextLaunchIdle | null> { return null; }
+  async captureRequestContextRetirement(): Promise<RequestContextLaunchRetirement> { throw Error("Owned launch unavailable for retirement"); }
+  getRequestContextLaunchSpec(): never { throw Error("Request launch kind unavailable"); }
+  requestContextLaunchObservation() {
+    return Object.freeze({ daemonBootId: this.bootId, spawnGeneration: this.spawnGeneration, launchFenceEpoch: this.spawnGeneration,
+      observation: this.getWorkingStateObservation(), pendingCalls: 0, responseWaiters: this.pending.size, paneWriteBusy: false,
+      queuedInputs: this.inbox.length, transcriptOpen: this.busy, starting: this.adapter.health().process !== "running" && !this.isPaused,
+      stopping: this.stopping, replacementRequired: true });
+  }
+  /** A Hub room's conversation generation is the tmux runner's: an ACP runner keeps none. */
+  roomConversationGeneration(): string | null { return null; }
+  /** Backstop: the fleet refuses a Hub question for an ACP agent before it gets here. */
+  registerHubContactAdmission(_cid: string, _body: string, _admit: () => Promise<() => boolean>): never { throw new Error("Hub questions are not available for an agent that runs over ACP"); }
+  /** The fleet's delivery epoch, taken before a person's message is bound to this runner (human receipts carry it). */
+  adoptFleetDeliveryEpoch(epoch: number): void { if (Number.isSafeInteger(epoch) && epoch > this.deliveryEpoch) this.deliveryEpoch = epoch; }
+  /** The model the session runs on, as the agent reports it (else the configured one). */
+  launchedModel(): string | undefined { return this.adapter.configOption("model")?.currentValue || this.modelOverride || this.config.model; }
+  /** The permission card shown in the chat now, if any. */
+  currentRemoteCardIdentity(): string | null { return this.permissionCards.keys().next().value ?? null; }
+  /** claude-code only. */
+  async quiesceClaudeCredential(): Promise<boolean> { return false; }
+  async claudeCredentialRetired(): Promise<boolean> { return false; }
 
   getInteractionSnapshot(): InteractionSnapshot {
     const waiting = this.steps.pendingPermissions().length > 0;

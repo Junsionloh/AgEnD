@@ -10,7 +10,11 @@ import { dirname, join } from "node:path";
 export type InstanceState = "idle" | "working" | "stuck";
 
 /** Interaction metadata is presentation only; execution/lifecycle gates remain three-valued. */
-export type InteractionKind = "permission" | "dangerous_command" | "login" | "dialog" | "kiro_choice" | "suspected_terminal_input";
+export type InteractionKind = "permission" | "dangerous_command" | "login" | "dialog" | "grok_free_usage" | "kiro_choice" | "suspected_terminal_input" | "safety_review" | "policy_recourse";
+export interface CodexTranscriptLocation {
+  sessionsDir: string;
+  resumed: { path: string | null; id: string } | null;
+}
 export interface InteractionOwner {
   bootId: string;
   spawnGeneration: number;
@@ -107,6 +111,10 @@ export interface BackendSessionProof {
 }
 
 export interface CliBackendConfig {
+  /** Server-owned reference only; never a secret value or accepted web/backend option. */
+  managedClaudeCredential?: import("../claude-credential-launch.js").ManagedClaudeBinding;
+  /** Server-owned Classic policy only; not a field accepted from tool arguments. */
+  classicRestriction?: import("../classic-cli-guard.js").ClassicRestrictedPlan;
   workingDirectory: string;
   instanceDir: string;
   instanceName: string;
@@ -163,7 +171,7 @@ export interface CliBackendConfig {
 export type ErrorActionType = "notify" | "failover" | "restart" | "pause" | "backoff_restart" | "nudge_continue";
 
 /** Categorizes detected errors for logging and response. */
-export type ErrorType = "rate_limit" | "auth_error" | "crash" | "network" | "quota" | "timeout" | "model_error" | "config_error" | "outdated_cli";
+export type ErrorType = "rate_limit" | "auth_error" | "crash" | "network" | "quota" | "timeout" | "model_error" | "config_error" | "outdated_cli" | "stale_auth";
 
 export interface ErrorPattern {
   /** Optional low-usage reminder; delivered once per account by the usage evaluator instead. */
@@ -344,8 +352,36 @@ export interface RemoteCardOption {
   title: string;
   recommended: boolean;
   description: string | null;
+  /** A filtered CLI card retains the physical row, independent of its displayed choices. */
+  row?: number;
+  /**
+   * The one key that answers this option, with no cursor walk. A static report closes with q, never Enter. M-4111: a
+   * screen with no options, only a footer (Claude's "Enter to continue · Esc to cancel"), answers each with its key.
+   * Only a code-owned reader sets this.
+   */
+  submitKey?: "q" | "Enter" | "Escape";
+  /** Code-owned human confirmation before a session-changing choice. */
+  confirmation?: { title: string; message: string; confirmLabel: string };
+  /** M-3757: a plain subtitle shown under the option's button (the CLI's own label stays the button's words). */
+  hint?: string;
+  /**
+   * M-3757: a usage-credits choice: asks to be confirmed in words that name the agent (remoteCardPrompt builds them,
+   * since only it knows whose card this is). `picker`: Claude's /model picker variant, where the choice moves the agent to `model`.
+   */
+  usageCredits?: { model: string; picker: boolean };
+  /** M-3757: what the option does, read from its label: the compact card names it in the UI's language. */
+  role?: RemoteCardRole;
   /** Sub-options page only: whether its box is ticked. */
   checked?: boolean;
+}
+
+/** M-3757: an option of Claude's usage-credits prompt, by what it does. */
+export type RemoteCardRole = "switch" | "credits" | "not-now" | "keep" | "admin" | "upgrade";
+/** M-3757: a card the dashboard shows in its compact form (a one-line title and the options by role, the CLI's words folded). */
+export interface RemoteCardView {
+  kind: "usage-credits"; agent: string; model: string; target: string | null; picker: boolean;
+  /** The CLI's own words (its question and option labels), shown only when asked for. */
+  raw: string;
 }
 
 /**
@@ -382,6 +418,12 @@ export interface RemoteQuestionCard {
    * the agent over the protocol, so the card's closing line and its expiry say that instead of pointing at the pane / View.
    */
   acpPermission?: true;
+  /** Safety decisions require a signed-in human; script-token prompt clicks cannot answer them. */
+  humanOnly?: true;
+  /** M-3757: the usage-credits prompt's models, for the compact card (the agent is named where the card is posted). */
+  /** Provider-policy recourse: preserve its semantic reason when the remote card folds the wait. */
+  policyRecourse?: true;
+  usageCreditsPrompt?: { model: string; target: string | null; picker: boolean };
 }
 
 /**
@@ -404,6 +446,8 @@ export type RemoteCard = RemoteQuestionCard | RemoteInputCard;
 
 /** A dialog that may appear at runtime and needs auto-dismissal via key sequences. */
 export interface RuntimeDialog {
+  /** Exclude this hold from generic assistant/automatic prompt handling. */
+  humanOnly?: true;
   /** Pattern to detect the dialog in PTY output. */
   pattern: RegExp;
   /** Key sequence to dismiss: strings are literal text, "Up"/"Down"/"Enter"/"Escape" are special keys. */
@@ -430,6 +474,12 @@ export interface RuntimeDialog {
    * very bug being discussed) would count as a live dialog and receive keys.
    */
   isActive?(pane: string): boolean;
+  /**
+   * M-4044: called once by the runtime poller as soon as the last of `keys` was accepted (each write accepted), before
+   * any wait or verification. A dialog whose answer is a one-time authorization (grok's Stop-subagents answer for AgEnD's own Stop)
+   * spends it here, so a dialog still showing — or an identical one replacing it — is not answered again.
+   */
+  onAnswered?(): void;
   /**
    * WHICH request the dialog is showing — the text that identifies it (what is being asked, about which path or
    * command), verbatim, excluding anything that merely ticks (a spinner, a timer, a status line). Two screens with
@@ -485,7 +535,7 @@ export interface RuntimeDialog {
    */
   literalKeys?: boolean;
   /** #2872: the parked notice adds this advice (Claude's session-resume prompt only). */
-  parkedAdvice?: "claude-resume";
+  parkedAdvice?: "claude-resume" | "claude-repo-trust";
   /**
    * A held dialog that a sibling entry could have answered automatically: why it didn't, as log fields (daemon.log, once
    * per hold). Log only, never shown in a channel; null when there is nothing to add.
@@ -504,7 +554,7 @@ export interface RuntimeDialog {
    * Send the notice only after {@link verifyAfterKeys} observes this dialog
    * gone.  The text is code-owned and must never include command arguments.
    */
-  postDismissNotice?: { text: string; label: string };
+  postDismissNotice?: { text: string; label: string; retryAfterDismissal?: boolean };
   /**
    * A key used only for the daemon's generation fence.  Implementations must
    * return a stable, non-secret value; never include pane contents or tokens.
@@ -568,6 +618,8 @@ export interface InputDraft {
 export interface CliBackend {
   /** Observation ownership only; never a model-selection capability. */
   modelObservationLaunch?(): import("../claude-model-observation.js").ClaudeModelLaunch;
+  /** Metadata-only proof binding for an ordinary local managed Claude launch. */
+  credentialObservationLaunch?(): {launch:import("../claude-model-observation.js").ClaudeModelLaunch;binding:Readonly<import("../claude-credential-launch.js").ManagedClaudeBinding>;sourceCurrent():boolean} | null;
   /** The CLI binary name (e.g. "claude", "codex", "agy") */
   readonly binaryName: string;
 
@@ -802,6 +854,9 @@ export interface CliBackend {
    */
   isPeriodicRedrawIdlePane?(pane: string): boolean;
 
+  /** Execution-idle proof while retaining draft text. State observation only: never proof of empty input or permission to write/pause. */
+  isDraftIdlePane?(pane: string): boolean;
+
   /**
    * #2770 (ii): for a TUI that repaints periodically only in some layouts (Claude's background-agent list), whether
    * this pane is one. Absent: every pane is (isPeriodicRedrawIdlePane applies always, as for Codex and Muse). When
@@ -822,6 +877,7 @@ export interface CliBackend {
 
   /** Build the shell command string to launch the CLI in a tmux window. */
   buildCommand(config: CliBackendConfig): string;
+  classicNativeGuard?(plan: import("../classic-cli-guard.js").ClassicRestrictedPlan): import("../contact-auth-types.js").ContactGuardStatus;
 
   /**
    * A warning the last buildCommand wants the operator to see (e.g. Codex's
@@ -859,6 +915,7 @@ export interface CliBackend {
   launchMayShowInputTransient?(): boolean;
 
   /** Positive pre-launch quota history, read only from the exact conversation being resumed. */
+  codexTranscriptLocation?(): CodexTranscriptLocation;
   quotaReplayHistory?(): { messages: readonly string[]; current(): boolean } | null;
   /** Grok wake: the command explicitly resumes the preserved window's conversation. */
   resumesPreservedQuotaHistory?(): boolean;
@@ -1033,6 +1090,13 @@ export interface CliBackend {
   getCancelKey(): string;
 
   /**
+   * M-4044: the daemon has just sent getCancelKey() for the person's Stop (cancel button, /cancel). A backend whose CLI
+   * may answer that key with a question of its own (grok: "Subagents are still running. Stop them?") uses this to tell
+   * its own Stop from a person's key in an attached pane. Optional; side-effect free for everyone else.
+   */
+  noteCancelSent?(): void;
+
+  /**
    * The CLI's live input box as drawn: its rows (none when it is empty) and the
    * pane width they were wrapped to, or null when the screen is not a layout
    * this backend can read. Only for a CLI that puts text back into the box by
@@ -1058,6 +1122,12 @@ export interface CliBackend {
 
   /** Clean up config files on shutdown. */
   cleanup?(config: CliBackendConfig): void;
+
+  /**
+   * M-4087: the launch's window was just created or respawned (respawn-window -k: the previous CLI was killed; a new
+   * window: the previous pane had died), so files only an earlier launch's CLI used can go. Best effort; never throws.
+   */
+  launchSpawned?(): void;
 
   /**
    * List selectable models for `/model`. Best-effort — may exec the CLI's own

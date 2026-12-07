@@ -1,3 +1,4 @@
+import { scopedDefaultModel } from "./model-defaults.js";
 import { DEFAULT_REPLY_TRIGGERS } from "./reply-triggers.js";
 import { ensureAgendHome } from "./agend-home.js";
 import { mergeSettingsDelta, noteSettingsWrite } from "./settings-transaction.js";
@@ -76,6 +77,7 @@ export interface ClassicChannel {
   instanceName: string;
   backend?: string;
   model?: string;
+  effort?: string;
   displayName?: string;
   description?: string;
   autoPauseAfter?: number;
@@ -99,6 +101,8 @@ export interface ClassicChannel {
   backendOptions?: BackendOptions;
   createdAt: string;
   createdBy: string;
+  /** Missing on existing rooms means legacy; only explicit admin action changes it. */
+  restrictedMode?: boolean;
 }
 
 interface ClassicDefaults {
@@ -127,6 +131,7 @@ interface ClassicBotYaml {
     name?: string;
     backend?: string;
     model?: string;
+    effort?: string;
     display_name?: string;
     description?: string;
     auto_pause_after?: number;
@@ -141,6 +146,7 @@ interface ClassicBotYaml {
     pre_task_command?: string;
     createdBy?: string;
     createdAt?: string;
+    restricted_mode?: boolean;
   }>;
 }
 
@@ -352,6 +358,7 @@ export class ClassicChannelManager {
               instanceName,
               backend: val.backend,
               model: val.model,
+              effort: val.effort,
               displayName: val.display_name,
               description: val.description,
               autoPauseAfter: val.auto_pause_after,
@@ -366,6 +373,7 @@ export class ClassicChannelManager {
               backendOptions: this.readBackendOptions(val.backend_options, key),
               createdAt: val.createdAt ?? "",
               createdBy: val.createdBy ?? "",
+              ...(val.restricted_mode !== undefined ? { restrictedMode: val.restricted_mode !== false } : {}),
             },
           });
         }
@@ -471,10 +479,11 @@ export class ClassicChannelManager {
         createdBy: ch.createdBy,
         createdAt: ch.createdAt,
       };
-      for (const key of ["adapterId", "backend", "model", "display_name", "description", "auto_pause_after", "context_lines", "tool_progress", "reply_completion_guard", "quota_notice", "reply_triggers", "web_echo", "backend_options", "collab", "pre_task_command"]) delete entry[key];
+      for (const key of ["adapterId", "backend", "model", "effort", "display_name", "description", "auto_pause_after", "context_lines", "tool_progress", "reply_completion_guard", "quota_notice", "reply_triggers", "web_echo", "backend_options", "collab", "pre_task_command"]) delete entry[key];
       if (ch.adapterId) entry.adapterId = ch.adapterId;
       if (ch.backend) entry.backend = ch.backend;
       if (ch.model) entry.model = ch.model;
+      if (ch.effort) entry.effort = ch.effort;
       if (ch.displayName) entry.display_name = ch.displayName;
       if (ch.description) entry.description = ch.description;
       if (ch.autoPauseAfter !== undefined) entry.auto_pause_after = ch.autoPauseAfter;
@@ -487,6 +496,7 @@ export class ClassicChannelManager {
       if (ch.replyTriggers !== undefined) entry.reply_triggers = ch.replyTriggers;
       if (ch.collab) entry.collab = ch.collab;
       if (ch.preTaskCommand) entry.pre_task_command = ch.preTaskCommand;
+      if (ch.restrictedMode !== undefined) entry.restricted_mode = ch.restrictedMode;
       obj.channels![this.compositeKey(ch.channelId, ch.adapterId)] = entry as any;
     }
     return obj;
@@ -620,7 +630,7 @@ export class ClassicChannelManager {
    *
    * A YAML number below 2^53 (every Telegram group id) round-trips exactly, so
    * String() genuinely repairs it. A Discord snowflake does NOT: YAML already
-   * truncated it at parse time (1496407196106494055 arrives as ...494000), so
+   * truncated it at parse time (1234567890123456789 arrives as ...456800), so
    * String() would write a plausible-looking WRONG id back to disk and erase
    * the one clue that something is broken — that the entry is a number rather
    * than a quoted string. Leave those untouched and say so; nothing but the
@@ -801,9 +811,12 @@ export class ClassicChannelManager {
   }
 
   /** Get model for a channel — channel override → defaults → fleet default */
-  getModel(channelId: string, adapterId?: string, fleetDefault?: string): string | undefined {
+  getModel(channelId: string, adapterId?: string, fleetDefault?: string, fleetBackend?: string): string | undefined {
     const ch = this.find(channelId, adapterId);
-    return ch?.model || this.defaults.model || fleetDefault;
+    const backend = this.getBackend(channelId, adapterId, fleetBackend);
+    return ch?.model || scopedDefaultModel(backend, {
+      backend: this.defaults.backend || fleetBackend, model: this.defaults.model,
+    }) || scopedDefaultModel(backend, { backend: fleetBackend, model: fleetDefault });
   }
 
   /** Auto-pause fallback: per-channel → Classic defaults → fleet default. */
@@ -919,7 +932,7 @@ export class ClassicChannelManager {
 
   getAll(): ClassicChannel[] { return [...this.channels.values()]; }
 
-  register(channelId: string, adapterId: string | undefined, instanceName: string, channelName: string, userId: string, backend?: string): ClassicChannel {
+  register(channelId: string, adapterId: string | undefined, instanceName: string, channelName: string, userId: string, backend?: string, restricted = true): ClassicChannel {
     const ch: ClassicChannel = {
       channelId,
       adapterId,
@@ -928,12 +941,21 @@ export class ClassicChannelManager {
       ...(backend ? { backend } : {}),
       createdAt: new Date().toISOString(),
       createdBy: userId,
+      restrictedMode: restricted,
     };
     this.channels.set(this.compositeKey(channelId, adapterId), ch);
     this.rebuildChannelIds();
     this.save();
     this.logger.info({ channelId, adapterId, instanceName }, "Registered classic channel");
     return ch;
+  }
+
+  setRestrictedMode(instanceName: string, restricted: boolean): void {
+    const channel = this.getAll().find(value => value.instanceName === instanceName);
+    if (!channel) throw Error("Classic room not found");
+    const previous = channel.restrictedMode;
+    channel.restrictedMode = restricted;
+    try { this.save(); } catch (error) { channel.restrictedMode = previous; throw error; }
   }
 
   unregister(channelId: string, adapterId?: string): ClassicChannel | undefined {

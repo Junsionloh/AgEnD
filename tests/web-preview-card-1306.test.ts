@@ -49,9 +49,10 @@ describe("which fences get a card (§6.1)", () => {
     const THREAD = readFileSync(join(UI, "shared", "chat-thread.js"), "utf8");
     // #1630: the same rule, written as a flag; the emoji lookup is the page's own (never message text).
     // #2053: through the memo; its one caller passes the server's role, and the memo hands it on unchanged.
-    expect(THREAD).toContain('renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, opts.mentionLabels?.())');   // M-3092: + a Hub room's mention labels
+    // M-3092: + a Hub room's mention labels. + the task cards a person's message or an agent's reply names (the roles "user" and "agent": HTML cards stay the agent's alone, the chip is data).
+    expect(THREAD).toContain('renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, opts.mentionLabels?.(), x.role === "user" || x.role === "agent" ? opts.taskRefs : undefined)');
     // A message this page is still sending is a person's own text: never cards (a literal false, not a role).
-    expect(THREAD).toContain('renderedMarkdown(x.text, false, opts.emojis, opts.mentions, opts.mentionLabels?.())');
+    expect(THREAD).toContain('renderedMarkdown(x.text, false, opts.emojis, opts.mentions, opts.mentionLabels?.(), opts.taskRefs)');
     expect(THREAD.match(/renderedMarkdown\(/g)?.length, "defined once, called for a message and a pending send").toBe(3);
     expect(THREAD).toContain("R().renderMarkdown(src, { htmlCards: cards, emojis, mentions })");
     const code = (src: string) => src.split("\n").filter(l => !/^\s*(\*|\/\/)/.test(l));
@@ -71,8 +72,8 @@ function uiFiles(dir = UI): string[] {
   });
 }
 
-describe("the preview factory is the only frame (§5.3; #2799 removed the Canvas Worker one)", () => {
-  it("only the reviewed preview factory creates iframes or writes sandbox", () => {
+describe("HTML uses the reviewed preview factory; file PDFs use the exact authenticated endpoint", () => {
+  it("only the reviewed HTML factory and narrow PDF component create frames", () => {
     const hits = uiFiles().flatMap(f => {
       // Code only: comments may name these words.
       // Strip until nothing changes, so a comment that removal joins up is stripped too.
@@ -83,8 +84,12 @@ describe("the preview factory is the only frame (§5.3; #2799 removed the Canvas
       } while (src !== before);
       return [...src.matchAll(/createElement\(\s*["'`]iframe["'`]\s*\)|<iframe\b|["'`]sandbox["'`]|\.sandbox\b/gi)].map(m => `${f.slice(UI.length + 1)}: ${m[0]}`);
     });
-    expect(hits.sort()).toEqual([`${join("shared", "preview.js")}: createElement("iframe")`, `${join("shared", "preview.js")}: "sandbox"`].sort());
+    expect(hits.sort()).toEqual([`${join("shared", "preview.js")}: createElement("iframe")`, `${join("shared", "preview.js")}: "sandbox"`, "reply-file-preview.js: <iframe"].sort());
     expect(PREVIEW.indexOf('createElement("iframe")')).toBeGreaterThan(PREVIEW.indexOf("function mountPreview("));
+    const pdf = readFileSync(join(UI, "reply-file-preview.js"), "utf8");
+    expect(pdf).toContain('state.body?.kind === "pdf"');
+    expect(pdf).toContain('src=${replyPreviewUrl(open.instance, spec.path, "raw")}');
+    expect(pdf).not.toMatch(/srcdoc|allow-scripts/);
   });
 
   it("its attributes are exactly these: allow-scripts only, no permissions, no referrer — and the URL carries no content", () => {

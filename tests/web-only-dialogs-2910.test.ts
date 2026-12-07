@@ -109,7 +109,10 @@ describe("#2910 D4 the card read from a CLI's own dialog", () => {
     expect([(selection.remoteCard?.(fixture("codex-0160-resume-cwd-picker.pane.txt")) as RemoteQuestionCard | null)?.options.length, selection.remoteCard?.(fixture("codex-0156-signin.pane.txt"))])
       .toEqual([4, null]);
     expect(codex.filter(d => d.remoteCard).every(d => d.holdOnly === true && d.keys.length === 0)).toBe(true);
-    expect(codex.filter(d => d.remoteCard).map(d => d.description).length).toBe(5);
+    const policy = codex.find(d => /Codex's safety check blocked this turn/.test(d.description));
+    expect(policy?.remoteCard).toBeTypeOf("function");
+    expect(policy).toMatchObject({ interactionKind: "policy_recourse", humanOnly: true, holdOnly: true, keys: [] });
+    expect(codex.filter(d => d.remoteCard).map(d => d.description).length).toBe(7);
   });
 });
 
@@ -135,7 +138,7 @@ describe("#2910 D4 put to the person: its options only; Esc refused", () => {
     const card = selectionCard(fixture("claude-2.1.291-background-work-exit.pane.txt"), "Claude Code")!;
     const p = remoteCardPrompt("agent-1", card);
     expect([p.choices.map(c => c.action), p.webInput]).toEqual([["opt-1", "opt-2", "opt-3"], null]);
-    expect(p.message.split("\n").at(-1)).toBe("Choose one below — it is keyed into the agent's terminal as you chose. Or answer it yourself in its View.");
+    expect(p.message.split("\n").at(-1)).toBe("Choose one below. We'll press it in the agent's terminal for you.");
     // A kiro question card keeps its Skip (unchanged).
     const kiro = { ...card, noSkip: undefined, webOnly: undefined } as RemoteQuestionCard;
     expect(remoteCardPrompt("agent-1", kiro).choices.at(-1)?.action).toBe("skip");

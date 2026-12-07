@@ -1,50 +1,19 @@
 # AgEnD Runtime for Windows: installs the runner that lets this PC work for an AgEnD fleet.
 #
-# Do not type this file's address by hand. The AgEnD page (Settings -> Runtime -> Connect a computer) shows the command to
-# copy, with your fleet's address and THIS file's SHA-256 filled in. The command downloads this file, checks the hash shown on
-# the page and only then runs it, so what runs is exactly what the page vouches for, whatever the TLS trust decision was.
-# The server address is the one the command put in $agend (the reviewed address, never the Host that happened to serve this
-# file); nothing here is looked up from the network, and nothing here is a secret. $agend is used only as that address, after the
-# origin check below, for the download, the receipt, agend-server.json and the connection. This file is the same bytes for everyone
-# and for every request.
+# Copy the command shown by AgEnD. It verifies this script's SHA-256 before running it. The command sets
+# the reviewed origin in $agend, and this script pins the archive hash. Neither is inferred from the request.
+# Keep this template ASCII-only for PowerShell 5.1 and safe for iex (no top-level param or exit).
+# It needs no administrator rights and never changes execution policy. Under Constrained Language Mode
+# or AppLocker, the verified-command route can stop before install. Where the page offers a ZIP, use it.
 #
-# It is run by the page's command (`iex` of the downloaded text), so it is kept safe for that: ASCII only (Windows
-# PowerShell 5.1 may decode a download as the wrong code page), no param block, and no `exit` (under iex it would close the
-# window). Windows PowerShell 5.1 and PowerShell 7 both run it. It needs no administrator rights and never changes your
-# execution policy. Under Constrained Language Mode or AppLocker the page's command stops before this script is ever run (it cannot compute the hash there): use the ZIP from the same page instead.
-#
-# What it does, in order:
-#   1. Checks that Node.js 22.14 or newer is installed (it never installs software for you).
-#   2. Downloads the Runtime archive from $agend, checks its SHA-256 against the value pinned inside this script and, if it
-#      does not match, stops before anything is unpacked.
-#   3. Unpacks it into %LOCALAPPDATA%\agend-runtime\<version>+<build>, NEXT TO any version already there (the folder names the build,
-#      the first 8 characters of the archive's SHA-256, because one version number can cover more than one build). An existing folder
-#      is never deleted or replaced: it may be the Runtime that is running right now.
-#   4. Points agend-runtime at the new version: bin\agend-runtime.cmd never changes, and bin\current.txt (the version it
-#      starts) is swapped in with an atomic file replace. A Runtime that is already running keeps running its own version.
-#   5. Adds the bin folder to YOUR user PATH (not the system PATH).
-#   6. Leaves a reconnect entry for this AgEnD under <install folder>\connect\<server>: agend-server.json (only the public address, never
-#      a credential or a pairing code) and the same connect-agend.bat the ZIP has, so the next connection is a double-click.
-#   7. Connects, in this same window, when - and only when - this is an interactive console (stdin and stdout are the console, not
-#      -NonInteractive, not the ISE, no usual CI variable such as CI or GITHUB_ACTIONS set) and $agendNoConnect is not set. It runs the Runtime's own `connect --connection-dir`, the logic
-#      connect-agend.bat uses: a new profile asks for the one-time pairing code, shows the fingerprint and waits for your approval in
-#      AgEnD; a profile already paired to this AgEnD just reconnects; one paired to another AgEnD gets its own profile and that pairing is
-#      left alone. The code is typed into the terminal by a person: the Runtime accepts it from nothing else, so this script never sees it.
-#      Once it is connected the Runtime moves to the background and `connect` ends, so closing this window does not disconnect it, and the
-#      command returns (an AI agent or CI does not wait for it). It also adds a Task Scheduler task for your own account that starts it when
-#      you sign in (no administrator rights, not a Windows service). `agend-runtime status`, `stop` and `logs` manage it. $agendForeground = 1
-#      keeps the Runtime in this window instead, as before.
-#   7a. When this run switched `agend-runtime` to a different build than before, or is a repair run, a Runtime that runs in the background is
-#      stopped and started again so it uses the installed version (`agend-runtime restart --all`; a Runtime that runs in a window is never touched).
-#      Anywhere else (an AI agent, CI, a pipeline, $agendNoConnect) it only installs, prints the exact command to run next and ends with
-#      exit code 0. The Runtime is started after the install lock is released, because a running Runtime needs that lock for updates.
-#   7b. With a ONE-TIME TOKEN ($agendEnroll and $agendFingerprint, set by the page's "install command") it connects in ANY window, interactive or
-#      not, with no pairing code and no approval step: the token is the authorisation, and it could only come from an administrator's signed-in
-#      AgEnD page. The token is checked for its shape before anything is installed, copied out of the variable (which is cleared at once), and
-#      handed to the Runtime on its standard input - never on the command line, never in an environment variable, never in a file. The Runtime
-#      first checks that the server is the AgEnD whose fingerprint $agendFingerprint names and sends the token only then; the token works once, for 15
-#      minutes, and can be revoked on the AgEnD page. A computer already connected to this AgEnD just reconnects and the token is not used.
-#      Without a token everything is exactly as in 7. $agendNoConnect (and a repair run) still win: with them nothing is connected and the token is not used.
+# The script checks for Node.js 22.14+, then installs the verified archive beside older builds under
+# %LOCALAPPDATA%\agend-runtime. A stable shim follows the atomically replaced bin\current.txt selector.
+# Fleet installs may add the shim to your user PATH. Personal installs leave PATH alone and use a verified
+# private location. The generated connect-agend.bat uses the selected installation and server address.
+# Interactive installs connect in the same window. Pairing codes are typed by the user. A one-time enrollment
+# token also permits non-interactive connect. It travels on stdin and the Hub fingerprint is verified before use.
+# Install-only and repair commands never enroll. Background Runtimes are restarted after installation and lock
+# release. Foreground windows keep running.
 #
 # Optional, set in the same PowerShell window before running it:
 #   $agendNoConnect = 1                           install only: do not connect, even in an interactive window (unset it with $null)
@@ -53,6 +22,7 @@
 #   $env:AGEND_RUNTIME_REPAIR = '1'               keep PATH unchanged; print run with an existing profile, never pairing steps or a connection
 #   $env:AGEND_RUNTIME_NO_PATH = '1'              leave PATH alone (the final message then shows the full path to run)
 #   $env:AGEND_RUNTIME_INSTALL_DIR = 'D:\agend'   install somewhere other than %LOCALAPPDATA%\agend-runtime
+#   $env:AGEND_PERSONAL_RUNTIME_INSTALL_DIR      choose a dedicated private location for a Hub Personal Runtime
 # If it fails it says why, leaves what was installed before untouched, and sets $LASTEXITCODE to 1.
 & {
     $ErrorActionPreference = 'Stop'
@@ -60,10 +30,89 @@
     # Pinned by the AgEnD server that serves this file: the version and the SHA-256 of the one archive it serves.
     $pinnedVersion = '@@AGEND_RUNTIME_VERSION@@'
     $pinnedSha256 = '@@AGEND_RUNTIME_SHA256@@'
+    $personalMode = @@AGEND_RUNTIME_PERSONAL@@
+    $personalFolder = $null; $personalProfile = $null
     $maxArchiveBytes = 16MB
 
     function Write-Step([string]$text) { Write-Host ('AgEnD Runtime: ' + $text) }
     function Write-Problem([string]$text) { Write-Host ('AgEnD Runtime: ' + $text) -ForegroundColor Red }
+
+    # The already hash-checked installer carries the same privacy script as the CLI.
+    # Check the complete install tree before writing or starting code from it.
+    function Initialize-PersonalInstall([string]$Root) {
+        $stream = [IO.MemoryStream]::new([Convert]::FromBase64String('@@AGEND_RUNTIME_PRIVACY@@'))
+        $reader = [IO.StreamReader]::new([IO.Compression.GZipStream]::new($stream,[IO.Compression.CompressionMode]::Decompress))
+        try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+        try { & ([ScriptBlock]::Create($payload.script)) -Directory $Root -RuntimeProfile -Installer }
+        catch {
+            $principal = $_.Exception.Data['AgEnDAclPrincipal']
+            if ($principal) {
+                $refusal = [InvalidOperationException]::new(($payload.refused -f $principal))
+                $refusal.Data['AgEnDAclPrincipal'] = $principal
+                throw $refusal
+            }
+            throw
+        }
+    }
+
+    function Get-PersonalInstallPath([string]$Path, [string]$LocalAppData, [string]$UserProfile) {
+        if ($Path -notmatch '\A[A-Za-z]:[\\/]' -or $Path -match '[\x00-\x1f\x7f]') { throw 'AGEND_PERSONAL_RUNTIME_INSTALL_DIR must be a full path on a drive, for example D:\agend.' }
+        $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+        if ($full -match '^[A-Za-z]:$' -or $full -ieq [IO.Path]::GetFullPath($LocalAppData).TrimEnd('\') -or
+            $full -ieq [IO.Path]::GetFullPath($UserProfile).TrimEnd('\')) { throw 'Choose a dedicated folder with AGEND_PERSONAL_RUNTIME_INSTALL_DIR.' }
+        return $full
+    }
+
+    function Get-PersonalVolumeInstallPath {
+        # This location deliberately sits outside a user-home workspace. No shared parent needs to be created.
+        try {
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([Environment]::SystemDirectory))
+            if ($drive.DriveType -eq [IO.DriveType]::Fixed -and $drive.DriveFormat -eq 'NTFS') {
+                $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                return [IO.Path]::Combine($drive.RootDirectory.FullName,('AgEnD-Runtime-' + $sid))
+            }
+        } catch { }
+        return ''
+    }
+
+    function Test-PersonalInstallOwner([string]$Path) {
+        try {
+            $entry = Get-Item -LiteralPath $Path -Force
+            if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+            $sections = [Security.AccessControl.AccessControlSections]::Owner
+            $acl = if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::GetAccessControl($entry,$sections) }
+                   else { $entry.GetAccessControl($sections) }
+            $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+            return $owner.Equals([Security.Principal.WindowsIdentity]::GetCurrent().User)
+        } catch { return $false }
+    }
+
+    function Select-PersonalInstall([string]$Override, [string]$LocalAppData, [string]$UserProfile, [string]$VolumeInstallPath) {
+        if (-not $LocalAppData -or -not $UserProfile) { throw 'LOCALAPPDATA and USERPROFILE are required for a personal Runtime.' }
+        if ($Override) {
+            $candidate = Get-PersonalInstallPath $Override $LocalAppData $UserProfile
+        } else {
+            $alternate = if ($VolumeInstallPath) { Get-PersonalInstallPath $VolumeInstallPath $LocalAppData $UserProfile }
+            # A folder another account created at the reserved name cannot override a private primary.
+            # An owned alternate is only a selection hint and still needs the full proof.
+            $alternateExists = $alternate -and (Test-Path -LiteralPath $alternate)
+            if ($alternateExists -and (Test-PersonalInstallOwner $alternate)) { $candidate = $alternate }
+            else {
+                $primary = Get-PersonalInstallPath (Join-Path $LocalAppData 'agend-personal-runtime') $LocalAppData $UserProfile
+                $missing = -not (Test-Path -LiteralPath $primary)
+                try {
+                    $null = Initialize-PersonalInstall $primary
+                    return @{ root = $primary; created = $missing }
+                } catch {
+                    if (-not $_.Exception.Data['AgEnDAclPrincipal'] -or -not $alternate -or $alternateExists) { throw }
+                    $candidate = $alternate
+                }
+            }
+        }
+        $missing = -not (Test-Path -LiteralPath $candidate)
+        $null = Initialize-PersonalInstall $candidate
+        return @{ root = $candidate; created = $missing }
+    }
 
     # Only an origin: https, or http for this computer itself (an SSH-forwarded port). No path, credentials, query or fragment.
     function Resolve-AgendOrigin($value) {
@@ -371,6 +420,9 @@
         'if not "%AGEND_EXIT%"=="0" (', '  echo AgEnD Runtime stopped or could not connect. Read the message above for what to do next.', ') else (', '  echo Done. Read the message above: a Runtime that was started keeps running in the background after this window closes.', ')',
         'pause', '') -join "`r`n"
 
+    if ($personalMode) {
+        $connectBatText = $connectBatText.Replace(' connect --connection-dir "%~dp0."', ' connect --connection-dir "%~dp0." --profile "%~dp0profile" --personal-folder "%USERPROFILE%\Hub agent"')
+    }
     $tmp = $null; $installLock = $null
     $doConnect = $false; $connectDir = $null; $cliJs = $null; $restartCli = $null
     # Tracked apart: the restart below runs only after an installation that finished (the end of the try block was reached) and whose lock was released and confirmed.
@@ -419,30 +471,38 @@
         if (-not (Test-NodeVersion $nodeText)) {
             if ($nodeText) { Write-Problem ('Node.js ' + $nodeText + ' is too old. The AgEnD Runtime needs Node.js 22.14 or newer (22.14+, 23.6+ or 24+).') }
             else { Write-Problem 'Node.js was not found. The AgEnD Runtime needs Node.js 22.14 or newer (22.14+, 23.6+ or 24+).' }
-            Write-Host 'This installer does not install software for you. Install Node.js yourself, open a new PowerShell window, set $agend and run the command again:'
+            if ($personalMode) { Write-Host '"Node.js is required": install Node.js, then get a new command.' }
+            else { Write-Host 'This installer does not install software for you. Install Node.js yourself, open a new PowerShell window, set $agend and run the command again:' }
             Write-Host '  winget install OpenJS.NodeJS.LTS'
             Write-Host 'or download it from https://nodejs.org/'
             $global:LASTEXITCODE = 1
             return
         }
 
-        $root = [string]$env:AGEND_RUNTIME_INSTALL_DIR
-        if ($root -ne '') {
-            # A folder you chose: it must be a full path on a drive, never a relative, UNC or control-character path.
-            if ($root -notmatch '\A[A-Za-z]:[\\/]' -or $root -match '[\x00-\x1f\x7f]') { throw 'AGEND_RUNTIME_INSTALL_DIR must be a full path on a drive, for example D:\agend.' }
+        if ($personalMode) {
+            $selection = Select-PersonalInstall $env:AGEND_PERSONAL_RUNTIME_INSTALL_DIR $env:LOCALAPPDATA $env:USERPROFILE (Get-PersonalVolumeInstallPath)
+            $root = $selection.root
+            $createdRoot = $selection.created
+            $personalFolder = Join-Path $env:USERPROFILE 'Hub agent'
+            $null = New-Item -ItemType Directory -Path $personalFolder -Force; Assert-AgendDirectory $personalFolder
         } else {
-            if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; set AGEND_RUNTIME_INSTALL_DIR to a folder for the Runtime.' }
-            $root = Join-Path $env:LOCALAPPDATA 'agend-runtime'
+            $root = [string]$env:AGEND_RUNTIME_INSTALL_DIR
+            if ($root -ne '') {
+                if ($root -notmatch '\A[A-Za-z]:[\\/]' -or $root -match '[\x00-\x1f\x7f]') { throw 'AGEND_RUNTIME_INSTALL_DIR must be a full path on a drive, for example D:\agend.' }
+            } else {
+                if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; set AGEND_RUNTIME_INSTALL_DIR to a folder for the Runtime.' }
+                $root = Join-Path $env:LOCALAPPDATA 'agend-runtime'
+            }
+            $root = [IO.Path]::GetFullPath($root).TrimEnd('\')
+            $createdRoot = -not (Test-Path -LiteralPath $root)
+            $null = New-Item -ItemType Directory -Path $root -Force
         }
-        $root = [IO.Path]::GetFullPath($root).TrimEnd('\')
         # The folder names the build as well as the version: one version number often covers more than one build, and a different build must land
         # beside the old one, not on it. The same build finds its own folder again and only repoints agend-runtime.
         $folder = $pinnedVersion + '+' + $pinnedSha256.Substring(0, 8)
         $target = Join-Path $root $folder
         $bin = Join-Path $root 'bin'
         $marker = Join-Path $target '.agend-install-sha256'
-        $createdRoot = -not (Test-Path -LiteralPath $root)
-        $null = New-Item -ItemType Directory -Path $root -Force
         $installLock = Enter-AgendInstallLock $root
         $freshReceipt = $createdRoot -and @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -cne '.agend-runtime-install.lock' }).Count -eq 0
         $current = Join-Path $bin 'current.txt'
@@ -502,7 +562,7 @@
         if ($others.Count -gt 0) { Write-Step ('earlier versions are kept where they are (' + ($others -join ', ') + '). This installer never removes a version; clearing old ones comes later, with the update and uninstall commands.') }
 
         $onPath = $false
-        if ([string]$env:AGEND_RUNTIME_NO_PATH -eq '1' -or [string]$env:AGEND_RUNTIME_REPAIR -eq '1') {
+        if ($personalMode -or [string]$env:AGEND_RUNTIME_NO_PATH -eq '1' -or [string]$env:AGEND_RUNTIME_REPAIR -eq '1') {
             Write-Step 'your PATH was not changed.'
         } else {
             if (Add-UserPathEntry $bin) { Write-Step ('added ' + $bin + ' to your user PATH.') } else { Write-Step ($bin + ' is already on your user PATH.') }
@@ -520,7 +580,7 @@
             catch { Write-Host ('AgEnD Runtime: warning: the reconnect entry was not written (' + $_.Exception.Message + '). The Runtime is installed; connect with the command shown below.') -ForegroundColor Yellow }
         }
         $connectBat = $null
-        if ($connectDir) { $connectBat = Join-Path $connectDir 'connect-agend.bat' }
+        if ($connectDir) { $connectBat = Join-Path $connectDir 'connect-agend.bat'; if ($personalMode) { $personalProfile = Join-Path $connectDir 'profile' } }
         $noConnect = Test-AgendSwitch $agendNoConnect
         $mode = Get-AgendConnectMode $repair $noConnect (Test-AgendInteractive) ([bool]$connectDir) ([bool]$enrollToken)
 
@@ -573,7 +633,11 @@
         try {
             $ErrorActionPreference = 'Continue'
             Write-Step 'restarting any Runtime that runs in the background so it uses this version.'
-            & $nodeExe $restartCli restart --all
+            if ($personalMode) {
+                if ($personalProfile) { & $nodeExe $restartCli restart --profile $personalProfile }
+            } else {
+                & $nodeExe $restartCli restart --all
+            }
             if ($LASTEXITCODE -ne 0) { Write-Host 'AgEnD Runtime: warning: a background Runtime could not be restarted (see above). Run agend-runtime restart --all, or agend-runtime stop and agend-runtime start, when it is idle.' -ForegroundColor Yellow }
         } catch {
             Write-Host ('AgEnD Runtime: warning: could not restart a background Runtime: ' + $_.Exception.Message) -ForegroundColor Yellow
@@ -591,6 +655,10 @@
             $ErrorActionPreference = 'Continue'
             $foreground = Test-AgendSwitch $agendForeground
             $connectExtra = @(); if ($foreground) { $connectExtra = @('--foreground') }
+            if ($personalMode) {
+                if (-not $personalProfile -or -not $personalFolder) { throw 'Personal Runtime profile or shared folder is missing.' }
+                $connectExtra += @('--profile', $personalProfile, '--personal-folder', $personalFolder)
+            }
             Write-Host ''
             if ($enrollToken) {
                 if ($foreground) { $stays = 'The Runtime stays running in this window until you press Ctrl+C ($agendForeground is set; an AI agent or script that must not wait for it should start this command as its own background process).' }

@@ -1,3 +1,5 @@
+import { scopedDefaultModel } from "./model-defaults.js";
+import { monitoringConfig } from "./host-monitoring-config.js";
 import { DEFAULT_REPLY_TRIGGERS } from "./reply-triggers.js";
 import { ensureAgendHome } from "./agend-home.js";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
@@ -8,6 +10,7 @@ import { getAgendHome, getTmuxSessionName, ensureWorkspaceGit } from "./paths.js
 import { normalizeOfficeStorage, dashboardSwitches } from "./dashboard-permissions.js";
 import { cliAdapterProblem, windowsAdapterProblem } from "./adapters/config.js";
 import type { CostGuardConfig, HangDetectorConfig, DailySummaryConfig, FleetConfig, FleetDefaults, FleetTemplate, InstanceConfig, RawFleetConfig } from "./types.js";
+import { updatesFromRaw } from "./update-settings.js";
 
 export function deepMergeGeneric<T extends object>(target: T, source: Partial<T>): T {
   const result = { ...target } as Record<string, unknown>;
@@ -50,6 +53,9 @@ export const DEFAULT_HANG_DETECTOR: HangDetectorConfig = {
   enabled: true,
   timeout_minutes: 10,
 };
+
+// Only written at creation. Existing files keep the runtime fallback of zero.
+export const NEW_FLEET_IDLE_MINUTES = 120;
 
 export const DEFAULT_DAILY_SUMMARY: DailySummaryConfig = {
   // #2804: off unless set — General shows only tips and update notices on a normal day. Its clock still runs: the
@@ -189,7 +195,7 @@ export function channelWithDefaults<T extends { id?: string; type?: string; mode
 
 export function loadFleetConfig(configPath: string): FleetConfig {
   if (!existsSync(configPath)) {
-    return { defaults: {}, instances: {} };
+    return { defaults: {}, instances: {}, monitoring: monitoringConfig() };
   }
 
   return loadFleetConfigSource(readFileSync(configPath, "utf-8"));
@@ -214,15 +220,17 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
     health_port?: number;
     web?: FleetConfig["web"];
     needs_you?: unknown;
+    monitoring?: unknown;
     runtimes?: unknown;
     hostname?: string;
     fleet_label?: string;
     login?: FleetConfig["login"];
     web_terminal?: FleetConfig["web_terminal"];
+    updates?: unknown;
   } | null;
 
   if (!parsed) {
-    return { defaults: {}, instances: {} };
+    return { defaults: {}, instances: {}, monitoring: monitoringConfig() };
   }
 
   normalizeOfficeStorage(parsed);
@@ -247,10 +255,19 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
       ? { ...written, dashboard: dashboardSwitches(written.dashboard) } : written;
     if (overrides?.office_access === null) delete overrides.office_access;
     if (overrides?.office_pack_access === null) delete overrides.office_pack_access;
+    if (overrides?.scene_access === null) delete overrides.scene_access;
     const merged = deepMergeGeneric(
       getEffectiveInstanceDefaults(fleetDefaults),
       overrides,
     ) as Partial<InstanceConfig>;
+
+    // A model name belongs to the backend whose defaults declare it. An explicit
+    // agent model remains authoritative; a blank/null override follows the default.
+    const model = overrides?.model?.trim() || (merged.runtime === "windows" ? undefined
+      : scopedDefaultModel(merged.backend, fleetDefaults));
+    if (model) merged.model = model;
+    else if (merged.runtime === "windows") merged.model = ""; // native CLI-default sentinel, never a host model
+    else delete merged.model;
 
     if (!merged.working_directory && merged.runtime === "windows") throw new Error(`Windows instance ${name} requires its native working_directory`);
     if (!merged.working_directory) {
@@ -298,11 +315,13 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
     health_port: parsed.health_port,
     web: parsed.web,
     needs_you: needsYouConfig(parsed.needs_you),
+    monitoring: monitoringConfig(parsed.monitoring),
     runtimes: runtimesConfig(parsed.runtimes),
     hostname: parsed.hostname,
     fleet_label: parsed.fleet_label,
     login: validateLoginConfig(parsed.login),
     web_terminal: validateWebTerminalConfig(parsed.web_terminal),
+    updates: updatesFromRaw(parsed.updates),
   };
 }
 

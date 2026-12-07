@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { FleetManager } from "../src/fleet-manager.js";
 import { GENERAL_SKILL_NAMES } from "../src/general-role.js";
 import { AGENT_WHATS_NEW } from "../src/agent-whats-new.js";
+import { GRANT_MAX_MS } from "../src/hub/catalog.js";
 import { enrolmentCreate } from "../src/hub/enrolment-code.js";
 import { HUB_EXPOSURE_MAX } from "../src/hub/member/exposures.js";
 import { hubPilotTrustSettings } from "../src/hub-pilot-trust-settings.js";
@@ -50,7 +51,7 @@ describe("the hub skill", () => {
   });
 
   it("covers both sides, with an index pointing at real sections", () => {
-    for (const h of ["What the Hub is", "Setting up a Hub", "Signing in to the Hub", "Letting colleagues join", "Join codes", "Connecting a Fleet",
+    for (const h of ["What the Hub is", "Setting up a Hub", "Signing in to the Hub", "Letting members join", "Join codes", "Connecting a Fleet",
       "Held, refused and queued connections", "Sharing agents", "Who may ask", "Asking an agent", "Rooms and the Hub assistant", "Group permissions", "Administration",
       "Config keys", "Limits", "Not available yet", "Troubleshooting"]) expect(SKILL, h).toContain(`\n## ${h}\n`);
     const anchors = [...SKILL.matchAll(/\]\(#([a-z0-9-]+)\)/g)].map(m => m[1]!);
@@ -87,33 +88,36 @@ describe("the hub skill", () => {
     expect(FLAT).toContain("| An individual invitation | valid 10 minutes |");
     expect(source("src/ui/hub-join-queue.js")).toMatch(/mine\.attempts >= 9/);   // the first try plus 8 retries
     expect(FLAT).toContain("| Queue retries when the Hub is busy | 8 |");
-    expect(source("src/ui/panel-hub.js")).toContain("const DAYS = [1, 7, 30, 90];");
-    expect(FLAT).toContain("**For** 1, 7, 30 or 90 days");
+    expect(GRANT_MAX_MS / 86_400_000).toBe(90);
+    expect(FLAT).toContain("capped at 90 days server-side");
   });
 
   it("every label it quotes is a string the UI has", () => {
     const labels = ["Sign in to the Hub", "Account", "Password", "Sign in", "Sign in and connect Fleet", "That account and password didn't work.",
-      "Let colleagues join", "Allow company-account Fleet connections", "Who can join", "Each person up to", "Chat with agents", "Share agents",
-      "Add by distinguished name", "Tell colleagues how to join", "Copy these instructions", "Finish steps 1 and 2 first.", "Individual invitations",
+      "Let members connect Fleets", "Allow organization-account Fleet connections", "Who can connect a Fleet", "Edit the allowed list", "Chat with agents", "Share agents",
+      "Tell members how to connect", "Copy these instructions", "Finish step 2 first.", "Turn off", "Keep on", "Add by distinguished name", "Individual invitations",
       "Link with key fingerprint (Advanced)", "Edit AD connection", "Create join code", "Valid until", "Maximum Fleets", "Who can use it",
-      "Anyone in the company directory", "One company group", "Use the group's distinguished name", "Find group", "Fleets per person",
+      "Anyone in the organization directory", "One AD group", "Use the group's distinguished name", "Find group", "Fleets per person",
       "Recent connections", "End this code now", "End this join code?", "This code cannot be used again.", "Fleets already connected are unchanged.",
-      "Expired", "Used up", "Hub address", "Join code included.", "Looking up the Hub…", "Rename", "Sign in with company account", "Go to the confirm card",
+      "Expired", "Used up", "Hub address", "Join code included.", "Looking up the Hub…", "Rename", "Sign in with organization account", "Go to the confirm card",
       "Connected. You can close this tab.", "Reconnect", "Remove this connection", "Other ways", "Allow this fleet to connect to a Hub", "Hub membership",
       "Connection needs attention", "Recover this connection", "Cancel connection", "Check again", "Open Hub", "Replace saved Hub identity",
       "Shared agents", "Waiting for your confirmation", "Shared: Hub questions go to this agent's own conversation.", "Don't share it", "Share again",
-      "This fleet has no agents to share yet.", "Pause sharing", "Resume sharing", "Sharing paused", "Stop sharing…", "Sharing stopped on the Hub", "Allow someone to ask…", "My shared agents", "Who may ask",
-      "Allow…", "Their sign-in name", "Hasn't signed in to Hub yet", "Revoke…", "Recent questions", "Subscription quota", "Show quota to people asking",
-      "Chats", "New chat", "Waiting for the owner's fleet", "At the owner's fleet", "Answered", "Not answered", "Outcome unknown",
-      "Open on the Hub", "Connect a fleet", "People excluded", "What this change does", "Turn on and save", "Turn off", "Resume", "Paused",
-      "Chat with an agent", "Connect your fleet", "Connected fleets", "Company sign-in name", "Create invitation", "Copy invitation",
+      "This Fleet has no agents to share yet.", "Sharing paused", "Sharing stopped on the Hub", "Who may ask",
+      // M-4206: the owner controls in Fleet Settings → Hub (slices 3–4).
+      "Shared · nobody may ask yet", "Allow someone to ask…", "Access lasts", "Extend", "Remove", "Apply", "Discard", "Pause sharing", "Resume sharing",
+      "Recent questions", "Show usage level to askers", "People can add it to rooms", "Include members of nested groups", "Remove from room",
+      "允許他人提問…", "其他人可以把它加入房間", "包含巢狀群組的成員",
+      "Chats", "New chat", "Waiting for the owner's Fleet", "At the owner's fleet", "Answered", "Not answered", "Outcome unknown",
+      "Open on the Hub", "Connect a Fleet", "People excluded", "What this change does", "Turn on and save", "Turn off", "Resume", "Paused",
+      "Chat with an agent", "Connect your fleet", "Connected Fleets", "Organization sign-in name", "Create invitation", "Copy invitation",
       "Advanced: connect with a pairing code", "Notices", "Acknowledge", "This Hub", "Hub name", "Set up a Hub", "Set up on this computer",
-      "Test connection and review", "Create Hub", "Open Hub sign-in", "Checking whether the Hub is ready…", "Only the Hub administrator can see this",
-      "已帶入加入碼。", "讓同仁加入", "以公司帳號登入", "恢復這次連接", "個別邀請", "還沒登入過 Hub", "停止分享", "分享的 Agent", "登入 Hub", "Hub 位址", "加入碼",
+      "Test connection and review", "Create Hub", "Open Hub sign-in", "Checking whether the Hub is ready…", "Only Hub administrators can see this",
+      "已帶入加入碼。", "讓成員連接 Fleet", "以組織帳號登入", "恢復這次連接", "個別邀請", "停止分享", "分享的 Agent", "登入 Hub", "Hub 位址", "加入碼",
       "This Hub uses a self-signed test certificate", "Certificate fingerprint", "Show the full fingerprint", "Trust this Hub and continue", "Trust again and continue",
       "Allow trusting a Hub with a self-signed certificate (for testing)", "信任這個 Hub 並繼續", "重新信任並繼續", "允許信任自簽憑證的 Hub（測試用）",
       // #3776: the colleague-join card's link to the full group editor, and the uncertain card's Check again (zh).
-      "All group permissions", "所有群組權限", "再次檢查"];
+      "Edit the allowed list", "編輯允許清單", "再次檢查", "My AI apps", "Connect your app", "Hub MCP address", "Copy setup prompt", "Disconnect", "Let people connect their own AI apps", "Allow AI apps to read and post"];
     const notQuoted = labels.filter(l => !FLAT.includes(l)), notInUi = labels.filter(l => !SOURCES.includes(l));
     expect(notQuoted, "listed here but not in the skill").toEqual([]);
     expect(notInUi, "quoted by the skill but not a UI string").toEqual([]);
@@ -129,10 +133,20 @@ describe("the hub skill", () => {
     for (const key of ["hub.enabled", "hub_member.enabled"]) expect(SKILL).toContain(`\`${key}\``);
     expect(manager).toContain("raw?.hub?.enabled === true || raw?.hub_member?.enabled === true");
     const notYet = SKILL.slice(SKILL.indexOf("\n## Not available yet\n"), SKILL.indexOf("\n## Troubleshooting\n"));
-    for (const topic of ["Custom roles", "ClassicBot room", "second sign-in factor"]) expect(notYet, topic).toContain(topic);
+    for (const topic of ["second sign-in factor"]) expect(notYet, topic).toContain(topic);
     expect(notYet).not.toContain("Pause and resume");
+    expect(notYet).not.toContain("Sharing a ClassicBot room");
+    expect(FLAT).toContain("one agent with one memory");
+    expect(FLAT).toContain("Sharing sends no notice to the room's members.");
+    expect(notYet).not.toContain("Custom roles");
+    const roles = FLAT.slice(FLAT.indexOf("## Roles and permissions"), FLAT.indexOf("## Room assistant administration"));
+    expect(roles).toContain("On a Hub that offers roles, open **Administration → Permissions**");
+    expect(roles).toContain("Older servers and clients keep their existing interface");
+    expect(roles).toContain("Nine permissions can be chosen");
+    expect(roles).toContain("the two approval permissions are not available");
     const sharing = FLAT.slice(FLAT.indexOf("## Sharing agents"), FLAT.indexOf("## Who may ask"));
-    for (const text of ["**Pause sharing**", "**Resume sharing**", "Expiry time keeps running", "**Stop sharing…**", "Resume cannot undo Stop sharing or a Hub policy hold"])
+    // M-4206: sharing is managed on the Fleet; the Hub no longer offers Stop sharing.
+    for (const text of ["On your Fleet, **Settings → Hub**", "the Hub has no sharing page", "**Pause sharing** (暫停分享) on a shared row applies at once", "Expiry time keeps running", "The Hub no longer offers Stop sharing."])
       expect(sharing, text).toContain(text);
   });
 
@@ -143,7 +157,7 @@ describe("the hub skill", () => {
     const section = FLAT.slice(FLAT.indexOf("**After joining by code.**"), FLAT.indexOf("## Connecting a Fleet"));
     expect(section).toContain("**Asking, group permissions never turned on:** they can ask an agent as soon as its owner allows them");
     expect(section).toContain("Do not tell them to have group permissions turned on for this");
-    expect(section).toContain("**Asking, group permissions on:** they need **Chat with agents** from one of their groups *and* the owner's allowance");
+    expect(section).toContain("**Asking, group permissions on:** they need **Chat with agents** from an allowed AD group, team, or personal row *and* the owner's allowance");
     expect(section).toContain("**Sharing** is never given by a code.");
     expect(section).toContain("the owner still allows each asker");
     // The blanket sentence the review refused must not come back.

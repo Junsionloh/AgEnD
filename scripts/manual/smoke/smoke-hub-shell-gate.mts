@@ -8,7 +8,7 @@
 //               hint on a wide screen) and New chat as side-rows (no bordered pill, no old Hub brand line); the conversation
 //               list under its section label, its empty state one line; the foot (Settings, the session row) at the bottom;
 //               Notices with no count (the Hub has no read state); the session menu opens on the screen (upward);
-//   - pages:    Chats, My shared agents, Administration and Notices — each page's own cards share one frame; one height per
+//   - pages:    Chats, the shared-agent pointer, Administration and Notices — each page's own cards share one frame; one height per
 //               button kind; nothing past the content column or the page; no coloured left edge on a rounded box; the
 //               dashboard's page head (PanelHeader) on every page but the chat; the security notices card in the page's
 //               column (the cards' own edges), never full-bleed above a chat;
@@ -94,7 +94,10 @@ const SIDEBAR = `(() => {
   const empty = sb.querySelector(".hub-side-rooms .side-empty");
   const lines = (el) => { const rg = document.createRange(); rg.selectNodeContents(el); return new Set([...rg.getClientRects()].filter((x) => x.width > 0).map((x) => Math.round(x.top))).size; };
   return {
-    brand: brand ? { text: brand.textContent.trim(), title: brand.getAttribute("title"), lines: lines(brand), weight: bs.fontWeight } : null,
+    brand: brand ? { text: brand.textContent.trim(), title: brand.getAttribute("title"), lines: lines(brand), weight: bs.fontWeight,
+      name: (sb.querySelector(".side-head .side-brand-name")?.textContent || "").trim() || null } : null,
+    // M-3190 (Argon): 新聊天 / 新房間 head the conversation list (S-296: 聊天, one verb for chatting with agents).
+    listNew: [...sb.querySelectorAll(".hub-side-rooms > .side-section > .side-new")].filter(vis).map((el) => ({ text: (el.querySelector(".grow")?.textContent || "").trim(), cls: el.className })),
     rows, foot: fb ? { bottomGap: Math.round(sb.getBoundingClientRect().bottom - fb.bottom), rows: footRows, prefs: !!foot.querySelector(".hub-prefs"), session: !!foot.querySelector(".hub-session-row") } : null,
     label: label ? label.textContent.trim() : null, empty: empty ? { text: empty.textContent.trim(), lines: lines(empty) } : null,
     legacy: [...sb.querySelectorAll(".hub-new, .hub-brand-name, .empty-hint, .hub-list-empty")].filter(vis).map((el) => el.className),
@@ -166,11 +169,11 @@ const PAGE = `(() => {
 })()`;
 
 const pw = createRequire(PW + "/")("playwright-core");
-const browser = await pw.chromium.launch({ ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}), args: ["--no-sandbox"] });
+const browser = await pw.chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}), args: ["--no-sandbox"] });
 const started = Date.now();
 const PAGES = [
-  { key: "chats", path: "/ui/hub", current: { en: "Chats", "zh-TW": "對話" }, head: false },
-  { key: "mine", path: "/ui/hub/exposures", current: { en: "My shared agents", "zh-TW": "我分享的 Agent" }, head: true },
+  { key: "chats", path: "/ui/hub", current: { en: "Chats", "zh-TW": "聊天" }, head: false },
+  { key: "pointer", path: "/ui/hub/exposures", current: { en: "My agents", "zh-TW": "我的 Agent" }, head: true },
   { key: "admin", path: "/ui/hub/admin", current: { en: "Administration", "zh-TW": "管理" }, head: true },
   { key: "notices", path: "/ui/hub?view=notices", current: { en: "Notices", "zh-TW": "通知" }, head: true },
 ] as const;
@@ -192,6 +195,7 @@ try {
       await route.fulfill({ response: res, json });
     });
     // Team service is not mounted in this shell rig: light cases lead one team, dark cases lead none.
+    // T2 exposes the team directory to both; lead authority still controls roster mutation.
     await ctx.route(/\/hub\/v1\/teams$/, (route: any) => route.fulfill({ status: 200, json: { teams: [{ id: "shell-team", name: "Research", departmentName: "Engineering", lead: teamLead ? teamPerson : "corp/other", members: [teamPerson], canManage: true, isLead: teamLead }] } }));
     const noticeStreams: string[] = [];
     // rooms-v1 moves notices onto the tab's one rooms stream. Match its version query as well as the older notices URL;
@@ -242,18 +246,20 @@ try {
       const sb = await page.evaluate(SIDEBAR) as any;
       if (sb.missing) { check(`${tag}:sidebar`, false, "no #sidebar"); continue; }
       // M-3092: a Hub with rooms adds 「新房間」 for someone who may open rooms (the administrator, by default).
-      const want = [...(c.lang === "zh-TW" ? ["對話", "我分享的 Agent", ...(teamLead ? ["我的團隊"] : []), "管理", "通知", "搜尋", "新對話"] : ["Chats", "My shared agents", ...(teamLead ? ["My teams"] : []), "Administration", "Notices", "Search", "New chat"]),
-        ...(roomsOffered ? [c.lang === "zh-TW" ? "新房間" : "New room"] : [])];
+      // M-3190 (Argon): the primary rows only; 新聊天 (and 「新房間」 for someone who may open rooms — M-3092) head the conversation list.
+      const want = c.lang === "zh-TW" ? ["聊天", "我的 Agent", "團隊", "管理", "通知", "搜尋"] : ["Chats", "My agents", "Teams", "Administration", "Notices", "Search"];
+      const wantNew = [c.lang === "zh-TW" ? "新聊天" : "New chat", ...(roomsOffered ? [c.lang === "zh-TW" ? "新房間" : "New room"] : [])];
       const rows = sb.rows as any[];
-      check(`${tag}:sidebar:brand`, !!sb.brand && sb.brand.text === "AgEnD Hub" && sb.brand.title === "Team Hub" && sb.brand.lines === 1, sb.brand);
+      check(`${tag}:sidebar:brand`, !!sb.brand && sb.brand.text === "AgEnD Hub" && sb.brand.title === null && sb.brand.lines === 1 && sb.brand.name === "Team Hub", sb.brand);   // M-3190: the name under it
       check(`${tag}:sidebar:rows`, JSON.stringify(rows.map((x) => x.text)) === JSON.stringify(want), rows.map((x) => x.text));
       check(`${tag}:sidebar:row-shape`, new Set(rows.map((x) => x.h)).size === 1 && new Set(rows.map((x) => x.iconX)).size === 1 && rows.every((x) => x.iconX !== null), rows.map((x) => [x.text, x.h, x.iconX]));
       check(`${tag}:sidebar:current`, rows.filter((x) => x.current).map((x) => x.text).join() === p.current[c.lang], rows.filter((x) => x.current).map((x) => x.text));
       check(`${tag}:sidebar:notices-no-count`, rows.every((x) => !x.count), rows.filter((x) => x.count).map((x) => x.text));
-      check(`${tag}:sidebar:search`, /side-search/.test(rows[teamLead ? 5 : 4]?.cls ?? "") && (phone || /K$/.test(rows[teamLead ? 5 : 4]?.kbd ?? "")), rows[teamLead ? 5 : 4]);
-      check(`${tag}:sidebar:new`, /side-new/.test(rows[teamLead ? 6 : 5]?.cls ?? "") && sb.legacy.length === 0, { row: rows[teamLead ? 6 : 5], legacy: sb.legacy });
+      const search = rows[want.length - 1];   // the last primary row
+      check(`${tag}:sidebar:search`, /side-search/.test(search?.cls ?? "") && (phone || /K$/.test(search?.kbd ?? "")), search);
+      check(`${tag}:sidebar:new`, JSON.stringify(sb.listNew.map((x: any) => x.text)) === JSON.stringify(wantNew) && sb.listNew.every((x: any) => /side-new/.test(x.cls)) && sb.legacy.length === 0, { listNew: sb.listNew, legacy: sb.legacy });
       // No chat yet: one line in the list — except on the chats' home, where the page itself says it (Argon #19).
-      check(`${tag}:sidebar:list`, sb.label === (c.lang === "zh-TW" ? "對話" : "Chats") && (p.key === "chats" ? !sb.empty : !!sb.empty && sb.empty.lines === 1), { label: sb.label, empty: sb.empty });
+      check(`${tag}:sidebar:list`, sb.label === (c.lang === "zh-TW" ? "聊天" : "Chats") && (p.key === "chats" ? !sb.empty : !!sb.empty && sb.empty.lines === 1), { label: sb.label, empty: sb.empty });
       if (p.key === "chats") try {   // the session menu, opened: every item shown — inside the screen and topmost at its centre
         await page.click("#sidebar .hub-session-row button", { timeout: 5000 }); await page.waitForTimeout(300);
         // …and inside the sidebar (a phone's drawer: Argon #3 — the menu ran 68 px past its edge).
@@ -287,7 +293,7 @@ try {
       await page.screenshot({ path: shotPath(SMOKE, cn, "signed-out") });
       check(`${cn}:signed-out`, out.signin && !out.session && !out.failed, out);
     } catch (e) { check(`${cn}:signed-out`, false, String(e).slice(0, 200)); }
-    check(`${cn}:notice-stream`, noticeStreams.length > 0 && noticeStreams.every(path => path === "/hub/v1/rooms/events?notices=2"), noticeStreams);
+    check(`${cn}:notice-stream`, noticeStreams.length > 0 && noticeStreams.every(path => path === "/hub/v1/rooms/events?notices=2&postUnread=1"), noticeStreams);
     const csp = await page.evaluate("window.__csp || []") as string[];
     check(`${cn}:hub-only`, foreign.length === 0, foreign);
     check(`${cn}:no-errors`, errs.length === 0 && csp.length === 0, { errs, csp });

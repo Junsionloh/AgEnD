@@ -1,7 +1,8 @@
 import { agyOnboardingDialogs } from "./agy-onboarding.js";
 import { ensureAgendHome } from "../agend-home.js";
 import { seedFirstRun } from "../antigravity-first-run.js";
-import { credentialHomeSpec, credentialProfileHome, credentialProfileLaunch, prepareCredentialProfileHome, resolveCredentialProfile } from "./credential-profile.js";
+import { credentialHomeSpec, credentialProfileHome, credentialProfileLaunch, credentialProfileLaunchAt, prepareCredentialProfileHome, resolveCredentialProfile } from "./credential-profile.js";
+import { antigravityStoreHasLogin } from "../antigravity-store.js";
 import { CANONICAL_EFFORT, EFFORT_CAPABILITIES, agyEffortLevels, readAgyCliEnv } from "./effort-metadata.js";
 import { flagEffort, readHelpText, resolveAgyLaunch } from "./launch-effort.js";
 import { dirname, join } from "node:path";
@@ -116,6 +117,76 @@ const AGY_WORKING_ROW_ABOVE_COMPOSER = new RegExp(
   + "(?:[ \\t]*\\r?\\n)*─{20,}[ \\t]*\\r?\\n(?:[^\\n]*\\r?\\n){1,8}?─{20,}[ \\t]*(?:\\r?\\n[^\\n]*){0,3}?\\s*(?![\\s\\S])",
   "mu",
 );
+
+// M-3933: agy 1.5.20 added an error-retry prompt; this is its exact text in the 1.5.20 binary's string table. Its live
+// layout has not been captured (an isolated gateway rig never shows it), so the hold below is deliberately narrow: the
+// exact line, on its own row at column 0-1 (agy indents reply text two columns; a ">" row is the prompt echo or a draft),
+// optionally after one glyph, among the last rows of the screen and outside any code fence.
+const AGY_RETRY_PROMPT = "Press enter to retry your last message, or esc to dismiss";
+const AGY_RETRY_PROMPT_ROW = new RegExp(`^ ?(?:[^\\p{L}\\p{N}\\s>]\\s+)?${AGY_RETRY_PROMPT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "u");
+const AGY_RETRY_PROMPT_TAIL_ROWS = 8;
+function agyRetryPromptActive(pane: string): boolean {
+  const rows = pane.replace(/\r/g, "").split("\n");
+  const nonBlank: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && nonBlank.length < AGY_RETRY_PROMPT_TAIL_ROWS; i--) if (rows[i]!.trim()) nonBlank.push(i);
+  const at = nonBlank.find(i => AGY_RETRY_PROMPT_ROW.test(rows[i]!));
+  if (at === undefined) return false;
+  let fence: string | null = null;
+  for (const row of rows.slice(0, at)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(row)?.[1];
+    if (!marker) continue;
+    if (fence === null) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+  }
+  return fence === null;
+}
+
+// M-3143: exact title and option arguments recovered offline from agy 1.5.9.
+// A narrow pane can split any label across physical rows; capture-pane can also
+// trim whitespace at a wrap. Preserve the original row structure for quote and
+// current-screen checks, then compare the menu with its whitespace removed.
+const AGY_FEEDBACK_SURVEY_TITLE = "How's the CLI experience so far? Help us improve:";
+function agyFeedbackSurveyActive(pane: string): boolean {
+  const rows = pane.replace(/\r/g, "").split("\n");
+  let start = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    // agy indents ordinary reply text two columns. Never flatten that into UI.
+    if (/^ ?How's /.test(rows[i]!)) { start = i; break; }
+  }
+  if (start < 0) return false;
+  let fence: string | null = null;
+  for (const row of rows.slice(0, start)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(row)?.[1];
+    if (marker) {
+      if (fence === null) fence = marker;
+      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+    }
+  }
+  if (fence !== null) return false;
+  const below = rows.slice(start);
+  const tailStart = below.findIndex(row => /^(?:─{20,}[ \t]*|Context \d+% used[ \t]*|\? for shortcuts[^\n]*)$/.test(row));
+  const menu = (tailStart < 0 ? below : below.slice(0, tailStart)).filter(row => row.trim() !== "");
+  if (menu.length > 8) return false;
+  if (tailStart >= 0) {
+    const tail = below.slice(tailStart).join("\n").trimEnd();
+    const footer = /^(?:Context \d+% used|\? for shortcuts[^\n]*)\s*$/;
+    const composer = /^─{20,}[ \t]*\n>[ \t]*\n─{20,}[ \t]*(?:\n(?:Context \d+% used|\? for shortcuts[^\n]*))?\s*$/;
+    if (!footer.test(tail) && !composer.test(tail)) return false;
+  }
+  const flat = menu.join("").replace(/[ \t]/g, "");
+  const title = AGY_FEEDBACK_SURVEY_TITLE.replace(/[ \t]/g, "");
+  // All four numeric tokens and the first three labels must be visible. Only
+  // the final Skip label may be clipped; a partial/missing [0] is never enough.
+  return flat.startsWith(title) && /^\[1\]Good\[2\]Fine\[3\]Bad\[0\](?:S|Sk|Ski|Skip)?$/.test(flat.slice(title.length));
+}
+
+/**
+ * agy 1.5.9's empty Auto-mode composer (M-3116 screenshot): the mode hint is a
+ * placeholder after `>`, not submitted input. Anchor the entire box and its
+ * optional context footer to the pane end: a draft, quoted box or picker below
+ * it is not a ready prompt. The working-row veto still takes precedence.
+ */
+const AGY_AUTO_MODE_COMPOSER = /^─{20,}[ \t]*\r?\n> Auto mode: edits & safe commands auto-approved \(shift\+tab to cycle\)[ \t]*\r?\n─{20,}[ \t]*(?:\r?\nContext \d+% used[ \t]*)?\s*(?![\s\S])/m;
 
 /**
  * agy's trust prompt, bottom-anchored (captured live, 1.3.1):
@@ -477,8 +548,9 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
   }
 
   getReadyPattern(): RegExp {
-    // Daily prompts observed in the TUI are either a pie context reading
+    // Earlier prompts observed in the TUI are either a pie context reading
     // ("◑ 42%") on its own footer line, or a standalone ">" between separators.
+    // The newer empty Auto-mode box has its own bounded alternative below.
     // Pie branch is line-anchored so agent prose like "● 45% 完成" cannot
     // false-ready the pane (● is in PIE_CLASS).
     //
@@ -487,7 +559,7 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
     // (same failure as claude-code's old `ok` — see #415). The remaining markers
     // are still visible during generation; getBusyPattern() is what separates
     // idle from working.
-    return new RegExp(`\\? for shortcuts|^\\s*${PIE_CLASS}\\s*\\d+%|^>\\s*$`, "m");
+    return new RegExp(`\\? for shortcuts|^\\s*${PIE_CLASS}\\s*\\d+%|^>\\s*$|${AGY_AUTO_MODE_COMPOSER.source}`, "m");
   }
 
   /**
@@ -551,32 +623,48 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
   getEffortStrategy(): "runtime" | "restart" | "unsupported" { return EFFORT_CAPABILITIES["antigravity"].strategy; }
   getEffortLevels(): string[] { return agyEffortLevels(); }
 
-  // agy's model switch is an interactive TUI change → restart to apply reliably.
+  // Fleet first attempts the version-gated verified inline path (M-3180); restart remains the conservative fallback.
   getModelSwitchStrategy(): "runtime" | "restart" { return "restart"; }
 
-  async listModels(): Promise<import("./types.js").ModelOption[]> {
+  /**
+   * `agy models`. For a NAMED account (`config.credentialStoreHome`: its folder) the same command is run the way the account's
+   * agent is launched — the pin as the environment, `--app_data_dir <folder>` right after the binary — so it answers as that
+   * account (measured on 1.5.9: an empty folder answers "Please sign in", the default sign-in answers its list). Fail closed:
+   * a folder without a sign-in, or a launch that cannot be built, gives none — never the default account's list under the
+   * account's name (#3526 / D7). The default account (no folder) runs exactly as before.
+   */
+  async listModels(config?: CliBackendConfig): Promise<import("./types.js").ModelOption[]> {
     // agy 1.1.24 emits `slug<TAB>Display Name`; older releases emitted one slug
     // or human-readable name per line. stderr carries the fetching spinner and
     // is intentionally ignored.
     try {
-      const out = execFileSync(this.binaryPath, ["models"],
-        { encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+      const folder = config?.credentialStoreHome;
+      let args = ["models"], env: NodeJS.ProcessEnv | undefined;
+      if (folder) {
+        const launch = credentialProfileLaunchAt("antigravity", folder);
+        if (!launch || antigravityStoreHasLogin(folder) !== true) return [];
+        args = [...launch.args, "models"];
+        env = { ...process.env, ...launch.env };
+      }
+      const out = execFileSync(this.binaryPath, args,
+        { encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], ...(env ? { env } : {}) });
       const models = parseAntigravityModelsOutput(out);
       if (models.length) return models;
     } catch { /* unknown format — fall back to free-text */ }
     return [];
   }
 
-  async probeCLIEnv() {
+  async probeCLIEnv(config?: CliBackendConfig) {
     const { probeCliVersion } = await import("./types.js");
     // agy stores the selected model in its own settings.json (the same file the
     // statusline hook lives in), e.g. "model": "Gemini 3.5 Flash (Medium)".
     let currentModel: string | undefined;
     try {
-      const s = JSON.parse(readFileSync(join(this.userHome, ".gemini", "antigravity-cli", "settings.json"), "utf-8"));
+      // A named account keeps its selected model in its own folder, not the default sign-in's.
+      const s = JSON.parse(readFileSync(join(config?.credentialStoreHome ?? join(this.userHome, ".gemini", "antigravity-cli"), "settings.json"), "utf-8"));
       if (typeof s?.model === "string" && s.model.trim()) currentModel = s.model.trim();
     } catch { /* no settings / unreadable */ }
-    const models = await this.listModels();
+    const models = await this.listModels(config);
     if (currentModel) {
       // settings.json stores the display name, while `agy --model` and the
       // Settings picker use the TSV slug. Keep an already-slug value unchanged.
@@ -600,11 +688,13 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
     return [
       // The account-level cap, relayed verbatim from the server ("Individual
       // quota reached. Please upgrade your subscription to increase your
-      // limits. Resets in 139h12m12s."). Listed before the generic quota
-      // pattern: the monitor fires the FIRST matching pattern, and this one's
-      // full line carries the reset time the usage overlay parses. The quota
-      // summary API cannot see this cap — its buckets read 0% used while the
-      // CLI is blocked — so this pane line is the only source of truth.
+      // limits. Resets in 139h12m12s."). Listed before the RESOURCE_EXHAUSTED
+      // backstop: the monitor fires the FIRST matching pattern, and this one's
+      // full line carries the reset time the usage overlay parses. The backstop
+      // is that error code only. The word "quota" in chat is not a quota error,
+      // and this cap line must not be reported again on the next scan (#4506).
+      // The quota summary API cannot see this cap — its buckets read 0% used
+      // while the CLI is blocked — so this pane line is the only source of truth.
       {
         pattern: /(?:Individual|Organization) quota reached[^\n]*/i,
         type: "quota",
@@ -617,7 +707,7 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
         },
         skipRecoveryWait: true,
       },
-      { pattern: /RESOURCE_EXHAUSTED|quota/i, type: "quota", action: "notify", message: "Quota exhausted", notice: () => quotaLine("Antigravity", "quota") },
+      { pattern: /\bRESOURCE_EXHAUSTED\b/i, type: "quota", action: "notify", message: "Quota exhausted", notice: () => quotaLine("Antigravity", "quota") },
       { pattern: /error.*authentication|UNAUTHENTICATED/i, type: "auth_error", action: "pause", message: "Antigravity authentication error — needs re-login" },
       // Model generation change pins the resumed session to a dead model placeholder
       // (e.g. MODEL_PLACEHOLDER_M264) → every message returns "unknown model key".
@@ -666,12 +756,28 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
       {
         // Google may sample this after any completed turn. A single numeric
         // hotkey dismisses it; Enter would submit an empty follow-up prompt.
+        // #4761: typed, not pasted. agy's Bubble Tea menus read a bracketed paste as pasted text, not as the key: in the
+        // 1.5.22 rig the settings search dropped a pasted character and took the same one typed (as Grok's hotkeys, #2872).
         pattern: /^\s*\[1\] Good\s+\[2\] Fine\s+\[3\] Bad\s+\[0\] Skip\s*$/m,
+        isActive: agyFeedbackSurveyActive,
+        blocksDelivery: true,
         keys: ["0"],
+        literalKeys: true,
         description: "Antigravity feedback survey — skip",
       },
       ...agyOnboardingDialogs(),
       this.trustHoldDialog(),
+      {
+        // M-3933: agy 1.5.20's error-retry prompt. Enter would resend the failed message (a pasted message would be lost
+        // or the old one duplicated), so AgEnD never answers it: deliveries are held and, if it stays, a person is asked.
+        pattern: new RegExp(AGY_RETRY_PROMPT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+        isActive: agyRetryPromptActive,
+        keys: [],
+        holdOnly: true,
+        blocksDelivery: true,
+        inputBlocked: true,
+        description: `Antigravity is asking to retry its last message ("${AGY_RETRY_PROMPT}") — waiting for a person`,
+      },
     ];
   }
 }

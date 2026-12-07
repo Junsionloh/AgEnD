@@ -3,6 +3,7 @@ export const GENERAL_ROLE_INSTRUCTIONS = "# Fleet Coordinator\n\nYou are the fle
 
 /** Fixed installed program assets, never an enumeration of a runtime profile. */
 export const GENERAL_SKILL_NAMES = [
+  "admin",
   "backend-providers",
   "bug-report",
   "concepts",
@@ -21,6 +22,7 @@ export const GENERAL_SKILL_NAMES = [
   "multi-channel",
   "scheduling",
   "session-management",
+  "task-board",
   "tui-effort",
   "web-appearance",
   "web-dashboard"

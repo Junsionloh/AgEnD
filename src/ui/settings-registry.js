@@ -11,21 +11,30 @@ import "./settings-revoke-strings.js";   // settings.vaRevokeOthers, the revoke 
 import "./settings-public-session-strings.js";   // #3708: publicSessionAbsolute / publicSessionIdle (a file of its own)
 import "./settings-access-strings.js";   // …and this one (webLoginQr), added by Access & security (#3061)
 import "/assets/chat-strings.js";
-import { GUESTS_SETTINGS } from "./settings-guests.js";
+import { GUESTS_SETTINGS } from "./settings-guests-entries.js";
+import { hostMonitoringVisible } from "./settings-capabilities.js";
+import { CLI_CAPS } from "./cli-caps.js";
 
 const L = (en, zh) => ({ en, "zh-TW": zh });
+// The CLIs' names as search words for the AI accounts (AGEND-288), from the registry-generated cli-caps.js — not a list written out here:
+// each id ("claude-code") and its first word ("claude").
+const CLI_WORDS = Object.keys(CLI_CAPS).flatMap((id) => [id, id.split("-")[0]]);
 /** [id, section, target, labelKey | label, config key, words en, words zh] */
 const ROWS = [
+  ["request.context", "access", "#request-context", null, null, ["contact", "approval", "request", "permissions"], ["聯絡", "核准", "請求", "權限"], L("Request-based contact approvals", "依請求核准聯絡")],
+  ["host.monitoring", "notifications", "#host-monitoring", null, "monitoring.enabled", ["host", "health", "monitoring", "disk", "memory", "cpu", "agent footprint"], ["主機", "監測", "磁碟", "記憶體", "資源用量"], L("Host monitoring", "主機監測")],
   ["general.location", "agent-defaults", "#general-location", null, null, ["general", "windows", "paired PC", "host", "location"], ["General", "Windows", "電腦", "主機", "執行位置"], L("Run General on", "General 執行位置")],
   // alpha.6 feedback (#2): "hub" found nothing — Settings → Hub's cards. Connect to a Hub is drawn once membership is on.
   ["hub.membership", "hub", "#hubMemberEnabled", null, "hub_member.enabled", ["hub", "team hub", "membership", "connect", "join", "pair", "share agents"], ["Hub", "團隊 Hub", "成員", "連線", "加入", "配對", "分享"], L("Allow this fleet to connect to a Hub", "允許這個 Fleet 連線至 Hub")],
-  ["hub.company-address", "hub", "#hubCompanyAddress", null, null, ["hub", "company account", "company link", "sign in", "connect", "join"], ["Hub", "公司帳號", "公司連結", "登入", "連接", "加入"], L("Hub address", "Hub 位址")],
+  ["hub.company-address", "hub", "#hubCompanyAddress", null, null, ["hub", "organization account", "organization link", "company account", "company link", "sign in", "connect", "join"], ["Hub", "組織帳號", "組織連結", "公司帳號", "公司連結", "登入", "連接", "加入"], L("Hub address", "Hub 位址")],
   ["hub.connect", "hub", "#hub-connect", null, null, ["hub", "connect to a hub", "pairing code", "hub address", "fingerprint", "pair", "unpair", "disconnect", "join"], ["Hub", "連線至 Hub", "配對碼", "Hub 位址", "指紋", "配對", "解除配對", "中斷連線", "加入"], L("Connect to a Hub", "連線至 Hub")],
   ["quota.notices", "notifications", "#quota-notices", null, "defaults.quota_notice", ["usage", "quota", "notifications", "remaining", "weekly"], ["用量", "額度", "提醒", "通知", "剩餘"], L("Quota notices", "用量提醒")],
   // You · Preferences
   ["profile.name", "preferences", "#profile-name", "settings.profileTitle", null, ["name", "display name", "who agents see", "profile"], ["名字", "名稱", "顯示名稱", "個人資料"]],
-  ["prefs.theme", "look", "#pref-theme", "app.theme", null, ["theme", "dark", "light", "dark mode", "colour scheme"], ["主題", "深色", "淺色", "外觀"]],
+  ["prefs.theme", "look", "#pref-theme", "app.theme", null, ["theme", "dark", "light", "dark mode", "colour scheme", "colours", "Clear Sky", "Meadow", "Night Violet", "Mint"], ["主題", "深色", "淺色", "外觀", "配色", "晴空", "青草", "夜紫", "薄荷"]],
   ["prefs.lang", "preferences", "#pref-lang", "app.language", null, ["language", "dashboard language", "english", "chinese", "locale"], ["語言", "介面語言", "中文", "英文"]],
+  ["prefs.density", "preferences", "#pref-density", "app.sidebarDensity", null, ["sidebar", "compact", "detailed", "density", "agent list"], ["側邊欄", "精簡", "詳細", "密度", "Agent 清單"]],
+  ["prefs.compactName", "preferences", "#pref-compact-name", "app.compactName", null, ["compact", "display name", "instance name"], ["精簡", "暱稱", "實際名稱"]],
   ["prefs.names", "preferences", "#pref-names", "app.names", null, ["names", "nickname", "real name", "instance name", "display"], ["名稱", "暱稱", "實名"]],
   ["prefs.previews", "preferences", "#pref-previews", "chat.previews", null, ["html preview", "preview", "iframe"], ["預覽", "HTML 預覽"]],
   ["prefs.tour", "preferences", "#tourBtn", "chat.tour", null, ["tour", "help", "walkthrough", "guide"], ["導覽", "說明", "教學"]],
@@ -43,7 +52,14 @@ const ROWS = [
   ["look.restore", "look", ".s-restore", "settings.restoreTitle", null, ["restore defaults", "reset", "default"], ["還原預設值", "重設", "預設"]],
   // Fleet · Agents
   ["agents.new", "agents", "#newAgentBtn", "settings.newAgent", null, ["new agent", "create", "add agent", "instance"], ["新增 agent", "建立", "新 agent"]],
-  ["agents.provider-keys", "agents", ".s-provider-keys", "settings.providerKeys", "web.provider_secrets", ["api key", "provider", "openai", "anthropic", "token", "secret"], ["API 金鑰", "金鑰", "供應商", "token"]],
+  ["agents.provider-keys", "accounts", ".s-provider-keys, .s-api-unavailable", "settings.providerKeys", "web.provider_secrets", ["api key", "provider", "openai", "anthropic", "token", "secret"], ["API 金鑰", "金鑰", "供應商", "token"]],
+  // AGEND-288: the AI accounts have their own section, and are found by the words people use for them ("account", "帳號", a CLI's
+  // name) — before this, only the provider API keys were registered, and "帳號" found Hub's company account instead. The
+  // target is the Accounts group (always drawn, whatever the host's CLIs report); the rows below it come and go with the data.
+  ["accounts.ai-accounts", "accounts", ".s-accounts", null, null, ["account", "accounts", "ai account", "ai accounts", "connect", "connect account", "sign in", "login", "cli login", "credential", "credential profile", "claude code", ...CLI_WORDS], ["AI 帳號", "帳號", "連接帳號", "連線", "登入", "CLI 登入", "憑證", "Claude", "Codex"], L("AI accounts", "AI 帳號")],
+  ["accounts.add", "accounts", ".s-accounts", null, null, ["add account", "new account", "another account", "named account", "credential profile", "second account"], ["新增帳號", "新帳號", "另一個帳號", "命名帳號", "多個帳號"], L("Add an account", "新增帳號")],
+  ["accounts.default", "accounts", ".s-accounts", null, "defaults.backend_options", ["default account", "fleet default", "which account", "move agents", "switch account", "default connection"], ["預設帳號", "預設連線", "切換帳號", "移動 Agent", "哪個帳號"], L("Default account", "預設帳號")],
+  ["accounts.keepalive", "accounts", ".s-accounts", null, null, ["keep alive", "keep connection alive", "keepalive", "stay signed in", "session expires", "refresh login"], ["保持連線", "保活", "保持登入", "登入過期"], L("Keep connection alive", "保持連線")],
   // M-2255: the two switches (fleet.yaml runtimes.*).
   ["runtimes.windows-cli", "runtimes", "#runtimeWindowsCli", null, "runtimes.windows_cli", ["windows cli", "this pc", "local windows", "AGEND_WINDOWS_CLI", "codex", "claude code"], ["Windows CLI", "這台電腦", "本機"], L("Use this PC's Windows CLIs", "使用這台電腦 Windows 上的 CLI")],
   ["runtimes.remote-runtime", "runtimes", "#runtimeRemoteRuntime", null, "runtimes.remote_runtime", ["pair", "remote", "other computer", "AGEND_REMOTE_RUNTIME", "tailscale", "ssh"], ["配對", "遠端", "其他電腦"], L("Allow other Windows PCs to pair", "允許其他 Windows 電腦配對")],
@@ -72,6 +88,12 @@ const ROWS = [
   ["defaults.liveness-quiet", "agent-defaults", "#g-live-quiet", "settings.livenessQuiet", "defaults.task_board.liveness.quiet_minutes", ["quiet", "idle", "claimed card", "minutes"], ["沒有動靜", "閒置", "接了卡"]],
   ["defaults.liveness-prompt", "agent-defaults", "#g-live-prompt", "settings.livenessPrompt", "defaults.task_board.liveness.prompt_minutes", ["prompt", "permission", "waiting", "minutes"], ["提示", "權限", "等待"]],
   ["defaults.liveness-crash", "agent-defaults", "#g-live-crash", "settings.livenessCrash", "defaults.task_board.liveness.crash_grace_minutes", ["crashed", "crash grace", "minutes"], ["當掉", "恢復"]],
+  ["defaults.wake-comment", "agent-defaults", "#g-wake-comment", "settings.wakesComment", "defaults.task_board.comment_wakes", ["comment", "mention", "@", "wake", "task board", "card"], ["留言", "提及", "叫醒", "任務板", "卡片"]],
+  ["defaults.wake-progress", "agent-defaults", "#g-wake-progress", "settings.wakesProgress", "defaults.task_board.progress_wakes", ["progress", "finished", "watchers", "dispatcher", "wake", "task board", "card"], ["進度", "完成", "關注者", "派工者", "叫醒", "任務板", "卡片"]],
+  ["defaults.task-news", "agent-defaults", "#g-news-main", "settings.newsMainTitle", "defaults.task_board.person_news", ["notice", "notify", "notification", "tell me", "finished", "finish", "done", "main task", "general", "task board", "card"], ["通知", "完成", "自動完成", "主任務", "待確認", "任務板", "卡片"]],
+  ["defaults.task-archive", "agent-defaults", "#g-archive-days", "settings.archiveTitle", "defaults.task_board.archive_after_days", ["archive", "archived", "finished", "done", "days", "task board", "card"], ["封存", "完成", "天", "任務板", "卡片"]],
+  ["defaults.task-confirm", "agent-defaults", "#g-confirm-main", "settings.confirmMainTitle", "defaults.task_board.person_confirms_main", ["confirm", "review", "to confirm", "main task", "waiting for you", "finish", "done", "task board", "card"], ["確認", "審查", "待確認", "主任務", "等你處理", "待你處理", "完成", "任務板", "卡片"]],
+  ["defaults.wake-leader", "agent-defaults", "#g-wake-leader", "settings.wakesLeader", "defaults.task_board.leader", ["leader", "task board leader", "lead", "progress", "task board"], ["看板負責人", "leader", "負責人", "進度", "任務板"]],
   ["defaults.concurrency", "agent-defaults", "#g-conc", "settings.concurrency", "startup.concurrency", ["startup", "concurrency", "parallel", "spawn"], ["啟動", "並行"]],
   ["defaults.project-roots", "agent-defaults", "#g-roots", "settings.projectRootsTitle", "project_roots", ["project roots", "folders", "directory", "where agents work", "working directory"], ["專案資料夾", "資料夾", "目錄", "工作目錄"]],
   ["defaults.stagger", "agent-defaults", "#g-stag", "settings.staggerDelay", "startup.stagger_delay_ms", ["startup", "stagger", "delay"], ["啟動", "間隔", "延遲"]],
@@ -91,6 +113,8 @@ const ROWS = [
   ["dash.preview-cdn", "web-dashboard", "#webPreviewCdn", "settings.webPreviewCdn", "web.preview_cdn", ["cdn", "libraries", "html preview", "chart", "jsdelivr", "cdnjs"], ["CDN", "函式庫", "HTML 預覽", "圖表"]],
   ["dash.office-levels", "web-dashboard", "#webOfficeLevels", "settings.webOfficeLevels", "web.office_levels", ["office", "level", "badge", "profile card"], ["辦公室", "等級", "徽章", "名片"]],
   ["dash.office-level-titles", "web-dashboard", ".s-level-titles", "settings.levelTitlesTitle", null, ["office", "level titles", "rank", "title", "badge"], ["辦公室", "等級頭銜", "頭銜", "稱號", "階級"]],
+  // M-3281: the archived chat files' size limit (settings-archive-files.js; its card is drawn before its field loads).
+  ["dash.archive-files", "web-dashboard", "#webArchiveFiles", null, null, ["archive", "archived files", "chat files", "pictures", "disk", "storage", "size limit", "files_max_gb"], ["封存", "封存檔案", "聊天檔案", "圖片", "磁碟", "空間", "大小上限"], L("Archived chat files", "封存的聊天檔案")],
   ["dash.app-icon", "web-dashboard", ".s-app-icon", "settings.appIconTitle", null, ["app icon", "favicon", "home screen", "icon"], ["App 圖示", "圖示", "主畫面"]],
   ["dash.card-limits", "web-dashboard", ".s-card-limits", "settings.cardLimitsTitle", "web.appearance", ["upload limits", "portrait", "banner", "card limits"], ["上傳限制", "身分卡上傳限制"]],
   // Fleet · Access & security
@@ -102,6 +126,8 @@ const ROWS = [
   ["access.terminal-ttl", "access", "#webTerminalTtl", "settings.webTerminalTtl", "web_terminal.ttl_minutes", ["terminal minutes", "terminal", "ttl"], ["終端機", "分鐘"]],
   ["access.public-link", "access", "#publicWebLink", "settings.publicLink", "web.public_link.allow_public", ["public link", "share", "tunnel", "cloudflare", "trycloudflare"], ["公開連結", "分享", "tunnel"]],
   ["access.hostname", "access", "#publicWebHostname", "settings.namedHostname", "web.public_link.hostname", ["fixed address", "domain", "hostname", "named tunnel", "https"], ["固定網址", "網域", "主機名稱", "具名 tunnel"]],
+  // M-3814: shown with a fixed hostname (or while it is set).
+  ["access.preview-address", "access", "#publicWebPreviewHostname, #publicPreviewNeedsFixed", null, "web.public_link.preview_hostname", ["preview address", "preview", "html preview", "fixed address", "429"], ["預覽網址", "預覽", "固定網址"], L("Preview address", "預覽網址")],
   ["access.origin-port", "access", "#publicWebOriginPort", "settings.namedOriginPort", "web.public_link.origin_port", ["port", "origin port", "fixed address"], ["連接埠", "port", "固定網址"]],
   ["access.public-ttl", "access", "#publicWebTtl", "settings.publicTtl", "web.public_link.ttl_minutes", ["public link minutes", "how long", "ttl", "no expiry", "expire"], ["公開連結", "分鐘", "多久", "不過期", "到期"]],
   // Shown with a fixed hostname (a named tunnel), or while it is set.
@@ -125,7 +151,7 @@ const ROWS = [
 export const SETTINGS_REGISTRY = Object.freeze([
   ...ROWS.map(([id, section, target, labelKey, key, en, zh, label]) => Object.freeze({ id, section, target, labelKey, label: label || null, key, words: { en, "zh-TW": zh } })),
   // dev-claude2's Guests section (#2348): its entries, brought to the same shape (the card itself is the target).
-  ...GUESTS_SETTINGS.map((g) => Object.freeze({ id: g.id, section: g.section, target: g.id === "guests.enabled" ? "#guestsEnabled" : g.id === "guests.chat" ? "#guestsChat" : "#guests",
+  ...GUESTS_SETTINGS.map((g) => Object.freeze({ id: g.id, section: g.section, target: g.target || (g.id === "guests.enabled" ? "#guestsEnabled" : g.id === "guests.chat" ? "#guestsChat" : "#guests"),
     labelKey: null, label: g.label, key: g.key || null, words: g.words })),
 ]);
 
@@ -139,11 +165,13 @@ const fold = (s) => String(s || "").toLowerCase().normalize("NFKC");
  * Entries matching `query`: every word in it is found in the entry's name (either language), its config key, or its
  * words (either language). Ranked: a name that starts with it, then one that contains it, then a config key, then a word.
  */
-export function searchSettings(query) {
+export function searchSettings(query, schema = null) {
   const terms = fold(query).split(/\s+/).filter(Boolean);
   if (!terms.length) return [];
   const scored = [];
   for (const entry of SETTINGS_REGISTRY) {
+    if (entry.id === "host.monitoring" && !hostMonitoringVisible(schema)) continue;
+    if (entry.id === "request.context" && schema?.request_context_control !== true) continue;
     const names = [settingLabel(entry, "en"), settingLabel(entry, "zh-TW")].map(fold);
     const keys = fold(entry.key || "");
     const words = [...(entry.words.en || []), ...(entry.words["zh-TW"] || [])].map(fold);

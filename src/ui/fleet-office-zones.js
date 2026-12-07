@@ -2,7 +2,7 @@
 // fleet-office-pack.js). Each instance goes to the area for its state now and takes a seat slot there; when its state
 // changes it walks (along the pack's waypoints) to the new area. Pure — fleet-office.js draws it. Also here: what a
 // character says in its speech bubble, and which furniture is active.
-import { LOGICAL, own } from "./fleet-office-pack.js";
+import { canvasOf, own } from "./fleet-office-pack.js";
 import { flightMs, nameHash, pathLength, along, routeVia } from "./fleet-office-model.js";
 import { hue } from "./fleet-traffic.js";
 
@@ -10,6 +10,14 @@ import { hue } from "./fleet-traffic.js";
 export function zoneOf(pack, state) {
   const z = pack.stateZones || {};
   return own(z, state) || own(z, "default") || Object.keys(pack.areas)[0];
+}
+/**
+ * M-3539: the areas the idle never stroll or visit to — where a pack sends the people calling for you (needs, crashed,
+ * stuck; by zoneOf, its fallbacks included): someone standing there reads as "needs you". Never the area the idle live in.
+ */
+export function callingAreas(pack) {
+  const idle = zoneOf(pack, "idle");                                 // as the layout sends them: own, else default, else the first area
+  return [...new Set(["needs", "crashed", "stuck"].map((st) => zoneOf(pack, st)).filter((a) => a && a !== idle && own(pack.areas, a)))];
 }
 
 /**
@@ -50,9 +58,16 @@ export function overflowSpots(area, need = 0) {
  * `lend` (one no owner of it took). A reserved seat not lent, none of whose owners wants the area, is unavailable:
  * the area's overflow spots and `over` count without it. Seats without `for` work as before.
  */
-export function assignSeats(pack, wants, prev = new Map()) {
+export function assignSeats(pack, wants, prev = new Map(), seatPrefs = null) {
   const seats = new Map(), crowd = new Map(), taken = new Map(), spill = new Map(), demand = new Map(), wanting = new Map();
   const areaOf = (a) => own(pack.areas, a);
+  const prefOf = (name, area) => {
+    const p = prev.get(name);
+    if (p && p.area === area) return p;
+    const byArea = seatPrefs && own(seatPrefs, name);
+    const slot = byArea && own(byArea, area);
+    return Number.isInteger(slot) && slot >= 0 ? { area, slot } : null;
+  };
   for (const w of wants) {
     demand.set(w.area, (demand.get(w.area) || 0) + 1);
     if (!wanting.has(w.area)) wanting.set(w.area, new Set());
@@ -68,11 +83,11 @@ export function assignSeats(pack, wants, prev = new Map()) {
   };
   const pos = (area, slot) => (slot >= 0 ? areaOf(area).seats[slot] : spotsOf(area)[-slot - 1]);
   const usedIn = (area) => { if (!taken.has(area)) taken.set(area, new Set()); return taken.get(area); };
-  const give = (name, area, slot) => { const p = pos(area, slot); usedIn(area).add(slot); seats.set(name, { area, slot, x: p.x, y: p.y }); };
+  const give = (name, area, slot) => { const p = pos(area, slot); usedIn(area).add(slot); seats.set(name, { area, slot, x: p.x, y: p.y, ...(p.standFacing ? { standFacing: p.standFacing } : {}) }); };
   const free = (w) => !seats.has(w.name) && !!areaOf(w.area);
-  // Owners first: their own seat from last time, then their first free one.
+  // Owners first: their own seat from last time (or saved seat pref), then their first free one.
   for (const w of wants) {
-    const p = prev.get(w.name), s = p && p.area === w.area && p.slot >= 0 && areaOf(w.area) ? areaOf(w.area).seats[p.slot] : null;
+    const p = prefOf(w.name, w.area), s = p && p.slot >= 0 && areaOf(w.area) ? areaOf(w.area).seats[p.slot] : null;
     if (s && mine(s, w.name) && !usedIn(w.area).has(p.slot)) give(w.name, w.area, p.slot);
   }
   for (const w of wants) {
@@ -81,8 +96,8 @@ export function assignSeats(pack, wants, prev = new Map()) {
     if (slot >= 0) give(w.name, w.area, slot);
   }
   for (const w of wants) {
-    const p = prev.get(w.name);
-    if (!free(w) || !p || p.area !== w.area || !pos(w.area, p.slot) || usedIn(w.area).has(p.slot)) continue;
+    const p = prefOf(w.name, w.area);
+    if (!free(w) || !p || !pos(w.area, p.slot) || usedIn(w.area).has(p.slot)) continue;
     const s = p.slot >= 0 ? areaOf(w.area).seats[p.slot] : null;
     if (s && s.for && !lent(s)) continue;                       // reserved for someone else (theirs would be taken above)
     give(w.name, w.area, p.slot);
@@ -106,11 +121,11 @@ export function assignSeats(pack, wants, prev = new Map()) {
  * the desks layout (rooms → desks with a seat), in logical units, plus `mode: "zones"`, the pack's areas and graph (and
  * its `straight`, #2634, and `idleVisits`, #3685), the seats given (`seats`, the next call's `prev`), `crowd` and `over` (the areas over capacity).
  */
-export function zonesLayout(pack, nodes, prev = new Map(), { night = false } = {}) {
+export function zonesLayout(pack, nodes, prev = new Map(), { night = false, seatPrefs = null } = {}) {
   // At night (#2568) the idle go to bed: the area asleep people go to while it has a free seat; the rest doze where they are.
   const bed = zoneOf(pack, "paused"), bedSeats = own(pack.areas, bed)?.seats || [], sleepers = new Set(), inBed = new Set();
   const wantsOf = (beds) => nodes.filter((n) => n.state !== "missing").map((n) => ({ name: n.name, area: beds.has(n.name) ? bed : zoneOf(pack, n.state) }));
-  let placed = assignSeats(pack, wantsOf(inBed), prev);
+  let placed = assignSeats(pack, wantsOf(inBed), prev, seatPrefs);
   if (night) {
     // #2691 review: who goes to bed is decided by the seat assignment itself (assignSeats' reservation rules), one
     // sleeper at a time — whoever has a bed of their own there first, then the rest in the fleet's order. A sleeper
@@ -122,7 +137,7 @@ export function zonesLayout(pack, nodes, prev = new Map(), { night = false } = {
     const hasBed = (n) => bedSeats.some((s) => s.for && s.for.includes(n.name));
     for (const n of idle) sleepers.add(n.name);
     for (const n of [...idle.filter(hasBed), ...idle.filter((n) => !hasBed(n))]) {
-      const trial = assignSeats(pack, wantsOf(new Set([...inBed, n.name])), prev), s = trial.seats.get(n.name);
+      const trial = assignSeats(pack, wantsOf(new Set([...inBed, n.name])), prev, seatPrefs), s = trial.seats.get(n.name);
       if (!s || s.area !== bed || s.slot < 0) {
         if (!hasBed(n)) break;                                  // no bed free for anyone without one: none for the rest either
         continue;
@@ -137,11 +152,12 @@ export function zonesLayout(pack, nodes, prev = new Map(), { night = false } = {
   const { seats, crowd, over } = placed;
   const desks = nodes.filter((n) => seats.has(n.name)).map((n) => {
     const s = seats.get(n.name);
-    return { key: `zone/${n.name}`, node: n, x: s.x - 24, y: s.y - 52, w: 48, h: 66, seat: { x: s.x, y: s.y }, wp: null, area: s.area, slot: s.slot, night: sleepers.has(n.name) };
+    return { key: `zone/${n.name}`, node: n, x: s.x - 24, y: s.y - 52, w: 48, h: 66, seat: { x: s.x, y: s.y, ...(s.standFacing ? { standFacing: s.standFacing } : {}) }, wp: null, area: s.area, slot: s.slot, night: sleepers.has(n.name) };
   });
-  return { mode: "zones", rooms: [{ key: "\u0000zones", name: null, lobby: false, x: 0, y: 0, w: LOGICAL.w, h: LOGICAL.h, desks }], areas: pack.areas,
+  const cv = canvasOf(pack);
+  return { mode: "zones", rooms: [{ key: "\u0000zones", name: null, lobby: false, x: 0, y: 0, w: cv.w, h: cv.h, desks }], areas: pack.areas,
     waypoints: pack.waypoints || [], edges: pack.edges || [], straight: pack.straight === true, door: pack.door, mailDrop: pack.mailDrop || null,
-    idleVisits: pack.idleVisits || [], width: LOGICAL.w, height: LOGICAL.h, seats, crowd, over };   // #3685: idleVisits for walkTargets
+    idleVisits: pack.idleVisits || [], idleAvoid: callingAreas(pack), width: cv.w, height: cv.h, seats, crowd, over };   // #3685: idleVisits for walkTargets; M-3539: idleAvoid
 }
 
 // ── Walking ──
@@ -184,10 +200,75 @@ export const isNight = (d = new Date()) => { const h = d.getHours(); return NIGH
  * one no seat of the office is on (taken or free), picked anew each time — then walk back. Pure: the page asks every TICK ms and walks the change.
  */
 export const WANDER = { PERIOD: 40000, AWAY: 8000, REACH: 220, TICK: 1000 };
-/** Where `name`, seated at `seat`, should be at `t` (ms) while idle: a spot near the seat, or the seat. */
-export function wanderTarget(name, seat, graph, t, seats = []) {
-  const near = (graph.waypoints || []).filter((w) => Math.hypot(w.x - seat.x, w.y - seat.y) <= WANDER.REACH
+/** M-3539: two people stand on each other when their feet are closer than a figure is wide (48) and tall (66), less a little. */
+const STACK = { dx: 44, dy: 60 };
+const stacks = (a, b) => Math.abs(a.x - b.x) < STACK.dx && Math.abs(a.y - b.y) < STACK.dy;
+/** M-3539: the room a name tag takes under the feet (its top 3, its height 14, a margin). */
+const STROLL_TAG = 18;
+/** Whether `p` is inside `rect` (edges included). */
+const inRect = (r, p) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+/** Whether the segment p–q passes through the inside of `rect` (its edges not counted: areas may share one). */
+function crosses(r, p, q) {
+  let lo = 0, hi = 1;
+  const dx = q.x - p.x, dy = q.y - p.y;
+  for (const [d, a, b] of [[dx, p.x - r.x, r.x + r.w - p.x], [dy, p.y - r.y, r.y + r.h - p.y]]) {
+    if (d === 0) { if (a <= 0 || b <= 0) return false; continue; }
+    const t1 = -a / d, t2 = b / d, near = Math.min(t1, t2), far = Math.max(t1, t2);
+    lo = Math.max(lo, near); hi = Math.min(hi, far);
+    if (lo >= hi) return false;
+  }
+  return true;
+}
+/** The walk from `a` to `z` as createWalkers draws it (routeVia, straightened on a `straight` graph): its corners. */
+const walkPts = (graph, a, z) => { const via = routeVia({ waypoints: graph.waypoints || [], edges: graph.edges || [] }, a, z); return graph.straight ? straighten(via) : via; };
+/**
+ * M-3286: the stroll spots of `near` that keep a person seated in area `home` (an id of graph.areas) inside it. Only
+ * spots inside the area; of those, the ones whose walk there and back stays inside the area (a rect: every corner
+ * of the walk inside it, so every leg is); none such: the ones whose walk passes through no other area (the room's
+ * corridors may be on the way; an edge two areas share is not inside either); none either: [] (stays seated). An unknown area: `near` as it is.
+ */
+function withinArea(near, seat, graph, home) {
+  const areas = graph.areas || {}, a = own(areas, home);
+  if (!a || !a.rect) return near;
+  const inside = near.filter((w) => inRect(a.rect, w));
+  const legs = (w) => [walkPts(graph, seat, w), walkPts(graph, w, seat)];
+  const kept = inside.filter((w) => legs(w).every((pts) => pts.every((p) => inRect(a.rect, p))));
+  if (kept.length) return kept;
+  const others = Object.keys(areas).filter((k) => k !== home && areas[k].rect).map((k) => areas[k].rect);
+  return inside.filter((w) => legs(w).every((pts) => pts.every((p, i) => !i || !others.some((r) => crosses(r, pts[i - 1], p)))));
+}
+/**
+ * M-3286 / M-3432: whether walking from `from` to `to` (and returning to `returnTo`) keeps a person in area `home`:
+ * `to` is inside `home`'s rect, and both outbound and return walks (including straightened legs on `graph.straight`)
+ * either stay inside `home`'s rect or pass through no other area's interior.
+ */
+export function routeStaysInArea(from, to, graph, home, returnTo = from) {
+  if (!graph || typeof graph !== "object") return true;
+  const areas = graph.areas || {}, a = own(areas, home);
+  if (!a || !a.rect) return false;
+  if (!inRect(a.rect, to)) return false;
+  const legs = [walkPts(graph, from, to)];
+  if (returnTo) legs.push(walkPts(graph, to, returnTo));
+  if (legs.every((pts) => pts.every((p) => inRect(a.rect, p)))) return true;
+  const others = Object.keys(areas).filter((k) => k !== home && areas[k].rect).map((k) => areas[k].rect);
+  const strictIn = (r, p) => p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h;
+  return legs.every((pts) => pts.every((p, i) => !others.some((r) => strictIn(r, p) || (i > 0 && crosses(r, pts[i - 1], p)))));
+}
+/** M-3539: `points` outside the graph's `idleAvoid` areas (callingAreas): no idle stroll ends in the help desk. */
+function awayFromCalling(points, graph) {
+  const areas = graph.areas || {}, off = (graph.idleAvoid || []).map((a) => own(areas, a)?.rect).filter(Boolean);
+  return off.length ? points.filter((w) => !off.some((r) => inRect(r, w))) : points;
+}
+/**
+ * Where `name`, seated at `seat`, should be at `t` (ms) while idle: a spot near the seat, or the seat. `area` (M-3286:
+ * the office keeps idle people in their own area): the id of the area they are seated in — only spots inside it, and
+ * reached without going through another area (withinArea).
+ */
+export function wanderTarget(name, seat, graph, t, seats = [], area = null) {
+  let near = (graph.waypoints || []).filter((w) => Math.hypot(w.x - seat.x, w.y - seat.y) <= WANDER.REACH
     && !seats.some((s) => Math.hypot(w.x - s.x, w.y - s.y) < 4));
+  if (area !== null && near.length) near = withinArea(near, seat, graph, area);
+  near = awayFromCalling(near, graph);
   if (!near.length) return seat;
   const h = nameHash(name), k = t + (h % WANDER.PERIOD), turn = Math.floor(k / WANDER.PERIOD);
   if (k - turn * WANDER.PERIOD >= WANDER.AWAY) return seat;
@@ -236,7 +317,8 @@ const spotsOf = (area) => (area.seats && area.seats.length ? area.seats : [{ x: 
  * `from`; none: always null (strolls as before). Pure: which seat is free is walkTargets' to say.
  */
 export function visitAt(name, home, graph, t, from = null) {
-  const areas = graph.areas || {}, opts = (graph.idleVisits || []).filter((v) => v.area !== from && own(areas, v.area));
+  const avoid = graph.idleAvoid || [];
+  const areas = graph.areas || {}, opts = (graph.idleVisits || []).filter((v) => v.area !== from && own(areas, v.area) && !avoid.includes(v.area));
   if (!opts.length) return null;
   const sum = opts.reduce((n, v) => n + v.weight, 0), P = WANDER.PERIOD, phase = nameHash(name) % P;
   const turn = Math.floor((t + phase) / P), first = Math.floor(turn / VISIT.EPOCH) * VISIT.EPOCH, edge = (first + VISIT.EPOCH) * P;
@@ -269,24 +351,41 @@ export const npcKey = (f) => `furniture/${f.id}`;
  * taken; none: their stroll. `memo` (the page's, one per layout: { claims, idle }) keeps a visitor's seat once taken —
  * a person who turns idle later, or a seat freed later, never moves someone already there — and starts a visit taken
  * late from when it was taken. Without it (or on its first call) every visit is taken as from its start: the same
- * answer for any viewer at any time. A pack without `idleVisits`: exactly as before. */
-export function walkTargets(desks, graph, t, wander = true, furniture = [], night = false, memo = null) {
+ * answer for any viewer at any time. A pack without `idleVisits`: exactly as before. M-3286: `ownArea` keeps every
+ * stroll in its own area (wanderTarget's `area`) and sends nobody on a visit. */
+export function walkTargets(desks, graph, t, wander = true, furniture = [], night = false, memo = null, ownArea = false) {
   // Every seat of the office (anyone's, taken or not: someone may sit down on it any moment), not only the ones in use.
   // And each walking NPC's spot (#2596 review): its home, where it stands outside its stroll and goes back to whenever
   // its stroll would collide, so nobody else's stroll may end there — no two walkers ever share a target.
   const homes = wander ? furniture.filter((f) => f.walk && !(night && f.night)).map((f) => ({ x: f.x, y: f.y })) : [];
   const seats = [...Object.values(graph.areas || {}).flatMap((a) => a.seats || []), ...desks.map((d) => d.seat), ...homes];
   const used = new Set(homes.map((h) => `${h.x},${h.y}`));
-  const stroll = (name, home) => {
-    const p = wanderTarget(name, home, graph, t, seats), k = `${p.x},${p.y}`;
-    if (p === home || used.has(k)) return home;
-    used.add(k);
+  // M-3286: `ownArea` (the office's "Idle people stay in their own area"): a stroll stays in the area the person (or
+  // NPC: the area its spot is in; none: as before) is in, and nobody goes on a visit.
+  const areaAt = (p) => Object.keys(graph.areas || {}).find((k) => graph.areas[k].rect && inRect(graph.areas[k].rect, p)) ?? null;
+  // M-3539: a stroll ends inside an area (the hall between areas is narrower than a name tag), where its figure stands
+  // clear of everyone else's (a seat in use, a visitor's, another stroll's end) and its name tag stays inside the
+  // area; else the person stays seated this turn. An aisle
+  // point is under a row's seats, so in a full room a stroll stood on the person seated there and its tag spilled
+  // past the area's edge.
+  const ends = [];
+  const clear = (name, p) => {
+    if (desks.some((d) => d.node.name !== name && stacks(d.seat, p)) || ends.some((q) => stacks(q, p)) || [...away.values()].some((q) => stacks(q, p))) return false;
+    // Inside an area, with room for the tag under the feet: the hall between areas is narrower than a name tag.
+    const rects = Object.values(graph.areas || {}).filter((a) => a.rect), homeArea = rects.find((a) => inRect(a.rect, p));
+    if (!rects.length) return true;                                 // a layout with no areas: anywhere, as before
+    return !!homeArea && p.y + STROLL_TAG <= homeArea.rect.y + homeArea.rect.h;
+  };
+  const stroll = (name, home, area = null, person = true) => {
+    const p = wanderTarget(name, home, graph, t, seats, ownArea ? area ?? areaAt(home) : null), k = `${p.x},${p.y}`;
+    if (p === home || used.has(k) || (person && !clear(name, p))) return home;
+    used.add(k); ends.push(p);
     return p;
   };
   const idle = (d) => wander && d.node.state === "idle" && !d.night;
   // #3685: visits claim their seats first (strolls never end on a seat, so nobody's stroll changes for them).
   const away = new Map(), taken = desks.map((d) => d.seat), keep = memo || { claims: new Map(), idle: null };
-  const visits = (graph.idleVisits || []).length ? desks.filter(idle).map((d) => ({ d, v: visitAt(d.node.name, d.seat, graph, t, d.area) })).filter((x) => x.v)
+  const visits = !ownArea && (graph.idleVisits || []).length ? desks.filter(idle).map((d) => ({ d, v: visitAt(d.node.name, d.seat, graph, t, d.area) })).filter((x) => x.v)
     .sort((a, b) => (a.v.start - b.v.start) || (a.d.node.name < b.d.node.name ? -1 : a.d.node.name > b.d.node.name ? 1 : 0)) : [];
   const free = (s, name) => !(s.for && s.lend !== true && !s.for.includes(name)) && !used.has(`${s.x},${s.y}`) && !taken.some((q) => Math.hypot(q.x - s.x, q.y - s.y) < 4);
   const claims = new Map();
@@ -317,8 +416,8 @@ export function walkTargets(desks, graph, t, wander = true, furniture = [], nigh
     }
   }
   if (memo) { memo.claims = claims; memo.idle = new Set(desks.filter(idle).map((d) => d.node.name)); }
-  const out = new Map(desks.map((d) => [d.node.name, !idle(d) ? d.seat : away.get(d.node.name) || stroll(d.node.name, d.seat)]));
-  if (wander) for (const f of furniture) if (f.walk && !(night && f.night)) out.set(npcKey(f), stroll(npcKey(f), { x: f.x, y: f.y }));
+  const out = new Map(desks.map((d) => [d.node.name, !idle(d) ? d.seat : away.get(d.node.name) || stroll(d.node.name, d.seat, d.area ?? null)]));
+  if (wander) for (const f of furniture) if (f.walk && !(night && f.night)) out.set(npcKey(f), stroll(npcKey(f), { x: f.x, y: f.y }, null, false));   // an NPC's stroll: as before (#2596)
   return out;
 }
 
@@ -423,14 +522,16 @@ export function createMail({ max = MAIL.MAX } = {}) {
 }
 
 /**
- * Where each character is. `sync(targets, now, graph, still)`: targets name → { x, y }; someone new is already there;
+ * Where each character is. `sync(targets, now, graph, still, fresh)`: targets name → { x, y }; someone new is already there;
  * someone whose target moved walks from where they are now along the graph (routeVia; each diagonal leg an L when the
- * graph is `straight`, #2634) — or is there at once when `still` (reduced motion); someone gone is forgotten. `at(name, now)` → { x, y, walking } and, while walking, `heading`: the
+ * graph is `straight`, #2634) — or is there at once when `still` (reduced motion); with `fresh` (M-3539: a new office or
+ * style) everyone is at their target at once, a walk under way stopped even when it was going there; someone gone is forgotten. `at(name, now)` → { x, y, walking } and, while walking, `heading`: the
  * current step's { dx, dy }, which picks a pack's walkDown / walkUp / walkSide strip; `moving(now)`.
  */
 export function createWalkers() {
   const by = new Map();
   const posAt = (w, now) => {
+    if (w.ride) { const p = w.ride(now); return { x: p.x, y: p.y, walking: false, riding: true }; }   // on board: where their seat is
     if (!w.pts) return { x: w.to.x, y: w.to.y, walking: false };
     const t = (now - w.start) / w.ms;
     if (t >= 1) return { x: w.to.x, y: w.to.y, walking: false };
@@ -438,18 +539,26 @@ export function createWalkers() {
     return { x: p.x, y: p.y, walking: true, heading: headingAt(w.pts, Math.max(0, t)) };
   };
   return {
-    sync(targets, now, graph, still = false) {
+    sync(targets, now, graph, still = false, fresh = false) {
       for (const name of [...by.keys()]) if (!targets.has(name)) by.delete(name);
       for (const [name, to] of targets) {
         const w = by.get(name);
+        if (fresh) { by.set(name, { pts: null, to }); continue; }    // a rider too: a new office or style has no such vehicle
+        if (w && w.ride) continue;                                   // a rider goes where the vehicle goes (place() gets them off)
         if (!w || still) { if (!w || w.to.x !== to.x || w.to.y !== to.y) by.set(name, { pts: null, to }); continue; }
         if (w.to.x === to.x && w.to.y === to.y) continue;
         const here = posAt(w, now), via = routeVia(graph, { x: here.x, y: here.y }, { x: to.x, y: to.y });
         const pts = graph.straight ? straighten(via) : via;   // #2634: timed along the longer way
-        by.set(name, { pts, start: now, ms: Math.max(1, pathLength(pts) / WALK.SPEED), to });
+        const speed = to.speed > 0 ? to.speed : WALK.SPEED;
+        by.set(name, { pts, start: now, ms: Math.max(1, pathLength(pts) / speed), to });
       }
     },
     at(name, now) { const w = by.get(name); return w ? posAt(w, now) : null; },
+    /** M-3293: `name` set down at `at` (picked up and carried, or just dropped): standing there, no walk; the next sync
+     * walks them from there to their target along the graph, as any walk. */
+    place(name, at) { by.set(name, { pts: null, to: { x: at.x, y: at.y } }); },
+    /** On board a vehicle: `seat(now)` is where they are (fleet-office-vehicles.js seatAt); place() gets them off. */
+    ride(name, seat) { by.set(name, { ride: seat }); },
     moving(now) { for (const w of by.values()) if (posAt(w, now).walking) return true; return false; },
   };
 }
@@ -500,20 +609,45 @@ export function bubbleAt(name, state, ms, lines) {
  * (the most typed out) — one already showing keeps its place. Each takes its spot, or one row up (`lift`) when that is
  * free; else it waits for another round. Returns the placed ones, each with its `dy` (0 or -lift). `rank` (optional,
  * bubbleRank): a lower one goes first (else: calling 0, the rest 2); `blocked`: boxes no bubble may cover (name tags).
+ * M-3648: `soft` (the areas' names, M-3539) blocks every bubble but a call: one calling for the person (stuck, needs
+ * you, crashed) that finds both spots taken tries a second row up, then may cover an area's name — never a tag or
+ * another bubble (no two bubbles overlap) — so a name alone never keeps a call out (on Cozy a stuck agent stands right
+ * under "Help desk", and its "Hmm, stuck?" went missing in beta.20).
  */
-export function placeBubbles(items, lift = 22, blocked = []) {
+/** M-3722: the space (logical px) a bubble's box keeps off an area's name (placeBubbles' `air`). */
+export const NAME_AIR = 3;
+export function placeBubbles(items, lift = 22, blocked = [], soft = [], air = 0) {
+  if (air) soft = soft.map((b) => ({ x: b.x - air, y: b.y - air, w: b.w + 2 * air, h: b.h + 2 * air }));
   const rank = (it) => (it.rank ?? (it.calling ? 0 : 2));
   const order = [...items].sort((a, b) => (rank(a) - rank(b)) || (b.shown - a.shown) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const taken = [...blocked], out = [];
-  const hits = (r) => taken.some((t) => r.x < t.x + t.w && t.x < r.x + r.w && r.y < t.y + t.h && t.y < r.y + r.h);
+  const hit = (list, r) => list.some((t) => r.x < t.x + t.w && t.x < r.x + r.w && r.y < t.y + t.h && t.y < r.y + r.h);
+  // M-3722: `flipBox` (the box on the tail's left) is a call's other side: tried before a call covers an area's name.
+  // M-3743: `boxAt(dy, flip)` (optional): the box as it is drawn at that spot — kept on screen, so not always `box` moved
+  // by dy — with its `tail` (the box the tail covers, from its foot to the speaker: a slid foot, or a box under its speaker,
+  // tail up), kept clear too; else the strip under the speaker, as before.
+  const at = (it, dy, flip = false) => {
+    const box = flip && it.flipBox ? it.flipBox : it.box, got = typeof it.boxAt === "function" ? it.boxAt(dy, flip) : null;
+    const r = got ? { x: got.x, y: got.y, w: got.w, h: got.h } : { x: box.x, y: box.y + dy, w: box.w, h: box.h };
+    if (!it.tail) return { r, t: null };
+    if (got && got.tail) return { r, t: got.tail };
+    return { r, t: r.y > it.tail.y ? { x: it.tail.x - 1, y: it.tail.y, w: 9, h: r.y - it.tail.y } : { x: it.tail.x - 1, y: r.y + r.h, w: 9, h: Math.max(0, it.tail.y - (r.y + r.h)) } };
+  };
+  // M-3722: an area's name (`soft`) keeps a bubble's BOX off it; a tail may cross a name (the Office writes the name again
+  // over it) — a caller standing at a name's height would otherwise always cover it.
+  const free = (it, [dy, flip], names) => { const { r, t } = at(it, dy, flip); return !hit(taken, r) && !(t && hit(taken, t)) && !(names && hit(soft, r)); };
+  const first = (it, spots, names) => spots.find((spot) => free(it, spot, names));
+  const sides = (dys) => dys.map((dy) => [dy, false]);
   for (const it of order) {
-    for (const dy of [0, -lift]) {
-      const r = { x: it.box.x, y: it.box.y + dy, w: it.box.w, h: it.box.h };
-      const t = it.tail ? { x: it.tail.x - 1, y: r.y + r.h, w: 9, h: Math.max(0, it.tail.y - (r.y + r.h)) } : null;
-      if (hits(r) || (t && hits(t))) continue;
-      taken.push(r); if (t) taken.push(t); out.push({ ...it, dy });
-      break;
+    let spot = first(it, sides([0, -lift]), true);
+    if (spot === undefined && it.calling) {
+      spot = (it.flipBox ? first(it, [[0, true], [-lift, true]], true) : undefined)
+        ?? first(it, [[-2 * lift, false], ...(it.flipBox ? [[-2 * lift, true]] : [])], true)
+        ?? first(it, sides([0, -lift, -2 * lift]), false);                       // M-3648: a name never keeps a call out
     }
+    if (spot === undefined) continue;
+    const [dy, flip] = spot, { r, t } = at(it, dy, flip);
+    taken.push(r); if (t) taken.push(t); out.push({ ...it, dy, ...(flip ? { flip: true } : {}) });
   }
   return out;
 }
@@ -527,11 +661,12 @@ const QUIET_IN_CROWD = new Set(["idle", "paused", "stopped", "starting", "queued
 /**
  * The bubbles a frame may show (#2513): in an area over capacity (`over`), none for idle or asleep people and at most
  * CROWD_BUBBLES, the highest ranked first (bubbleRank); elsewhere all of them. `items`: { area, state, shown, key, … }.
+ * M-3293: one with `keep` (the words to a pat or a feed: an answer to what the viewer just did) is always kept.
  */
 export function thinBubbles(items, over) {
   const byArea = new Map(), out = [];
   for (const it of items) {
-    if (!over || !over.has(it.area)) { out.push(it); continue; }
+    if (!over || !over.has(it.area) || it.keep) { out.push(it); continue; }
     if (QUIET_IN_CROWD.has(it.state)) continue;
     if (!byArea.has(it.area)) byArea.set(it.area, []);
     byArea.get(it.area).push(it);

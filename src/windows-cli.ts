@@ -1,6 +1,8 @@
+import {nativeExecInputRequestDigest,validateNativeExecInputClaim,validateNativeExecInputProof,type NativeExecInputClaim,type NativeExecInputProof} from "./native-exec-input.js";
 /** Opt-in, single-task Windows CLI bridge. The existing Linux fleet remains unchanged. */
 import { localWindowsCliEnabled, remoteRuntimeEnabled } from "./runtime-switches.js";
 import { spawn, execFile } from "./child-process.js";
+import { detectWsl, realHost, windowsReach, type WindowsReachProblem, type WslHost } from "./wsl-host.js";
 import type { ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
@@ -9,12 +11,14 @@ import { dirname, join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validWindowsAgentId, validWindowsDirectory, validateNativeTask, withAuthenticated, type NativeCliRow, type NativeTaskInput } from "./windows-cli-worker.js";
 import { isCredentialProfileCli, type CredentialProfileReport } from "./runtime-credential-profiles.js";
-import { isNativeProviderId, parseNativeProviderEvent, validateNativeMcpConnection, type NativeMcpConnection, type NativeProviderId } from "./windows-cli-providers.js";
+import { nativeProvider, isNativeProviderId, parseNativeProviderEvent, validateNativeMcpConnection, type NativeMcpConnection, type NativeProviderId } from "./windows-cli-providers.js";
+import { assertPersonalTask, personalTaskFailure, type PersonalTaskFailure } from "./runtime-personal-protocol.js";
 
 const exec = promisify(execFile);
 /** `probedAt`: when an administrator last ran detection (ms), null when it never ran — then `clis` is empty. */
 export interface WindowsCliProbe {
   clis: NativeCliRow[]; home: string; probedAt: number | null; hostname?: string;
+  personalFolder?: string;
   /** Named CLI sign-ins kept on that computer: names and a signed-in yes/no only. Reported by a Runtime; absent for an older one. */
   credentialProfiles?: CredentialProfileReport;
 }
@@ -31,8 +35,17 @@ export interface WindowsCliTask {
   status: "starting" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
   startedAt: number; finishedAt?: number; output: string; error?: string;
   threadId?: string; outcomeConfirmed?: boolean;
+  /** Owned worker input evidence, never inferred from a starting or terminal status. */
+  execInputProof?: Readonly<NativeExecInputProof>;
+  /** Only the dedicated personal profile supplies this field, after terminal process completion. */
+  answer?: string;
+  personalFailure?: PersonalTaskFailure;
 }
 export interface WindowsRunOptions {
+  execInput?: Readonly<NativeExecInputClaim>;
+  onInputWritten?(proof:Readonly<NativeExecInputProof>):void;
+  personal?: true;
+  answerOnly?: true;
   resumeSessionId?: string; onSettled?: (task: WindowsCliTask) => void; mcp?: NativeMcpConnection; context?: string; machineId?: string;
   /** A credential profile NAME for a paired Runtime computer. It is only a name: that computer's Runtime turns it into its own folder. */
   credentialProfile?: string;
@@ -50,8 +63,11 @@ export interface WindowsCliExecutor {
   cancel(id: string): WindowsCliTask;
   releaseUnknown(id: string): void;
   close(): void;
+  idleForRequestContext?():boolean;
+  retireForRequestContext?():void;
 }
-export interface WindowsTransport { executable: string; args: string[] }
+/** `cwd`: set only when this process's own working directory is gone: every Windows process then starts from it. */
+export interface WindowsTransport { executable: string; args: string[]; cwd?: string }
 export type WindowsLauncher = () => Promise<WindowsTransport>;
 const MAX_TASKS = 20;
 const TEXT_LIMIT = 64 * 1024;
@@ -76,21 +92,96 @@ export async function switchedWindowsTransport(): Promise<WindowsTransport> {
  * meanwhile — its close is queued after the save. So the switch is asked again synchronously right before the spawn.
  */
 export function admitLocalWindowsCli(): void { if (!localWindowsCliEnabled()) throw new Error(LOCAL_WINDOWS_CLI_OFF); }
-export async function nativeWindowsTransport(): Promise<WindowsTransport> {
+/**
+ * Why this host can't start Windows programs. `code` is for the dashboard, which says what to do about it in
+ * the person's language; `message` stays the English sentence for a log or a CLI. Never a raw `spawn … ENOENT`.
+ */
+export type WindowsBridgeProblem = WindowsReachProblem | "powershell-failed" | "node-missing" | "wslpath-failed";
+export class WindowsBridgeUnavailableError extends Error {
+  constructor(readonly code: WindowsBridgeProblem, message: string, options?: { cause?: unknown; detail?: string }) { super(message, options?.cause === undefined ? undefined : { cause: options.cause }); this.name = "WindowsBridgeUnavailableError"; if (options?.detail) this.detail = options.detail; }
+  /** One short fact about what failed (an exit code, a timeout): never a command line or a path. */
+  detail?: string;
+}
+export const WINDOWS_BRIDGE_MESSAGES: Record<WindowsBridgeProblem, string> = {
+  "not-wsl": "This AgEnD is not running on Windows or in WSL, so this computer has no Windows CLIs to detect. Run AgEnD on Windows or in WSL, or connect a Windows computer as a Runtime (Settings → Runtime → Connect a computer).",
+  "interop-off": "This WSL cannot start Windows programs (interop is off). Set `[interop] enabled=true` in /etc/wsl.conf, run `wsl --shutdown` from Windows, then open WSL again and detect again.",
+  "powershell-missing": "Windows PowerShell (powershell.exe) was not found from this WSL. Check that the Windows drive is mounted at /mnt/c (`ls /mnt/c/Windows`) and that Windows' PATH is not turned off (`appendWindowsPath` in /etc/wsl.conf), then detect again.",
+  "powershell-failed": "Windows PowerShell was found but could not be started. Run `powershell.exe -NoProfile -Command echo ok` in this WSL to see why, then detect again.",
+  "node-missing": "Install Windows Node.js and put node.exe on Windows PATH, then detect again.",
+  "wslpath-failed": "WSL could not translate the path of Windows Node.js or of AgEnD's Windows worker (wslpath failed). Run `wslpath -w ~` in this WSL to see why, then detect again.",
+};
+const windowsBridgeError = (code: WindowsBridgeProblem, cause?: unknown) => new WindowsBridgeUnavailableError(code, WINDOWS_BRIDGE_MESSAGES[code], cause === undefined ? undefined : { cause, ...(execFailure(cause) ? { detail: execFailure(cause) } : {}) });
+/** `execFile`'s failure as a few words: it timed out, was killed, could not start (errno name), or exited with a code. */
+function execFailure(error: unknown): string {
+  const e = error as { killed?: boolean; signal?: string; code?: unknown } | null;
+  if (!e || typeof e !== "object") return "";
+  if (e.killed || e.signal) return e.signal ? `stopped (${e.signal})` : "stopped (timed out)";
+  if (typeof e.code === "number") return `exit code ${e.code}`;
+  return typeof e.code === "string" && /^[A-Z0-9_]{3,20}$/.test(e.code) ? e.code : "";
+}
+
+/** What the Windows side of this Linux looks like: the sync facts, plus `wslpath`'s word for the system PowerShell when they find none. */
+export interface WindowsTransportDeps {
+  platform: NodeJS.Platform;
+  host: () => WslHost;
+  /** This process's working directory, or null when it no longer exists. */
+  cwd: () => string | null;
+  /** Windows PowerShell's path as WSL names it, from `wslpath -u`, or null. Only asked when the usual places have none. */
+  wslpath: (windowsPath: string, options: { cwd?: string }) => Promise<string | null>;
+  run: (file: string, args: string[], options: { timeout: number; maxBuffer: number; encoding: "utf8"; cwd?: string }) => Promise<{ stdout: string | Buffer; stderr?: string | Buffer }>;
+}
+const SYSTEM_POWERSHELL_WINDOWS_PATH = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const realTransportDeps = (): WindowsTransportDeps => ({
+  platform: process.platform, host: realHost,
+  cwd: () => { try { return process.cwd(); } catch { return null; } },
+  wslpath: async (windowsPath, options) => { try { return String((await exec("wslpath", ["-u", windowsPath], { timeout: 5000, maxBuffer: 8192, encoding: "utf8", ...options })).stdout).trim() || null; } catch { return null; } },
+  run: (file, args, options) => exec(file, args, options),
+});
+/** `over` replaces only the facts it names (a test gives a WSL host and keeps the real `run`); with none, every fact is this host's. */
+export async function nativeWindowsTransport(over: Partial<WindowsTransportDeps> = {}): Promise<WindowsTransport> {
+  const deps: WindowsTransportDeps = { ...realTransportDeps(), ...over };
   const worker = join(dirname(fileURLToPath(import.meta.url)), "windows-cli-worker.js");
-  if (process.platform === "win32") return { executable: process.execPath, args: [worker] };
-  if (process.platform !== "linux") throw new Error("Windows CLI bridge requires WSL on this host");
-  const powershell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+  if (deps.platform === "win32") return { executable: process.execPath, args: [worker] };
+  if (deps.platform !== "linux") throw windowsBridgeError("not-wsl");
+  // Linux is not always WSL: a container or a plain server has no /mnt/c, and spawn then says only `ENOENT` for the path.
+  const host = deps.host();
+  // A daemon whose own working directory was deleted (a removed checkout it was started from) cannot start a .exe, nor
+  // `wslpath`: WSL cannot turn the cwd into a Windows path, and PowerShell / cmd exit 1 saying nothing. `/` always exists.
+  // Every process from here on — PowerShell, both wslpath calls, and the worker itself (the transport carries it) — uses it.
+  const cwd: { cwd?: string } = deps.cwd() === null ? { cwd: "/" } : {};
+  let reach = windowsReach(host);
+  if (!reach.ok && reach.problem !== "interop-off" && detectWsl(host).wsl) reach = windowsReach(host, await deps.wslpath(SYSTEM_POWERSHELL_WINDOWS_PATH, cwd));
+  if (!reach.ok) throw windowsBridgeError(reach.problem);
   const script = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1; [Console]::Write($n.Source)';
-  const r = await exec(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 8000, maxBuffer: 8192, encoding: "utf8" });
+  let r: Awaited<ReturnType<WindowsTransportDeps["run"]>>;
+  try {
+    r = await deps.run(reach.powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 8000, maxBuffer: 8192, encoding: "utf8", ...cwd });
+  } catch (error) {
+    // Get-Command found no node.exe: PowerShell ran and exited with a number, saying so. Anything else (could not start — an
+    // errno name like ENOENT —, killed, timed out) is PowerShell itself failing, whatever its stderr happens to hold.
+    const e = error as { code?: unknown; stderr?: unknown } | null;
+    if (typeof e?.code === "number" && /node\.exe/i.test(String(e.stderr ?? ""))) throw windowsBridgeError("node-missing", error);
+    throw windowsBridgeError("powershell-failed", error);
+  }
   const node = String(r.stdout).trim();
-  if (!/^[a-z]:\\.*\\node\.exe$/i.test(node) || /[\r\n\0]/.test(node)) throw new Error("Install Windows Node.js and put node.exe on Windows PATH");
-  const [nodePath, workerPath] = await Promise.all([node, worker].map(p => exec("wslpath", [p === node ? "-u" : "-w", p], { timeout: 5000, maxBuffer: 8192, encoding: "utf8" })));
-  return { executable: String(nodePath.stdout).trim(), args: [String(workerPath.stdout).trim()] };
+  if (!/^[a-z]:\\.*\\node\.exe$/i.test(node) || /[\r\n\0]/.test(node)) throw windowsBridgeError("node-missing");
+  let nodePath: string, workerPath: string;
+  try {
+    [nodePath, workerPath] = (await Promise.all([node, worker].map(p => deps.run("wslpath", [p === node ? "-u" : "-w", p], { timeout: 5000, maxBuffer: 8192, encoding: "utf8", ...cwd })))).map(out => String(out.stdout).trim()) as [string, string];
+  } catch (error) {
+    // Never `Command failed: wslpath -w /home/…`: that is a command line and a local path.
+    throw windowsBridgeError("wslpath-failed", error);
+  }
+  if (!nodePath || !workerPath) throw windowsBridgeError("wslpath-failed");
+  return { executable: nodePath, args: [workerPath], ...cwd };
 }
 
 export class WindowsCliBridge {
-  private tasks = new Map<string, { input: NativeTaskInput; task: WindowsCliTask }>();
+  private retired=false;
+  idleForRequestContext():boolean{return this.idleForUpdate();}
+  retireForRequestContext():void{if(!this.idleForUpdate())throw Error("Windows CLI workers are not physically idle");this.retired=true;this.close();}
+  private requireOpen():void{if(this.retired)throw Error("Windows CLI factory is retired");}
+  private tasks = new Map<string, { input: NativeTaskInput; task: WindowsCliTask; personal: boolean; answerOnly: boolean; execInput?: Readonly<NativeExecInputClaim> }>();
   private submitted = new Set<string>();
   private child: ChildProcess | null = null;
   private active: string | null = null;
@@ -105,7 +196,7 @@ export class WindowsCliBridge {
    * coordinator's bridge passes this PC's switch (admitLocalWindowsCli), the standalone runner passes nothing.
    */
   constructor(private readonly launcher: WindowsLauncher = nativeWindowsTransport, private readonly inventoryFile?: string,
-    readonly admit?: () => void) {
+    readonly admit?: () => void, private readonly personal = false, private readonly personalFolder?: string) {
     this.cachedProbe = inventoryFile ? readInventory(inventoryFile) : null;
   }
 
@@ -121,6 +212,7 @@ export class WindowsCliBridge {
    * starts, as for a workspace or a task (#2937 review): authority revoked meanwhile starts nothing.
    */
   async probe(options: { force?: boolean } = {}, authorized: () => boolean = () => true): Promise<WindowsCliProbe> {
+    this.requireOpen();
     if (!options.force) return structuredClone(this.pendingProbe ? await this.pendingProbe : this.cachedProbe ?? NEVER_PROBED);
     this.pendingProbe ??= this.doProbe(authorized).then(value => {
       this.cachedProbe = structuredClone(value);
@@ -144,6 +236,7 @@ export class WindowsCliBridge {
     if (this.inventoryFile) writeInventory(this.inventoryFile, this.cachedProbe);
   }
   async prepareWorkspace(agentId: string, authorized: () => boolean = () => true): Promise<string> {
+    this.requireOpen();
     if (!validWindowsAgentId(agentId)) throw new Error("Invalid Windows agent id");
     const value = await this.workerResult({ op: "workspace", agentId }, 15_000, authorized);
     if (value.type !== "workspace" || value.agentId !== agentId || !validWindowsDirectory(value.cwd)
@@ -160,11 +253,12 @@ export class WindowsCliBridge {
     return {models:value.models as import("./windows-cli-providers.js").NativeModelOption[],source:String(value.source)};
   }
   private async doProbe(authorized: () => boolean): Promise<WindowsCliProbe> {
-    const value = await this.workerResult({ op: "probe" }, 60_000, authorized);
+    if(this.personal&&!validWindowsDirectory(this.personalFolder))throw Error("Personal Runtime detection needs its local folder binding");
+    const value = await this.workerResult({ op: "probe", ...(this.personal ? { personal: true as const,folder:this.personalFolder } : {}) }, this.personal?120_000:60_000, authorized);
     if (value.type !== "probe" || !Array.isArray(value.clis) || typeof value.home !== "string") throw new Error(String(value.message || "Windows CLI probe failed"));
     return { clis: value.clis, home: value.home, probedAt: Date.now(), ...inventoryHostname(value.hostname) };
   }
-  private async workerResult(request: { op: "models"; cli: string } | { op: "probe" } | { op: "workspace"; agentId: string }, timeoutMs: number, authorized: () => boolean = () => true): Promise<Record<string, unknown>> {
+  private async workerResult(request: { op: "models"; cli: string } | { op: "probe"; personal?: true;folder?:string } | { op: "workspace"; agentId: string }, timeoutMs: number, authorized: () => boolean = () => true): Promise<Record<string, unknown>> {
     if (!authorized()) throw new Error("Authorization expired before the Windows operation started");
     const generation = this.workerGeneration;
     const transport = await this.launcher();
@@ -172,7 +266,7 @@ export class WindowsCliBridge {
     if (!authorized()) throw new Error("Authorization expired before the Windows operation started");
     this.admit?.();                                  // no await between this and spawn
     return new Promise((resolve, reject) => {
-      const child = spawn(transport.executable, transport.args, { stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(transport.executable, transport.args, { stdio: ["pipe", "pipe", "pipe"], ...(transport.cwd ? { cwd: transport.cwd } : {}) });
       this.physicalWorkers.add(child); child.once("close", () => this.physicalWorkers.delete(child));
       let text = "", settled = false;
       const timer = setTimeout(() => { child.kill(); finish(new Error(`Windows CLI ${request.op} timed out`)); }, timeoutMs);
@@ -199,13 +293,22 @@ export class WindowsCliBridge {
     });
   }
   start(value: unknown, authorized: () => boolean = () => true, options: WindowsRunOptions = {}): WindowsCliTask {
+    this.requireOpen();
     const input = validateNativeTask(value);
+    const execInput=options.execInput===undefined?undefined:validateNativeExecInputClaim(options.execInput);
+    if(execInput && (execInput.requestId!==input.requestId || execInput.requestSha256!==nativeExecInputRequestDigest(input,options)
+      ||!options.onInputWritten) || !execInput && options.onInputWritten)throw Error("Native exec input composition changed");
+    if(execInput)options={...options,execInput};
+    if (this.personal && options.personal !== true) throw Error("This Runtime accepts personal-agent tasks only");
+    if (options.answerOnly && !options.personal) throw Error("Answer only requires a personal Runtime");
+    if (options.personal) assertPersonalTask(input, options as unknown as Record<string, unknown>);
     if (options.mcp) options = {...options,mcp:validateNativeMcpConnection(options.mcp)};
     if (options.context !== undefined && (typeof options.context !== "string" || options.context.length > 2000 || options.context.includes("\0"))) throw new Error("Invalid native task context");
     if (options.credentialHome !== undefined && (!isCredentialProfileCli(input.cli) || !validWindowsDirectory(options.credentialHome))) throw new Error("Invalid credential profile folder");
     const old = this.tasks.get(input.requestId);
     if (old) {
-      if (JSON.stringify(old.input) !== JSON.stringify(input)) throw new Error("requestId already belongs to another task");
+      if (JSON.stringify(old.execInput??null)!==JSON.stringify(execInput??null))throw Error("requestId already belongs to another native input claim");
+      if (JSON.stringify(old.input) !== JSON.stringify(input) || old.personal !== !!options.personal || old.answerOnly !== !!options.answerOnly) throw new Error("requestId already belongs to another task");
       return visible(old.task);
     }
     if (this.submitted.has(input.requestId)) throw new Error("This requestId was already used; its task history has expired");
@@ -214,6 +317,7 @@ export class WindowsCliBridge {
     if (!detected) throw new Error("Detect the Windows CLIs first (Settings → Windows CLI → Detect again)");
     if (!detected.runnable) throw new Error(detected.reason || "This Windows CLI could not run at the last detection; detect again after fixing it");
     if (options.mcp && !detected.supports?.mcp) throw new Error("Update this Windows CLI and detect it again to use scoped AgEnD MCP tools");
+    if(options.answerOnly && (!["sandbox-unavailable","profile-unavailable"].includes(detected.personalStatus??"") || detected.answerOnlyStatus!=="ready"))throw Error("Answer only has not passed on this computer");
     if (input.sandbox === "read-only" && !detected.readOnlySupport) throw new Error("The installed Windows CLI cannot enforce the selected read-only policy");
     if (this.submitted.size >= 4096) throw new Error("Preview request limit reached; restart AgEnD before submitting new tasks");
     if (this.active) throw new Error("A Windows CLI task is already running");
@@ -221,7 +325,7 @@ export class WindowsCliBridge {
     // Reserve before any await: retries and competing requests cannot launch another process.
     this.active = task.id;
     this.submitted.add(task.id);
-    this.tasks.set(task.id, { input, task });
+    this.tasks.set(task.id, { input, task, personal: !!options.personal, answerOnly: !!options.answerOnly, ...(execInput?{execInput}:{}) });
     if (this.tasks.size > MAX_TASKS) this.tasks.delete(this.tasks.keys().next().value!);
     void this.run(input, task, authorized, options);
     return visible(task);
@@ -257,10 +361,10 @@ export class WindowsCliBridge {
       if (!authorized()) throw new Error("Web authorization expired before the Windows task started");
       this.admit?.();                                // no await between this and spawn (the executor runs at once)
       await new Promise<void>((resolve) => {
-        const child = this.child = spawn(transport.executable, transport.args, { stdio: ["pipe", "pipe", "pipe"] });
+        const child = this.child = spawn(transport.executable, transport.args, { stdio: ["pipe", "pipe", "pipe"], ...(transport.cwd ? { cwd: transport.cwd } : {}) });
         this.physicalWorkers.add(child); child.once("close", () => this.physicalWorkers.delete(child));
-        let wire = "", provider = "", stderr = "", received = 0, finished = false, turnCompleted = false;
-        const fail = (message: string): void => { task.error = message.slice(0,8192); if (task.status !== "cancelling") task.status = "failed"; };
+        let wire = "", provider = "", stderr = "", received = 0, finished = false, turnCompleted = false, mainStarted = false;
+        const fail = (message: string): void => { if (options.personal) delete task.answer; task.error = message.slice(0,8192); if (task.status !== "cancelling") task.status = "failed"; };
         const append = (text: string): void => { task.output = (task.output + text + (input.cli === "grok" ? "" : "\n")).slice(-TEXT_LIMIT); };
         const providerEvent = (line: string): void => {
           const event = parseNativeProviderEvent(input.cli, line);
@@ -283,8 +387,15 @@ export class WindowsCliBridge {
             const line = wire.slice(0, at); wire = wire.slice(at + 1);
             try {
               const e = JSON.parse(line);
-              if (e.type === "started" && task.status === "starting") task.status = "running";
-              if (e.type === "stdout" && typeof e.text === "string") {
+              if (e.type === "started") {mainStarted=true;if(task.status === "starting")task.status = "running";}
+              if (e.type === "input-written") {
+                if(!options.execInput||!mainStarted||finished)throw Error("Unexpected native exec input proof");
+                const proof=validateNativeExecInputProof(e.proof,options.execInput);
+                if(proof.transport!==nativeProvider(input.cli).promptTransport)throw Error("Native exec input transport differs");
+                if(task.execInputProof){if(JSON.stringify(task.execInputProof)!==JSON.stringify(proof))throw Error("Native exec input proof changed");}
+                else {task.execInputProof=proof;options.onInputWritten?.(proof);}
+              }
+              if (!options.personal && e.type === "stdout" && typeof e.text === "string") {
                 provider += e.text;
                 let end: number;
                 while ((end = provider.indexOf("\n")) >= 0) {
@@ -292,20 +403,33 @@ export class WindowsCliBridge {
                   providerEvent(line);
                 }
               }
-              if (e.type === "stderr" && typeof e.text === "string") stderr = (stderr + e.text).slice(-8192);
-              if (e.type === "error") { fail(String(e.message)); if (e.terminal === true) finished = true; }
+              if (!options.personal && e.type === "stderr" && typeof e.text === "string") stderr = (stderr + e.text).slice(-8192);
+              if (e.type === "error") {
+                if (options.personal) task.personalFailure = personalTaskFailure(e.reason) ? e.reason : "failed";
+                fail(options.personal ? `Personal agent: ${task.personalFailure}` : String(e.message));
+                if (e.terminal === true) finished = true;
+              }
               if (e.type === "finished") {
+                if (options.personal) {
+                  if (!task.error && task.status !== "cancelling" && e.personal?.ok === true && e.code === 0 && !e.cancelled && typeof e.personal.answer === "string"
+                    && e.personal.answer.trim() && Buffer.byteLength(e.personal.answer) <= 64 * 1024) {
+                    task.answer = e.personal.answer; turnCompleted = true;
+                  } else if (!task.error && task.status !== "cancelling") {
+                    task.personalFailure = personalTaskFailure(e.personal?.reason) ? e.personal.reason : "protocol";
+                    fail(`Personal agent: ${task.personalFailure}`);
+                  }
+                }
                 if (provider.trim()) { providerEvent(provider); provider = ""; }
                 finished = true;
                 if (task.status === "cancelling" || e.cancelled) task.status = "cancelled";
                 else if (task.status !== "failed") task.status = e.code === 0 && turnCompleted ? "completed" : "failed";
                 if (e.code === 0 && !turnCompleted && task.status !== "cancelled" && !task.error) task.error = "CLI exited without a turn-completed event; task outcome is unknown";
-                if (e.code !== 0 && !task.error && task.status !== "cancelled") task.error = stderr || "Windows CLI exited without completing the task";
+                if (e.code !== 0 && !task.error && task.status !== "cancelled") task.error = options.personal ? "Personal agent failed" : stderr || "Windows CLI exited without completing the task";
               }
             } catch { fail("Invalid Windows worker event"); child.stdin!.end(); }
           }
         });
-        child.stderr!.setEncoding("utf8").on("data", (s: string) => { stderr = (stderr+s).slice(-8192); });
+        child.stderr!.setEncoding("utf8").on("data", (s: string) => { if (!options.personal) stderr = (stderr+s).slice(-8192); });
         child.on("close", () => {
           clearTimeout(timer);
           if (!finished) { task.status = "failed"; fail(stderr || task.error || "Worker connection ended; task outcome is unknown. Verify the Windows process before restarting AgEnD; do not retry automatically."); }
@@ -315,10 +439,10 @@ export class WindowsCliBridge {
           if (finished) this.active = null;
           resolve();
         });
-        child.stdin!.write(`${JSON.stringify({ op: "run", task: input, ...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),...(options.mcp ? {mcp:options.mcp} : {}),...(options.context ? {context:options.context} : {}),...(options.credentialHome ? {credentialHome:options.credentialHome} : {}) })}\n`);
+        child.stdin!.write(`${JSON.stringify({ op: "run", task: input, ...(options.execInput?{execInput:options.execInput}:{}), ...(options.personal ? { personal: true, ...(options.answerOnly ? { answerOnly: true } : {}) } : {}), ...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),...(options.mcp ? {mcp:options.mcp} : {}),...(options.context ? {context:options.context} : {}),...(options.credentialHome ? {credentialHome:options.credentialHome} : {}) })}\n`);
       });
     } catch (e) { task.error = e instanceof Error ? e.message : "Windows CLI launch failed"; task.status = "failed"; task.outcomeConfirmed = true; task.finishedAt = Date.now(); this.active = null; }
-    finally { try { options.onSettled?.({ ...task }); } catch (e) { task.error = `Could not save Windows conversation: ${e instanceof Error ? e.message : e}`; task.status = "failed"; } }
+    finally { try { options.onSettled?.(visible(task)); } catch (e) { task.error = `Could not save Windows conversation: ${e instanceof Error ? e.message : e}`; task.status = "failed"; } }
   }
 }
 
@@ -329,7 +453,10 @@ const SETTLED: readonly WindowsCliTask["status"][] = ["completed", "failed", "ca
  * one the coordinator refuses — it dropped the machine, which then cancelled the run that had just finished.
  */
 function visible(task: WindowsCliTask): WindowsCliTask {
-  return !task.finishedAt && SETTLED.includes(task.status) ? { ...task, status: "running" } : { ...task };
+  if (!task.finishedAt || task.status !== "completed" || task.outcomeConfirmed !== true) {
+    const { answer: _answer, ...pending } = task; return { ...pending, ...(!task.finishedAt && SETTLED.includes(task.status) ? { status: "running" as const } : {}) };
+  }
+  return { ...task };
 }
 
 const bridges = new WeakMap<object, WindowsCliBridge>();
@@ -355,3 +482,12 @@ function writeInventory(file: string, value: WindowsCliProbe): void {
   try { atomicWriteFileSync(file, JSON.stringify(value), { mode: 0o600 }); } catch { /* kept in memory; detected again after a restart */ }
 }
 export function closeWindowsBridge(owner: object): void { bridges.get(owner)?.close(); }
+
+/** No constructor/start is allowed while replacing a retained local factory. */
+export function retireWindowsBridgeForRequestContext(owner:object):void {
+  const bridge=bridges.get(owner);if(!bridge)return;
+  bridge.retireForRequestContext();if(bridges.get(owner)!==bridge)throw Error("Windows CLI factory owner changed");bridges.delete(owner);
+}
+
+/** Inspect only an existing cached worker factory; never construct one to ask whether it is idle. */
+export function windowsBridgeRequestContextIdle(owner:object):boolean{return bridges.get(owner)?.idleForRequestContext()??true;}

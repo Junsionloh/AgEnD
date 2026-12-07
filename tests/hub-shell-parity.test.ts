@@ -2,7 +2,7 @@
  * cid-hub-shell-parity (the user: 「agend 排得很好看, agend hub 醜到不行」; the approved mockup): the Hub's sidebar is the
  * fleet dashboard's own (style guide rule 1), in a mini DOM:
  * - the brand is one line, "AgEnD Hub" — the Hub's name its tooltip, absent when the Hub has none (#3426);
- * - the dashboard's rows: Conversations, My shared agents, Administration (the administrator only), Notices (only where the
+ * - the dashboard's rows: Chats, Administration (the administrator only), Notices (only where the
  *   Hub offers its security notices — and no count: the Hub exposes no read state), Search (Ctrl K: the conversation
  *   filter), New conversation (the side-new row, never a bordered pill);
  * - the conversation list under its section label, its empty state one line (no paragraph); the main page's too;
@@ -12,6 +12,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { page, h, settle, type AppPage } from "./helpers/app-harness.js";
 import { fire } from "./helpers/mini-dom.js";
+import { builtinRoles, ROLE_PERMISSIONS, MANAGEMENT_PERMISSIONS } from "../src/hub/roles/model.js";
 
 let client: any, shell: any, router: any, i18n: any, hubPanel: any;
 const mounted: AppPage[] = [];
@@ -32,14 +33,24 @@ afterEach(async () => { for (const p of mounted.splice(0)) { await p.unmount(); 
 /** A Hub workspace page signed in as `who`, its client answering the session, the rooms and the notices. */
 const calls: string[] = [];
 const NOTICE = { id: "n1", label: "Olivia's laptop", at: Date.UTC(2026, 10, 8, 6, 0), fleetId: "f1", generation: 1, revoked: false };
-async function hub(o: { admin?: boolean; features?: string[]; rooms?: unknown[]; name?: string | null; path?: string; lang?: string; notices?: unknown[] } = {}) {
-  const session = { signedIn: true, displayName: "Alex", login: "alex", admin: !!o.admin, csrf: "c".repeat(64), features: o.features ?? [] };
+async function hub(o: { admin?: boolean; management?: string[]; features?: string[]; rooms?: unknown[]; mine?: unknown[]; name?: string | null; path?: string; lang?: string; notices?: unknown[] } = {}) {
+  const session = { signedIn: true, displayName: "Alex", login: "alex", admin: !!o.admin, ...(o.management ? { management: o.management } : {}), csrf: "c".repeat(64), features: o.features ?? [] };
   calls.length = 0;
   const c = client.createHubWebClient({ fetchImpl: async (path: string, init: any = {}) => {
     const key = `${init.method || "GET"} ${path.split("?")[0]}`;
     calls.push(key);
     const json = key === "GET /hub/v1/session" ? session : key === "GET /hub/v1/rooms" ? { rooms: o.rooms ?? [] } : key === "GET /hub/v1/notices" ? { notices: o.notices ?? [] }
-      : key === "GET /hub/v1/exposures" ? { mine: [], askable: [] } : key === "GET /hub/v1/security-notices/directory" ? { items: [], nextBefore: null } : {};
+      : key === "GET /hub/v1/exposures" ? { mine: o.mine ?? [], askable: [] }
+      : key === "GET /hub/v1/me/fleets" ? { fleets: [] }
+      : key === "GET /hub/v1/me/agent-request-settings" ? { accepting: true }
+      : key.endsWith("/room-discovery") ? { findable: false, available: true, revision: 0, exposureRevision: 1 }
+      : key === "GET /hub/v1/admin/overview" ? { fleets: [], pairings: [], permissions: o.management ?? (o.admin ? ["fleets.manage", "join.manage"] : []) }
+      : key === "GET /hub/v1/roles" ? { view: {
+        policy: { realm: "corp", generation: "fixture", revision: 1, rolesActive: true, state: "enabled", everEnabled: true, roles: builtinRoles(), assignments: [], denies: [] },
+        root: { realm: "corp", objectId: "00000000-0000-4000-8000-000000000001" }, actor: { realm: "corp", objectId: "00000000-0000-4000-8000-000000000001" },
+        permissions: ROLE_PERMISSIONS, management: MANAGEMENT_PERMISSIONS, rootSelfUsed: false,
+      } }
+      : key === "GET /hub/v1/security-notices/directory" ? { items: [], nextBefore: null } : {};
     return { ok: true, status: 200, json: async () => json, headers: { get: () => null } };
   } });
   if (o.features?.includes("quick-pairing-v1")) c.quickPairingV1 = true;
@@ -52,34 +63,72 @@ async function hub(o: { admin?: boolean; features?: string[]; rooms?: unknown[];
   mounted.push(pg);
   router.startRouter(pg.window);
   await pg.mount(h(shell.Shell, { panels: new Map([["hub", { Component: hubPanel.HubPanel }]]), onNewInstance() {} }));
-  await until(() => pg.root.querySelector(".side-nav .side-new"));
+  await until(() => pg.root.querySelector("#sidebar .hub-side-rooms .side-new"));
   await settle(10);
   return pg;
 }
 const rows = (pg: AppPage) => [...pg.root.querySelectorAll(".side-nav .side-row .grow")].map((x: any) => x.textContent);
 
 describe("the Hub's sidebar is the dashboard's (cid-hub-shell-parity)", () => {
-  it("a one-line brand: AgEnD Hub, the name its tooltip — and plain AgEnD Hub when the Hub has no name (#3426)", async () => {
+  it("sends legacy sharing bookmarks to the Fleet Settings pointer", async () => {
+    const pg = await hub({ path: "/ui/hub/exposures?agent=example", features: ["room-agent-discovery-v1"] });
+    await until(() => pg.root.querySelector("[data-hub-owner-pointer]"));
+    await settle(10);
+    expect(pg.root.querySelector("[data-hub-owner-pointer]")?.textContent).toContain("Settings → Hub");
+    expect(pg.root.querySelector(".hub-room-discovery-setting")).toBeNull();
+  });
+
+  it("switches the loaded admin page when a query-only tab changes, and back again", async () => {
+    const pg = await hub({ admin: true, path: "/ui/hub/admin", features: ["admin-dashboard-v1", "role-settings-v1"] });
+    await import("/ui/js/hub-admin-overview.js");
+    await until(() => pg.root.querySelector(".hub-ov"));
+    expect(pg.root.querySelector(".hub-ov")).toBeTruthy();
+    router.navigate("/ui/hub/admin?view=roles");
+    await import("/ui/js/hub-roles.js");
+    // S-299: Permissions' "Who can do what" reads the roles too, so wait for the roles page itself (its stylesheet link).
+    await until(() => calls.includes("GET /hub/v1/roles") && pg.document.querySelector('[data-hub-roles-css="1"]'));
+    expect(calls).toContain("GET /hub/v1/roles");
+    expect(pg.root.querySelector(".hub-ov")).toBeNull();
+    const styles = pg.document.querySelector('[data-hub-roles-css="1"]'); expect(styles).toBeTruthy();
+    fire(styles!, "load"); await until(() => pg.root.querySelector(".hub-roles"));
+    expect(pg.root.querySelector(".hub-roles")).toBeTruthy();
+    router.navigate("/ui/hub/admin?view=overview");
+    await until(() => pg.root.querySelector(".hub-ov"));
+    expect(pg.root.querySelector(".hub-ov")).toBeTruthy();
+    expect(pg.root.querySelector(".hub-roles")).toBeNull();
+  });
+
+  it("keeps the room-request preference on Invitations", async () => {
+    const pg = await hub({ path: "/ui/hub?view=invitations", features: ["rooms-v1", "room-owner-requests-v1"] });
+    await until(() => pg.root.querySelector(".hub-owner-request-setting"));
+    expect(pg.root.querySelector(".hub-owner-request-setting")).toBeTruthy();
+    expect(calls).toContain("GET /hub/v1/me/agent-request-settings");
+  });
+
+  it("M-3190 (Argon): the brand, AgEnD Hub, with the Hub's name on a small line under it — and plain AgEnD Hub when the Hub has no name (#3426)", async () => {
     const named = await hub();
     const brand = named.root.querySelector(".side-head .brand")!;
-    expect([brand.textContent, brand.getAttribute("title"), brand.className]).toEqual(["AgEnD Hub", "Team Hub", "brand"]);
+    expect([brand.textContent, brand.className, named.root.querySelector(".side-head .side-brand-name")?.textContent]).toEqual(["AgEnD Hub", "brand", "Team Hub"]);
     await named.unmount(); mounted.splice(0); named.restore();
     const unnamed = await hub({ name: null });
     const plain = unnamed.root.querySelector(".side-head .brand")!;
-    expect([plain.textContent, plain.getAttribute("title")]).toEqual(["AgEnD Hub", null]);
+    expect([plain.textContent, unnamed.root.querySelector(".side-head .side-brand-name")]).toEqual(["AgEnD Hub", null]);
   });
-  it("the rows, as the dashboard draws them: Administration for the administrator only; New conversation a side-new row, never a pill", async () => {
+  it("the rows, as the dashboard draws them: Administration for the administrator only; New conversation a side-new row heading the conversation list (M-3190), never a pill", async () => {
     const person = await hub();
-    expect(rows(person)).toEqual(["Chats", "My shared agents", "Search", "New chat"]);
-    expect([person.root.querySelector("#sidebar .hub-new"), person.root.querySelector(".side-nav .side-new")!.tagName]).toEqual([null, "BUTTON"]);
+    expect(rows(person)).toEqual(["Chats", "My agents", "Search"]);
+    const newChat = person.root.querySelector("#sidebar .hub-side-rooms .side-new")!;
+    expect([person.root.querySelector("#sidebar .hub-new"), person.root.querySelector(".side-nav .side-new"), newChat.tagName, newChat.textContent.trim()]).toEqual([null, null, "BUTTON", "New chat"]);
+    fire(newChat, "click"); await settle(20);
+    expect([person.window.location.search, person.root.querySelector(".hub-launch-title")?.textContent]).toEqual(["?view=new", "Who do you want to talk to today?"]);
     await person.unmount(); mounted.splice(0); person.restore();
     const admin = await hub({ admin: true });
-    expect(rows(admin)).toEqual(["Chats", "My shared agents", "Administration", "Search", "New chat"]);
+    expect(rows(admin)).toEqual(["Chats", "My agents", "Administration", "Search"]);
     expect(admin.root.querySelector(".side-nav a.side-row.active .grow")!.textContent).toBe("Chats");
   });
   it("Notices only where the Hub offers its security notices — with no count (the Hub exposes no read state); it opens their own page", async () => {
     const pg = await hub({ features: ["quick-pairing-v1"] });
-    expect(rows(pg)).toEqual(["Chats", "My shared agents", "Notices", "Search", "New chat"]);
+    expect(rows(pg)).toEqual(["Chats", "My agents", "Notices", "Search"]);
     const notices = [...pg.root.querySelectorAll(".side-nav a.side-row")].find((a: any) => a.textContent.includes("Notices")) as any;
     expect([notices.getAttribute("href"), notices.querySelector(".nav-count")]).toEqual(["/ui/hub?view=notices", null]);
     notices.click(); await settle(20);
@@ -95,7 +144,8 @@ describe("the Hub's sidebar is the dashboard's (cid-hub-shell-parity)", () => {
   it("Search and Ctrl K open the conversation filter (the Hub's own — no fleet search here); Escape closes it", async () => {
     const rooms = [{ id: "11111111-2222-4333-8444-555555555555", exposureId: "e1", grantId: "g1", state: "active", exposureName: "Sales numbers", ownerName: "Olivia", lastAt: 1, waiting: false, features: [] },
       { id: "21111111-2222-4333-8444-555555555555", exposureId: "e2", grantId: "g2", state: "active", exposureName: "Design guide", ownerName: "Olivia", lastAt: 2, waiting: false, features: [] }];
-    const pg = await hub({ rooms });
+    // On 新對話: landing on 對話 would open the newest chat (M-3204) — this is about the list beside it.
+    const pg = await hub({ rooms, path: "/ui/hub?view=new" });
     await until(() => pg.root.querySelectorAll("#sidebar .hub-side-rooms .v-inst").length === 2);
     expect([pg.root.querySelector("#sidebar .hub-side-filter"), pg.root.querySelector("#sidebar .hub-side-rooms .inst-head .count")!.textContent]).toEqual([null, "2"]);   // M-3092: the 「Agent」 group's count
     fire(pg.document as any, "keydown", { key: "k", ctrlKey: true });
@@ -110,18 +160,18 @@ describe("the Hub's sidebar is the dashboard's (cid-hub-shell-parity)", () => {
     expect([pg.root.querySelectorAll(".hub-home-list .hub-side-rooms .v-inst").length, !!pg.root.querySelector(".hub-home-list .hub-side-filter input"),
       !!pg.root.querySelector(".hub-home-list .side-new"), pg.root.querySelector(".hub-home-list .hub-nav")]).toEqual([2, true, true, null]);
   });
-  it("no conversation yet: said once per screen, in one line — no paragraph (zh-TW)", async () => {
+  it("no conversation yet: the chats' home is the launcher with its one compact card (M-3190); the sidebar's list doesn't repeat it (zh-TW)", async () => {
     const pg = await hub({ lang: "zh-TW" });
-    await until(() => pg.root.querySelector(".hub-home-pick .empty-title"));
-    // On the chats' home the page says it (a wide screen: the centre; a phone: its own list) — the sidebar's list doesn't
-    // repeat it there (Argon #19).
-    expect([pg.root.querySelector("#sidebar .side-empty"), pg.root.querySelector(".hub-home-list .side-empty")!.textContent,
-      pg.root.querySelector(".hub-home-pick .empty-title")!.textContent, pg.root.querySelector(".hub-home-pick .empty-hint")]).toEqual([null, "還沒有對話", "還沒有對話", null]);
+    await until(() => pg.root.querySelector(".hub-home-pick .hub-launch-empty"));
+    // Nothing to list: the launcher takes the page (a phone too: .is-launch) — the sidebar's list doesn't say it again there (Argon #19).
+    expect([pg.root.querySelector("#sidebar .side-empty"), pg.root.querySelector(".hub-home")!.className,
+      pg.root.querySelector(".hub-home-pick .hub-launch-title")!.textContent, pg.root.querySelector(".hub-home-pick .hub-launch-empty strong")!.textContent])
+      .toEqual([null, "hub-home is-launch", "今天想找哪位 Agent？", "還沒有人直接分享 Agent 給你"]);
     await pg.unmount(); mounted.splice(0); pg.restore();
-    // Elsewhere (My shared agents) the sidebar's list says it, in one line.
+    // On the sharing pointer the sidebar's list says it, in one line.
     const other = await hub({ lang: "zh-TW", path: "/ui/hub/exposures" });
     await until(() => other.root.querySelector("#sidebar .side-empty"));
-    expect(other.root.querySelector("#sidebar .side-empty")!.textContent).toBe("還沒有對話");
+    expect(other.root.querySelector("#sidebar .side-empty")!.textContent).toBe("還沒有聊天");
   });
   it("the foot: Settings (this device's theme and language) and the session row — Signed in, its menu naming the person first", async () => {
     const pg = await hub({ admin: true });
@@ -137,7 +187,7 @@ describe("the Hub's sidebar is the dashboard's (cid-hub-shell-parity)", () => {
 
 describe("Argon's review of the Hub shell (cid-hub-ux-fixes)", () => {
   const qp = ["quick-pairing-v1"];
-  it("#1/#5: the security notices show on the Notices page only — under its header, never pinned above Chats, My shared agents or Administration", async () => {
+  it("#1/#5: the security notices show on the Notices page only — under its header, never pinned above Chats, the sharing pointer or Administration", async () => {
     for (const path of ["/ui/hub", "/ui/hub/exposures", "/ui/hub/admin"]) {
       const pg = await hub({ admin: true, features: qp, notices: [NOTICE], path });
       await until(() => pg.root.querySelector(".p-hub .panel-body"));
@@ -169,7 +219,7 @@ describe("Argon's review of the Hub shell (cid-hub-ux-fixes)", () => {
     } finally { g.confirm = was; }
   });
   it("#7/#17: each page is named once — the panel header and the tab say the same name; no second title under it", async () => {
-    const cases: Array<[string, string]> = [["/ui/hub", "Chats"], ["/ui/hub/exposures", "My shared agents"], ["/ui/hub/admin", "Administration"], ["/ui/hub?view=notices", "Notices"]];
+    const cases: Array<[string, string]> = [["/ui/hub", "Chats"], ["/ui/hub/exposures", "My agents"], ["/ui/hub/admin", "Administration"], ["/ui/hub?view=notices", "Notices"]];
     for (const [path, name] of cases) {
       const pg = await hub({ admin: true, features: qp, path });
       await until(() => pg.root.querySelector(".p-hub header.panel-head h1"));
@@ -195,4 +245,9 @@ describe("directory notices in the current Hub shell", () => {
     await hub({ features: ["directory-security-notices-v1"] });
     expect(calls.some(path => path.includes("security-notices/directory"))).toBe(false);
   });
+});
+
+it("offers role notices only on the existing Notices destination, without a false pairing-empty message",async()=>{
+ const pg=await hub({admin:true,features:["role-settings-v1","quick-pairing-v1"],path:"/ui/hub?view=notices"});await settle(15);
+ expect(rows(pg)).toContain("Notices");expect(calls).toContain("GET /hub/v1/roles/notices");expect(pg.root.textContent).toContain("Administrator notices");expect(pg.root.textContent).not.toContain("No security notices");
 });

@@ -71,7 +71,7 @@ describe("the list rides the existing passive channels only", () => {
     const page = request("/ui/needs", "GET", { cookie: `agend_session=${s.sessionId}`, accept: "text/html" });
     handleWebRequest(page.req as never, page.res as never, new URL(page.req.url, local), ctx(store));
     expect(page.status()).toBe(200);
-    expect(page.body()).toContain('<script type="module" src="/assets/app.js"></script>');
+    expect(page.body()).toMatch(/<script type="module" src="\/assets\/v-[0-9a-f]{12}\/app\.js"><\/script>/)  // M-3314: under its version;
     for (const item of ITEMS) expect(page.body(), item.id).not.toContain(item.id);
     const passive = ["/ui/poll", "/ui/events", "/api/pane/x", "/api/profiles", "/api/ai-usage"];
     for (const p of passive) expect(isPassiveWebRead("GET", p), p).toBe(true);
@@ -117,7 +117,7 @@ describe("POST /ui/needs/ack", () => {
 });
 
 describe("the public link (#1367): exactly this route, under its own session and exposure", () => {
-  it("withholds Runtime update diagnostics from the public link while retaining the local owner view", () => {
+  it("M-3278: Runtime update diagnostics reach an admin session over the public link as locally; a read-only session there is withheld them", () => {
     const store = new WebSessionStore(), update = { id: "runtime-update:fake:hash", type: "runtime", instance: "", reason: "dialog", detail: "PRIVATE-RUNTIME-BUILD", since: 1, runtimeUpdate: true };
     const context = ctx(store, { needsYouItems: () => [...ITEMS, update] });
     const owner = store.create({ tier: "admin", surface: "local", label: "owner", tokenEpoch: tokenEpoch(token) });
@@ -128,9 +128,14 @@ describe("the public link (#1367): exactly this route, under its own session and
     const h = request("/ui/poll", "GET", { cookie: `__Host-agend_session=${remote.sessionId}` }, "sample.trycloudflare.com");
     bindGatewayRequest(h.req, { surface: "gateway", exposureId, expectedOrigin: pub, isCurrent: () => true });
     handleWebRequest(h.req as never, h.res as never, new URL(h.req.url, pub), context);
-    expect(h.json().needs).toEqual(ITEMS); expect(h.body()).not.toContain("PRIVATE-RUNTIME-BUILD");
+    expect(h.json().needs).toEqual([...ITEMS, update]);
+    const reader = store.create({ tier: "read", surface: "gateway", exposureId, label: "reader", tokenEpoch: tokenEpoch(token) });
+    const r = request("/ui/poll", "GET", { cookie: `__Host-agend_session=${reader.sessionId}` }, "sample.trycloudflare.com");
+    bindGatewayRequest(r.req, { surface: "gateway", exposureId, expectedOrigin: pub, isCurrent: () => true });
+    handleWebRequest(r.req as never, r.res as never, new URL(r.req.url, pub), context);
+    expect(r.json().needs).toEqual(ITEMS); expect(r.body()).not.toContain("PRIVATE-RUNTIME-BUILD");
   });
-  it("withholds member-local Hub proposals from the public link while preserving the local owner view", () => {
+  it("M-3278: member-local Hub proposals reach an admin session over the public link as locally; a read-only session there is withheld them", () => {
     const store = new WebSessionStore(), proposal = { id: "hub:proposal", type: "hub", instance: "alpha", reason: "hub_proposal", detail: "", since: 1,
       hubProposal: { action: "delete", arguments: "PRIVATE-ARGUMENTS", argumentsDigest: "digest", consequences: "PRIVATE-CONSEQUENCES" } };
     const owner = store.create({ tier: "admin", surface: "local", label: "owner", tokenEpoch: tokenEpoch(token) });
@@ -142,7 +147,12 @@ describe("the public link (#1367): exactly this route, under its own session and
     const h = request("/ui/poll", "GET", { cookie: `__Host-agend_session=${remote.sessionId}` }, "sample.trycloudflare.com");
     bindGatewayRequest(h.req, { surface: "gateway", exposureId, expectedOrigin: pub, isCurrent: () => true });
     handleWebRequest(h.req as never, h.res as never, new URL(h.req.url, pub), context);
-    expect(h.json().needs).toEqual(ITEMS); expect(h.body()).not.toContain("PRIVATE-ARGUMENTS"); expect(h.body()).not.toContain("PRIVATE-CONSEQUENCES");
+    expect(h.json().needs).toEqual([...ITEMS, proposal]);
+    const reader = store.create({ tier: "read", surface: "gateway", exposureId, label: "reader", tokenEpoch: tokenEpoch(token) });
+    const r = request("/ui/poll", "GET", { cookie: `__Host-agend_session=${reader.sessionId}` }, "sample.trycloudflare.com");
+    bindGatewayRequest(r.req, { surface: "gateway", exposureId, expectedOrigin: pub, isCurrent: () => true });
+    handleWebRequest(r.req as never, r.res as never, new URL(r.req.url, pub), context);
+    expect(r.json().needs).toEqual(ITEMS); expect(r.body()).not.toContain("PRIVATE-ARGUMENTS"); expect(r.body()).not.toContain("PRIVATE-CONSEQUENCES");
   });
   it("the manifest has POST /ui/needs/ack and nothing more", () => {
     expect(isPublicWebRoute("POST", "/ui/needs/ack")).toBe(true);
@@ -193,4 +203,16 @@ it("does not publish operator configuration diagnostics through the public link"
   const c = ctx(store, { needsYouItems: () => [...ITEMS, { type: "config", instance: "", detail: "private config diagnostic" }] });
   handleWebRequest(h.req as never, h.res as never, new URL(h.req.url, pub), c);
   expect(h.status()).toBe(200); expect(h.json().needs).toEqual(ITEMS);
+});
+
+it("M3519 poll retains a safety-review empty card and its derived Needs item", async () => {
+  const { deriveNeedsYou } = await import("../src/needs-you.js");
+  const prompt = { nonce: "b".repeat(32), prefix: "card-answer:", instance: "demo", text: "Codex stopped this chat", actions: [], createdAt: 1, adapterId: "dc", chatId: "demo" };
+  const needs = deriveNeedsYou({ prompts: [prompt], instances: [{ name: "demo", state: "awaiting_input", interaction: { kind: "safety_review", since: 1 } }], deliveries: [], ownerOf: () => "dc" });
+  const store = new WebSessionStore();
+  const session = store.create({ tier: "admin", surface: "local", label: "demo", tokenEpoch: tokenEpoch(token) });
+  const h = request("/ui/poll", "GET", { cookie: `agend_session=${session.sessionId}` });
+  await handleWebRequest(h.req as never, h.res as never, new URL(h.req.url, local), ctx(store, { listWebPrompts: () => [prompt], needsYouItems: () => needs }));
+  expect(h.json().prompts).toMatchObject([{ instance: "demo", actions: [] }]);
+  expect(h.json().needs).toMatchObject([{ instance: "demo", type: "prompt", actions: [] }]);
 });

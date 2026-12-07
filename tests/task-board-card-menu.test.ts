@@ -50,7 +50,7 @@ afterAll(() => { p.restore(); delete (globalThis as any).fetch; });
 beforeEach(async () => {
   await p.unmount();
   for (const k of ["agend_tasks_project", "agend_tasks_display", "agend_tasks_filters"]) (globalThis as any).localStorage.removeItem(k);
-  delete (globalThis as any).document.body.dataset.publicLink;
+  for (const k of ["publicLink", "linkMedia", "tier"]) delete (globalThis as any).document.body.dataset[k];
   (globalThis as any).history.replaceState(null, "", "/ui/fleet");
   calls.length = 0;
   handler = (path, method) => {
@@ -195,7 +195,8 @@ describe("a right click on a card", () => {
     expect((globalThis as any).document.activeElement.className).toBe("tb-tile-title");
   });
 
-  it("anywhere else: the browser's own menu; over the public link only open and copy", async () => {
+  // M-3278 (decision 7933bf90): the public link's admin works the board — its card menu is the dashboard's.
+  it("anywhere else: the browser's own menu; over the public link an admin session has the same card menu as here (M-3278)", async () => {
     await mount();
     const e = fire(q(".tb-bar-head"), "contextmenu", { cancelable: true });
     expect(e.defaultPrevented).toBe(false);
@@ -203,15 +204,20 @@ describe("a right click on a card", () => {
     const shift = fire(q('[data-tile="M-1"]'), "contextmenu", { cancelable: true, shiftKey: true });
     await settle(4);
     expect([shift.defaultPrevented, q(".tb-card-menu")], "Shift: the browser's, as on a chat message").toEqual([false, null]);
-    (globalThis as any).document.body.dataset.publicLink = "1";
     await mount();
     await rightClick(q('[data-tile="M-1"]'));
-    expect(labels()).toEqual(["Open", "# ", "Copy link", "Copy card number"]);
+    const here = labels();
+    expect(here).toContain("To do");
+    (globalThis as any).document.body.dataset.publicLink = "1";   // an admin session over the link (what the page marks `data-link-media`) writes as itself
+    (globalThis as any).document.body.dataset.linkMedia = "1";
+    await mount();
+    await rightClick(q('[data-tile="M-1"]'));
+    expect(labels()).toEqual(here);
   });
 });
 
-describe("Previous / Next in a card's dialog", () => {
-  const step = () => q("dialog[open] .tc-steps");
+describe("Previous / Next on a card's page", () => {
+  const step = () => q(".tp .tc-steps");
   it("the board's cards in the order shown; the arrows and K / J step, not while typing", async () => {
     await mount();
     fire(q('[data-tile="M-1"] .tb-tile-title'), "click");
@@ -250,7 +256,7 @@ describe("Previous / Next in a card's dialog", () => {
     await mount();
     fire(q('[data-tile="M-2"] .tb-tile-title'), "click");
     await settle(10);
-    const child = qa("dialog[open] .tc-children button").find((b) => b.textContent.includes("S-2"));
+    const child = qa(".tp .tc-children button").find((b) => b.textContent.includes("S-2"));
     fire(child, "click"); await settle(10);
     expect(step().querySelector(".tc-step-at").textContent).toBe("2 / 2");
     fire(step().querySelectorAll("button")[0], "click"); await settle(10);

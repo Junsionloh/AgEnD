@@ -227,6 +227,11 @@ export interface InstanceConfig {
    */
   office_pack_access?: boolean;
   /**
+   * #4657: the person's own Test Room scene (scene_actions, scene_act): off unless true; inherits defaults.scene_access.
+   * Stored outside the legacy closed dashboard map, like office_access.
+   */
+  scene_access?: boolean;
+  /**
    * Detect a human-channel turn that ended without a delivered reply and ask
    * the agent to send one bounded recovery reply. Only capable backends use
    * this switch; evidence tracking remains active for reply/tool correctness.
@@ -239,6 +244,11 @@ export interface InstanceConfig {
   lightweight?: boolean;
   /** System prompt — supports comma-separated file: paths for modularization */
   systemPrompt?: string;
+  /**
+   * M-3522: "Owner and routine operations" — who owns the system this agent works on and which operations are routine
+   * there. Injected right after Role with a fixed preface; context for the model, never a permission override.
+   */
+  operations?: string;
   /** Skip permission checks (dangerously-skip-permissions) */
   skipPermissions?: boolean;
   /** Claude model to use (e.g. "sonnet", "opus", "haiku", or full model ID) */
@@ -332,6 +342,42 @@ export interface FleetDefaults extends Partial<InstanceConfig> {
      * on, quiet 60, prompt 10, crash grace 5.
      */
     liveness?: { enabled?: boolean; quiet_minutes?: number; prompt_minutes?: number; crash_grace_minutes?: number };
+    /**
+     * Comments and `@<instance>` mentions wake (docs/design/task-board.md, "Comments and mentions"): a comment on a card
+     * wakes its assignee, an `@name` in it wakes that instance. Default true; `false` brings back #2801's rule that a
+     * comment notifies nobody.
+     */
+    comment_wakes?: boolean;
+    /**
+     * Following a card (docs/design/task-board.md, "Following a card"): the instance that handed a card out, the
+     * instances that watch it and the leader of its project hear when it is finished, waits for confirmation, is sent
+     * back, is blocked or changes hands. Default true; `false` switches all of it off (comments and mentions, and the
+     * assignee's own news, are unchanged).
+     */
+    progress_wakes?: boolean;
+    /**
+     * The board's leader: an instance that follows every card whose project has no lead of its own (and the cards in no
+     * project), as a project's lead follows its project's. Absent: none.
+     */
+    leader?: string;
+    /**
+     * M-3668: the dashboard archives a finished main task (done or cancelled) this many days after it finished: it leaves
+     * the board's columns and the projects' numbers, and is found in the project's Archive list, by search and by its
+     * number; moving it to To do reopens it. A view rule only (nothing is deleted). Whole days 0–3650; 0 = never; default 3.
+     */
+    archive_after_days?: number;
+    /**
+     * The person is told when a board main task finishes by itself (nobody had to confirm it) or waits for their confirmation:
+     * a Notice on a web-only fleet, a line in General on a chat fleet (docs/design/task-board.md, "The person is told"). Default
+     * true; `false` sends none of it. Read at each write.
+     */
+    person_news?: boolean;
+    /**
+     * The person confirms every main task an agent opens, as they do the ones they open themselves: when its last sub task is
+     * done it goes to review and waits for them (Tasks › Waiting for you) instead of finishing by itself. Off by default (an
+     * agent's main task needs nobody's confirmation); read when a main task is opened, so a change applies to the next one.
+     */
+    person_confirms_main?: boolean;
   };
   webhooks?: WebhookConfig[];
 }
@@ -404,7 +450,9 @@ export interface WebConfig {
    * with a fixed `hostname` (named tunnel) 1..10080, or 0 = no expiry. `auto_open` (named only, default false): reopen
    * the link after the fleet starts, for the admin who last opened it — no sign-in code is sent by that.
    */
-  public_link?: { allow_public?: boolean; ttl_minutes?: number; protocol?: "http2" | "quic" | "auto"; hostname?: string; tunnel_token_env?: string; origin_port?: number; auto_open?: boolean };
+  public_link?: { allow_public?: boolean; ttl_minutes?: number; protocol?: "http2" | "quic" | "auto"; hostname?: string; tunnel_token_env?: string; origin_port?: number; auto_open?: boolean;
+    /** M-3814: a second hostname on the same named tunnel, routed to the preview port: the fixed link's previews. */
+    preview_hostname?: string };
   /** Echo web chat to the owning fleet topic (default true); never ClassicBot rooms. */
   echo_to_channel?: boolean;
   /** Show the AI subscription usage panel on /view and serve /api/ai-usage (default true). */
@@ -450,6 +498,12 @@ export interface WebConfig {
    */
   /** #2293 global search. #2478: `public_link` (default true) — false keeps it off the temporary public link. */
   search?: { enabled?: boolean; retention_days?: number; public_link?: boolean };
+  /**
+   * M-3272: the web chat's archive past each agent's 500-message window (web-chat-archive.ts) — scrolled back to on the
+   * page. `retention_days` (0–3650; unset or 0: keep everything): whole months that ended before it are removed.
+   */
+  /** M-3272: the web chat's archive; M-3281: `files_max_gb` — its kept files, every agent's together (GiB, default 5; 0 keeps none). */
+  chat_archive?: { retention_days?: number; files_max_gb?: number };
   /**
    * #2636: Office share links — the live Office view for people outside the fleet, read-only, on a quick tunnel of its
    * own. `enabled` (default true): false offers no Share and ends every open share. `max_hours` (1–24, default 24): the
@@ -547,8 +601,9 @@ export interface WebVerifiedAuthorityConfig {
   /** A session's authorization lasts this many hours after it was given, 1–48 (default 48). */
   max_session_hours?: number;
   /**
-   * #2453 (§0.2): sessions over the admin's own named tunnel (`web.public_link.hostname`) may be authorized too — off by
-   * default. Turning it on is confirmed in a General or on the host (never by the asking session); off applies at once
+   * #2453 (§0.2): sessions over the admin's own named tunnel (`web.public_link.hostname`) may be authorized too — on by
+   * default since decision 7933bf90 (the user, 2026-11-17; off before), and `false` turns it off. Turning it back on is
+   * confirmed in a General or on the host (never by the asking session); off applies at once
    * and every receipt from a named-link session reads as none. A quick tunnel is `quick_link`'s (§0.3).
    */
   named_link?: boolean;
@@ -625,6 +680,8 @@ export interface WebTerminalConfig {
 }
 
 export interface FleetConfig {
+  /** M-3454: both options opt in explicitly; no monitoring work while disabled. */
+  monitoring?: import("./host-monitoring-config.js").HostMonitoringConfig;
   channel?: ChannelConfig;
   channels?: ChannelConfig[];
   project_roots?: string[];
@@ -655,6 +712,11 @@ export interface FleetConfig {
    * once on each Windows computer, 1..16, default 4.
    */
   runtimes?: { windows_cli?: boolean; remote_runtime?: boolean; max_agents_per_machine?: number };
+  /**
+   * M-3762: one update offer. `mode` auto-when-idle is stored and not acted on until Phase 5.
+   * `pause` days are 0 (Sunday) through 6. `pin` set means nothing is offered. `maxIdleWait` is hours (default 24).
+   */
+  updates?: import("./update-settings.js").UpdatesSettings;
 }
 
 /**

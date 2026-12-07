@@ -45,6 +45,7 @@ beforeAll(async () => {
   view = await import("/assets/panel-view.js");
   shell = await import("/assets/app-shell.js");
   nav = await import("/assets/instance-nav.js");
+  nav.sidebarDensityStore.set({ value: "detailed", layout: "desk" });   // M-3252: these rows are the detailed ones (a desktop now defaults to compact)
   i18n = await import("/assets/app-i18n.js");
   useStore = (await import("/assets/app-store.js")).useStore;
 });
@@ -231,7 +232,7 @@ describe("failures and controls are localized", () => {
 
   it("the Chinese pane and roster failure lines keep their placeholders", () => {
     i18n.setLang("zh-TW");
-    expect(i18n.t("view.paneFailed")).toBe("⚠ 無法載入 {name} 的 pane（HTTP {status}）。");
+    expect(i18n.t("view.paneFailed")).toBe("⚠ 無法載入 {name} 的窗格（HTTP {status}）。");
     expect(i18n.t("view.rosterFailedShort")).toBe("無法載入 Agent 清單。");
   });
 

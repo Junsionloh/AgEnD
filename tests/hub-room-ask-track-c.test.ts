@@ -1,3 +1,4 @@
+import {hubRequestInputKey} from "../src/request-hub-context.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -7,6 +8,7 @@ import { join } from "node:path";
 import { createHubRoomsFixture } from "./support/hub-rooms-fixture.js";
 import { agentPresence, createRoomStatePublisher, formatRoomAskPrompt, HubRoomAskAdapter, migrateRoomAsks, type RoomAsk, type RoomAskOptions, type RoomAskLink, type RoomAnswer, type AgentStateInput, type RoomStateLink } from "../src/hub/member/room-ask.js";
 import type { HubRepresentativeDelivery } from "../src/hub/representative.js";
+import {HUB_ROOM_MENTION_FEEDBACK_CAPABILITY} from "../src/hub/room-mention-feedback-model.js";
 
 function example(): RoomAsk {
   const fixture = createHubRoomsFixture(), room = fixture.rooms.find(r => r.id === "room-weekly")!;
@@ -25,6 +27,9 @@ describe("Track C room question presentation", () => {
     for (const row of ask.context) { expect(text).toContain(row.author); expect(text).toContain(row.text); }
     expect(text.indexOf(ask.context[0]!.text)).toBeLessThan(text.indexOf(ask.context[1]!.text));
     expect(text).toContain(locale === "en" ? "Everyone in this room" : "房間裡的每個人");
+    // The user's room (11-14): the answer goes in summary, which the room shows as it is — not a title.
+    expect(text).toContain(locale === "en" ? "with your whole text answer in summary — the room shows summary as your answer; it is not a title."
+      : "把完整的純文字回答寫在 summary 裡送回這個房間——房間顯示的就是 summary 的內容，它不是標題。");
   });
   it("keeps the older replied-to row plus the latest30 in order without duplicating it", () => {
     const ask = example(); ask.context = [
@@ -76,10 +81,10 @@ describe("Track C room question presentation", () => {
 const databases: Database.Database[] = [];
 afterEach(() => databases.splice(0).forEach(db => { if (db.open) db.close(); }));
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
-function member() {
+function member(contactLimit?: boolean) {
   const db = new Database(":memory:"); databases.push(db); migrateRoomAsks(db);
   const ask = example(), inputs: HubRepresentativeDelivery[] = [], sent: RoomAnswer[] = [];
-  let live = true, exposure = { agent: "existing-agent", consentId: randomUUID(), revision: 1, token: "life-1" };
+  let live = true, exposure = { agent: "existing-agent", consentId: randomUUID(), revision: 1, token: "life-1", ...(contactLimit !== undefined ? { contactLimit } : {}) };
   const link: RoomAskLink = { current: () => live, features: new Set(["welcome-caps-v1", "room-ask-v1"]),
     sendAnswer: vi.fn(async a => { sent.push(structuredClone(a)); }) };
   const options: RoomAskOptions = { db, bindingKey: "test-immutable-binding", encryptionKey: randomBytes(32), current: () => live,
@@ -91,6 +96,73 @@ function member() {
     retire: () => { live = false; }, replace: () => { exposure = { ...exposure, token: "replacement" }; } };
 }
 describe("Track C durable room adapter (injectable Track R seam)", () => {
+  it.each(["allow","decline","expired"] as const)("waits before model input and settles the owner's %s decision", async decision => {
+    const f = member();
+    let outcome: "waiting" | typeof decision = "waiting";
+    f.options.ownerGate = { inspect: () => ({ outcome, policyVersion: 3 }) };
+    f.adapter.accept(f.ask, f.link);
+    await f.adapter.settled();
+    expect(f.inputs).toHaveLength(0);
+    expect(f.sent).toHaveLength(0);
+    expect(f.adapter.ownerQuestionDetails(f.ask.messageId)).toMatchObject({ asker: f.ask.asker.name, text: f.ask.text });
+    outcome = decision;
+    f.adapter.wakeOwnerQuestion(f.ask.messageId);
+    await f.adapter.settled();
+    if (decision === "allow") {
+      expect(f.inputs).toHaveLength(1);
+      expect(f.inputs[0]).toMatchObject({ ownerDecisionVersion: 3 });
+    } else {
+      expect(f.inputs).toHaveLength(0);
+      expect(f.sent.map(answer => answer.text)).toEqual([decision === "decline"
+        ? "The owner declined this question." : "The owner’s decision window expired."]);
+    }
+    f.adapter.close();
+  });
+  it.each(["save", "expire", "expire-on-replay"])("holds an ask across replay and restart until %s", async action => {
+    const f = member();
+    let clock = 10_000, missing = true;
+    f.options.now = () => clock;
+    f.options.sharingPolicyMissing = () => missing;
+    f.adapter.accept(f.ask, f.link);
+    const deadline = f.adapter.policyDeadline(f.ask.messageId);
+    expect(deadline).toBe(clock + 86_400_000);
+    await f.adapter.settled();
+    expect(f.inputs).toHaveLength(0);
+    f.adapter.close();
+    const resumed = new HubRoomAskAdapter(f.options);
+    resumed.connected(f.link);
+    clock = deadline! - 1;
+    resumed.expirePolicyWait(f.ask.messageId); // one millisecond early
+    resumed.accept(f.ask, f.link);
+    expect(resumed.policyDeadline(f.ask.messageId)).toBe(deadline);
+    await resumed.settled();
+    expect(f.inputs).toHaveLength(0);
+    if (action === "expire") { clock++; resumed.expirePolicyWait(f.ask.messageId); }
+    if (action === "expire-on-replay") clock++;
+    missing = false;
+    resumed.accept(f.ask, f.link);
+    await resumed.settled();
+    resumed.accept(f.ask, f.link);
+    await resumed.settled();
+    expect(f.inputs).toHaveLength(action === "save" ? 1 : 0);
+    resumed.close();
+  });
+  it("binds refusal feedback to the exact retained answer without reopening its frozen body",async()=>{
+    const f=member(),feedback=vi.fn(()=>true);f.options.feedback=feedback;(f.link.features as Set<string>).add(HUB_ROOM_MENTION_FEEDBACK_CAPABILITY);
+    f.adapter.accept(f.ask,f.link);await f.adapter.settled();await f.report("A frozen answer");const answer=f.sent[0]!;
+    const value={id:randomUUID(),refusals:[{code:"personal-people-only" as const,name:"Private notes"}]};
+    expect(f.adapter.acknowledge({...answer,answerId:randomUUID(),mentionRefusals:value},f.link)).toBe(false);expect(feedback).not.toHaveBeenCalled();
+    feedback.mockImplementationOnce(()=>{throw Error("feedback journal unavailable");});
+    expect(f.adapter.acknowledge({...answer,mentionRefusals:value},f.link)).toBe(false);expect(f.db.prepare("SELECT state FROM hub_room_asks").get()).toEqual({state:"answered"});
+    expect(f.adapter.acknowledge({...answer,mentionRefusals:value},f.link)).toBe(true);
+    expect(feedback).toHaveBeenLastCalledWith(value,expect.objectContaining({agent:"existing-agent",exposureId:f.ask.exposureId,token:"life-1"}),`answer:${f.ask.messageId}:${answer.answerId}`);
+    expect(f.sent[0]).toEqual(answer);expect(f.sent[0]).not.toHaveProperty("mentionFeedback");f.adapter.close();
+  });
+  it.each([true, false, undefined])("carries local contact policy %s into the same Fleet handoff", async contactLimit => {
+    const f = member(contactLimit); f.adapter.accept(f.ask, f.link); await f.adapter.settled();
+    expect(f.inputs).toHaveLength(1); expect(f.inputs[0]!.contactLimit).toBe(contactLimit !== false); f.adapter.close();
+  });
+
   it("delivers into the owner's existing agent and preserves the per-agent message identity on replay", async () => {
     const f = member(); expect(f.adapter.accept(f.ask, f.link)).toBe("accepted");
     await f.adapter.settled(); expect(f.inputs).toHaveLength(1);
@@ -168,6 +240,16 @@ describe("Track C durable room adapter (injectable Track R seam)", () => {
     expect(await f.adapter.report({ caller: "existing-agent", correlationId: cid, text: "answer", extras: { files: ["private-file"] } })).toMatchObject({ ok: false });
     expect(await f.adapter.report({ caller: "existing-agent", correlationId: cid, text: "answer", callerCurrent: () => false })).toMatchObject({ ok: false });
     expect(f.sent).toHaveLength(0); expect(await f.report()).toMatchObject({ ok: true });
+  });
+  it("re-queues a room ask when the fence rises during the hand-off, instead of holding it", async () => {
+    const f = member();
+    let held = false;
+    f.options.updateHeld = () => held;
+    f.options.deliver = async input => { await input.beforeInput(); held = true; return false; };
+    expect(f.adapter.accept(f.ask, f.link)).toBe("accepted");
+    await f.adapter.settled();
+    expect(f.db.prepare("SELECT state FROM hub_room_asks").get()).toEqual({ state: "queued" });
+    f.adapter.close();
   });
   it("holds an interrupted first input instead of replaying executable work, but accepts its eventual answer", async () => {
     const f = member(); let cid = ""; const attempted = vi.fn(async (input: HubRepresentativeDelivery) => {
@@ -308,4 +390,38 @@ describe("Track C current-link agent.state publisher", () => {
     await f.p.refresh(); expect(f.read).not.toHaveBeenCalled(); expect(f.link.sendState).not.toHaveBeenCalled();
     (f.link.features as Set<string>).add("room-ask-v1"); await f.p.refresh(); expect(f.link.sendState).toHaveBeenCalledTimes(1);
   });
+});
+
+it("counts only handed-off room asks as private model work, avoiding a queued-input deadlock",async()=>{
+ const f=member(),go=deferred<boolean>();f.options.deliver=async input=>{if(!await go.promise||!await input.beforeInput())return false;f.inputs.push(input);return true;};
+ f.adapter.accept(f.ask,f.link);expect(f.adapter.hasOpenQuestion("existing-agent")).toBe(false);go.resolve(true);await f.adapter.settled();expect(f.adapter.hasOpenQuestion("existing-agent")).toBe(true);
+ expect(await f.report()).toMatchObject({ok:true});expect(f.adapter.hasOpenQuestion("existing-agent")).toBe(false);
+});
+
+it("M-3660: a room ask's contact window ends once it is answered, never while it is open or held (a held ask takes a late answer)",async()=>{
+ const f=member();f.adapter.accept(f.ask,f.link);await f.adapter.settled();const cid=f.inputs[0]!.correlationId;
+ expect(f.adapter.questionSettled(cid,"existing-agent")).toBe(false);
+ expect(f.adapter.questionSettled(cid,"someone-else")).toBeNull();expect(f.adapter.questionSettled(`hub-room-${randomUUID()}`,"existing-agent")).toBeNull();
+ expect(await f.report()).toMatchObject({ok:true});expect(f.adapter.questionSettled(cid,"existing-agent")).toBe(true);
+ const g=member();let gid="";g.options.deliver=vi.fn(async input=>{gid=input.correlationId;expect(await input.beforeInput()).toBe(true);throw Error("lost handoff result");});
+ g.adapter.accept(g.ask,g.link);await g.adapter.settled();g.adapter.close();const reopened=new HubRoomAskAdapter(g.options);
+ try{expect(g.db.prepare("SELECT state FROM hub_room_asks").get()).toEqual({state:"held"});expect(reopened.questionSettled(gid,"existing-agent")).toBe(false);}finally{reopened.close();}
+});
+
+it("M3300 H7 adapter renders each ask with the current configured history limit",async()=>{
+ const f=member();let limit=512;f.options.maxCrossInstanceMessageBytes=()=>limit;f.ask.context=Array.from({length:10},(_,i)=>({author:"A colleague",text:String(i)+"x".repeat(1000),at:i+1}));
+ for(const expected of [512,4096]){limit=expected;f.adapter.accept({...f.ask,messageId:randomUUID()},f.link);await f.adapter.settled();const parsed=JSON.parse(f.inputs.at(-1)!.text.split("```json\n")[1]!.split("\n```")[0]!);expect(Buffer.byteLength(JSON.stringify({context:parsed.context},null,2))).toBeLessThanOrEqual(expected);expect(parsed.question.text).toBe(f.ask.text);}
+});
+
+it("S-232 room report and react refuse another Hub root before sending",async()=>{
+ const f=member(),hubId=randomUUID();f.options.hubId=hubId;f.adapter.accept(f.ask,f.link);await f.adapter.settled();
+ const id=hubRequestInputKey(hubId,f.ask.messageId,"existing-agent").contextId,context:any={ref:{version:1,contextId:id,rootContextId:id},rootEvidenceRef:"accepted",ingress:"hub",initiatingActor:{kind:"person",platform:"hub",hubId,id:"demo-person"},source:{instance:"existing-agent",incarnation:"runtime"},sourceAudience:{kind:"room",ref:f.ask.roomId}};
+ const input={caller:"existing-agent",correlationId:f.inputs[0]!.correlationId},bad={context:{...context,ref:{...context.ref,rootContextId:randomUUID()}},current:()=>true};
+ expect(await f.adapter.report({...input,text:"wrong",requestScope:bad})).toMatchObject({ok:false});expect(await f.adapter.react({...input,emoji:"x",requestScope:bad})).toMatchObject({ok:false});expect(f.sent).toHaveLength(0);
+ expect(await f.adapter.report({...input,text:"right",requestScope:{context,current:()=>true}})).toMatchObject({ok:true});expect(f.sent).toHaveLength(1);
+});
+it("S-230 room final input survives dispatch cleanup but not a link or question transition",async()=>{
+ const f=member();f.adapter.accept(f.ask,f.link);await f.adapter.settled();const input=f.inputs[0]!;
+ expect(input.stillCurrent()).toBe(false);expect(input.inputCurrent?.()).toBe(true);await f.report();expect(input.inputCurrent?.()).toBe(false);f.adapter.close();f.db.close();expect(input.inputCurrent?.()).toBe(false);expect(input.stillCurrent()).toBe(false);
+ const g=member();g.adapter.accept(g.ask,g.link);await g.adapter.settled();const pending=g.inputs[0]!;expect(pending.inputCurrent?.()).toBe(true);g.adapter.connected({...g.link});expect(pending.inputCurrent?.()).toBe(false);g.adapter.connected(g.link);expect(pending.inputCurrent?.()).toBe(true);g.retire();expect(pending.inputCurrent?.()).toBe(false);g.adapter.close();
 });

@@ -21,7 +21,7 @@ it("keeps the worked Teams fixture compatible through CRUD and feedback without 
   const before = await c.roomMessages("room-weekly", { limit: 100 });
   expect((await c.teams()).teams[0].lead).toBe(FIXTURE_ME.id);
   const people = await c.teamSuggestions("person", "wang"); expect(people.candidates[0]).toMatchObject({ name: FIXTURE_ME.name, login: "wang" });
-  const created = await c.createTeam({ name: "Project", department: "group-rd1", lead: FIXTURE_ME.id });
+  const created = await c.createTeam({ name: "Project", department: "group-tm1", lead: FIXTURE_ME.id });
   expect(created.team.memberInfo).toHaveLength(1);
   const updated = await c.updateTeam(created.team.id, { revision: 1, name: "Renamed" }); expect(updated.team.name).toBe("Renamed");
   expect((await c.team(created.team.id)).team.name).toBe("Renamed");
@@ -50,4 +50,31 @@ it("encodes Team feedback queries and quietly retires an aborted search", async 
   expect(calls[1]!.init.signal.aborted).toBe(true);
   await c.teamSuggestions("person", "Riley", null);
   expect(calls[2]!.path).toBe("/hub/v1/teams/candidates?kind=person&q=Riley");
+});
+
+it("uses the admin-only allowed-person search and forwards an abort without throwing", async () => {
+  const calls: { path: string; init: any }[] = [];
+  const c = createHubWebClient({ fetchImpl: async (path: string, init: any) => {
+    calls.push({ path, init });
+    if (JSON.parse(init.body || "{}").q === "Held") return new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+    });
+    return response({ ok: true, people: [], truncated: false });
+  } });
+  expect(await c.searchAllowedPeople("Riley & 王")).toMatchObject({ ok: true });
+  expect(calls[0]!.path).toBe("/hub/v1/admin/group-policy/people/search");
+  expect(JSON.parse(calls[0]!.init.body)).toEqual({ q: "Riley & 王" });
+  const controller = new AbortController(), pending = c.searchAllowedPeople("Held", controller.signal);
+  for (let n = 0; n < 10 && calls.length < 2; n++) await Promise.resolve();
+  controller.abort(); expect(await pending).toMatchObject({ ok: false, status: 0 });
+  expect(calls[1]!.init.signal.aborted).toBe(true);
+});
+
+it("uses the shared client CSRF path for team creation settings", async () => {
+  const calls:any[]=[];
+  const c=createHubWebClient({fetchImpl:async (path:string,init:any) => {calls.push({path,init});return response({signedIn:true,csrf:"test-csrf",settings:{revision:1,creators:[]}});}});
+  await c.session(); await c.teamSettings(); await c.saveTeamSettings({revision:1,creators:[]});
+  expect(calls[1].path).toBe("/hub/v1/teams/settings"); expect(calls[1].init.method).toBe("GET");
+  expect(calls[2].path).toBe("/hub/v1/teams/settings"); expect(calls[2].init.method).toBe("PUT");
+  expect(calls[2].init.headers["X-AgEnD-Hub-CSRF"]).toBe("test-csrf");
 });

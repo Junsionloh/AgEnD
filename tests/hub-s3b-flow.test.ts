@@ -9,11 +9,12 @@
  */
 import { afterEach, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { freeHubPort } from "./helpers/hub-rig.js";
+import { hubListenerPorts } from "./helpers/hub-listener-ports.js";
 import { provisionHubIdentity } from "../src/hub/tls.js";
 import { HubTransportStore, migrateHubTransportStore } from "../src/hub/store.js";
 import { HubPairingService } from "../src/hub/pairing.js";
@@ -22,19 +23,38 @@ import { beginHubPairing, claimHubPairing } from "../src/hub/pairing-client.js";
 import { HubMemberClient, type HubMemberLink } from "../src/hub/client.js";
 import { readPrivateFile } from "../src/hub/private-files.js";
 import { signAsker, verifyAsker, personKeyString } from "../src/hub/identity.js";
+import { HubCore } from "../src/hub/http/core.js";
+import { HubSessions } from "../src/hub/sessions.js";
+import { HubCatalogService } from "../src/hub/catalog.js";
 import { createHubHttp, HUB_HTTP_MIGRATIONS } from "../src/hub/http/compose.js";
 import type { HubAuditRecord, HubDirectory, HubQuestion, HubTx, PersonKey } from "../src/hub/types.js";
 
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 const cleanup: (() => Promise<void> | void)[] = [];
-afterEach(async () => { for (const f of cleanup.splice(0).reverse()) await f(); });
+afterEach(async () => {
+  const errors: unknown[] = [];
+  try { for (const dispose of cleanup.splice(0).reverse()) {
+    try { await dispose(); } catch (error) { errors.push(error); }
+  } } finally { vi.restoreAllMocks(); }
+  if (errors.length) throw new AggregateError(errors, "S3b flow cleanup failed");
+});
 
-it("pairs, publishes, grants, asks, leases and answers end to end over S1's real TLS/WSS link", async () => {
+async function competeForPort(port: number) {
+  const server = createNetServer();
+  try { return await new Promise<string>(resolve => {
+    server.once("error", error => resolve((error as NodeJS.ErrnoException).code ?? "unknown"));
+    server.listen(port, "127.0.0.1", () => resolve("bound"));
+  }); }
+  finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
+}
+
+it.each([-300,0,300])("pairs, publishes, grants, asks, leases and answers end to end over S1's real TLS/WSS link (Hub skew %ims)", async hubSkew => {
   mkdirSync(".artifacts", { recursive: true });
   const root = mkdtempSync(join(process.cwd(), ".artifacts/hub-s3b-flow-")); chmodSync(root, 0o700);
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const memberHome = join(root, "member"); mkdirSync(memberHome, { mode: 0o700 });
-  const port = await freeHubPort(), memberOrigin = `https://127.0.0.1:${port}`, webOrigin = "https://hub-web.example.test";
+  const ports = hubListenerPorts(); cleanup.push(ports.close);
+  const port = await ports.next(), memberOrigin = `https://127.0.0.1:${port}`, webOrigin = "https://hub-web.example.test";
   const identity = await provisionHubIdentity({ home: root, memberOrigin });
   const issuerKey = createPrivateKey(readPrivateFile(root, "hub/keys/issuer-key.pem"));
 
@@ -63,25 +83,39 @@ it("pairs, publishes, grants, asks, leases and answers end to end over S1's real
   let enabled = true, server!: HubServer;
   const pairing = new HubPairingService({ store, directory, enabled: () => enabled, fenceFleet: (id, reason) => server?.fenceFleet(id, reason),
     identity: { hubId: identity.hubId, memberOrigin, webOrigin, spkiSha256: identity.spkiSha256, issuerPublicKey: identity.issuerPublicKey } });
-  const http = createHubHttp({ uow, audit, directory, pairing, store, content, current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), transport: () => (enabled ? server : null),
+  const deps: Parameters<typeof createHubHttp>[0] = { uow, audit, directory, pairing, store, content, now:()=>Date.now()+hubSkew, current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), transport: () => (enabled ? server : null),
     config: Object.freeze({ hubId: identity.hubId, name: "Team Hub", memberOrigin, webOrigin, administrator: people.get("admin")! }),
-    issuer: { keyId: identity.issuerKeyId, sign: (e) => signAsker(e, issuerKey) } }, sql);
+    issuer: { keyId: identity.issuerKeyId, sign: (e) => signAsker(e, issuerKey) } };
+  const http = createHubHttp(deps, sql);
+  const setupCore = new HubCore(deps, sql);
+  const setupSessions = new HubSessions(setupCore);
+  const setupCatalog = new HubCatalogService(setupCore);
   server = new HubServer({ home: root, hubId: identity.hubId, memberOrigin, listen: { host: "127.0.0.1", port }, pairing,
-    current: () => enabled, hold: () => {}, receive: (frame, link) => http.receive(frame, link) });
+    current: () => enabled, hold: () => {}, receive: async(frame, link) => {
+      const result=await http.receive(frame,link);
+      if(frame.type==="authorize.request")await new Promise(resolve=>setTimeout(resolve,20));
+      return result;
+    } });
+  cleanup.push(async () => {
+    await server.close();
+    // Observe the actual TLS close before the database/lease/root cleanup can free anything.
+    expect(await competeForPort(port)).toBe("bound");
+  });
+  expect(await competeForPort(port)).toBe("EADDRINUSE");
   await server.start();
-  cleanup.push(() => server.close());
   const web: Server = createServer((req, res) => { if (!http.handle(req, res)) { res.writeHead(404); res.end(); } });
-  await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
   cleanup.push(() => new Promise<void>((resolve) => web.close(() => resolve())));
+  await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(web.address() as { port: number }).port}`;
   const browser = async (login: string) => {
     const r = await fetch(`${base}/hub/v1/session`, { method: "POST", headers: { "Content-Type": "application/json", Origin: webOrigin }, body: JSON.stringify({ login, password: `pw-${login}` }) });
     expect(r.status).toBe(200);
     const csrf = ((await r.json()) as { csrf: string }).csrf, cookie = (r.headers.get("set-cookie") ?? "").split(";")[0]!;
-    return async (method: string, path: string, body?: unknown) => {
+    const call = async (method: string, path: string, body?: unknown) => {
       const res = await fetch(`${base}${path}`, { method, headers: { Origin: webOrigin, Cookie: cookie, "X-AgEnD-Hub-CSRF": csrf, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
       return { status: res.status, json: await res.json() as any };
     };
+    return Object.assign(call, { cookie });
   };
   const admin = await browser("admin"), olivia = await browser("olivia"), alex = await browser("alex");
 
@@ -117,7 +151,14 @@ it("pairs, publishes, grants, asks, leases and answers end to end over S1's real
       await op("begin");
       const answerId = randomUUID(), text = "Q3 sales were 42.";
       const releaseLease = await member.authorize({ messageId: e.messageId, operationId: randomUUID(), exposureRevision: e.exposureRevision, phase: "release-answer", answer: { answerId, contentDigest: sha(text) } });
+      // The old Fleet's unchanged 5s future horizon accepts the Hub's minted 4s lease at either skew.
+      expect(releaseLease.expiresAt).toBeGreaterThan(Date.now());
+      expect(releaseLease.expiresAt).toBeLessThanOrEqual(Date.now()+5000);
+      const stored=db.prepare("SELECT expires_at FROM hub_leases WHERE decision_id=?").get(releaseLease.decisionId) as {expires_at:number};
+      expect(releaseLease.expiresAt).toBe(stored.expires_at);
+      const exactRelease=JSON.stringify(releaseLease);
       await l.exchange({ v: 1, type: "answer", requestId: randomUUID(), linkEpoch: l.linkEpoch, payload: { messageId: e.messageId, answerId, text, contentDigest: sha(text), releaseLease } }, "receipt");
+      expect(JSON.stringify(releaseLease)).toBe(exactRelease);
     } });
   cleanup.push(() => member.close());
   await member.start();
@@ -125,11 +166,11 @@ it("pairs, publishes, grants, asks, leases and answers end to end over S1's real
 
   // The owner sees her exposure (mirrored from the snapshot) and grants the asker on its exact revision.
   await vi.waitFor(async () => expect((await olivia("GET", "/hub/v1/exposures")).json.mine).toHaveLength(1));
-  const g = await olivia("POST", "/hub/v1/grants", { exposureId, exposureRevision: 1, login: "alex", days: 1 });
-  expect(g.status).toBe(200);
+  const ownerSession = setupSessions.context({ headers: { cookie: olivia.cookie } } as IncomingMessage);
+  const grant = await setupCatalog.grant(ownerSession, { exposureId, exposureRevision: 1, login: "alex", days: 1 });
   const cat = await alex("GET", "/hub/v1/exposures");
   expect(cat.json.askable.map((x: any) => x.exposure.displayName)).toEqual(["Sales numbers"]);
-  const room = await alex("POST", "/hub/v1/rooms", { exposureId, grantId: g.json.grant.id });
+  const room = await alex("POST", "/hub/v1/rooms", { exposureId, grantId: grant.id });
   const ask = await alex("POST", `/hub/v1/rooms/${room.json.room.id}/messages`, { idempotencyKey: randomUUID(), text: "What were Q3 sales?" });
   expect(ask.json.receipt.stage).toBe("queued");
 

@@ -19,6 +19,7 @@
  *   not just the empty #app the page ships with.
  */
 import type { MatrixCase } from "./index.mts";
+import { signIn } from "./sign-in.js";
 
 /** The non-loopback name a LAN browser uses; the fixture's browser resolves it to 127.0.0.1. */
 export const LAN_HOST = "dashboard.lan.example";
@@ -97,21 +98,20 @@ function untouched(fm: any, viewer: string | null): void {
   if (keys.length) throw new Error(`from-defaults: ${viewer ?? "the public-link viewer"} would read prefs already set (${keys.join(", ")}): not a default state`);
 }
 
-/** Sign in on the page that is open at /signin with `code`, as a person would: type it, press the button. */
-async function signIn(page: any, code: string, home: string) {
-  await page.waitForSelector("#code", { timeout: 10000 });
-  await page.fill("#code", code);
-  await page.click("#go");
-  await page.waitForURL(home, { timeout: 15000 });
-}
 
-/** The app mounted: a visible navigation (sidebar or phone tab bar) holding at least one control. */
+/**
+ * The app mounted: a visible navigation holding at least one control — the sidebar, the phone's tab bar, inside an
+ * agent's pages on a phone the header's ‹ back to the agents, or the header's ☰ (a phone has no tab bar since M-3166).
+ * A function, never a string: Playwright evals a string expression in the page on every poll after the first, and the
+ * dashboard's CSP (no 'unsafe-eval') refuses those — an EvalError page error and a "script-src eval" violation (M-3121).
+ */
 export async function mounted(page: any, timeoutMs = 10000): Promise<boolean> {
+  if (typeof timeoutMs !== "number") throw Error(`mounted(page, timeoutMs): a timeout in ms, not ${JSON.stringify(timeoutMs)}`);
   try {
-    await page.waitForFunction(`(() => [...document.querySelectorAll("#app .sidebar, #app .tabs")].some((n) => {
+    await page.waitForFunction(() => [...document.querySelectorAll("#app .sidebar, #app .tabs, #app .sb-back, #app .sb-open")].some((n) => {
       const r = n.getBoundingClientRect(), cs = getComputedStyle(n);
-      return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" && !!n.querySelector("a, button");
-    }))()`, null, { timeout: timeoutMs });
+      return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" && (n.matches("a, button") || !!n.querySelector("a, button"));
+    }), null, { timeout: timeoutMs });
     return true;
   } catch { return false; }
 }
@@ -205,13 +205,21 @@ export async function openPublicLink(fx: { fm: any; browser: any }, opts: { host
       const ctx = await freshContext(fx.browser, c, popts.reducedMotion === true);
       // Stubbed transport: https://HOST/* → the gateway's local port, with that Host (the gateway pins it), as the tunnel
       // would carry it. The public link has no live stream (the page polls); one asked for anyway is refused.
+      // M-3331: every request on its own connection, at once — unthrottled, as cloudflared's origin side can be (Go's
+      // http.Transport, no per-host cap: AgEnD sets no originRequest options; Fable on #4174). M-3329 had capped this at 8
+      // in flight, a gentler tunnel than the real one, while the gateway still reset connections past its 32; since #4176
+      // the gateway holds those for a slot, and this fixture checks that against the burst a page really makes.
       await ctx.route(`https://${HOST}/**`, async (route: any) => {
         const req = route.request(), u = new URL(req.url());
+        if (/text\/event-stream/.test(req.headers().accept ?? "")) { await route.abort().catch(() => {}); return; }
         try {
-          if (/text\/event-stream/.test(req.headers().accept ?? "")) { await route.abort(); return; }
           const response = await route.fetch({ url: `http://127.0.0.1:${gatewayPort}${u.pathname}${u.search}`, headers: { ...req.headers(), host: HOST } });
           await route.fulfill({ response });
-        } catch { /* the page or its context closed while a poll was in flight: nothing is waiting for it */ }
+        } catch {
+          // The page or its context closed while a poll was in flight — or the transport failed: answer it as failed,
+          // never leave the page waiting on it (M-3329).
+          await route.abort("failed").catch(() => {});
+        }
       });
       const page = await ctx.newPage();
       const seen = collectErrors(page);

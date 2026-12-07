@@ -11,8 +11,7 @@ import { getAgendHome } from "./paths.js";
 import { setupGuideUrl } from "./setup-guide.js";
 import { canonicalCliEntry } from "./cli-entry.js";
 import { dashboardLines, dashboardPort, webOnlyConfigFile } from "./next-steps.js";
-import { NEW_FLEET_DASHBOARD } from "./dashboard-permissions.js";
-import { DEFAULT_DAILY_SUMMARY } from "./config.js";
+import { DEFAULT_DAILY_SUMMARY, NEW_FLEET_IDLE_MINUTES } from "./config.js";
 
 const DATA_DIR = getAgendHome();
 const FLEET_CONFIG_PATH = join(DATA_DIR, "fleet.yaml");
@@ -198,10 +197,10 @@ export function buildFleetConfig(answers: WizardAnswers): Record<string, unknown
   }
 
   fleetData.defaults = {
+    auto_pause_after: NEW_FLEET_IDLE_MINUTES,
     ...(answers.backend !== "claude-code" ? { backend: answers.backend } : {}),
     // #2598: a new kiro fleet runs kiro's TUI engine (an entry without kiro_ui would be classic).
     ...(answers.backend === "kiro-cli" ? { kiro_ui: "tui" } : {}),
-    dashboard: { ...NEW_FLEET_DASHBOARD },                      // a new fleet: the task board is off until switched on
     restart_policy: {
       max_retries: 10,
       backoff: "exponential",

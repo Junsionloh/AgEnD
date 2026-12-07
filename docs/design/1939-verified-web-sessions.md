@@ -10,7 +10,7 @@ be authorized too.** Quick tunnels are unchanged.
 ## 0. Amendment (2026-10-18): authenticate the session once
 
 **The user's decision.** Both are Discord receipts from the user, read with `delivery_status`: delivered, owned
-`proof_kind`, origin `discord` / `368442276000694273`.
+`proof_kind`, origin `discord` / `100000000000000001`.
 - `hmsg-d6b0a106-7c45-4fa5-8f5b-793e93d124d8`, the request: "1939 可以改成授權後=我本人discrod / 用原本查訊息id的方式就好嗎 /
   只要auth ,不用改成收束權限" (once authorized, it is me on Discord; check it by message id as today; only auth, no
   per-action narrowing).
@@ -151,7 +151,7 @@ again, hoping the person taps Confirm.
 presses Authorize, gets the card (the DM stubbed), and Confirm turns it verified. It also covers Not me (signed out),
 the limits, and the blocked states: the public link, a guest, the switch off.
 
-### 0.2 The admin's named link (2026-10-22, #2453): opt-in, off by default
+### 0.2 The admin's named link (2026-10-22, #2453): opt-in, off by default — on by default since 2026-11-17 (§0.4, decision 7933bf90)
 
 **The request.** The user asked (2026-10-22, relayed by the leader with its Discord receipt) for **Authorize this
 browser** on the admin's own fixed hostname: a named tunnel, `web.public_link.hostname` set (#2321). Until now every
@@ -464,6 +464,112 @@ computer)". `public_link` is no longer a reason anyone sees; it stays a reason c
   - the write over the public link is refused.
 - **Smoke:** a stubbed quick gateway (the fixture's `openPublicLink`), phone width. No trycloudflare quick-tunnel
   smokes from the host (the decision on 429s).
+
+### 0.4 A private /web code is the proof (2026-11-17, M-3277, decision 7933bf90)
+
+The user decided that a `/web` code AgEnD delivered privately to an admin's own Discord or Telegram account is proof of
+identity. The session it makes starts verified, with no second Confirm card.
+
+**Why the card adds nothing here.** The card goes to the same DM the code just went to. Anyone who can read that DM to
+tap Confirm could already read the code. Where the code leaks some other way (a lock-screen preview, a phishing page
+that relays it), the single-use code, the notice below and Not me protect the person better than a card they confirm out
+of habit.
+
+**What counts as private.** The caller marks the code `private` when it issues it (`WebLoginCodes.issue`). It is kept
+only on an admin code with an account (owner or recipient), never on a host code or a guest code. The paths:
+
+| Path | Delivery | Private |
+|---|---|---|
+| Discord `/web` (slash), any channel | the DM, else the slash command's own ephemeral answer, else the code is withdrawn | yes |
+| `/web` menu (Discord or Telegram General) → this computer or the public link | the DM, else (Discord) the click's ephemeral answer, else withdrawn; never the menu message | yes |
+| Telegram `/web` when the bot can't DM yet | no code: the menu offers **Open private chat** (`t.me/<bot>?start=web`); `/start web` in that DM opens the menu there, and the code goes there | yes |
+| A returning device's **Send me a code** | the DM only, else withdrawn | yes |
+| A guest's `/web` (and a guest's returning device) | private; since M-3651 it verifies the guest's identity only (`web-guest`, §0.5), never an admin's authority | yes (§0.5) |
+| `agend web --code` on a chat fleet | the host's shell; no account | no (as before) |
+| A TOTP or device sign-in | no code sent to an account | no (as before) |
+
+A code that is withdrawn when its delivery isn't confirmed never reaches anyone else, so marking it at issue is enough.
+
+**What happens at sign-in.** In auth-api, after the session is created (and, over a link, activated after its public
+notice), FleetManager.authorizeSignedInSession runs. It judges §3 exactly as a Confirm would (authorizeWebSession):
+- the server switch;
+- **Only this computer** (`loopback_only`);
+- the named-link and quick-link options, for a session over a link;
+- the account still an admin;
+- the namespace.
+
+A refusal leaves the session signed in and unverified, as before; the card is still there. The peer is the link's own
+provenance over the gateway, else what the TCP peer and Host say.
+
+**The notice.** The account's DM gets "🔐 *browser* · *where* signed in with the code sent to you, and is verified
+until *when*", with **Not me**. It is the card a Confirm leaves behind, already confirmed: Not me signs that browser out,
+and at the end the notice says the authorization ended. If no DM can be sent (Discord with DMs closed, when the code went
+by an ephemeral answer), General gets one line with no details, pointing to `/web revoke`. The event log records
+`session_authorization_verified` with `via: "private_code"`.
+
+**Unchanged.**
+- Re-verifying a still-live session whose authorization ran out (48 h at most, against a 7–30 day session) takes the
+  card. That is where a stolen cookie is exactly what the card stops. The card, and its expired and ended texts, now add
+  "or sign in again with /web".
+- Codes that weren't private, guest codes and `agend web --code` on a chat fleet behave as before.
+- `/web revoke` and **Revoke web authority** end everything, as before.
+
+**The named link is on by default too** (decision 7933bf90, item 2): `web.verified_authority.named_link` unset means on,
+like `quick_link` (`namedLinkEffective`). `false` turns it off, and a value the validator refuses is off, never the
+default. Turning it back on is a widening judged on the value in force (Settings: held, confirmed, marked
+`opensLink`). The state file keeps §0.2's rule: a first on moves nothing, and a re-open after it was seen moves the
+epoch. A fleet that never turned the option on gets the new default with no revocation.
+
+**Accepted risk** (the decision): a stolen signed-in admin browser has host-level power remotely. The mitigations are the
+private-code sign-in, this notice with Not me, and `/web revoke`.
+
+**Tests.** `tests/web-private-code-verified-m3277.test.ts` runs a real FleetManager through the real `/auth/login`:
+- verified paths: the Telegram General menu, Telegram `/start web`, the Discord ephemeral answer with the General line,
+  a returning device and the quick link;
+- not-verified paths: an unmarked code, `agend web --code`, the switch off, and "only this computer" from the LAN;
+- the code store's mark and the notice's Not me and end.
+
+### 0.5 A guest's private code is verified identity, never authority (2026-11-24, M-3651, the user; the leader's D1)
+
+A guest's `/web` code goes privately to the guest's own Discord or Telegram account, exactly as §0.4's admin code does.
+So the guest's browser is that account, verified. It carries **who it is, never more**:
+- **A separate kind.** Its receipts say `authority.kind: web-guest`, with the same `actor`, `session` and
+  `authority_epoch` as `web-verified` (`evaluateGuestIdentity`). The kind is never `web-verified`.
+  - Every gate that grants on web authority asks for `web-verified` or an admin, so a guest passes none of them: Hub
+    room-post receipts, contacts, Settings self-confirm, Revoke web authority, agent proposals and device approval,
+    and a Confirm card.
+  - An older reader doesn't know the kind and reads it as none (`isHumanAuthority`).
+- **Agents.** The header stays `@web:g`. The web-chat rule (`WEB_RECEIPT_RULE`) adds one line: a guest's receipt may say
+  `web-guest` with its actor, which is who they are, verified, and never a go-ahead.
+- **Why not `web-verified` for the guest's own account.** The agents' rule counts a `@web:v` web-verified receipt as a
+  go-ahead with no admin check. In an allowlist fleet topic, a guest's own Discord message is never even delivered, so
+  that would give the guest more than its own message.
+- **The checks.** The same §3 checks as an admin's, minus the admin ones:
+  - the switch, the public link and its options, and **Only this computer**;
+  - the token epoch and the namespace (its own adapter);
+  - an authorization under the current epoch that has not run out.
+- **At sign-in only.** `GuestLoginCodes.issue({ private: true })` is set at both callers (a guest's `/web`, and a
+  returning device's code). Both deliver by DM or ephemeral answer, else withdraw the code.
+  - `authorizeSignedInSession` records the authorization, and the DM gets "signed in as a guest … verified as you until
+    …" with **Not me**.
+  - A guest never gets a Confirm card: once it runs out, it sends `/web` again.
+  - `/auth/session` gives a guest its `verifiedUntil`, and the session menu reads **Guest · Verified until …**.
+- **Ends as an admin's.** Revoke web authority (the epoch), the switch, **Only this computer**, the link options and
+  the guest's own `/web revoke`.
+- **Unchanged.**
+  - The contact origin in restricted rooms still counts only `web-verified`.
+  - A guest's routes, grants and Chat/Trusted level.
+  - Settings → Devices shows a guest as **Guest**.
+- **Known and pre-existing (not changed).** In open-mode topics and ClassicBot rooms, a non-admin's own Discord or
+  Telegram message is a `platform` receipt, and the rule text counts any platform receipt as a go-ahead. In a ClassicBot
+  room the room's own person approves things there. Who may give a go-ahead there is a separate policy question.
+
+**Tests.** `tests/web-guest-verified-m3651.test.ts`:
+- the verdict and every refusal, the stored kind, the §10 downgrades and the header;
+- the real `/auth/login` and `/auth/session`, the notice with Not me, and both revocations;
+- the gates a verified guest still fails: a Hub room post (even were its account an admin), contacts, the revoker and a
+  Confirm card;
+- the rule line in the skills.
 
 ## 1. Summary
 

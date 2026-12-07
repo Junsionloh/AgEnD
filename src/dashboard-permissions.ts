@@ -10,30 +10,31 @@
  * - `office` (#2578), stored separately as `office_access`: its own character in Fleet → Org chart → Office — walking, a speech bubble, a pose
  *   (`office_view`, `office_set`);
  * - `office_packs` (#2692), stored separately as `office_pack_access`: the Office view's skin packs, which everyone on the
- *   fleet sees — check, upload, replace, delete and restore them, and point a stored office at one (web-office-pack-tools.ts).
+ *   fleet sees — check, upload, replace, delete and restore them, and point a stored office at one (web-office-pack-tools.ts);
+ * - `scene` (#4657), stored separately as `scene_access`: act in a person's own Test Room scene (`scene_actions`,
+ *   `scene_act`), and only in a turn that person started there (test-room.ts).
  *
  * Unset is allowed: a fleet that switches nothing off works as before, and the profile still decides what an agent
- * has — except for a feature in OFF_UNLESS_ON (`office`, `office_packs`), which is off until a person sets it true. `false` takes the feature's tools away whatever the profile carries: refused at the fleet's checks
+ * has — except for a feature in OFF_UNLESS_ON (`appearance`, `office`, `office_packs`, `scene`), which is off until a person sets it true. `false` takes the feature's tools away whatever the profile carries: refused at the fleet's checks
  * (tool-permissions.ts's sinks, read at each call — no restart) and left out of the agent's tool menu from its next
  * start (AGEND_DASHBOARD_OFF, read by mcp-server). Like a profile, policy protection for the resolved identity, not
  * isolation between same-uid agents with a shell.
  */
-export const DASHBOARD_FEATURES = ["appearance", "task_board", "web_settings", "office", "office_packs"] as const;
+export const DASHBOARD_FEATURES = ["appearance", "task_board", "web_settings", "office", "office_packs", "scene"] as const;
 export type DashboardFeature = typeof DASHBOARD_FEATURES[number];
 /** The features a person switches on (#2578): absent (or null) is off for these, never allowed. */
-export const OFF_UNLESS_ON: ReadonlySet<DashboardFeature> = new Set<DashboardFeature>(["office", "office_packs"]);
+// M-2133 (the user's go-ahead of 2026-11-23, inventory rec 1): `appearance` too — almost no agent uses its tools, and
+// they were the largest share of every agent's tool list. A person switches it on per agent (dashboard.appearance: true).
+export const OFF_UNLESS_ON: ReadonlySet<DashboardFeature> = new Set<DashboardFeature>(["appearance", "office", "office_packs", "scene"]);
 /** What a feature is when nothing (not the instance, not the defaults) says: allowed, or off for OFF_UNLESS_ON. */
 export const dashboardFeatureDefault = (feature: string): boolean => !OFF_UNLESS_ON.has(feature as DashboardFeature);
 /** As written in fleet.yaml: each feature true (allowed), false (switched off) or absent (allowed; off for OFF_UNLESS_ON). */
 export type DashboardAccess = Partial<Record<DashboardFeature, boolean>>;
 
-/**
- * What a NEW fleet.yaml says about the features (the user's decision, 2026-10-22): the task board is off until the
- * person switches it on (Settings → defaults, or per agent). Written, visibly, by every path that creates the file —
- * `agend init`, `agend quickstart`, and the setup page (`agend setup`, the web quickstart before there is a fleet).
- * An existing fleet.yaml is never rewritten: there, unset still allows.
- */
-export const NEW_FLEET_DASHBOARD: Readonly<DashboardAccess> = Object.freeze({ task_board: false });
+// A NEW fleet.yaml says nothing about the features, so the task board is on, as it is for every older file. Until now every path
+// that created the file (`agend init`, `agend quickstart`, the setup page) wrote `defaults.dashboard.task_board: false`, and a
+// new user who opened the board found that comments and `#` references did nothing, with no word of why. An existing file is
+// never rewritten, and an explicit `false` in it stays.
 
 /** Each feature's tools. Every appearance tool is the caller's own (no target); tests pin the lists to the profiles'. */
 export const DASHBOARD_FEATURE_TOOLS: Readonly<Record<DashboardFeature, readonly string[]>> = {
@@ -48,12 +49,14 @@ export const DASHBOARD_FEATURE_TOOLS: Readonly<Record<DashboardFeature, readonly
   office: ["office_view", "office_set"],
   // #2692: the skin packs (everyone's), and which pack a stored office is drawn in.
   office_packs: ["office_pack_check", "office_pack_upload", "office_pack_delete", "office_pack_restore", "office_pack_list", "office_set_style"],
+  // #4657: the person's own Test Room scene, its own switch beside `office` (one may stay on while the other is off).
+  scene: ["scene_actions", "scene_act"],
 };
 /**
  * The features kept beside `dashboard:`, under their own key on the defaults and on each instance (#2601): published
  * rollback validators check `dashboard` as a closed map, so a feature added after them never goes inside it.
  */
-export const SEPARATE_FEATURE_KEYS: Readonly<Partial<Record<DashboardFeature, string>>> = { office: "office_access", office_packs: "office_pack_access" };
+export const SEPARATE_FEATURE_KEYS: Readonly<Partial<Record<DashboardFeature, string>>> = { office: "office_access", office_packs: "office_pack_access", scene: "scene_access" };
 const SEPARATE: ReadonlyArray<[DashboardFeature, string]> = Object.entries(SEPARATE_FEATURE_KEYS) as Array<[DashboardFeature, string]>;
 /** The key a feature is written under: its own (SEPARATE_FEATURE_KEYS), else `dashboard.<feature>`. */
 export const featureConfigKey = (feature: string): string => SEPARATE_FEATURE_KEYS[feature as DashboardFeature] ?? `dashboard.${feature}`;
@@ -215,8 +218,34 @@ export function withoutTaskBoardGuidance(workflow: string): string {
   return workflow.replace(/^## Progress Tracking\b[\s\S]*?(?=^## |(?![\s\S]))/m, "");
 }
 export function withoutTaskCommands(cli: string): string {
-  return cli.split("\n").filter((line) => !/^\s*agend-agent task\b/.test(line)).join("\n");
+  return cli.split("\n").filter((line) => !/^\s*agend-agent task\b/.test(line) && !line.includes(TASK_CARD_REF_SLOT)).join("\n");
 }
+
+/**
+ * How an agent points at a card in a reply (an agent once built `http://localhost:…/ui/fleet?card=M-3` links, which do not
+ * open from another machine or a phone). The web chat draws `#M-3` as a chip (src/ui/shared/chat-render.js). One sentence, written
+ * here once and shown wherever the `task` tool is described, whatever the mode:
+ *  - MCP mode (every runtime, a native Windows agent too): the `task` tool's description (channel/mcp-tools.ts);
+ *  - CLI mode (`agent_mode: cli`, no MCP server): the Task Board section of agent-cli-instructions.md, which holds
+ *    TASK_CARD_REF_SLOT in its place (withTaskCardRef fills it; withoutTaskCommands drops it with the board's commands);
+ *  - an agent already running keeps the tool description it loaded: agent-whats-new.ts tells it once.
+ * Each agent reads exactly one of the first two, so the steady cost is this one sentence, once.
+ */
+export const TASK_CARD_REF_HINT = "In a reply, write a card as #M-3, not a URL: the web chat shows it as a chip.";
+/** Where agent-cli-instructions.md says it (a comment line in its Task Board commands). */
+export const TASK_CARD_REF_SLOT = "{{TASK_CARD_REF_HINT}}";
+export function withTaskCardRef(cli: string): string {
+  return cli.replaceAll(TASK_CARD_REF_SLOT, TASK_CARD_REF_HINT);
+}
+
+/**
+ * how an agent reports on a card. The person reads the CARD (its result, its timeline, its files), not the agent's chat
+ * or a path on its machine — an agent once finished with "design document: /data/workspaces/planner/design.md" and the person
+ * could open nothing. Written once, told once to an agent already running (agent-whats-new.ts); the rule itself is in the
+ * built-in workflow's Progress Tracking, the `task-board` skill and the CLI reference's `attach` line. Not in the tool's
+ * description, whose size is pinned (tests/task-card-ref-hint.test.ts).
+ */
+export const TASK_REPORT_HINT = "Report ON the card, not only in chat: a short Markdown `result` (what was done, how it was checked), the content as a comment (what it is, how to open it), and the finished file (`attach`: the one thing to open, not the source). A path on your machine is not delivery: the person cannot open it.";
 
 /** (b) What an agent is told when the person switches the task board on for it (its tool list follows at once). */
 export const TASK_BOARD_ON_NOTICE = "[Task board] The person switched the task board on for you: the `task` tool is in your tool list now. "

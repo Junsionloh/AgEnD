@@ -91,6 +91,9 @@ describe("3. New room on the phone's list", () => {
   it("beside New chat for someone who may open rooms; not on a Hub without rooms", async () => {
     const { pg, restore } = await hubAt("/ui/hub", { narrow: true });
     try {
+      // M-3190: the first visit opens the most recent room; back on 對話 the phone shows its list.
+      await until(() => pg.window.location.search.startsWith("?room="));
+      router.navigate("/ui/hub"); await settle(20);
       await until(() => pg.root.querySelector(".hub-home-list .hub-new-room"));
       const rows = [...pg.root.querySelectorAll(".hub-home-list .side-new")].map((b: any) => b.textContent.trim());
       expect(rows).toEqual(["New chat", "New room"]);
@@ -109,7 +112,7 @@ describe("3. New room on the phone's list", () => {
 
 describe("4. a phone's room composer: the short placeholder", () => {
   it("narrow: 「說話，或 @ Agent 請它回答」; wide: the room's own; a one-to-one keeps 「問 …」", async () => {
-    for (const [narrow, want] of [[true, "說話，或 @ Agent 請它回答"], [false, "在「研一主管週會」說話；@ 一個 Agent 請它回答"]] as const) {
+    for (const [narrow, want] of [[true, "說話，或 @ Agent 請它回答"], [false, "在「每週主管會議」說話；@ 一個 Agent 請它回答"]] as const) {
       const { pg, restore } = await hubAt("/ui/hub?room=room-weekly", { lang: "zh-TW", narrow });
       try {
         await roomOpen(pg);
@@ -129,8 +132,8 @@ describe("5. the header menu: Leave room", () => {
       fire(items[0], "click");
       await until(() => !pg.root.querySelector(".hub-room-page"));
       expect(pg.window.location.search).toBe("");
-      await until(() => ![...pg.root.querySelectorAll("#sidebar .inst-name")].some((n: any) => n.textContent === "研發例會"));
-      expect([...pg.root.querySelectorAll("#sidebar .inst-name")].map((n: any) => n.textContent)).not.toContain("研發例會");
+      await until(() => ![...pg.root.querySelectorAll("#sidebar .inst-name")].some((n: any) => n.textContent === "專案例會"));
+      expect([...pg.root.querySelectorAll("#sidebar .inst-name")].map((n: any) => n.textContent)).not.toContain("專案例會");
     } finally { await restore(); }
   });
   it("the last manager is told to hand the role on first, and stays", async () => {

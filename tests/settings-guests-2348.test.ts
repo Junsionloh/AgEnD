@@ -104,6 +104,20 @@ describe("Settings → Guests, as rendered (#2348)", () => {
     expect(w.button("Sign out", w.row("tg:222")), "no session or device: nothing to sign out").toBeUndefined();
     expect(w.$(".s-dirty"), "nothing edited yet").toBeNull();
   });
+  it("M-3276: the guest sign-in length fields — an admin's own bounds; an out-of-range value is flagged; Apply sends the session", async () => {
+    const w = await open({ enabled: true, grants: structuredClone(GRANTS), session: { absolute_hours: 24 } });
+    const abs = w.$("#guestSessionAbsolute"), idle = w.$("#guestSessionIdle");
+    expect([abs.value, abs.getAttribute("max"), idle.value, idle.getAttribute("max")]).toEqual(["24", "720", "", "43200"]);
+    expect(w.$("#guestSession").textContent).toContain("Signed in for at most, hours (1–720)");
+    await w.type(abs, "721");
+    expect(abs.classList.contains("invalid")).toBe(true);
+    expect(w.$("#guestSession").textContent).toContain("Enter 1 to 720 hours");
+    await w.type(abs, "720");
+    await w.type(idle, "43200");
+    expect([abs.classList.contains("invalid"), idle.classList.contains("invalid")]).toEqual([false, false]);
+    await w.apply();
+    expect(w.writes().map((s) => s.body)).toEqual([{ guests: { session: { absolute_hours: 720, idle_minutes: 43200 } } }]);
+  });
   it("an edit is staged at once — no Review step — and Apply writes only what changed: a grant whole", async () => {
     const w = await open();
     await w.click(w.button("Edit agents", w.row("dc:111")));
@@ -362,11 +376,12 @@ describe("Settings → Guests, as rendered (#2348)", () => {
     expect(sent.filter((s) => s.path === "/api/settings/guests/revoke").map((s) => s.body)).toEqual([{ adapterId: "dc", userId: "111" }]);
     expect(sent.filter((s) => s.path === "/api/settings/guests").length, "reloaded").toBe(before + 1);
   });
-  it("over the public link the card is not offered (the server never serves its list there), and nothing is read", async () => {
+  it("M-3278: over the public link an admin gets the card as anywhere, and its list is read", async () => {
     p.document.body.setAttribute("data-public-link", "1");
     const w = await open();
-    expect(w.$(".s-guest-fields")).toBeNull();
-    expect(sent.filter((s) => s.path.startsWith("/api/settings/guests"))).toEqual([]);
+    expect(w.$(".s-guest-fields")).not.toBeNull();
+    expect(w.$(".s-guest-fields")?.disabled).toBe(false);
+    expect(sent.filter((s) => s.path === "/api/settings/guests").length).toBeGreaterThan(0);
   });
   it("a read-only card keeps every guest's details visible while edits and immediate actions remain unavailable", async () => {
     fleet = { defaults: {}, instances: { alpha: {}, beta: {} }, web: { guests: { enabled: true, grants: structuredClone(GRANTS) } } };
@@ -383,6 +398,48 @@ describe("Settings → Guests, as rendered (#2348)", () => {
     expect(p.root.querySelectorAll(".guest-actions")).toHaveLength(0);
     expect(p.root.querySelector("#grantsSearch")).toBeNull();
     expect(sent.filter((s) => s.method !== "GET" || s.path === "/api/settings/guests/people")).toEqual([]);
+  });
+});
+
+describe("M-4051: the guest chat note says what is in effect, and what a draft changes once saved", () => {
+  const state = (w: any) => w.$("#guestsChatState").textContent.trim();
+  const ON = "read and reply. Guests can send, attach files, click a reply's buttons and press Cancel in their agents' chats.";
+  const OFF = "read only. Guests can read their agents' chats but cannot send, attach files, click a reply's buttons or press Cancel.";
+  it("saved: Now; a changed draft: After you save (chat and sign-in); Discard: Now again", async () => {
+    const w = await open();
+    const saved = state(w);
+    await w.check(w.$("#guestsChat"), false);
+    const chatDraft = state(w);
+    await w.check(w.$("#guestsEnabled"), false);
+    const bothDraft = state(w);
+    await w.click(w.button("Discard", p.root.querySelector("[role=region]")));
+    const discarded = [state(w), w.$("#guestsChat").checked, w.$("#guestsEnabled").checked];
+    expect([saved, chatDraft, bothDraft, discarded]).toEqual([
+      `Now: ${ON}`,
+      `After you save: ${OFF}`,
+      `After you save: ${OFF} Guest sign-in will be off once you save, so no guest can use this.`,
+      [`Now: ${ON}`, true, true],
+    ]);
+    expect(w.$("#guestsEnabled").closest("div").querySelector(".note").textContent, "the sign-in warning stays").toContain("every guest session ends");
+  });
+  it("sign-in saved off: it must be turned on; turned on in the draft: still off until saved", async () => {
+    const w = await open({ enabled: false, grants: structuredClone(GRANTS) });
+    const off = state(w);
+    await w.check(w.$("#guestsEnabled"), true);
+    expect([off, state(w)]).toEqual([`Now: ${ON} Guest sign-in is off, so no guest can use this until it is turned on.`, `Now: ${ON} Guest sign-in stays off until this is saved.`]);
+  });
+  it("zh-TW: 目前 / 儲存後, and 訪客登入 off is named", async () => {
+    const i18n = await import("/assets/app-i18n.js");
+    i18n.setLang("zh-TW", { store: false });
+    try {
+      const w = await open({ enabled: false, chat: true, grants: structuredClone(GRANTS) });
+      const saved = state(w);
+      await w.check(w.$("#guestsChat"), false);
+      expect([saved, state(w)]).toEqual([
+        "目前：可閱讀與回覆。訪客可以在自己的 Agent 聊天中送訊息、附加檔案、按回覆的按鈕和按取消。 訪客登入目前關閉，開啟後訪客才能使用這項設定。",
+        "儲存後：唯讀。訪客可以讀自己的 Agent 的聊天，但不能送訊息、附加檔案、按回覆的按鈕或按取消。 訪客登入目前關閉，開啟後訪客才能使用這項設定。",
+      ]);
+    } finally { i18n.setLang("en", { store: false }); }
   });
 });
 

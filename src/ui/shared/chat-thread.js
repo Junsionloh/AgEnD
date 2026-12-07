@@ -14,7 +14,7 @@ import { textLinkSegments } from "/assets/app-route.js";
 
 const R = () => globalThis.AgendChatRender;
 /** #1589: the public link plays no media in the page (its page says so: <body data-public-link="1">); #2547: its text cards show. */
-const PUBLIC_LINK = () => globalThis.document?.body?.dataset?.publicLink === "1";
+const PUBLIC_LINK = () => globalThis.document?.body?.dataset?.publicLink === "1" && globalThis.document?.body?.dataset?.linkMedia !== "1";   // M-3278: an admin's link page plays them
 /** #1589: how much of a text attachment is shown before "Show all". */
 export const TEXT_PREVIEW_LINES = 200;
 /** #1589: the most elements one formatted text card may build (table cells, highlight spans, Markdown elements), Show all
@@ -40,6 +40,10 @@ const P = () => globalThis.AgendPreview;
 export const STATUS_FOLD_LINES = 2;
 export const STATUS_LINE_CHARS = 100;
 const REPLY = '<svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>';
+// M-3127 (Hub rooms): add a reaction — a smiley with a plus.
+const REACT = '<svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.2-8.56"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/><path d="M19 2v6M16 5h6"/></svg>';
+/** M-3127: the quick reactions a person picks from (a room checks each one again). */
+export const QUICK_REACTIONS = Object.freeze(["👍", "❤️", "😂", "🎉", "🙏", "👀", "✅", "🔥"]);
 const COPY = '<svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 
 /** Escapes & " ' < >: safe for text and inside a quoted attribute. */
@@ -108,11 +112,15 @@ const mdCache = new Map();
 const EMOJI_IDS = /<a?:[A-Za-z0-9_]{2,32}:(\d{15,25})>/g;
 const MENTION_IDS = /<(@!?|@&|#)(\d{15,25})>/g;
 const MENTION_KINDS = { "@": "u", "@!": "u", "@&": "r", "#": "c" };
-export function renderedMarkdown(text, cards, emojis, mentions, labels) {
+/** A text that may name a task card (#M-3, #s3): the quick test before the exact one. */
+const TASK_REF_HINT = /#[MmSs]-?\d/;
+export function renderedMarkdown(text, cards, emojis, mentions, labels, taskRefs) {
   const src = typeof text === "string" ? text : String(text == null ? "" : text);
   let sig = cards ? "c" : "-";
   // M-3092: a Hub room's mention labels change the drawing, so they are part of its key.
   if (Array.isArray(labels) && labels.length) sig += `|L${labels.join("\u0001")}`;
+  // A person's or an agent's task numbers are chips while the page knows the card (what it knows, its words included, is in the key).
+  if (typeof taskRefs === "function" && typeof R().taskRefCodes === "function" && TASK_REF_HINT.test(src)) for (const code of R().taskRefCodes(src)) { const info = taskRefs(code); sig += `|t${code}=${info && typeof info === "object" ? JSON.stringify(info) : "-"}`; }
   if (src.includes("<")) {
     // Read as renderMarkdown reads it: it drops NUL first (its placeholder mark), so "<@\0id>" is a mention there too.
     const seen = src.includes("\u0000") ? src.replace(/\u0000/g, "") : src;
@@ -123,6 +131,7 @@ export function renderedMarkdown(text, cards, emojis, mentions, labels) {
   let html = mdCache.get(key);
   // The fleet's call is unchanged; only a Hub room passes its mention labels (M-3092).
   if (html === undefined) html = Array.isArray(labels) && labels.length ? R().renderMarkdown(src, { htmlCards: cards, emojis, mentions, mentionLabels: labels })
+    : typeof taskRefs === "function" ? R().renderMarkdown(src, { htmlCards: cards, emojis, mentions, taskRefs })
     : R().renderMarkdown(src, { htmlCards: cards, emojis, mentions });
   else mdCache.delete(key);
   mdCache.set(key, html);
@@ -143,6 +152,7 @@ export function createThread(list, scroller, opts) {
   // caught on the way down).
   list.addEventListener("error", (e) => {
     const img = e.target;
+    if (img && img.tagName === "IMG" && retryHubPhoto(img)) return;
     if (!img || img.tagName !== "IMG" || !img.classList || !img.classList.contains("emoji")) return;
     const span = list.ownerDocument.createElement("span");
     span.className = "emoji-text";
@@ -150,6 +160,17 @@ export function createThread(list, scroller, opts) {
     span.title = img.getAttribute("title") || span.textContent;
     img.replaceWith(span);
   }, true);
+  /**
+   * M-4143: a Hub room's photo whose first load failed (the Hub was busy for a moment: a 429 while the post's own burst
+   * was being answered) loads once more, a moment later; a second failure stays as it is (its name, as before).
+   */
+  function retryHubPhoto(img) {
+    const src = img.getAttribute("src") || "";
+    if (img.dataset.retried === "1" || !img.closest(".att-img") || !/^\/hub\/v1\/rooms\/[^/]+\/files\/[^/]+\/inline$/.test(src)) return false;
+    img.dataset.retried = "1";
+    setTimeout(() => { if (!img.isConnected) return; img.removeAttribute("src"); img.setAttribute("src", src); }, 1500);
+    return true;
+  }
   let msgs = [];
   let unseen = 0;
   // The reader is at the newest message. While pinned, content that grows after it was drawn — an image loading, a
@@ -192,6 +213,7 @@ export function createThread(list, scroller, opts) {
     if (x.role === "status") return statusHtml(x, time);
     const u = opts.isUser(x);
     // renderMarkdown escapes the whole text before it adds any tag of its own (chat-render.js).
+    const resend = opts.canResend?.(x) ? `<div data-trust="thread-control" class="msg-resend"><span class="muted">${escAttr(tr("chat.tick_failed"))} ·</span><button type="button" class="btn btn-sm" data-act="resend" data-arg="${escAttr(msgKey(x))}" ${x.resending ? "disabled" : ""}>${escAttr(tr(x.resending ? "chat.resending" : "chat.resend"))}</button></div>` : "";
     const ticks = u && x.delivery ? R().deliveryHtml(x.delivery, TICKS()) : "";
     // AGEND-279: a message that asked to interject says so, and how it went; one waiting for the running turn says when it will go — and, while the
     // agent works and can let that message leave its queue, offers "Send now" right after it (always shown: no hover, a target a thumb can hit).
@@ -200,16 +222,71 @@ export function createThread(list, scroller, opts) {
     const sendNow = u && x.delivery === "queued" && !x.steer && typeof x.messageId === "string" && opts.canSendNow?.() === true;
     const sendNowBtn = sendNow ? `<button type="button" data-trust="thread-control" class="send-now" data-act="sendNow" data-arg="${escAttr(x.messageId)}" title="${escAttr(tr("chat.sendNowTitle"))}" aria-label="${escAttr(tr("chat.sendNowTitle"))}"${opts.sendNowBusy?.(x.messageId) ? " disabled" : ""}>${escAttr(tr("chat.sendNow"))}</button>` : "";
     const marks = u ? steerMarkHtml(x.steer, false) + (waiting ? `<span class="queue-mark" role="status">${escAttr(tr("chat.queuedMark"))}</span>` : "") + sendNowBtn : "";
+    // M-4127: a short note about my own message, right under it where the resend line goes (a Hub 1:1's "why it waits").
+    const ownNote = u && typeof x.statusNote === "string" && x.statusNote ? `<div class="msg-note" role="status">${escAttr(x.statusNote)}</div>` : "";
     const tools = u ? "" : `<div data-trust="thread-control" class="msg-tools"><button type="button" class="chip-btn icon-only" data-act="copyMsg" data-arg="${escAttr(msgKey(x))}" title="${escAttr(tr("chat.copyMessage"))}" aria-label="${escAttr(tr("chat.copyMessage"))}">${COPY}</button></div>`;
     const buttons = x.role === "agent" ? replyButtonsHtml(x.buttons) : "";
     // A person's click on a reply button shows as the button's label, never the line the agent was given (its value).
     const clicked = x.role === "user" && x.click && typeof x.click.label === "string";
     // #2272: reply to it — a hover strip at its top right (phones: swipe left or long-press; R on a focused message).
     const key = msgKey(x);
+    // M-3127: a Hub room (opts.react, a message of the room) also offers Add reaction in the same strip; the Fleet passes none.
+    const reactable = typeof opts.react === "function" && x.roomMessage && opts.canReact?.(x) !== false;
+    const addReact = reactable ? `<button type="button" class="chip-btn icon-only" data-act="reactPick" data-arg="${escAttr(key)}" aria-haspopup="true" aria-expanded="false" title="${escAttr(reactText("add"))}" aria-label="${escAttr(reactText("add"))}">${REACT}</button>` : "";
     // A message that still waits has no hover strip: nothing was sent yet to reply to, and the strip floats over the meta line's right end, where "Send now" is.
-    const act = opts.canReply?.() === false || waiting ? "" : `<div data-trust="thread-control" class="msg-actions"><button type="button" class="chip-btn icon-only" data-act="reply" data-arg="${escAttr(key)}" title="${escAttr(tr("chat.reply"))}" aria-label="${escAttr(tr("chat.reply"))}">${REPLY}</button></div>`;
+    const act = waiting ? "" : opts.canReply?.(x) === false ? (addReact ? `<div data-trust="thread-control" class="msg-actions">${addReact}</div>` : "") : `<div data-trust="thread-control" class="msg-actions">${addReact}<button type="button" class="chip-btn icon-only" data-act="reply" data-arg="${escAttr(key)}" title="${escAttr(tr("chat.reply"))}" aria-label="${escAttr(tr("chat.reply"))}">${REPLY}</button></div>`;
+    // A Hub sender's stateless badge is mounted as DOM below. Its escaped descriptor participates in keyed updates;
+    // Fleet callers supply no senderBadge hook and retain their existing sender markup.
+    const badge = opts.senderBadge && x.sourceBadge ? ` data-source-badge="${escAttr(JSON.stringify(x.sourceBadge))}"` : "";
+    // M-3339: a contact request's badge (聯絡申請 #R… / 已准轉交 #R…) — escaped HTML from the Fleet chat's hook; a Hub passes none.
+    const contact = typeof opts.contactBadge === "function" && x.contactTicket ? String(opts.contactBadge(x) || "") : "";
     // M-3092 (Hub rooms): another person's message, a bubble on the left (`msg-person`); the fleet never sets x.person.
-    return `<div class="msg ${u ? "user" : "agent"}${x.person ? " msg-person" : ""}" data-key="${escAttr(key)}" tabindex="-1">${act}<div class="meta"><span class="sender">${escAttr(x.sender)}</span>${time}${ticks}${marks}</div>${quoteHtml(x.replyTo)}<div class="body">${clicked ? clickHtml(x.click) : `<div class="md">${renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, opts.mentionLabels?.())}</div>`}${R().attachmentsHtml(x.attachments, { htmlCards: x.role === "agent", goneTitle: tr("chat.attGone"), goneLabel: tr("chat.attUnavailable"), inlinePreviews: !PUBLIC_LINK(), textPreviews: true })}${buttons}</div>${R().reactionsHtml(x.reactions, tr("chat.reactedBy", x.instance || ""))}${tools}</div>`;
+    return `<div class="msg ${u ? "user" : "agent"}${x.person ? " msg-person" : ""}" data-key="${escAttr(key)}" tabindex="-1">${act}<div class="meta"><span class="sender"${badge}>${escAttr(x.sender)}</span>${time}${ticks}${marks}${contact}</div>${quoteHtml(x.replyTo)}<div class="body">${clicked ? clickHtml(x.click) : `<div class="md">${renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, opts.mentionLabels?.(), x.role === "user" || x.role === "agent" ? opts.taskRefs : undefined)}</div>`}${R().attachmentsHtml(x.attachments, { htmlCards: x.role === "agent", goneTitle: tr(x.archived ? "chat.attNotKeptTitle" : "chat.attGone"), goneLabel: tr(x.archived ? "chat.attNotKept" : "chat.attUnavailable"), inlinePreviews: !PUBLIC_LINK(), textPreviews: true })}${buttons}</div>${Array.isArray(x.reactionBar) ? reactBarHtml(x, key, reactable) : R().reactionsHtml(x.reactions, tr("chat.reactedBy", x.instance || ""))}${tools}${resend}${ownNote}</div>`;
+  }
+  /** M-3127: a room's words for its reaction controls (opts.reactText(key)), English when the page gives none. */
+  function reactText(k, ...a) {
+    const own = opts.reactText?.(k, ...a);
+    if (typeof own === "string" && own) return own;
+    return k === "add" ? "Add reaction" : k === "pick" ? "Reactions" : k === "chip" ? `${a[0]} ${a[1]}` : "";
+  }
+  /**
+   * M-3127: a room message's reactions as chips anyone in the room can press: `x.reactionBar` [{ emoji, count, mine, label }]
+   * (label: who reacted, in the page's words). Mine is pressed; pressing toggles mine. Read-only when the room is closed.
+   */
+  function reactBarHtml(x, key, live) {
+    const items = x.reactionBar.filter((r) => r && typeof r.emoji === "string" && r.count > 0).map((r) => {
+      const label = escAttr(r.label || reactText("chip", r.emoji, r.count));
+      return live ? `<button type="button" data-trust="thread-control" class="reaction react-chip${r.mine ? " mine" : ""}" data-act="reactToggle" data-arg="${escAttr(key)}" data-emoji="${escAttr(r.emoji)}" aria-pressed="${r.mine ? "true" : "false"}" title="${label}" aria-label="${label}"><span class="e">${escAttr(r.emoji)}</span><span class="n">${Number(r.count)}</span></button>`
+        : `<span class="reaction react-chip${r.mine ? " mine" : ""}" role="img" title="${label}" aria-label="${label}"><span class="e">${escAttr(r.emoji)}</span><span class="n">${Number(r.count)}</span></span>`;
+    }).join("");
+    return items ? `<div class="msg-reactions react-bar" role="group" aria-label="${escAttr(reactText("pick"))}">${items}</div>` : "";
+  }
+  /** M-3127: a reaction control `el` (its message key and emoji) → the page's react(message, emoji, on). */
+  function reactFrom(el, on) {
+    const x = msgs.find(y => msgKey(y) === el.dataset.arg);
+    if (x && typeof el.dataset.emoji === "string") opts.react?.(x, el.dataset.emoji, on);
+  }
+  /** M-3127: the quick picker under a message's Add reaction (one open at a time; Escape or a pick closes it). */
+  let picker = null;
+  function closePicker(focusBack = false) {
+    if (!picker) return;
+    const { node, button } = picker; picker = null; node.remove(); button.setAttribute("aria-expanded", "false");
+    if (focusBack && button.isConnected) button.focus();
+  }
+  function openPicker(button) {
+    const was = picker && picker.button === button; closePicker();
+    if (was) return;
+    const doc = button.ownerDocument, node = doc.createElement("div");
+    node.className = "react-pick"; node.setAttribute("role", "group"); node.setAttribute("data-trust", "thread-control"); node.setAttribute("aria-label", reactText("pick"));
+    for (const e of QUICK_REACTIONS) {
+      const b = doc.createElement("button");
+      b.type = "button"; b.className = "chip-btn react-opt"; b.dataset.act = "reactAdd"; b.dataset.arg = button.dataset.arg; b.dataset.emoji = e;
+      b.setAttribute("aria-label", e); b.textContent = e; node.append(b);
+    }
+    node.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); closePicker(true); } });
+    button.closest(".msg")?.append(node); button.setAttribute("aria-expanded", "true");
+    picker = { node, button };
+    node.querySelector("button")?.focus();
   }
   /**
    * A message this page is sending (chat-store.js): its own bubble at once, dimmed with "Sending…" until the server
@@ -239,7 +316,7 @@ export function createThread(list, scroller, opts) {
       + `<button type="button" class="btn btn-sm" data-act="deleteOut" data-arg="${escAttr(x.clientId)}">${escAttr(tr("chat.deleteUnsent"))}</button></span></div>` : "";
     const state = going ? `<span class="out-state" role="status"><span class="out-spin" aria-hidden="true"></span>${escAttr(tr("chat.sending"))}</span>` : "";
     return `<div class="msg user out out-${st}" data-out="${escAttr(x.clientId)}"${going ? ' aria-busy="true"' : ""} tabindex="-1"><div class="meta"><span class="sender">${escAttr(x.sender)}</span>${state}${steerMarkHtml(x.steer, !!x.steerAsked)}</div>`
-      + `${quoteHtml(x.replyTo)}<div class="body">${x.text ? `<div class="md">${renderedMarkdown(x.text, false, opts.emojis, opts.mentions, opts.mentionLabels?.())}</div>` : ""}`
+      + `${quoteHtml(x.replyTo)}<div class="body">${x.text ? `<div class="md">${renderedMarkdown(x.text, false, opts.emojis, opts.mentions, opts.mentionLabels?.(), opts.taskRefs)}</div>` : ""}`
       + `${files ? `<div class="out-files">${files}</div>` : ""}</div>${failed}</div>`;
   }
   /** The pending bubbles' upload bars and percentages, as their files stand now (in place: CSSOM, no redraw). */
@@ -307,7 +384,15 @@ export function createThread(list, scroller, opts) {
     // M-3092: a Hub room's line may carry one action (「展開其餘 N 則」): a button the page answers through opts.statusAction.
     const action = x.action && typeof x.action.label === "string" && typeof x.action.arg === "string"
       ? `<button type="button" data-trust="thread-control" class="chip-btn st-action" data-act="statusAction" data-arg="${escAttr(x.action.arg)}">${escAttr(x.action.label)}</button>` : "";
-    return `<div class="msg status-line folded${overflows ? " overflows" : ""}"><div class="meta">${time}</div><div class="body"><div class="st-text">${body}</div>${more}${action}</div>${x.bare === true ? "" : tools}</div>`;
+    // A Hub mention-stop sentence must stay readable at phone width. Ordinary Fleet status rows still fold.
+    const folded = x.wrap === true ? "" : ` folded${overflows ? " overflows" : ""}`;
+    // M-3339: a ClassicBot room's held-request line carries its contact badge too (the Fleet chat's hook; a Hub passes none).
+    const contact = typeof opts.contactBadge === "function" && x.contactTicket ? String(opts.contactBadge(x) || "") : "";
+    const p=x.requestProvenance;
+    // This inert field is emitted only from the validated outbox projection. Label-looking body text stays plain text.
+    const provenance=p&&p.version===1&&p.kind==="hub-requester"&&p.authority==="none"&&["person","agent","assistant"].includes(p.actorKind)
+      ? `<div class="request-provenance"><strong>${escAttr(p.displayName?trf("chat.hubOnBehalf",p.displayName):tr("chat.hubRequester"))}</strong><p>${escAttr(p.refused===true?text:tr(p.audience==="room"?"chat.hubRoomAudience":"chat.hubDirectAudience"))}</p><details class="n-raw"><summary>${escAttr(tr("chat.hubRequestDetails"))}</summary><div class="n-raw-text">${escAttr(trf("chat.hubRequestIdentifiers",p.hubId,p.actorId,p.rootContextId))}</div>${x.bare===true?"":tools}</details></div>` : "";
+    return `<div class="msg status-line${folded}"><div class="meta">${time}${contact}</div>${provenance}${provenance&&p.refused===true?"":`<div class="body"><div class="st-text">${body}</div>${x.wrap === true ? "" : more}${action}</div>`}${x.bare === true || provenance ? "" : tools}</div>`;
   }
   /**
    * #1266: an agent reply's buttons. Labels are text (escaped, never Markdown); the click names the set and the index,
@@ -322,7 +407,8 @@ export function createThread(list, scroller, opts) {
       const chosen = b.state === "chosen" && b.chosen === i;
       return `<button type="button" class="btn btn-sm rb-btn${chosen ? " chosen" : ""}" data-act="replyButton" data-arg="${escAttr(`${b.id}:${i}`)}"${off ? " disabled" : ""}>${escAttr(chosen ? `✓ ${label}` : label)}</button>`;
     }).join("");
-    const note = b.state === "chosen" ? trf("chat.rbChosen", b.by || "") : b.state === "expired" ? tr("chat.rbExpired") : "";
+    // M-3127: a Hub room's buttons say whose they are (`b.note`, "Only Alex can answer"); the Fleet sets none.
+    const note = b.state === "chosen" ? trf("chat.rbChosen", b.by || "") : b.state === "expired" ? tr("chat.rbExpired") : typeof b.note === "string" ? b.note : "";
     return `<div data-trust="reply" class="rb-row" role="group" aria-label="${escAttr(tr("chat.rbGroup"))}">${items}${note ? `<span class="rb-note">${escAttr(note)}</span>` : ""}</div>`;
   }
   /**
@@ -372,6 +458,17 @@ export function createThread(list, scroller, opts) {
     pollLeft(node);
     if (x) decorateHtmlCards(node, x, stoppedKeys || []);
     if (x) decorateTextCards(node, x);
+    if (x?.sourceBadge) opts.senderBadge?.(node.querySelector(".meta .sender"), x);
+    if (x?.role === "agent" && typeof opts.previewFile === "function" && Array.isArray(x.previews)) {
+      const row = list.ownerDocument.createElement("div"); row.className = "rb-row reply-previews"; row.dataset.trust = "thread-control";
+      x.previews.slice(0, 10).forEach((spec, i) => {
+        if (!spec || typeof spec.path !== "string") return;
+        const button = list.ownerDocument.createElement("button"); button.type = "button"; button.className = "chip-btn"; button.dataset.replyPreview = String(i);
+        button.textContent = opts.previewFileLabel?.(spec) || spec.path;
+        button.addEventListener("click", () => opts.previewFile(spec, button, msgKey(x))); row.append(button);
+      });
+      node.querySelector(".body")?.append(row);
+    }
     return node;
   }
 
@@ -594,6 +691,8 @@ export function createThread(list, scroller, opts) {
       stopB.hidden = !going && !reading;
       banner.hidden = !going || P().bannerAcked();
       note.textContent = reason != null ? reason : reading ? tr("chat.pvLoading") : going ? (state === "starting" ? tr("chat.pvStarting") : "") : inPanel ? tr("chat.pvInPanel") : a.ok ? "" : a.reason;
+      // M-3814: Cloudflare's limit on temporary links — a link to where a fixed preview address is set up.
+      if (a.fix && !a.ok && note.textContent === a.reason) { const fix = el("a", "pv-fix", a.fix.label); fix.href = a.fix.href; note.append(" ", fix); }
       optB.textContent = P().optedIn() ? tr("chat.pvDisallow") : tr("chat.pvAllow");
       neverB.textContent = P().never() ? tr("chat.pvNeverUndo") : tr("chat.pvNever");
     };
@@ -677,7 +776,8 @@ export function createThread(list, scroller, opts) {
   // grew by less than 48 px (the working line, a command card, the composer shrinking after a send) used to leave the
   // newest bubble clipped behind it, and the next growth past 48 px put the pill over it.
   const atBottom = () => R().isNearBottom(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight, 1);
-  function reportJump() { opts.onJump({ show: !nearBottom(), unseen }); }
+  // M-3272: scrolled back past an unloaded newest end, the pill stays (the live chat is not below what is drawn).
+  function reportJump() { opts.onJump({ show: !nearBottom() || opts.detached?.() === true, unseen }); }
   function toBottom() { snap(); scroller.scrollTop = scroller.scrollHeight; pinned = true; mark(); }
   /**
    * #2184: a thread's height is rarely a whole number of pixels, and a pinned view's offset is: so each time older messages
@@ -701,17 +801,47 @@ export function createThread(list, scroller, opts) {
    * a line with more than two rows always overflows (data-lines). Nothing laid out (no width): the guess it was drawn with.
    */
   function fitStatus() {
-    for (const m of list.querySelectorAll(".msg.status-line.folded")) {
-      const btn = m.querySelector(".st-more");
-      if (!btn || btn.dataset.lines) continue;
-      let measured = false, over = false;
-      for (const row of [...m.querySelectorAll(".st-ln")].slice(0, STATUS_FOLD_LINES)) {
-        if (!row.clientWidth) continue;
-        measured = true;
-        if (row.scrollWidth > row.clientWidth + 1) over = true;
-      }
-      if (measured && m.classList.contains("overflows") !== over) m.classList.toggle("overflows", over);
+    for (const m of list.querySelectorAll(".msg.status-line.folded")) if (!fitLine(m)) stale.add(m);
+    if (stale.size) watchStale();
+  }
+  /**
+   * One folded line; false when it was not measured because its contents are skipped. M-3486: a line whose contents the
+   * browser is skipping (content-visibility on the row while the split divider is dragged, #4277) is not measured:
+   * reading a size inside it lays that row out on its own, then locks it again — once per line, each frame (4,560 forced
+   * layouts in one drag of two real chats). It keeps its last answer until it is shown again (watchStale).
+   */
+  function fitLine(m) {
+    const btn = m.querySelector(".st-more");
+    if (!btn || btn.dataset.lines) return true;
+    const rows = [...m.querySelectorAll(".st-ln")].slice(0, STATUS_FOLD_LINES);
+    if (rows[0]?.checkVisibility && !rows[0].checkVisibility({ contentVisibilityAuto: true })) return false;
+    let measured = false, over = false;
+    for (const row of rows) {
+      if (!row.clientWidth) continue;
+      measured = true;
+      if (row.scrollWidth > row.clientWidth + 1) over = true;
     }
+    if (measured && m.classList.contains("overflows") !== over) m.classList.toggle("overflows", over);
+    return true;
+  }
+  /**
+   * #4295 review (Prism): a skipped line is measured as soon as it is shown again — the drag ended, or it was scrolled to —
+   * by its own check each frame (a style query, no layout) while any is waiting; nothing else is sure to come (the list's
+   * size need not change at the release). A line removed meanwhile is dropped. Stops when none waits, or the thread leaves.
+   */
+  const stale = new Set();
+  let staleFrame = null;
+  function watchStale() {
+    if (staleFrame !== null || disposed || parked || typeof requestAnimationFrame !== "function") return;
+    staleFrame = requestAnimationFrame(() => {
+      staleFrame = null;
+      for (const m of [...stale]) if (!m.isConnected || fitLine(m)) stale.delete(m);
+      if (stale.size) watchStale();
+    });
+  }
+  function unwatchStale() {
+    if (staleFrame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(staleFrame);
+    staleFrame = null;
   }
   let ro = typeof ResizeObserver === "function" ? new ResizeObserver(resized) : null;
   if (ro) { ro.observe(list); ro.observe(scroller); }
@@ -774,9 +904,22 @@ export function createThread(list, scroller, opts) {
     draw({ older: true });
   }
 
+  /**
+   * M-3272: the first message on screen and where it is, before a page of scroll-back changes what is held (a page
+   * appended below, the oldest unloaded above) — after it, the reader is put back where that message was on screen.
+   * Measured on screen (getBoundingClientRect), so a browser that anchored the scroll itself is not moved twice.
+   */
+  function screenAnchor() {
+    const top = scroller.getBoundingClientRect?.().top ?? 0;
+    for (const v of nodes.values()) { const r = v.node.getBoundingClientRect?.(); if (r && r.bottom > top) return { node: v.node, at: r.top }; }
+    return null;
+  }
   /** Draw `next` (this instance's messages). `restore`: the scroll position to return to (null = the bottom). */
   function render(next, renderOpts = {}) {
-    const stick = pinned || nearBottom();
+    // M-3272: `keep` — a page of scroll-back: never pulled to the bottom (a page appended below the reader is read, not
+    // skipped), the reader kept where they were.
+    const stick = !renderOpts.keep && (pinned || nearBottom());
+    const anchor = renderOpts.keep ? screenAnchor() : null;
     msgs = next || [];
     if (!msgs.length) {
       for (const v of nodes.values()) { stopIn(v.node); v.handle?.unmount(); }
@@ -797,7 +940,10 @@ export function createThread(list, scroller, opts) {
       if (renderOpts.restore == null) toBottom();
       else { scroller.scrollTop = renderOpts.restore; pinned = nearBottom(); mark(); }
     } else if (stick) toBottom();
-    else unseen += added;
+    else if (anchor) {
+      if (anchor.node.isConnected !== false) { const d = (anchor.node.getBoundingClientRect?.().top ?? anchor.at) - anchor.at; if (d) scroller.scrollTop += d; }
+      pinned = false; mark();
+    } else unseen += added;
     reportJump();
   }
   /** Put the messages from startIndex() on in the list (nodes reused when unchanged). Returns how many are new. */
@@ -878,7 +1024,11 @@ export function createThread(list, scroller, opts) {
     mark();
     if (bottom) unseen = 0;
     reportJump();
-    return bottom ? null : scroller.scrollTop;
+    // M-3272: older messages only at the very top, once everything held is drawn (no prefetch); the newest end, unloaded
+    // while scrolled back, again at the very bottom.
+    if (top <= 1 && startIndex() <= 0) opts.onTop?.();
+    if (atBottom() && opts.detached?.() === true) opts.onBottom?.();
+    return bottom && opts.detached?.() !== true ? null : scroller.scrollTop;
   }
   function jumpLatest() { toBottom(); unseen = 0; reportJump(); }
   /** Show one message (the panel's "from …" link, #1481): scrolled into view and briefly marked. */
@@ -904,15 +1054,15 @@ export function createThread(list, scroller, opts) {
     setTimeout(() => { button.textContent = was; }, 1200);
   }
   /**
-   * A chat image: a plain left click (or Enter on it) shows it in the page — this message's images, from the one
-   * clicked. With a modifier key the link does what the browser does (a new tab, a new window, a download); a middle
+   * A chat image: a plain left click (or Enter on it) shows it in the page — M-3210: every image in this chat's thread,
+   * in message order, from the one clicked (it was this message's alone). With a modifier key the link does what the browser does (a new tab, a new window, a download); a middle
    * click is not a click event at all. True when it was an image (whether or not it opened).
    */
   function onImageClick(e) {
     const img = e.target && e.target.closest ? e.target.closest("a.att-img") : null;
     if (!img || !list.contains(img)) return false;
     if (opts.openImage && !e.defaultPrevented && (e.button ?? 0) === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
-      const links = [...(img.closest(".atts") || img).querySelectorAll("a.att-img")];
+      const links = [...list.querySelectorAll("a.att-img")];
       if (opts.openImage(links.length ? links : [img], img)) e.preventDefault();
     }
     return true;
@@ -950,7 +1100,11 @@ export function createThread(list, scroller, opts) {
     } else if (act === "showButtons") { const x = msgs.find(y => y.buttons && y.buttons.id === el.dataset.arg); if (x) reveal(msgKey(x)); }
     else if (act === "reply") { const x = msgs.find(y => msgKey(y) === el.dataset.arg); if (x) opts.startReply?.(x); }
     else if (act === "sendNow") opts.sendNow?.(el.dataset.arg);                       // AGEND-279: a waiting message, interjected now
+    else if (act === "reactPick") openPicker(el);
+    else if (act === "reactAdd") { closePicker(true); reactFrom(el, true); }                       // a quick pick: mine added
+    else if (act === "reactToggle") reactFrom(el, el.getAttribute("aria-pressed") !== "true");      // a chip: mine on or off
     else if (act === "jumpQuote") void jumpTo(el.dataset.arg);
+    else if (act === "resend") opts.resendMessage?.(el.dataset.arg);
     else if (act === "retryOut") opts.retryOutgoing?.(el.dataset.arg);                 // a failed send, again
     else if (act === "putBackOut") opts.putBackOutgoing?.(el.dataset.arg);              // back in the composer, to change it
     else if (act === "deleteOut") opts.deleteOutgoing?.(el.dataset.arg);
@@ -959,11 +1113,14 @@ export function createThread(list, scroller, opts) {
    * #2272: show the message a reply quotes, flashed — drawn now, or after the chat reads back the longest history the
    * server keeps; otherwise it says it is no longer there.
    */
-  async function jumpTo(key) {
-    if (typeof key !== "string" || !key) return;
-    if (reveal(key)) return;
+  async function jumpTo(key, { onGone } = {}) {
+    if (typeof key !== "string" || !key) return false;
+    if (reveal(key)) return true;
     const found = opts.findQuoted ? await opts.findQuoted(key) : false;
-    if (!found || !reveal(key)) opts.notice?.(tr("chat.replyGone"));
+    if (found && reveal(key)) return true;
+    // M-3271: a pin's jump shows the copy it kept instead of the notice (onGone).
+    if (typeof onGone === "function") onGone(); else opts.notice?.(tr("chat.replyGone"));
+    return false;
   }
   /** #2272: a drawn message's row (for the message menu and gestures), or undefined. */
   function messageOf(key) { return msgs.find(y => msgKey(y) === key); }
@@ -980,6 +1137,7 @@ export function createThread(list, scroller, opts) {
     if (P()) P().stopAll("leave");
     for (const node of list.querySelectorAll(".html-card[data-att], .text-card[data-att]")) { const f = cardDrop.get(node); if (f) f(); }
     if (ro) { ro.disconnect(); ro = null; }
+    unwatchStale();
     if (growFrame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(growFrame);
     if (growTimer !== null) clearTimeout(growTimer);
     growTimer = growFrame = null;
@@ -998,9 +1156,11 @@ export function createThread(list, scroller, opts) {
   }
   /** `own`: only this thread's previews stop (a thread let go while another chat is in view); else every one, as leaving. */
   function dispose(own = false) {
+    closePicker();
     disposed = true;
     if (!parked) watchReader(scroller, false);
     if (ro) ro.disconnect();
+    unwatchStale(); stale.clear();
     if (P()) { if (own) P().stopIn(list); else P().stopAll("leave"); }
     for (const v of nodes.values()) v.handle?.unmount();
     nodes.clear();
@@ -1008,5 +1168,11 @@ export function createThread(list, scroller, opts) {
     armPolls();
   }
 
-  return { render, progress, onScroll, onClick, jumpLatest, reveal, jumpTo, messageOf, rove, refreshCards, park, attach, dispose, nodes, get unseen() { return unseen; } };
+  /** M-3127: open the quick reaction picker under message `key` (its Add reaction button) — the message menu's React; false when none. */
+  function pickReaction(key) {
+    const node = nodes.get(key)?.node, button = node && node.querySelector('[data-act="reactPick"]');
+    if (!button) return false;
+    openPicker(button); return true;
+  }
+  return { render, progress, onScroll, onClick, jumpLatest, reveal, jumpTo, messageOf, rove, refreshCards, park, attach, dispose, nodes, pickReaction, get unseen() { return unseen; } };
 }

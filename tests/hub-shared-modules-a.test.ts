@@ -19,12 +19,13 @@ import { fire } from "./helpers/mini-dom.js";
 import { isServedAsset } from "../src/auth-api.js";
 import { HUB_UI_MODULES } from "../src/hub/http/compose.js";
 
-const MOVED = ["chat-thread.js", "chat-render.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-strings.js", "chat-md-strings.js"];
+const MOVED = ["chat-thread.js", "chat-render.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-strings.js", "chat-md-strings.js", "chat-msg-actions.js", "image-lightbox.js", "image-zoom.js", "image-annotate.js", "chat-quote.js"];
 const NEW = ["chat-composer.js", "side-rail.js", "page-head.js"];
 const ui = (...p: string[]) => join(process.cwd(), "src", "ui", ...p);
 
 describe("where the shared chat modules are served (#3226 PR A)", () => {
   it("each moved or new module is under shared/ and in the /assets map; each old path only re-exports it", () => {
+    expect(isServedAsset("agend-mark.svg")).toBe(true);
     for (const f of [...MOVED, ...NEW]) expect([f, existsSync(ui("shared", f)), isServedAsset(f)]).toEqual([f, true, true]);
     for (const f of MOVED) {
       const code = readFileSync(ui(f), "utf8").split("\n").filter((l) => l.trim() && !l.trim().startsWith("//"));
@@ -33,23 +34,34 @@ describe("where the shared chat modules are served (#3226 PR A)", () => {
     for (const f of NEW) expect(existsSync(ui(f)), `${f} has no old path`).toBe(false);
   });
   it("the old path and /assets are one module (one instance)", async () => {
-    const pairs = [["chat-thread.js", "createThread"], ["chat-time.js", "chatTime"], ["html-attachment.js", "loadHtmlAttachment"]] as const;
+    const pairs = [["chat-thread.js", "createThread"], ["chat-time.js", "chatTime"], ["html-attachment.js", "loadHtmlAttachment"], ["chat-msg-actions.js", "installMessageActions"], ["chat-quote.js", "installQuoteSelection"]] as const;
     for (const [f, name] of pairs) {
       const old = await import(/* @vite-ignore */ `/ui/js/${f}`), shared = await import(/* @vite-ignore */ `/assets/${f}`);
       expect(old[name], f).toBe(shared[name]);
     }
   });
   it("the Hub's own module list holds only Hub modules: it reaches the shared ones through /assets/", () => {
-    expect([...HUB_UI_MODULES]).toEqual(["panel-hub.js", "hub-client.js", "hub-strings.js", "hub-chat-store.js", "hub-chat-strings.js", "hub-quota.js", "hub-owner-strings.js", "hub-grant-strings.js", "hub-button-actions.js", "hub-preview.js", "hub-attachments.js",
-      "hub-welcome.js", "hub-group-policy.js", "hub-group-strings.js", "hub-read-strings.js", "hub-quick-pairing.js", "hub-quick-strings.js", "hub-company-join.js", "hub-company-join-strings.js", "hub-this-hub.js", "hub-directory-notices.js", "hub-directory-notice-strings.js", "hub-directory-editor.js", "hub-directory-editor-strings.js",   // #3298 S-89/S-90
-      "hub-group-search.js", "hub-join-steps.js", "hub-grant-picker.js",
-      "hub-enrolment-code.js", "hub-enrolment-code-strings.js", "hub-join-queue.js", "hub-join-approval.js", "hub-joincode-flow-strings.js",   // Hub UX U2 (M-2932)
+    expect([...HUB_UI_MODULES]).toEqual(["panel-hub.js", "hub-notify-keep.js", "hub-personal-agent-strings.js", "hub-client.js", "hub-strings.js", "hub-chat-store.js", "hub-chat-strings.js", "hub-quota.js", "hub-agent-intro.js", "hub-intro-notice.js", "hub-owner-strings.js", "hub-grant-strings.js", "hub-button-actions.js", "hub-preview.js", "hub-attachments.js",
+      "hub-welcome.js", "hub-group-policy.js", "hub-group-strings.js", "hub-read-strings.js", "hub-quick-pairing.js", "hub-quick-strings.js", "hub-company-join.js", "hub-company-join-strings.js", "hub-this-hub.js", "hub-self-update.js", "hub-directory-notices.js", "hub-directory-notice-strings.js", "hub-directory-editor.js", "hub-directory-editor-strings.js",   // #3298 S-89/S-90
+      "hub-group-search.js", "hub-join-steps.js", "hub-subject-picker.js", "hub-policy-subjects.js",
+      "hub-enrolment-code.js", "hub-enrolment-code-strings.js", "hub-join-queue.js", "hub-join-approval.js", "hub-joincode-flow-strings.js", "hub-direct-regrant-strings.js", "hub-closed-chat-strings.js",   // Hub UX U2 (M-2932)
       "hub-room-strings.js", "hub-room-presence.js",   // Hub rooms §§2,5: words (#3850) + presence helper (pure, no DOM)
-      "hub-room-unread.js",   // Hub rooms §12
-      "hub-room-new.js", "hub-room-new-strings.js", "hub-room-settings.js", "hub-room-settings-strings.js", "hub-room-members.js", "hub-room-members-strings.js", "hub-invitations.js", "hub-invitations-strings.js", "hub-admin-rooms.js", "hub-admin-rooms-strings.js",   // Hub rooms, track U2
-      "hub-room-list.js", "hub-room-thread.js", "hub-room-composer.js", "hub-assistant-admin.js", "hub-assistant-admin-strings.js",   // M-3092 (Hub rooms, track U)
+      "hub-room-unread.js", "hub-room-notify.js",   // Hub rooms §12
+      "hub-room-new.js", "hub-room-purpose.js", "hub-room-new-strings.js", "hub-room-settings.js", "hub-room-owner-requests.js", "hub-room-owner-requests-strings.js", "hub-room-settings-strings.js", "hub-room-members.js", "hub-room-members-strings.js", "hub-invitations.js", "hub-invitations-strings.js", "hub-admin-rooms.js", "hub-admin-rooms-strings.js",   // Hub rooms, track U2
+      "hub-room-list.js", "hub-room-thread.js", "hub-room-agent-strings.js", "hub-room-composer.js", "hub-assistant-admin.js", "hub-assistant-admin-strings.js", "hub-assistant-usage-strings.js",   // M-3092 (Hub rooms, track U)
       "hub-room-favorites.js",   // M-3092 S-145
-      "hub-room-working.js", "hub-teams.js", "hub-teams-strings.js"]);   // S-148
+      "hub-room-pins.js",        // M-3340
+      "hub-room-office.js",      // M-3533 R1
+      "hub-room-working.js", "hub-teams.js", "hub-teams-strings.js", "hub-roles.js", "hub-permissions-summary.js", "hub-ad-groups-note.js", "hub-roles-strings.js", "hub-role-view.js", "hub-role-forms.js", "hub-role-audit.js", "hub-role-notices.js",   // S-148
+      "hub-room-search.js",   // M-3127 C: Ctrl K's search dialog
+      "hub-fleet-versions.js",   // M-3137: Fleet versions
+      "hub-admin-overview.js", "hub-ai-apps.js", "hub-ai-apps-strings.js", "hub-room-source.js", "hub-room-source-strings.js",   // M3256 source badges
+      "hub-session-limits.js",   // M-3592: Administration → Sign-in
+      "hub-email.js", "hub-email-strings.js", "hub-email-unsubscribe.js",
+      "hub-people-index.js", "hub-people-query.js", "hub-people-paste.js",   // M-3975: Administration → People and Fleets → People search; the pickers' search rule
+      "hub-people-choices.js",     // M-4147: the people/team/AD-group choices (AD groups a Hub admin's)
+      "hub-directory-check.js",   // M-4143: Administration → Check a person with the directory
+      "hub-person-permissions.js"]);   // S-300: … and what that person can do, from where
   });
 });
 

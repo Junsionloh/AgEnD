@@ -337,8 +337,8 @@ describe("#2906 at launch: a registered tunnel whose self-probe cannot connect i
     expect(t("dashboard.progress.fail.named-self-unreachable")).toMatch(/^the tunnel is connected to Cloudflare, but this machine can't open its own address — this machine's network may block/);
     expect(t("dashboard.progress.fail.named-connection-failed")).toMatch(/^the tunnel could not connect to Cloudflare from this machine — ask the network administrator/);
     setLocale("zh-TW");
-    expect(t("dashboard.progress.fail.named-self-unreachable")).toMatch(/^tunnel 已連上 Cloudflare，但這台主機打不開自己的網址 — 這台主機所在的網路可能擋了/);
-    expect(t("dashboard.progress.fail.named-connection-failed")).toMatch(/^這台主機連不上 Cloudflare，tunnel 沒有連線 — 請網路管理員/);
+    expect(t("dashboard.progress.fail.named-self-unreachable")).toMatch(/^通道已連上 Cloudflare，但這台主機打不開自己的網址 — 這台主機所在的網路可能擋了/);
+    expect(t("dashboard.progress.fail.named-connection-failed")).toMatch(/^這台主機連不上 Cloudflare，通道沒有連線 — 請網路管理員/);
   });
 });
 
@@ -386,6 +386,20 @@ describe("#2906 wording (the user: never 公司 / company)", () => {
     };
     visit(ast); return out;
   };
+  const withoutApprovedHubSignIn = (file: string, source: string) => file === "src/ui/hub-strings.js"
+    // #3423 permits company sign-in wording; M-3795's Leader requested the exact company-email hint.
+    // Only each complete property line is exempt, never neighbouring copy or the whole dictionary.
+    ? source.replace(/^\s*signInLead: ".*$/gm, "")
+      .replace(/^\s*loginEmailHint: "(?:[^"\\]|\\.)*",[ \t]*$/gm, "")
+    : source;
+  it("limits the company-email hint exception to its own whole property line in the Hub dictionary", () => {
+    const hint = '    loginEmailHint: "Sign in with your company email or AD account name.",';
+    const source = 'const copy = {\n' + hint + '\n    network: "Company network",\n};';
+    expect(literalCopy(withoutApprovedHubSignIn("src/ui/hub-strings.js", source))).toEqual(["Company network"]);
+    expect(literalCopy(withoutApprovedHubSignIn("src/ui/other.js", source))).toContain("Sign in with your company email or AD account name.");
+    const inline = 'const copy = {\n' + hint + ' network: "Company network",\n};';
+    expect(literalCopy(withoutApprovedHubSignIn("src/ui/hub-strings.js", inline))).toContain("Company network");
+  });
   it("checks visible copy rather than imports or interpolation variables, and still catches network marketing copy", () => {
     const copy = literalCopy('import x from "./hub-company-join.js"; const a = html`<p>${company.message}</p>`; const b = "Company network";');
     expect(copy.filter(s => /公司|\bcompany\b|\bcorporate\b/i.test(s))).toEqual(["Company network"]);
@@ -427,16 +441,15 @@ describe("#2906 wording (the user: never 公司 / company)", () => {
     ]);
     const hits = files.flatMap(f => {
       const source = readFileSync(f, "utf8").replace(/^\s*"hub\.companyJoin\.(?:confirm|repair)":.*$/gm, "")
-        .replace(/^\s*\["hub\.company-(?:address|name)".*$/gm, "")
-        // Hub UX U3 (spec 1.4: 公司帳號 / company account replaces 組織帳號): the Hub's own sign-in line is company sign-in wording (#3423).
-        .replace(f === "src/ui/hub-strings.js" ? /^\s*signInLead: ".*$/gm : /(?!)/g, "");
-      return literalCopy(source).filter(s => !(f === "src/ui/shared/app-shell.js" && hubSummary.has(s)) && (/\bcorporate\b/i.test(s) || !COMPANY_DICTIONARIES.has(f) && /公司|\bcompany\b/i.test(s))).map(s => `${f}: ${s.slice(0, 80)}`);
+        .replace(/^\s*\["hub\.company-(?:address|name)".*$/gm, "");
+      const checkedSource = withoutApprovedHubSignIn(f, source);
+      return literalCopy(checkedSource).filter(s => !(f === "src/ui/shared/app-shell.js" && hubSummary.has(s)) && (/\bcorporate\b/i.test(s) || !COMPANY_DICTIONARIES.has(f) && /公司|\bcompany\b/i.test(s))).map(s => `${f}: ${s.slice(0, 80)}`);
     });
     expect(hits).toEqual([]);
   });
 });
 
-describe("#2906 the route: admin only, never over the public link, closed codes only", () => {
+describe("#2906 the route: admin only (over the public link too, M-3278), closed codes only", () => {
   async function api() {
     const token = "c".repeat(48), sessions = new WebSessionStore({});
     let gateway = false;
@@ -452,7 +465,7 @@ describe("#2906 the route: admin only, never over the public link, closed codes 
     const session = (tier: "admin" | "read" | "guest", surface: "local" | "gateway" = "local") => {
       const made = sessions.create({ tier, surface, label: "scratch", tokenEpoch: tokenEpoch(token), ...(surface === "gateway" ? { exposureId: "e".repeat(32) } : {}), ...(tier === "guest" ? { owner: { adapterId: "web", userId: "g" } } : {}) });
       last = made.sessionId;
-      return { cookie: `agend_session=${made.sessionId}`, origin, "x-agend-csrf": csrfTokenFor(made.sessionId), "content-type": "application/json" } as Record<string, string>;
+      return { cookie: `${surface === "gateway" ? "__Host-" : ""}agend_session=${made.sessionId}`, origin, "x-agend-csrf": csrfTokenFor(made.sessionId), "content-type": "application/json" } as Record<string, string>;
     };
     let last = "";
     const post = (headers: Record<string, string>, body: unknown) => new Promise<{ status: number; raw: string }>((resolve, reject) => {
@@ -480,13 +493,16 @@ describe("#2906 the route: admin only, never over the public link, closed codes 
     expect(r.raw).not.toContain(TOKEN);
     expect(JSON.parse(r.raw)).toEqual({ steps: [{ step: "values", ok: true, code: "ok" }], hostname: HOST, port: 19282 });
   });
-  it("refused: a read or guest session, no session, and anything over the public link (even an admin's)", async () => {
+  it("refused: a read or guest session and no session, here or over the public link; an admin's over the link is served (M-3278)", async () => {
     const h = await api();
     for (const headers of [h.session("read"), h.session("guest"), { "content-type": "application/json" }]) expect((await h.post(headers, { hostname: HOST })).status).toBeGreaterThanOrEqual(401);
     h.setGateway(true);
-    const over = await h.post(h.session("admin", "gateway"), { hostname: HOST });
-    expect([over.status, JSON.parse(over.raw).error]).toEqual([403, "web_settings_not_over_public_link"]);
+    for (const headers of [h.session("read", "gateway"), h.session("guest", "gateway"), { "content-type": "application/json" }]) expect((await h.post(headers, { hostname: HOST })).status).toBeGreaterThanOrEqual(401);
     expect(h.testNamedLink).not.toHaveBeenCalled();
+    // M-3278 (decision 7933bf90): an admin session over the public link tests the named link as on the dashboard reached directly.
+    const over = await h.post(h.session("admin", "gateway"), { hostname: HOST });
+    expect(over.status).toBe(200);
+    expect(h.testNamedLink).toHaveBeenCalledTimes(1);
   });
   it("#2907 review (1): a session revoked while its body is still arriving starts nothing (401)", async () => {
     const h = await api();

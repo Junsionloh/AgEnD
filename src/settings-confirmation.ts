@@ -6,6 +6,8 @@ import { t } from "./locale.js";
 import { copySettingsSummary, type SettingsSummaryPresentation } from "./settings-summary.js";
 
 export const SETTINGS_CONFIRMATION_TTL_MS = 5 * 60_000;
+/** M-3864 R4: a confirmed turn-on of request-based approvals that ended waiting: nothing was turned on (not "applied"). */
+export const REQUEST_CONTEXT_BLOCKED = "request_context_blocked";
 const RETAIN_TERMINAL_MS = 10 * 60_000;
 const MAX_PENDING = 64;
 const MAX_PER_SESSION = 8;
@@ -290,6 +292,9 @@ export class SettingsConfirmationStore {
     this.audit("confirmed", entry, { decided_by: this.display(actor.label), ...(actor.audit ?? {}) });
     const current = (): boolean => !this.closed && entry.view.state === "applying"
       && this.now() < entry.deadline && actor.current() && proposal.current();
+    // S-322: what the change's own handler answered, once it has answered. Effects it reports (a Hub batch's committed items)
+    // happened even if settlement then finds the confirmation stale, so a failed settlement keeps this receipt.
+    let receipt: { result: unknown } | undefined;
     try {
       const unchanged = await proposal.unchanged();
       if (!current() || !unchanged || entry.snapshotFingerprint !== settingsFingerprint(proposal.snapshot?.() ?? null)) this.finish(entry, "stale", "settings_changed", t("settings_confirm.result.settings_changed"), actor.label);
@@ -301,6 +306,7 @@ export class SettingsConfirmationStore {
         try {
           // #2942: the same actor-aware fence the store checks (admin, session, state), not only the execution's snapshot.
           const result = await proposal.apply(current, execution, () => !this.closed && actor.current());
+          receipt = { result };
           if (!execution.completed) execution.complete();
           this.finish(entry, "applied", "applied", t("settings_confirm.result.applied"), actor.label, result);
         } finally { execution.close(); entry.execution = undefined; }
@@ -309,6 +315,14 @@ export class SettingsConfirmationStore {
       // S-35: the real reason (a Windows relay that did not start, an agent limit, a startup race…) was swallowed here and the
       // person only ever read "could not be applied". Keep the localized message; carry the reason beside it and in the audit.
       const detail = applyErrorDetail(error);
+      if (entry.view.state === "applying" && !this.closed && this.now() < entry.deadline && (error as Error)?.message === REQUEST_CONTEXT_BLOCKED) {
+        this.finish(entry, "failed", "request_context_blocked", t("settings_confirm.result.request_context_blocked"), actor.label);
+        return this.snapshot(entry);
+      }
+      if (entry.view.state === "applying" && receipt) {
+        this.finish(entry, this.closed ? "stale" : this.now() >= entry.deadline ? "expired" : "failed", "partially_applied", t("settings_confirm.result.partially_applied"), actor.label, receipt.result, detail);
+        return this.snapshot(entry);
+      }
       if (entry.view.state === "applying") this.finish(entry, this.closed ? "stale" : this.now() >= entry.deadline ? "expired" : "failed", this.closed ? "fleet_stopped" : this.now() >= entry.deadline ? "expired" : "apply_failed", t("settings_confirm.result.apply_failed"), actor.label, undefined, detail);
     }
     return this.snapshot(entry);

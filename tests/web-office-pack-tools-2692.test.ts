@@ -115,8 +115,8 @@ describe("the `office_packs` feature: off unless set true", () => {
   });
 
   it("unset, null or false is off — out of the menu and refused, naming office_pack_access; its own switch, else the default's", () => {
-    expect(dashboardFeaturesOff({ office: true })).toEqual(["office_packs"]);
-    expect(dashboardFeaturesOff({ office: true, office_packs: true })).toEqual([]);
+    expect(dashboardFeaturesOff({ appearance: true, office: true, scene: true })).toEqual(["office_packs"]);
+    expect(dashboardFeaturesOff({ appearance: true, office: true, office_packs: true, scene: true })).toEqual([]);
     const worker = TOOLS.filter(x => TOOL_PROFILES.worker.includes(x.name));
     expect(withoutFeatures(worker, dashboardFeaturesOff({ office: true })).map(x => x.name)).not.toContain("office_pack_upload");
     expect(withoutFeatures(worker, dashboardFeaturesOff({ office_packs: true })).map(x => x.name)).toEqual(expect.arrayContaining(["office_pack_upload", "office_pack_list"]));
@@ -628,7 +628,7 @@ describe("approval: a change waits for an admin's yes", () => {
     const r = await send(t, "office_pack_upload", [SOURCE()]) as any;
     vi.setSystemTime(1_000_000 + OFFICE_PACK_TOOL_LIMITS.pendingMs + 1);
     expect(t.pendingViews()).toEqual([]);
-    expect(settled).toEqual([[r.pending.id, expect.stringMatching(/not approved in time; nothing changed/)]]);
+    expect(settled).toEqual([[r.pending.id, expect.stringMatching(/the approval time ran out; everything stays as it was/)]]);
     expect(t.setApproval("apply", "admin")).toEqual({ ok: true, approval: "apply" });
     expect(t.setApproval("later", "admin")).toMatchObject({ ok: false });
     const again = new OfficePackTools({ skins, offices, allowedAgents: () => [], notice: () => {}, settled: () => {}, changed: () => {} });
@@ -775,8 +775,9 @@ describe("the fleet", () => {
       const mode = await raw(f.port, "POST", "/ui/office-pack-changes", admin.write, JSON.stringify({ approval: "apply" }));
       expect([mode.status, JSON.parse(mode.body).approval]).toEqual([200, "apply"]);
       expect((await raw(f.port, "POST", "/ui/office-pack-changes", admin.write, JSON.stringify({ approval: "sometimes" }))).status).toBe(400);
-      // Guests and the public link are unaffected: never theirs.
-      expect([isPublicWebRoute("GET", "/ui/office-pack-changes"), isPublicWebRoute("POST", "/ui/office-pack-changes")]).toEqual([false, false]);
+      // Guests are unaffected: never theirs. M-3278 (decision 7933bf90): the public link routes them (the handler still
+      // admits an admin session only, as above).
+      expect([isPublicWebRoute("GET", "/ui/office-pack-changes"), isPublicWebRoute("POST", "/ui/office-pack-changes")]).toEqual([true, true]);
       expect(guestRouteDecision("GET", new URL("http://h/ui/office-pack-changes"), new Set(["alpha"]))).toEqual({ kind: "deny", status: 403, error: "guest_forbidden" });
       expect(guestFrameData("office_pack_changes", {}, new Set(["alpha"]), { owner: { adapterId: "a", userId: "u" } } as never)).toBeUndefined();
     } finally { await f.stop(); }

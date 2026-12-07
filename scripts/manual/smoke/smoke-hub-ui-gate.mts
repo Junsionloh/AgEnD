@@ -1,5 +1,5 @@
 // The UI gate on the Hub's own pages (docs/design/ui-style-guide.md, leader cid-ui-style-guide): sign-in, the signed-in
-// welcome, a chat, the owner's agents, Administration and its Group permissions editor, on a REAL Hub web listener
+// welcome, a chat, the shared-agent pointer, Administration and its Group permissions editor, on a REAL Hub web listener
 // (createHubHttp behind node:https, the s3b rig: scratch DB, fake directory; no fleet runs). Group permissions are composed
 // with a fixed control and welcome answer, so the pages draw as a Hub with them on.
 //
@@ -64,6 +64,17 @@ const MEASURE = `(() => {
     const o = getComputedStyle(el).overflowX;
     if ((o !== "auto" && o !== "scroll") || el.scrollWidth <= el.clientWidth + 1 || !vis(el)) continue;
     if (el.matches("pre, code, table, .codeblock, .table-wrap") || el.closest("pre, .codeblock, .table-wrap")) continue;
+    // S-297: Administration's tab row scrolls sideways on a phone on purpose (six tabs do not fit 390 px). Allowed only for
+    // that row, and only while the row itself fits the window and, scrolled to its end, shows its last tab whole.
+    if (el.matches(".hub-admin-tabs")) {
+      const row = el.getBoundingClientRect(), keep = el.scrollLeft, tabs = [...el.children].filter(vis), last = tabs[tabs.length - 1];
+      el.scrollTo({ left: el.scrollWidth, behavior: "instant" });
+      const end = last ? last.getBoundingClientRect() : null;
+      el.scrollTo({ left: keep, behavior: "instant" });
+      if (row.left >= -1 && row.right <= W + 1 && end && end.left >= row.left - 1 && end.right <= row.right + 1) continue;
+      over.push(path(el) + " scrolls sideways and its last tab cannot be scrolled into view (" + el.scrollWidth + " > " + el.clientWidth + ")");
+      continue;
+    }
     over.push(path(el) + " scrolls sideways (" + el.scrollWidth + " > " + el.clientWidth + ")");
   }
   const kinds = {};
@@ -136,21 +147,28 @@ const askers: Array<{ cookie: string; room: string }> = [];
 for (let i = 0; i < runs.length; i++) {
   rig.addPerson(`alex${i}`, "Alex Lin");
   const who = await rig.signIn(`alex${i}`);
-  const grant = (await rig.call(owner, "POST", "/hub/v1/grants", { exposureId: id, exposureRevision: 1, login: `alex${i}`, days: 7 })).json.grant;
+  const grant = (await rig.fixtureGrant(owner, { exposureId: id, exposureRevision: 1, login: `alex${i}`, days: 7 })).json.grant;
   askers.push({ cookie: who.cookie, room: (await rig.call(who, "POST", "/hub/v1/rooms", { exposureId: id, grantId: grant.id })).json.room.id });
 }
 
 const PAGES = [
   { name: "signin", who: null, path: "/ui/hub", ready: "#hubLogin" },
-  { name: "welcome", who: bo, path: "/ui/hub", ready: ".hub-welcome-card" },
+  // M-3190: with nothing to open, 對話 is the launcher (the welcome's cards became it and 我分享的 Agent → 我的 Fleet).
+  { name: "welcome", who: bo, path: "/ui/hub", ready: ".hub-launch-title" },
   { name: "chat", who: "asker", path: "/ui/hub?room=", ready: ".hub-chat-main" },
-  { name: "owner", who: owner, path: "/ui/hub/exposures", ready: ".hub-owner" },
-  { name: "admin", who: admin, path: "/ui/hub/admin", ready: ".hub-admin .hub-this-facts, .hub-admin:not(:has(.hub-this-hub)) .hub-steps" },
+  { name: "owner", who: owner, path: "/ui/hub/exposures", ready: "[data-hub-owner-pointer]" },
+  // M-3162: Administration opens on Overview where the Hub serves it. S-297: the long Manage page became People and Fleets
+  // (?view=manage still lands there); its rooms, room assistant and personal-agent cards moved to Features and its This Hub
+  // and sign-in length cards to This Hub, so those two tabs are gated too. ?view=groups lands on Permissions.
+  { name: "admin-overview", who: admin, path: "/ui/hub/admin", ready: ".hub-ov .hub-ov-section, .hub-ov-empty" },
+  { name: "admin", who: admin, path: "/ui/hub/admin?view=people", ready: ".hub-admin [data-who-signs-in], .hub-admin .hub-steps" },
+  { name: "admin-features", who: admin, path: "/ui/hub/admin?view=features", ready: ".hub-admin-rooms:not([aria-busy])" },
+  { name: "admin-this-hub", who: admin, path: "/ui/hub/admin?view=this-hub", ready: ".hub-this-facts" },
   { name: "admin-groups", who: admin, path: "/ui/hub/admin?view=groups", ready: ".hub-group-row" },
 ] as const;
 
 const pw = createRequire(PW + "/")("playwright-core");
-const browser = await pw.chromium.launch({ ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}), args: ["--no-sandbox"] });
+const browser = await pw.chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}), args: ["--no-sandbox"] });
 async function open(c: Case, who: { cookie: string } | null, viewport: { width: number; height: number }) {
   const ctx = await browser.newContext({ viewport, colorScheme: c.theme, locale: c.lang === "zh-TW" ? "zh-TW" : "en-US", ignoreHTTPSErrors: true,
     isMobile: c.device === "phone", hasTouch: c.device === "phone" });

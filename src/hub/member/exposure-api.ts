@@ -1,3 +1,4 @@
+import { hubPolicyFallback } from "./policy-offer.js";
 import { settingsSummary, summaryLine, summaryMessage, type SettingsSummaryPresentation } from "../../settings-summary.js";
 /**
  * S3c (S-55): what the member's Settings card reads and does with its exposures — the projection S3a's client expects
@@ -14,41 +15,51 @@ import { settingsSummary, summaryLine, summaryMessage, type SettingsSummaryPrese
  */
 import type { HubExecutionReadiness, HubLocalExposure } from "../execution/service.js";
 import { HUB_AGENT_MODE, isAgentDescriptor } from "./agent-mode.js";
-import { HubExposureRefusal, publishExposure, type HubExposureStore } from "./exposures.js";
+import { HubExposureRefusal, publishExposure, type HubExposureStore, type HubExposureCommit } from "./exposures.js";
 
 export interface HubExposureView {
-  agent: string; display: string; exposureId: string | null; revision: number;
+  agent: string; display: string; kind?: "classic-room"; exposureId: string | null; revision: number;
   state: "published" | "withdrawn" | "frozen"; policy: { dataView: string; tools: string[] } | null;
   enforceable: boolean; reason?: string;
+  contactLimit?: boolean; contactLimitNotice?: boolean; sharingPolicyNotice?: boolean;
   /** What the owner can share for this agent: the agent itself (one "agent" entry) and no Hub tools. */
   choices: { dataViews: Array<{ id: string; label: string }>; tools: Array<{ name: string; label: string }> };
   /** A publish waiting for the owner's Settings confirmation (the confirmation layer's), or null. */
   pending: { expiresAt: number } | null;
 }
 /** One of this fleet's configured agents, as normal delivery addresses it (`name`) and the owner sees it (`display`). */
-export interface HubMemberAgent { name: string; display: string }
-export interface HubPublishInput { agent: string; dataViewId: string; tools: string[]; expectedRevision: number }
+export interface HubMemberAgent { name: string; display: string; kind?: "classic-room" }
+export interface HubPublishInput { agent: string; dataViewId: string; tools: string[]; expectedRevision: number; contactLimit?: boolean }
 export interface HubMemberExposureApi {
   list(): HubExposureView[];
+  sharingPolicy?: HubExposureStore["sharingPolicy"];
+  policyFallbackChoices?: typeof hubPolicyFallback;
+  sharingPolicyHolds?: HubExposureStore["sharingPolicyHolds"];
+  sharingPolicyHold?: HubExposureStore["sharingPolicyHold"];
+  saveSharingPolicy?: HubExposureStore["saveSharingPolicy"];
+  acknowledgeSharingPolicyNotice?(): void;
+  acknowledgeContactLimitNotice?(): void;
   /** The confirmation's summary for a publish (checked: a refusal throws HubExposureRefusal). */
   preview(input: unknown): { summary: string[]; summary_i18n?: SettingsSummaryPresentation };
   /** Publish or revise (run only after the owner confirmed). */
-  publish(input: unknown): HubExposureView;
+  publish(input: unknown, receipt?: HubExposureCommit): HubExposureView;
   /** Withdraw at once: ok once the restrictive state is saved; the Hub learns it with the next snapshot ("pending"). */
-  withdraw(exposureId: string, expectedRevision: number): Promise<{ remote: "pending" }>;
+  withdraw(exposureId: string, expectedRevision: number, receipt?: HubExposureCommit): Promise<{ remote: "pending" }>;
 }
 
 /** A publish request, strictly: unknown keys, odd types or a non-whole revision are refused (unknown_agent covers a bad name). */
 export function publishInput(raw: unknown): HubPublishInput {
   const r = raw as Record<string, unknown>;
-  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some((k) => !["agent", "dataViewId", "tools", "expectedRevision"].includes(k))) throw new HubExposureRefusal("conflict");
+  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some((k) => !["agent", "dataViewId", "tools", "expectedRevision", "contactLimit"].includes(k))) throw new HubExposureRefusal("conflict");
   if (typeof r.agent !== "string" || !r.agent || typeof r.dataViewId !== "string" || !Array.isArray(r.tools) || !r.tools.every((t) => typeof t === "string")
     || !Number.isSafeInteger(r.expectedRevision) || (r.expectedRevision as number) < 0) throw new HubExposureRefusal("conflict");
-  return { agent: r.agent, dataViewId: r.dataViewId, tools: r.tools as string[], expectedRevision: r.expectedRevision as number };
+  if (r.contactLimit !== undefined && typeof r.contactLimit !== "boolean") throw new HubExposureRefusal("conflict");
+  return { ...(r.contactLimit !== undefined ? { contactLimit: r.contactLimit as boolean } : {}), agent: r.agent, dataViewId: r.dataViewId, tools: r.tools as string[], expectedRevision: r.expectedRevision as number };
 }
 
 export function createHubMemberExposureApi(deps: {
   store: HubExposureStore;
+  policySaved?(): void;
   /** This fleet's configured agents that normal delivery accepts (never the Hub's inventory, never the Hub daemon). */
   agents(): HubMemberAgent[];
   /** S1: after a commit, the snapshot to the Hub (pending). */
@@ -64,6 +75,8 @@ export function createHubMemberExposureApi(deps: {
   readinessCandidate?(candidate: HubLocalExposure): HubExecutionReadiness;
   /** M-3007: the Hub refused the last snapshot by policy — a published row is not shared there ("hub_refused"). */
   refused?(): boolean;
+  /** M-3543: is this agent's published share lapsed (its backend/folder changed since it was shared)? */
+  lapsed?(agent: string): boolean;
 }): HubMemberExposureApi {
   const agentOf = (name: string) => deps.agents().find((a) => a.name === name) ?? null;
   /** Publish readiness (asked again inside the atomic publish): the exact descriptor of a still-configured agent. */
@@ -75,9 +88,13 @@ export function createHubMemberExposureApi(deps: {
   const viewOf = (a: HubMemberAgent): HubExposureView => {
     const row = deps.store.list().find((r) => r.agent === a.name), c = row?.committed ?? null, e = c?.exposure ?? null;
     const legacy = !!c && !!e && e.state !== "withdrawn" && !isAgentDescriptor(c);
-    const reason = legacy ? "republish_required" : !deps.readinessCandidate ? "delivery_unavailable"
+    // M-3543: shared, but its backend/folder changed since (#3147: the consent does not carry over) — Share again republishes.
+    const lapsed = !legacy && !!e && e.state === "published" && (() => { try { return deps.lapsed?.(a.name) === true; } catch { return false; } })();
+    const reason = legacy ? "republish_required" : lapsed ? "share_lapsed" : !deps.readinessCandidate ? "delivery_unavailable"
       : e?.state === "published" && deps.refused?.() ? "hub_refused" : null;
-    return { agent: a.name, display: a.display, exposureId: e?.id ?? null, revision: e?.revision ?? 0, state: e?.state ?? "withdrawn",
+    return { agent: a.name, display: a.display, ...(a.kind?{kind:a.kind}:{}), exposureId: e?.id ?? null, revision: e?.revision ?? 0, state: e?.state ?? "withdrawn",
+      sharingPolicyNotice: deps.store.sharingPolicyNotice?.() || undefined,
+      contactLimit: c?.contactLimit !== false, contactLimitNotice: deps.store.contactLimitNotice?.() ?? false,
       policy: e && e.state !== "withdrawn" ? { dataView: e.dataViewId, tools: [...e.allowedTools] } : null,
       enforceable: !reason || reason === "hub_refused", ...(reason ? { reason } : {}),
       choices: { dataViews: [{ id: HUB_AGENT_MODE, label: a.display }], tools: [] }, pending: deps.pending?.(a.name) ?? null };
@@ -92,21 +109,36 @@ export function createHubMemberExposureApi(deps: {
   };
   return {
     list: () => deps.agents().map(viewOf),
+    sharingPolicy: agent => deps.store.sharingPolicy(agent),
+    policyFallbackChoices: hubPolicyFallback,
+    sharingPolicyHolds: () => deps.store.sharingPolicyHolds(),
+    sharingPolicyHold: agent => deps.store.sharingPolicyHold(agent),
+    saveSharingPolicy(input, actor, current) {
+      const policy = deps.store.saveSharingPolicy(input, actor, current);
+      deps.policySaved?.();
+      return policy;
+    },
+    acknowledgeSharingPolicyNotice: () => deps.store.acknowledgeSharingPolicyNotice(),
+    acknowledgeContactLimitNotice: () => deps.store.acknowledgeContactLimitNotice(),
     preview(raw) {
       const { input, a } = checked(raw);
-      return settingsSummary([summaryLine(`Share "${a.display}" with the Hub`, summaryMessage("hub.exposure.summary.share", a.display)),
-        summaryLine("Hub questions go to this agent's own conversation, with its folder and Settings tools", summaryMessage("hub.exposure.summary.context")),
+      const who=a.kind==="classic-room"?[summaryLine(`Share the agent of the ClassicBot room "${a.display}" with the Hub. People you allow on the Hub can ask it. Their questions and its answers are not posted in the room. It may use what people said in the room when it answers them. What it learns from Hub questions may also come up in the room.`,summaryMessage("hub.exposure.summary.classicRoom",a.display))]
+        :[summaryLine(`Share "${a.display}" with the Hub`, summaryMessage("hub.exposure.summary.share", a.display)),
+          summaryLine("Hub questions go to this agent's own conversation, with its folder and Settings tools", summaryMessage("hub.exposure.summary.context"))];
+      return settingsSummary([...who,
+        summaryLine(input.contactLimit !== false ? "While answering a Hub question, this agent may not contact other agents" : "While answering a Hub question, this agent may contact other agents",
+          summaryMessage(input.contactLimit !== false ? "hub.exposure.summary.contactLimited" : "hub.exposure.summary.contactAllowed")),
         summaryLine(`Revision: ${input.expectedRevision + 1}`, summaryMessage("hub.exposure.summary.revision", input.expectedRevision + 1))]);
     },
-    publish(raw) {
+    publish(raw, receipt) {
       const { input, a } = checked(raw);
       publishExposure(deps.store, { agent: a.name, providerId: HUB_AGENT_MODE, displayName: a.display, dataViewId: HUB_AGENT_MODE, allowedTools: [],
-        expectedRevision: input.expectedRevision }, readiness);
+        expectedRevision: input.expectedRevision, contactLimit: input.contactLimit }, readiness, receipt);
       void deps.afterCommit().catch(() => {});
       return viewOf(a);
     },
-    async withdraw(exposureId, expectedRevision) {
-      deps.store.withdraw(exposureId, expectedRevision);
+    async withdraw(exposureId, expectedRevision, receipt) {
+      deps.store.withdraw(exposureId, expectedRevision, receipt);
       void deps.afterCommit().catch(() => {});
       return { remote: "pending" };
     },

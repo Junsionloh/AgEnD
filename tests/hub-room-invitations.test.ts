@@ -69,7 +69,7 @@ describe("Hub room invitations, owner side (section 8)", () => {
   it("an answer from another tab, or a new invitation, reaches this one by the stream", async () => {
     const { pg, client, fx } = await fixture();
     await pg.mount(h(inv.InvitationsList, { client })); await settle(20);
-    fx.invitations.push({ id: "inv-in-0002", room: { id: "room-x", name: "研發例會", people: 1 }, agent: { exposureId: "exp-mine-1", name: "my-notes" }, by: { name: "吳小安" }, at: 1 });
+    fx.invitations.push({ id: "inv-in-0002", room: { id: "room-x", name: "專案例會", people: 1 }, agent: { exposureId: "exp-mine-1", name: "my-notes" }, by: { name: "吳小安" }, at: 1 });
     fx.emit("invitation.changed", {}); await settle(20);
     expect(pg.root.querySelectorAll(".hub-invitation")).toHaveLength(2);
     expect(pg.root.querySelectorAll(".hub-invitation")[1].querySelector("small").textContent).toBe("房間裡的 1 個人可以在那裡 @ 它；它的回答房間裡的人都看得到。");
@@ -119,10 +119,10 @@ describe("Hub room invitations, owner side (section 8)", () => {
     const items = () => [...pg.root.querySelectorAll(".hub-agent-rooms li span")].map((x: any) => x.textContent);
     expect(pg.root.querySelectorAll(".hub-agent-rooms")).toHaveLength(1);
     expect(pg.root.querySelector(".hub-agent-rooms h4").textContent).toBe("在這些房間裡");
-    expect(items()).toEqual(["研一主管週會 · 3 人", "研發例會 · 2 人"]);
+    expect(items()).toEqual(["每週主管會議 · 3 人", "專案例會 · 2 人"]);
     fire(button(pg, "退出這個房間"), "click"); await settle(20);
     expect(calls.filter(c => c.method === "DELETE").map(c => c.path)).toEqual(["/hub/v1/rooms/room-weekly/members/exp-02"]);
-    expect(items()).toEqual(["研發例會 · 2 人"]);
+    expect(items()).toEqual(["專案例會 · 2 人"]);
     expect(told.at(-1)).toBe(1); expect(told[0]).toBe(2);                               // and follows 退出這個房間
     fx.rooms.find((r: any) => r.id === "room-rd")!.members.push({ id: "exp-mine-1", kind: "agent", name: "my-notes", owner: { name: "王經理" }, role: "member", presence: "idle" });
     fx.emit("member.changed", { roomId: "room-rd" }); await settle(20);
@@ -134,5 +134,106 @@ describe("Hub room invitations, owner side (section 8)", () => {
     const told: number[] = [];
     await pg.mount(h(inv.AgentRoomsSection, { client, exposureId: "exp-mine-1", onRooms: (n: number) => told.push(n) })); await settle(20);
     expect(told).toEqual([0]); expect(pg.root.querySelector(".hub-agent-rooms")).toBeNull();
+  });
+});
+
+// M-4052 (Sentinel's M-4048 #9): the Invitations page says it is empty only once every offered read came back empty.
+describe("the Invitations page when there are none (M-4052)", () => {
+  const emptyBox = (pg: AppPage) => pg.root.querySelector(".hub-invitations-empty");
+  it.each([["en", "No pending invitations", "Back to Chats"], ["zh-TW", "目前沒有待處理的邀請", "返回聊天"]] as const)("%s: an empty read says so, with the way back to the chats", async (lang, none, back) => {
+    const { pg, client, fx } = await fixture(lang);
+    fx.invitations.splice(0);
+    await pg.mount(h(inv.InvitationsList, { client, heading: false, emptyState: true })); await settle(20);
+    expect(emptyBox(pg).getAttribute("role")).toBe("status");
+    expect(emptyBox(pg).querySelector(".empty-title").textContent).toBe(none);
+    const link = emptyBox(pg).querySelector("a[data-invitations=back-to-chats]");
+    expect(link.textContent).toBe(back); expect(link.getAttribute("href")).toBe("/ui/hub");
+  });
+
+  it("My shared agents (no emptyState) stays quiet when there are none", async () => {
+    const { pg, client, fx } = await fixture("en");
+    fx.invitations.splice(0);
+    await pg.mount(h(inv.InvitationsList, { client })); await settle(20);
+    expect(pg.root.textContent).toBe("");
+  });
+
+  it("a populated list shows no empty state, until its last invitation is answered", async () => {
+    const { pg, client } = await fixture("en");
+    await pg.mount(h(inv.InvitationsList, { client, heading: false, emptyState: true })); await settle(20);
+    expect(pg.root.querySelector(".hub-invitation")).toBeTruthy(); expect(emptyBox(pg)).toBeNull();
+    fire(button(pg, "Decline"), "click"); await settle(20);
+    expect(emptyBox(pg).textContent).toContain("No pending invitations");
+  });
+
+  it("a failed read keeps its retry and no empty state; the retried empty read then says so", async () => {
+    let failing = true;
+    const { pg, client, fx } = await fixture("en", (path, init) => failing && path === "/hub/v1/invitations" && (init.method ?? "GET") === "GET" ? { status: 500, body: {} } : null);
+    fx.invitations.splice(0);
+    await pg.mount(h(inv.InvitationsList, { client, heading: false, emptyState: true })); await settle(20);
+    expect(pg.root.querySelector("[role=alert]").textContent).toContain("Invitations could not be loaded."); expect(emptyBox(pg)).toBeNull();
+    failing = false; fire(button(pg, "Try again"), "click"); await settle(20);
+    expect(emptyBox(pg)).toBeTruthy();
+  });
+
+  it("a read still on its way shows no empty state", async () => {
+    let release!: () => void; const held = new Promise<void>(r => { release = r; });
+    const { pg, client, fx } = await fixture("en");
+    fx.invitations.splice(0);
+    const waiting = { ...client, invitations: async () => { await held; return client.invitations(); } };
+    await pg.mount(h(inv.InvitationsList, { client: waiting, heading: false, emptyState: true })); await settle(20);
+    expect(emptyBox(pg)).toBeNull();
+    release(); await settle(20);
+    expect(emptyBox(pg)).toBeTruthy();
+  });
+
+  it("with owner requests offered, both reads must come back empty before the page says there are none", async () => {
+    let release!: () => void; const held = new Promise<void>(r => { release = r; });
+    let rows: any[] = [];
+    const { pg, client, fx } = await fixture("en");
+    fx.invitations.splice(0);
+    const both = { ...client, ownerRequestsLive: () => true, roomAgentRequestScope: () => "scope",
+      ownerAgentRequests: async () => { await held; return { ok: true, requests: rows, next: null }; } };
+    await pg.mount(h(inv.InvitationsList, { client: both, heading: false, emptyState: true })); await settle(20);
+    expect(emptyBox(pg)).toBeNull();                                                   // legacy empty, owner still reading
+    release(); await settle(20);
+    expect(emptyBox(pg)).toBeTruthy();
+    rows = [{ kind: "owner-request", id: "rq-1", room: { id: "room-a", name: "Planning", people: 2 }, by: { name: "Ann" }, at: 1 }];
+    fx.emit("invitation.changed", {}); await settle(20);
+    expect(emptyBox(pg)).toBeNull();
+  });
+
+  it("an owner-request page that is empty but has more to read is not \"none\"", async () => {
+    const { pg, client, fx } = await fixture("en");
+    fx.invitations.splice(0);
+    const paged = { ...client, ownerRequestsLive: () => true, roomAgentRequestScope: () => "scope",
+      ownerAgentRequests: async () => ({ ok: true, requests: [], next: "cursor-2" }) };
+    await pg.mount(h(inv.InvitationsList, { client: paged, heading: false, emptyState: true })); await settle(20);
+    expect(emptyBox(pg)).toBeNull();
+  });
+});
+
+describe("M-4052 (Prism on #4687): a failed refresh is never \"none\"", () => {
+  const emptyBox = (pg: AppPage) => pg.root.querySelector(".hub-invitations-empty");
+  it("empty, then a refresh fails: Retry shows and no empty state; Retry brings the new invitation", async () => {
+    let failing = false;
+    const { pg, client, fx } = await fixture("en", (path, init) => failing && path === "/hub/v1/invitations" && (init.method ?? "GET") === "GET" ? { status: 500, body: {} } : null);
+    const first = fx.invitations.splice(0);
+    await pg.mount(h(inv.InvitationsList, { client, heading: false, emptyState: true })); await settle(20);
+    expect(emptyBox(pg)).toBeTruthy();
+    failing = true; fx.emit("invitation.changed", {}); await settle(20);
+    expect(emptyBox(pg)).toBeNull();
+    expect(pg.root.querySelector("[role=alert]").textContent).toContain("Invitations could not be loaded.");
+    failing = false; fx.invitations.push(...first);
+    fire(button(pg, "Try again"), "click"); await settle(20);
+    expect(pg.root.querySelector(".hub-invitation")).toBeTruthy(); expect(pg.root.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("rows already read stay when a refresh fails, with Retry beside them", async () => {
+    let failing = false;
+    const { pg, client, fx } = await fixture("en", (path, init) => failing && path === "/hub/v1/invitations" && (init.method ?? "GET") === "GET" ? { status: 500, body: {} } : null);
+    await pg.mount(h(inv.InvitationsList, { client, heading: false, emptyState: true })); await settle(20);
+    failing = true; fx.emit("invitation.changed", {}); await settle(20);
+    expect(pg.root.querySelector(".hub-invitation")).toBeTruthy();
+    expect(button(pg, "Try again")).toBeTruthy(); expect(emptyBox(pg)).toBeNull();
   });
 });

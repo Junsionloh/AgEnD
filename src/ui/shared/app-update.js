@@ -5,11 +5,14 @@
 // An older server (no /ui/update) answers 404: nothing is shown.
 import { html, useEffect, useState } from "./app-html.js";
 import { register, t } from "./app-i18n.js";
-import { createStore, useStore } from "./app-store.js";
+import { appStore, createStore, useStore } from "./app-store.js";
 import { confirmDialog } from "./ui-confirm.js";
 import { Dialog } from "./ui-dialog.js";
 import { Icon } from "./ui-icons.js";
 import { toast } from "./ui-toast.js";
+// M-3770 1.4: the one update card (a module of its own: the module-skew rule).
+import { PickTimeHost, cardLine, updateAttention } from "./update-card-ui.js";
+import { navStore } from "./app-nav.js";
 
 register("update", {
   en: {
@@ -22,13 +25,19 @@ register("update", {
     stage_installed: "{0} is installed — restarting AgEnD…", stage_starting: "Starting AgEnD {0}…", theNewVersion: "the new version",
     step: "Step {0} of 4 · {1} s elapsed", stepHint: "AgEnD restarts when it is done; Agents stop briefly.", closeOk: "Closing this page does not affect the update.",
     failed_network: "Update failed: the update source could not be reached.", failed_permission: "Update failed: no permission to install the new version.",
-    failed_other: "Update failed: the update did not finish.", unchanged: "AgEnD is still v{0}; nothing was changed.",
+    failed_other: "Update failed: the update did not finish.", unchanged: "AgEnD is still on v{0}. Nothing was changed.",
     afterInstall: "The new version may be installed, but AgEnD did not finish restarting.", retry: "Try again", fullLog: "See the full log",
-    logTitle: "Update log", logEmpty: "No update log yet.", logCause: "What the updater said",
+    logTitle: "Update log", logEmpty: "No update log yet.", logCause: "What the updater said", cardTitle: "AgEnD update",
     current: "AgEnD is up to date (v{0}).", updated: "AgEnD is updated to v{0}", reloadSub: "Reload this tab to use the new version.", reload: "Reload",
     dismiss: "Dismiss", adminOnly: "Only a fleet admin can update AgEnD.", running: "An update is already running.",
     upToDate: "AgEnD v{0} is up to date.", stableOnly: "v{0} (stable) is available. Updating from the web stays on this install's line.",
     failedToStart: "The update could not be started: {0}", startedToast: "Update started.",
+    hubAvailable: "{0} recommends AgEnD v{1} (current v{2})", hubSub: "Some Hub features need it. Only admins see this.",
+    hubLine: "the version {0} recommends", recChanged: "The Hub's recommended version changed. Look at the banner again.",
+    hubAsked: "the version {0} ({1}) asked for", requestGone: "This update request is no longer waiting.",
+    goingBack: "Going back to {0}…", goBackFailed: "Going back did not finish.",
+    wentBack: "AgEnD went back to v{0}.", wentBackSub: "Its data is as it was just before v{1} was installed.", wentBackReload: "Reload this tab to use v{0}.",
+    goBackRolledBackSub: "AgEnD is back on v{0}, as it was before you chose Go back. Nothing was changed.",
   },
   "zh-TW": {
     available: "AgEnD v{0} 已推出（目前 v{1}）", availableSub: "{0} · 只有管理員看得到", now: "立即更新", later: "稍後",
@@ -42,11 +51,17 @@ register("update", {
     failed_network: "更新失敗：連不上更新來源。", failed_permission: "更新失敗：沒有權限安裝新版。",
     failed_other: "更新失敗：更新沒有完成。", unchanged: "AgEnD 仍是 v{0}，沒有任何變更。",
     afterInstall: "新版可能已經安裝，但 AgEnD 沒能完成重新啟動。", retry: "再試一次", fullLog: "看完整紀錄",
-    logTitle: "更新紀錄", logEmpty: "還沒有更新紀錄。", logCause: "更新程式回報的原因",
+    logTitle: "更新紀錄", logEmpty: "還沒有更新紀錄。", logCause: "更新程式回報的原因", cardTitle: "AgEnD 更新",
     current: "AgEnD 已是最新版（v{0}）。", updated: "AgEnD 已更新到 v{0}", reloadSub: "重新載入這個分頁即可使用新版。", reload: "重新載入",
     dismiss: "關閉", adminOnly: "只有 fleet 管理員可以更新 AgEnD。", running: "已經有一個更新在進行中。",
     upToDate: "AgEnD v{0} 已是最新版。", stableOnly: "v{0}（穩定版）已推出。網頁更新會留在這個安裝的版本線。",
     failedToStart: "無法開始更新：{0}", startedToast: "已開始更新。",
+    hubAvailable: "{0} 建議更新到 AgEnD v{1}（目前 v{2}）", hubSub: "部分 Hub 功能需要這個版本。只有管理員看得到。",
+    hubLine: "{0} 建議的版本", recChanged: "Hub 建議的版本已變更，請再看一次橫幅。",
+    hubAsked: "{0}（{1}）要求的版本", requestGone: "這個更新要求已經不在等待中。",
+    goingBack: "正在退回 {0}…", goBackFailed: "退回沒有完成。",
+    wentBack: "AgEnD 已退回 v{0}。", wentBackSub: "資料已回到安裝 v{1} 之前的樣子。", wentBackReload: "重新載入這個分頁即可使用 v{0}。",
+    goBackRolledBackSub: "AgEnD 已回到 v{0}，和你選擇退回之前一樣，沒有任何變更。",
   },
 });
 
@@ -56,13 +71,50 @@ const STEP = { preparing: 1, downloading: 2, installed: 3, stopping: 3, starting
 function remembered(key) { try { return localStorage.getItem(key); } catch { return null; } }
 function remember(key, value) { try { localStorage.setItem(key, value); } catch { /* this page only */ } }
 const LATER_KEY = "agend_update_later", DISMISSED_KEY = "agend_update_dismissed";
+// M-3140: Later on the Hub's line hides it for a day ("<hubId>:<revision>@<ms>"); new advice shows at once.
+const LATER_HUB_KEY = "agend_update_later_hub", LATER_HUB_MS = 24 * 60 * 60 * 1000;
 
 /**
  * `info`: GET /ui/update's answer (null: none — an older server, a guest, signed out). `loadedVersion`: the version this
  * tab was loaded on (the first answer's): a later answer naming another one means this tab runs the old page.
  */
 export const updateStore = createStore({ info: null, loadedVersion: null, skew: 0, starting: false, later: remembered(LATER_KEY),
-  dismissed: remembered(DISMISSED_KEY), reloadDismissed: null, log: null });
+  dismissed: remembered(DISMISSED_KEY), reloadDismissed: null, log: null, laterHub: remembered(LATER_HUB_KEY), cardOpen: false, cardAsking: false });
+// #4487 review P2: AgEnD's own update item (a failure, or can't update here) counts in Needs you like any other — its badge,
+// the tab's and the page's count and empty state read it from appStore (app-shell.js needsCount; panel-needs.js).
+updateStore.subscribe((st) => { const n = updateAttention(st && st.info) ? 1 : 0; if ((appStore.get().updateNeeds || 0) !== n) appStore.set({ updateNeeds: n }); });
+
+/** Semver "a > b" (major.minor.patch, then a release over its prereleases, then prerelease identifiers) — the server's rule. */
+export function newerVersion(a, b) {
+  const parse = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(v || "")); return m ? { core: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : null } : null; };
+  const x = parse(a), y = parse(b);
+  if (!x || !y) return false;
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] > y.core[i];
+  if (!x.pre || !y.pre) return !x.pre && !!y.pre;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i], q = y.pre[i];
+    if (p === undefined) return false; if (q === undefined) return true;
+    const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+    if (pn && qn) { if (+p !== +q) return +p > +q; } else if (pn !== qn) return !pn; else if (p !== q) return p > q;
+  }
+  return false;
+}
+
+/**
+ * M-3140: the Hub's advice this admin should be shown, or null. One banner (spec §3.3): when the install's own update
+ * already reaches the advised version, today's line says it; the Hub's line only when its version is the higher need.
+ */
+export function hubNeed(info) {
+  const rec = info && info.admin ? info.hubRecommendation : null;
+  if (!rec || typeof rec.version !== "string" || !newerVersion(rec.version, info.current)) return null;
+  const offer = info.offer;
+  if (offer && offer.installable && !newerVersion(rec.version, offer.version)) return null;
+  return rec;
+}
+function hubLaterActive(laterHub, rec, now = Date.now()) {
+  const m = /^(.*)@(\d+)$/.exec(laterHub || "");
+  return !!m && m[1] === `${rec.hubId}:${rec.revision}` && now - Number(m[2]) < LATER_HUB_MS && now >= Number(m[2]);
+}
 
 export function updateActive(info) { return !!(info && info.progress && ACTIVE.has(info.progress.stage)); }
 
@@ -83,9 +135,9 @@ export async function refreshUpdate() {
 }
 
 /** POST /ui/update/check: look now. The answer replaces what was known. */
-export async function checkUpdateNow() {
+export async function checkUpdateNow(loginPath = false) {
   let r;
-  try { r = await fetch("/ui/update/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch { return { ok: false, status: 0 }; }
+  try { r = await fetch("/ui/update/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: loginPath ? JSON.stringify({ loginPath: true }) : "{}" }); } catch { return { ok: false, status: 0 }; }
   let body = null;
   try { body = await r.json(); } catch { body = null; }
   if (r.ok && body && typeof body.current === "string") updateStore.set({ info: body });
@@ -96,22 +148,70 @@ function channelWord(channel) { return t(`update.channel_${channel === "alpha" |
 function sameLine(channel) { return t(`update.same_${channel === "alpha" || channel === "latest" ? channel : "beta"}`); }
 
 /** The one confirmation (the leader's D1: the admin's own, no General card), then the start. From the line, Settings or /update. */
-export async function openUpdateDialog() {
+export async function openUpdateDialog() { return startUpdate(null); }
+/**
+ * M-3967: `/update` in a web chat: a fresh check, then the update card itself in a dialog — the top line's own words and
+ * buttons (Update now asks once, naming who works), as `/update` shows it in Discord and Telegram. A server without the
+ * card, or nothing the card shows, keeps the old question (which says up to date, running, or admin only).
+ */
+export async function openUpdateCard() {
+  let info = updateStore.get().info;
+  if (!info) info = await refreshUpdate();
+  if (!info || !info.admin) { toast(t("update.adminOnly"), false); return { ok: false }; }
+  await checkUpdateNow();
+  info = updateStore.get().info || info;
+  if (info.card === undefined || !cardLine(info, { Line, busy: false, deps: cardDeps, full: true })) return startUpdate(null);
+  updateStore.set({ cardOpen: true });
+  return { ok: true };
+}
+/** M-3140: the same confirmation and start, pinned to the Hub's recommended version (the server re-reads its own advice). */
+export async function openHubUpdateDialog() { return startUpdate("hub"); }
+
+/**
+ * M-3145 (versions spec §4.4; M-3144 #3963): Update now on an owner's notice about an update this Hub's administrator
+ * asked for. The notice is not the authority: the page rereads the Fleet's own copy of the request
+ * (GET /api/settings/hub/fleet-updates/:id), asks the same question naming that version, and starts it by the
+ * request's id — never a version (`hubRequestId`). Waiting or expired only (an expired one starts as a new local update).
+ */
+export async function openHubRequestedUpdate({ requestId, hubName = "", requestedBy = "" } = {}) {
   let info = updateStore.get().info;
   if (!info) info = await refreshUpdate();
   if (!info || !info.admin) { toast(t("update.adminOnly"), false); return { ok: false }; }
   if (updateActive(info)) { toast(t("update.running")); return { ok: false }; }
-  const offer = info.offer;
-  if (!offer) { toast(t("update.upToDate", info.current)); return { ok: false }; }
-  if (!offer.installable) { toast(t("update.stableOnly", offer.version), false); return { ok: false }; }
+  let req = null;
+  try { const r = await fetch(`/api/settings/hub/fleet-updates/${encodeURIComponent(String(requestId || ""))}`, { cache: "no-store" }); if (r.ok) req = await r.json(); } catch { req = null; }
+  if (!req || (req.state !== "waiting" && req.state !== "expired") || typeof req.version !== "string") { toast(t("update.requestGone"), false); return { ok: false }; }
   const yes = await confirmDialog({ title: t("update.confirmTitle"), confirmLabel: t("update.confirmGo"),
-    message: t("update.confirmBody", offer.version, sameLine(offer.channel)) });
+    message: t("update.confirmBody", req.version, t("update.hubAsked", requestedBy, hubName)) });
   if (!yes) return { ok: false };
+  return postStart({ hubRequestId: req.id || requestId });
+}
+
+async function startUpdate(kind) {
+  let info = updateStore.get().info;
+  if (!info) info = await refreshUpdate();
+  if (!info || !info.admin) { toast(t("update.adminOnly"), false); return { ok: false }; }
+  if (updateActive(info)) { toast(t("update.running")); return { ok: false }; }
+  const rec = kind === "hub" ? hubNeed(info) : null;
+  if (kind === "hub" && !rec) { toast(t("update.recChanged"), false); return { ok: false }; }
+  const offer = info.offer;
+  if (!rec) {
+    if (!offer) { toast(t("update.upToDate", info.current)); return { ok: false }; }
+    if (!offer.installable) { toast(t("update.stableOnly", offer.version), false); return { ok: false }; }
+  }
+  const yes = await confirmDialog({ title: t("update.confirmTitle"), confirmLabel: t("update.confirmGo"),
+    message: rec ? t("update.confirmBody", rec.version, t("update.hubLine", rec.hubName)) : t("update.confirmBody", offer.version, sameLine(offer.channel)) });
+  if (!yes) return { ok: false };
+  return postStart(rec ? { recommended: { version: rec.version, revision: rec.revision } } : {});
+}
+
+/** The start itself, after the one question: what the update is pinned to (`extra`), the progress or why not. */
+async function postStart(extra) {
   updateStore.set({ starting: true });
   const key = `update-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   let res = null, body = null;
   try {
-    res = await fetch("/ui/update/start", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify({ confirm: "update-agend" }) });
+    res = await fetch("/ui/update/start", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify({ confirm: "update-agend", ...extra }) });
     try { body = await res.json(); } catch { body = null; }
   } catch { res = null; }
   updateStore.set({ starting: false });
@@ -120,7 +220,8 @@ export async function openUpdateDialog() {
     await refreshUpdate();
     return { ok: true };
   }
-  toast(t("update.failedToStart", (body && body.error) || (res ? String(res.status) : "network")), false);
+  if (body && body.error === "recommendation_changed") toast(t("update.recChanged"), false);
+  else toast(t("update.failedToStart", (body && body.error) || (res ? String(res.status) : "network")), false);
   await refreshUpdate();
   return { ok: false };
 }
@@ -155,6 +256,8 @@ function Dismiss({ onClick }) {
 }
 
 /** The updater's own words, on request (never on the line itself). */
+/** The last update's log (the line's See the full log; an owner's rolled-back notice). */
+export async function openUpdateLog() { return openLog(); }
 async function openLog() {
   let body = null;
   try { const r = await fetch("/ui/update/log", { cache: "no-store" }); if (r.ok) body = await r.json(); } catch { body = null; }
@@ -171,19 +274,88 @@ function LogDialog() {
   </${Dialog}>`;
 }
 
+/** M-3967: the card opened by a web chat's /update. It closes by itself once the card has nothing to show (updating, done). */
+function CardDialog() {
+  const s = useStore(updateStore);
+  const line = s.cardOpen && s.info ? cardLine(s.info, { Line, busy: s.starting, deps: dialogDeps, full: true }) : null;
+  useEffect(() => { if (s.cardOpen && !line && !s.cardAsking) updateStore.set({ cardOpen: false }); }, [s.cardOpen, !line]);
+  if (!s.cardOpen || !line || s.cardAsking) return null;
+  const close = () => updateStore.set({ cardOpen: false });
+  return html`<${Dialog} title=${t("update.cardTitle")} wide onClose=${close}
+    actions=${html`<button type="button" class="btn" onClick=${close}>${t("app.close")}</button>`}>
+    <div class="update-card-dialog">${line}</div>
+  </${Dialog}>`;
+}
+
 /** The app-wide line. Admins see the offer, the progress and its failure; any signed-in tab on an old version, the reload. */
+/**
+ * S-277 (beta.36): phone width, the same breakpoint as agent-sheet.js's usePhone (not imported: agent-sheet imports
+ * app-shell, which imports this module).
+ */
+const PHONE_QUERY = "(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)";
+function usePhoneWidth() {
+  const read = () => typeof matchMedia === "function" && matchMedia(PHONE_QUERY).matches;
+  const [on, setOn] = useState(read);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return undefined;
+    const mq = matchMedia(PHONE_QUERY), changed = () => setOn(mq.matches);
+    changed(); mq.addEventListener?.("change", changed);
+    return () => mq.removeEventListener?.("change", changed);
+  }, []);
+  return on;
+}
+/** Is version `a` older than `b`? x.y.z numerically, then a prerelease before its release, then the prerelease's parts. */
+export function isOlderVersion(a, b) {
+  const parse = (v) => { const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v || "")); return m ? { n: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] } : null; };
+  const x = parse(a), y = parse(b);
+  if (!x || !y) return false;
+  for (let i = 0; i < 3; i++) if (x.n[i] !== y.n[i]) return x.n[i] < y.n[i];
+  if (!x.pre.length || !y.pre.length) return x.pre.length > 0 && y.pre.length === 0;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i], q = y.pre[i];
+    if (p === undefined) return true;
+    if (q === undefined) return false;
+    if (p === q) continue;
+    const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+    if (pn && qn) return +p < +q;
+    if (pn !== qn) return pn;
+    return p < q;
+  }
+  return false;
+}
 export function UpdateLine() {
   usePolling();
   const s = useStore(updateStore);
+  const phone = usePhoneWidth();
+  const nav = useStore(navStore);
   const [, tick] = useState(0);
   const info = s.info;
   const active = updateActive(info);
   useEffect(() => { if (!active) return undefined; const id = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(id); }, [active]);
-  if (!info) return html`<${LogDialog} />`;
+  if (!info) return html`<${LogDialog} /><${CardDialog} />`;
   const p = info.progress;
   let line = null;
-  if (s.loadedVersion && info.current !== s.loadedVersion && s.reloadDismissed !== info.current) {
-    line = html`<${Line} tone="ok" icon="check" title=${t("update.updated", info.current)} sub=${[t("update.reloadSub")]}>
+  // S-329: how the last web Go back ended, after the restart (the boot keeps which attempt; the journal says how). Went
+  // back is everyone's (it replaces "updated" on the reload line); a Go back that didn't finish is an admin's.
+  const gb = info.goBackResult && s.dismissed !== `go-back:${info.goBackResult.startedAt}` ? info.goBackResult : null;
+  const stale = !!s.loadedVersion && info.current !== s.loadedVersion;
+  const dismissGoBack = () => { const k = `go-back:${gb.startedAt}`; remember(DISMISSED_KEY, k); updateStore.set({ dismissed: k, ...(stale ? { reloadDismissed: info.current } : {}) }); };
+  if (gb && !active && gb.outcome === "went-back" && gb.version === info.current) {
+    line = html`<${Line} tone="ok" icon="check" title=${t("update.wentBack", gb.version)}
+      sub=${[...(gb.installed ? [t("update.wentBackSub", gb.version, gb.installed)] : []), ...(stale ? [t("update.wentBackReload", gb.version)] : [])]}>
+      ${stale ? html`<button type="button" class="btn btn-sm btn-primary" onClick=${() => location.reload()}>${t("update.reload")}</button>` : null}
+      <${Dismiss} onClick=${dismissGoBack} /></${Line}>`;
+  } else if (gb && !active && info.admin && (gb.outcome === "rolled-back" || gb.outcome === "unknown")) {
+    // The fallback (no outcome in the journal) says nothing about what changed: the log does.
+    line = html`<${Line} tone="bad" icon="alert" title=${t("update.goBackFailed")}
+      sub=${gb.outcome === "rolled-back" ? [t("update.goBackRolledBackSub", info.current)] : []}>
+      <button type="button" class="btn btn-sm" onClick=${openLog}>${t("update.fullLog")}</button>
+      <${Dismiss} onClick=${dismissGoBack} /></${Line}>`;
+  } else if (s.loadedVersion && info.current !== s.loadedVersion && s.reloadDismissed !== info.current) {
+    // Prism #4897 P2-2: a fleet now on an OLDER version than this tab loaded went back (a Go back to a version without
+    // S-329 says nothing of it): never "updated".
+    const back = isOlderVersion(info.current, s.loadedVersion);
+    line = html`<${Line} tone="ok" icon="check" title=${t(back ? "update.wentBack" : "update.updated", info.current)} sub=${[back ? t("update.wentBackReload", info.current) : t("update.reloadSub")]}>
       <button type="button" class="btn btn-sm btn-primary" onClick=${() => location.reload()}>${t("update.reload")}</button>
       <${Dismiss} onClick=${() => updateStore.set({ reloadDismissed: info.current })} /></${Line}>`;
   } else if (!info.admin) {
@@ -192,12 +364,13 @@ export function UpdateLine() {
     const v = p.version ? `v${p.version}` : t("update.theNewVersion");
     const key = p.stage === "stopping" ? "installed" : p.stage;
     const elapsed = Math.max(0, Math.floor((Date.now() - s.skew - p.started_at) / 1000));
-    line = html`<${Line} spinner title=${t(`update.stage_${key}`, v)} progress=${STEP[p.stage]}
+    // S-327: a Go back's progress says so (its version is the one it returns to); an update's stage strings are unchanged.
+    line = html`<${Line} spinner title=${p.kind === "go-back" ? t("update.goingBack", v) : t(`update.stage_${key}`, v)} progress=${STEP[p.stage]}
       sub=${[t("update.step", STEP[p.stage], elapsed), t("update.stepHint"), t("update.closeOk")]} />`;
   } else if (p && p.stage === "failed" && s.dismissed !== String(p.started_at)) {
     const early = !p.failed_stage || p.failed_stage === "preparing" || p.failed_stage === "downloading";
-    const retry = info.offer && info.offer.installable;
-    line = html`<${Line} tone="bad" icon="alert" title=${t(`update.failed_${p.cause || "other"}`)}
+    const goBack = p.kind === "go-back", retry = !goBack && info.offer && info.offer.installable;
+    line = html`<${Line} tone="bad" icon="alert" title=${goBack ? t("update.goBackFailed") : t(`update.failed_${p.cause || "other"}`)}
       sub=${[early ? t("update.unchanged", info.current) : t("update.afterInstall")]}>
       ${retry ? html`<button type="button" class="btn btn-sm btn-primary" onClick=${openUpdateDialog}>${t("update.retry")}</button>` : null}
       <button type="button" class="btn btn-sm" onClick=${openLog}>${t("update.fullLog")}</button>
@@ -205,11 +378,29 @@ export function UpdateLine() {
   } else if (p && p.stage === "complete" && p.web && s.dismissed !== String(p.started_at)) {
     line = html`<${Line} tone="ok" icon="check" title=${t("update.current", info.current)}>
       <${Dismiss} onClick=${() => { remember(DISMISSED_KEY, String(p.started_at)); updateStore.set({ dismissed: String(p.started_at) }); }} /></${Line}>`;
-  } else if (info.offer && info.offer.installable && s.later !== info.offer.version) {
+  } else if (hubNeed(info) && !hubLaterActive(s.laterHub, hubNeed(info))) {
+    // M-3140 (spec §3.3): who is asking, then today's buttons — Update now pinned to the advised version.
+    const rec = hubNeed(info);
+    line = html`<${Line} title=${t("update.hubAvailable", rec.hubName, rec.version, info.current)} sub=${[t("update.hubSub")]}>
+      <button type="button" class="btn btn-sm btn-primary" disabled=${s.starting} onClick=${() => { void openHubUpdateDialog(); }}>${t("update.now")}</button>
+      <button type="button" class="btn btn-sm" onClick=${() => { const v = `${rec.hubId}:${rec.revision}@${Date.now()}`; remember(LATER_HUB_KEY, v); updateStore.set({ laterHub: v }); }}>${t("update.later")}</button></${Line}>`;
+  } else if (info.card !== undefined) {
+    // M-3770 1.4: a server with the update card — its line (offered, waiting for idle, scheduled, can't), never the
+    // per-browser Later below (Not now is the server's, for the whole fleet).
+    // The leader (S-237): Settings has the card's own controls; the top line would say it twice there.
+    line = nav.route && nav.route.panel === "settings" ? null : cardLine(info, { Line, busy: s.starting, deps: cardDeps });
+  } else if (info.offer && info.offer.installable && s.later !== info.offer.version && !hubNeed(info)) {
     const o = info.offer;
     line = html`<${Line} title=${t("update.available", o.version, info.current)} sub=${[t("update.availableSub", channelWord(o.channel))]}>
       <button type="button" class="btn btn-sm btn-primary" disabled=${s.starting} onClick=${openUpdateDialog}>${t("update.now")}</button>
       <button type="button" class="btn btn-sm" onClick=${() => { remember(LATER_KEY, o.version); updateStore.set({ later: o.version }); }}>${t("update.later")}</button></${Line}>`;
   }
-  return html`${line}<${LogDialog} />`;
+  // S-277: on a phone, the /update card (or its question) fills the screen; the top line's own buttons would show twice.
+  if (phone && (s.cardOpen || s.cardAsking)) line = null;
+  return html`${line}<${LogDialog} /><${CardDialog} /><${PickTimeHost} />`;
 }
+/** M-3770 1.4: what update-card-ui.js needs from this module, passed in (it never imports this one). */
+export const cardDeps = { refresh: () => refreshUpdate(), setInfo: (info) => updateStore.set({ info }), getInfo: () => updateStore.get().info,
+  setStarting: (starting) => updateStore.set({ starting }) };
+/** M-3967: the card's dialog steps aside while its own question (Update now, Pick a time) is open, and comes back after a Cancel. */
+const dialogDeps = { ...cardDeps, asking: (open, answered = false) => updateStore.set(open ? { cardAsking: true } : { cardAsking: false, ...(answered ? { cardOpen: false } : {}) }) };

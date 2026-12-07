@@ -6,6 +6,8 @@
  * - the composer: the @ menu in the spec's order, the @all bar, the fixed hint; a refusal worded; a soft warning drawn;
  * - an archived room says so instead of a box.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { page, h, settle, type AppPage } from "./helpers/app-harness.js";
 import { fire } from "./helpers/mini-dom.js";
@@ -26,20 +28,76 @@ beforeAll(async () => {
 const realES = g.EventSource;
 afterEach(async () => { for (const p of mounted.splice(0)) { await p.unmount(); p.restore(); } client.setHubClient(null); i18n.setLang("en", { store: false }); g.EventSource = realES; });
 
-async function roomPage(roomId: string, lang = "en") {
-  const fx = createHubRoomsFixture(), realFetch = g.fetch;
-  g.fetch = (url: string, init?: any) => fx.fetch(url, init); g.EventSource = fx.EventSource;
-  const pg = page({ url: `http://127.0.0.1:19280/ui/hub?room=${roomId}`, storage: { agend_tour_done: "1" } });
+async function roomPage(roomId: string, lang = "en", personalAnswerOnly?: boolean, opts: { closedHistory?: number; matchNarrow?: boolean; matchMedia?: (q: string) => any; before?: () => void; features?: string[] } = {}) {
+  const fx = createHubRoomsFixture(opts.features ? { features: opts.features } : {}), realFetch = g.fetch;
+  if(personalAnswerOnly!==undefined){
+    fx.rooms.find(r=>r.id===roomId)!.messages=[];
+    const original=fx.fetch;
+    fx.fetch=async(...args:Parameters<typeof original>)=>{
+      const response=await original(...args),body:any=await response.json();
+      const mark=(r:any)=>{if(r?.id===roomId)r.agent={...r.agent,agentKind:"personal",answerOnly:personalAnswerOnly,owner:{name:"Alex"}};};
+      if(body.room)mark(body.room);if(Array.isArray(body.rooms))body.rooms.forEach(mark);
+      return {...response,json:async()=>body};
+    };
+  }
+  g.fetch = async (url: string, init?: any) => {
+    const response = await fx.fetch(url, init);
+    if (opts.closedHistory) {
+      const path = new URL(url, "http://localhost").pathname;
+      if (path === `/hub/v1/rooms/${roomId}/messages`) return { ...response, ok: false, status: opts.closedHistory, json: async () => ({ code: opts.closedHistory === 403 ? "revoked" : "failed" }) };
+      if (path === `/hub/v1/rooms/${roomId}`) {
+        const body = await response.json();
+        return { ...response, json: async () => ({ ...body, room: { ...body.room, kind: "direct", state: "closed", archived: true } }) };
+      }
+    }
+    return response;
+  }; g.EventSource = fx.EventSource;
+  const pg = page({ url: `http://127.0.0.1:19280/ui/hub?room=${roomId}`, storage: { agend_tour_done: "1" }, ...(opts.matchNarrow ? { matchNarrow: true } : {}) });
   pg.document.body.setAttribute("data-hub", "hub"); pg.document.body.setAttribute("data-hub-name", "Team Hub"); mounted.push(pg);
+  // A test's own matchMedia (one whose answer changes: a window resized) or other globals, set before the page draws —
+  // pg.restore() puts matchMedia and isSecureContext back.
+  if (opts.matchMedia) Object.defineProperty(g, "matchMedia", { value: opts.matchMedia, configurable: true, writable: true });
+  opts.before?.();
   i18n.setLang(lang, { store: false });
   client.setHubClient(client.createHubWebClient()); hubPanel.resetHubSession(); router.startRouter(pg.window); store.applyStatus({ instances: [] });
   await pg.mount(h(shell.Shell, { panels: new Map([["hub", { Component: hubPanel.HubPanel || (() => null) }]]), onNewInstance() {} }));
-  await until(() => roomId === "room-assistant" ? pg.root.querySelector(".hub-room-page") : pg.root.querySelectorAll(".hub-room-page .thread .msg").length > 5);
+  await until(() => personalAnswerOnly!==undefined ? pg.root.querySelector(".hub-room-empty .empty-hint") : roomId === "room-assistant" ? pg.root.querySelector(".hub-room-page") : pg.root.querySelectorAll(".hub-room-page .thread .msg").length > 5);
   return { pg, fx, restore: () => { g.fetch = realFetch; } };
 }
 const msgs = (pg: AppPage) => [...pg.root.querySelectorAll(".hub-room-page .thread .msg")] as any[];
 
+it.each([["en", "This conversation is closed."], ["zh-TW", "這段聊天已關閉。"]])("an archived direct chat settles a revoked history read (%s)", async (lang, copy) => {
+  const { pg, restore } = await roomPage("room-helper", lang, undefined, { closedHistory: 403 });
+  try {
+    expect(pg.root.textContent).toContain(copy);
+    expect(pg.root.querySelector(".hub-room-page .error-state")).toBeNull();
+    expect(msgs(pg)).toHaveLength(0);
+  } finally { restore(); }
+});
+
+it("an archived direct chat still offers retry for a service failure", async () => {
+  const { pg, restore } = await roomPage("room-helper", "en", undefined, { closedHistory: 503 });
+  try { expect(pg.root.querySelector(".hub-room-page .error-state button")).toBeTruthy(); }
+  finally { restore(); }
+});
+
 describe("the thread's mapping (pure)", () => {
+  it.each([
+    ["en", "Reopened", "Not answered: access ended before a reply"],
+    ["zh-TW", "已重新開放", "沒有回答：提問權限在回答前結束"],
+  ])("renders regrant events in both chat views with the previous dictionaries (%s)", (lang, reopened, ended) => {
+    i18n.setLang(lang, { store: false });
+    expect(i18n.t("hubRoom.directReopened")).toBe("hubRoom.directReopened");
+    expect(i18n.t("hubChat.directAccessEnded")).toBe("hubChat.directAccessEnded");
+    const rows = thread.toThreadMessages([
+      { id: "q", at: 1, text: "Question", author: {kind: "person"}, stage: "not-answered", reasonCode: "access-ended" },
+      { id: "r", at: 2, author: {kind: "system"}, system: {kind: "direct-reopened", name: ""} },
+    ], { ids: new Map(), direct: true });
+    expect(rows.map((row: any) => row.text)).toEqual(["Question", ended, reopened]);
+    expect(hubPanel.reasonText("access-ended")).toBe(ended);
+    expect(hubPanel.reasonText("direct-reopened")).toBe(reopened);
+  });
+
   it("authors, mine, quotes, progress lines; an answer still to come is not a row; a soft warning drawn", async () => {
     const fx = createHubRoomsFixture();
     const page1 = await (await fx.fetch("/hub/v1/rooms/room-weekly/messages?limit=100")).json();
@@ -94,7 +152,27 @@ describe("the thread's mapping (pure)", () => {
     expect(thread.askState({ total: 3, answered: 1, working: 1, later: 0 }).line).toBe("已回答 1 · 處理中 1");           // a 0 is left out
     i18n.setLang("en", { store: false });
     expect(thread.askState({ total: 3, answered: 1, working: 0, later: 2 }).line).toBe("Answered 1 · Reply later 2");
+    expect(thread.askState({ total: 1, answered: 0, working: 0, later: 0, failed: 1, reason: "expired" })).toEqual({ delivery: "failed", reason: "expired" });
+    expect(thread.askState({ total: 1, answered: 0, working: 0, later: 0, blocked: 1 })).toEqual({ delivery: "cancelled" });
+    expect(thread.askState({ total: 2, answered: 0, working: 0, later: 0, failed: 1, blocked: 1 }).line).toBe("Failed 1 · Blocked 1");
+    expect(thread.askReason("expired")).toBe("The question expired before an answer");
     i18n.setLang("zh-TW", { store: false });
+    expect(thread.askState({ total: 3, answered: 1, working: 0, later: 0, failed: 1, blocked: 1 }).line).toBe("已回答 1 · 未回答 1 · 無法回答 1");
+    expect(thread.askReason("expired")).toBe("問題在回答前就過期了");
+    // A not-answered child, without ask.failed from the server, is the failed tick on my ask.
+    const missQ = { id: "mq", roomId: "r", at: 1, author: { kind: "person", id: FIXTURE_ME.id, name: "王經理" }, text: "@Notes ?", mentions: ["n"], ask: { total: 1, answered: 0, working: 0, later: 0 } };
+    const missA = { id: "ma", roomId: "r", at: 2, author: { kind: "agent", id: "n", name: "Notes" }, text: "", mentions: [], answerTo: "mq", stage: "not-answered" };
+    const missed = thread.toThreadMessages([missQ, missA], { meId: FIXTURE_ME.id, ids: new Map() });
+    expect(missed.find((x: any) => x.mine).delivery).toBe("failed");
+    // A quote of a message not in this page still has a jump key (findQuoted pages until it is held).
+    const ids = new Map();
+    const onlyReply = thread.toThreadMessages([{ id: "r1", roomId: "r", at: 2, author: { kind: "person", id: "p2", name: "陳主任" }, text: "later", mentions: [], replyTo: "old1" }], { meId: FIXTURE_ME.id, ids });
+    expect(onlyReply[0].replyTo).toMatchObject({ boot: "room", id: ids.get("old1"), sender: "", text: "" });
+    const withOrig = thread.toThreadMessages([
+      { id: "old1", roomId: "r", at: 1, author: { kind: "person", id: "p2", name: "陳主任" }, text: "ancient", mentions: [] },
+      { id: "r1", roomId: "r", at: 2, author: { kind: "person", id: "p2", name: "陳主任" }, text: "later", mentions: [], replyTo: "old1" },
+    ], { meId: FIXTURE_ME.id, ids });
+    expect(withOrig.find((x: any) => x.text === "later").replyTo).toMatchObject({ id: ids.get("old1"), text: "ancient", sender: "陳主任" });
   });
   it("presence.changed keeps a member's note and reason only while the event carries them (Ridge)", async () => {
     const fx = createHubRoomsFixture();
@@ -125,7 +203,7 @@ describe("the thread's mapping (pure)", () => {
     expect(composer.mentionAt("mail@proj", 9)).toBeNull();
     i18n.setLang("zh-TW", { store: false });
     expect(composer.allBar(weekly)).toBe("12 個 Agent 中 7 個在線上，5 個上線後回答");
-    expect(composer.refusalText({ ok: false, code: "all-mention-off" })).toBe("這個房間只有房間管理可以 @所有 Agent。");
+    expect(composer.refusalText({ ok: false, code: "all-mention-off" })).toBe("這個房間只有房間管理員可以 @所有 Agent。");
   });
   it("a stopped agent reads grey in the @ menu, not yellow", async () => {
     const detail: any = {
@@ -155,6 +233,82 @@ describe("a send answered with the bare message, before any stream (Ridge's serv
     expect(st.raw().length).toBe(before + 1);
     expect(st.messages().some((x: any) => x.text === "bare answer please")).toBe(true);
     st.stop();
+  });
+});
+
+describe("older pages and a quote jump (M-3126)", () => {
+  const room = { id: "g1", kind: "group", name: "Long", people: 2, agents: 0 };
+  const history = Array.from({ length: 80 }, (_, i) => ({
+    id: `m${i}`, roomId: "g1", at: i + 1, sequence: i + 1,
+    author: { kind: "person", id: i === 79 ? "me" : "p2", name: i === 79 ? "Me" : "Sam" },
+    text: i === 79 ? "quote" : `old ${i}`, mentions: [] as string[],
+    ...(i === 79 ? { replyTo: "m0" } : {}),
+  }));
+  function pagingClient() {
+    const calls: Array<{ before?: string; limit?: number }> = [];
+    const client = {
+      room: async () => ({ ok: true, room, me: { id: "me", role: "member" }, members: [], settings: {} }),
+      roomMessages: async (_id: string, { before, limit = 50 }: { before?: string; limit?: number } = {}) => {
+        calls.push({ before, limit });
+        const end = before ? history.findIndex((m) => m.id === before) : history.length;
+        const at = end < 0 ? history.length : end;
+        const page = history.slice(Math.max(0, at - limit), at);
+        return { ok: true, messages: page, more: page.length > 0 && history[0] !== page[0] };
+      },
+      subscribeRooms: () => () => {},
+      markRoomRead: async () => ({ ok: true }),
+    };
+    return { client, calls };
+  }
+  it("older() prepends the previous page; findQuoted pages until the quoted id is loaded", async () => {
+    const { client, calls } = pagingClient();
+    const st = thread.createRoomStore("g1", { client, meId: "me" });
+    await until(() => st.loaded());
+    expect(st.raw().map((m: any) => m.id)).toEqual(history.slice(30).map((m) => m.id));
+    expect(st.more()).toBe(true);
+    const quote = st.messages().find((x: any) => x.text === "quote");
+    expect(quote.replyTo).toMatchObject({ boot: "room", text: "" });
+    expect(await st.findQuoted(`room-${quote.replyTo.id}`)).toBe(true);
+    expect(st.raw().some((m: any) => m.id === "m0")).toBe(true);
+    expect(st.more()).toBe(false);
+    expect(calls.some((c) => c.before)).toBe(true);
+    expect(st.messages().find((x: any) => x.text === "quote").replyTo.text).toBe("old 0");
+    st.stop();
+  });
+  it("older() is a no-op when there is no further page", async () => {
+    const { client, calls } = pagingClient();
+    const st = thread.createRoomStore("g1", { client, meId: "me" });
+    await until(() => st.loaded());
+    await st.older();
+    await st.older();
+    expect(st.raw()[0].id).toBe("m0");
+    expect(calls.filter((c) => c.before).length).toBe(1);
+    st.stop();
+  });
+  it("a short first page with more loads one older page on open", async () => {
+    const fx = createHubRoomsFixture(), weekly = fx.rooms.find((r: any) => r.id === "room-weekly")!;
+    weekly.messages = [
+      ...Array.from({ length: 60 }, (_, i) => ({
+        id: `hist-${String(i).padStart(3, "0")}`, roomId: "room-weekly", at: i, sequence: i,
+        author: { kind: "person" as const, id: "p2", name: "Sam" }, text: `hist ${i}`, mentions: [] as string[],
+      })),
+      ...weekly.messages,
+    ];
+    const befores: string[] = [], realFetch = g.fetch;
+    g.fetch = (url: string, init?: any) => {
+      if (/\/messages\b/.test(String(url)) && /[?&]before=/.test(String(url))) befores.push(String(url));
+      return fx.fetch(url, init);
+    };
+    g.EventSource = fx.EventSource;
+    const pg = page({ url: "http://127.0.0.1:19280/ui/hub?room=room-weekly", storage: { agend_tour_done: "1" } });
+    pg.document.body.setAttribute("data-hub", "hub"); pg.document.body.setAttribute("data-hub-name", "Team Hub"); mounted.push(pg);
+    i18n.setLang("en", { store: false });
+    client.setHubClient(client.createHubWebClient()); hubPanel.resetHubSession(); router.startRouter(pg.window); store.applyStatus({ instances: [] });
+    try {
+      await pg.mount(h(shell.Shell, { panels: new Map([["hub", { Component: hubPanel.HubPanel || (() => null) }]]), onNewInstance() {} }));
+      await until(() => befores.length >= 1);
+      expect(befores).toHaveLength(1);
+    } finally { g.fetch = realFetch; }
   });
 });
 
@@ -198,6 +352,32 @@ describe("a room's committed order (Ridge's `sequence`)", () => {
     expect(st.workers()).toEqual([{ kind: "assistant", name: "房間助理" }]);
     st.stop();
   });
+  it("M-3596: a 1:1 chat's status line — waiting and why, then working (from its answer row), gone with the answer", async () => {
+    const { pg, fx, restore } = await roomPage("room-report");
+    try {
+      const room = fx.rooms.find((r: any) => r.id === "room-report")!, q = room.messages.find((m: any) => m.author.kind === "person")!;
+      const name = pg.root.querySelector(".hub-room-page .hub-chat-head strong")!.textContent;
+      const bar = () => pg.root.querySelector(".hub-room-page .work-bar") as any;
+      const row = { id: `${q.id}:answer`, roomId: "room-report", at: q.at + 1, author: { kind: "agent", id: "exp-x", name }, text: "", mentions: [], answerTo: q.id };
+      fx.emit("message.added", { roomId: "room-report", message: { ...row, stage: "queued", ahead: 1 } });
+      await until(() => bar()?.classList.contains("awaiting"));
+      // The fixture's agent is offline: that is the reason given (it outranks a question ahead).
+      expect(bar().querySelector(".lbl").textContent).toBe(`Waiting: ${name} is offline; it gets your question when it's back`);
+      fx.emit("message.updated", { roomId: "room-report", message: { ...row, stage: "working", startedAt: Date.now() - 65_000 } });
+      // Handed, but the agent is offline: that wins over the timer (Prism #4400 P2).
+      await until(() => bar()?.querySelector(".lbl")?.textContent?.startsWith("Offline:"));
+      expect(bar().querySelector(".lbl").textContent).toBe(`Offline: ${name} continues with your question when it's back`);
+      // Back and at it (the room's own update): working, its time since the hand-off.
+      fx.emit("room.changed", { roomId: "room-report", room: { agent: { exposureId: "exp-x", owner: { name: "" }, presence: "working", reported: true } } });
+      await until(() => bar()?.classList.contains("working"));
+      expect(bar().querySelector(".lbl").textContent).toBe(`${name} is working on it`);
+      expect(bar().querySelector(".elapsed").textContent).not.toBe("");
+      fx.emit("message.updated", { roomId: "room-report", message: { ...row, replyTo: q.id, answerTo: undefined, text: "It's in the shared folder." } });
+      await until(() => !bar());
+      expect(bar()).toBeNull();
+    } finally { restore(); }
+  });
+
   it("without a sequence (a direct chat, an older Hub) the arrival order stays", async () => {
     const { client, h } = fake([msg("a", undefined), msg("b", undefined)]);
     const st = thread.createRoomStore("g1", { client });
@@ -244,7 +424,7 @@ describe("a room on the page", () => {
     const W = await import("/ui/js/hub-room-working.js");
     const { pg, fx, restore } = await roomPage("room-weekly");
     try {
-      expect(pg.root.querySelector(".hub-room-page .hub-chat-head strong")!.textContent).toBe("研一主管週會");
+      expect(pg.root.querySelector(".hub-room-page .hub-chat-head strong")!.textContent).toBe("每週主管會議");
       // Another person's @ of an agent is accented once the room's members are known (the labels are read live).
       const chen = msgs(pg).find((m) => (m.textContent || "").includes("剛剛那一點再說清楚")) as any;
       expect(chen.querySelector(".mention")?.textContent).toBe("@project-helper");
@@ -315,6 +495,70 @@ describe("a room on the page", () => {
       st.stop();
     } finally { restore(); }
   });
+  it.each(["en", "zh-TW"])("M-3311 (2): a passage selected in a room message shows the Fleet chat's Quote (%s); its click puts it in the room's box", async (lang) => {
+    const { pg, restore } = await roomPage("room-weekly", lang);
+    try {
+      const md = [...pg.root.querySelectorAll(".hub-room-page .thread .msg .md")].find((e: any) => (e.textContent || "").trim()) as any;
+      const walk = (n: any): any => (n.nodeType === 3 && n.data.trim() ? n : [...(n.childNodes || [])].map(walk).find(Boolean) || null);
+      const words = walk(md), passage = words.data.trim().slice(0, 6);
+      const doc = pg.document as any;
+      doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1, toString: () => passage,
+        getRangeAt: () => ({ startContainer: words, endContainer: words, getClientRects: () => [{ left: 100, right: 300, top: 200, bottom: 220, width: 200, height: 20 }] }),
+        removeAllRanges() {} });
+      fire(doc, "selectionchange"); await new Promise((r) => setTimeout(r, 200)); await settle(5);
+      const pill = doc.querySelector(".quote-pop button") as any;
+      expect(pill?.textContent).toBe(lang === "en" ? "Quote" : "引用");
+      expect((pg.root.querySelector(".hub-room-page #sendBtn") as any).disabled, "an empty box: Send off").toBe(true);
+      pill.click(); await settle(10);
+      expect((pg.root.querySelector(".hub-room-page #msgIn") as any).value).toBe(`> ${passage}\n`);
+      // Fable on #4155: through the box's own typing path — the composer's state took the quote, so Send is on.
+      expect((pg.root.querySelector(".hub-room-page #sendBtn") as any).disabled).toBe(false);
+    } finally { restore(); }
+  });
+  it("M-3311 (2): no Quote in a room that is closed (archived)", async () => {
+    const closed = await roomPage("room-archived");
+    try {
+      const pg = closed.pg;
+      await until(() => [...pg.root.querySelectorAll(".hub-room-page .thread .msg .md")].some((e: any) => (e.textContent || "").trim()));
+      const md = [...pg.root.querySelectorAll(".hub-room-page .thread .msg .md")].find((e: any) => (e.textContent || "").trim()) as any;
+      const walk = (n: any): any => (n.nodeType === 3 && n.data.trim() ? n : [...(n.childNodes || [])].map(walk).find(Boolean) || null);
+      const words = walk(md), doc = pg.document as any;
+      doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1, toString: () => words.data.trim().slice(0, 4),
+        getRangeAt: () => ({ startContainer: words, endContainer: words, getClientRects: () => [{ left: 100, right: 300, top: 200, bottom: 220, width: 200, height: 20 }] }), removeAllRanges() {} });
+      fire(doc, "selectionchange"); await new Promise((r) => setTimeout(r, 200)); await settle(5);
+      expect(doc.querySelector(".quote-pop")).toBeNull();
+    } finally { closed.restore(); }
+  });
+  it("M-3308: Ctrl+V of a screenshot, an unnamed clipboard picture, a copied file or a long text attaches it, as the Fleet chat does", async () => {
+    const fx = createHubRoomsFixture(), detail = { ok: true, ...(await (await fx.fetch("/hub/v1/rooms/room-weekly")).json()) };
+    const pg = page({ url: "http://127.0.0.1:19280/ui/hub", storage: { agend_tour_done: "1" } }); mounted.push(pg);
+    const got: File[][] = [];
+    await pg.mount(h(composer.RoomComposer, { store: { send: async () => ({ ok: true }) }, detail, attach: { title: "Attach files", onFiles: async (l: File[]) => { got.push([...l]); } } })); await settle(5);
+    const box = pg.root.querySelector("#msgIn") as any;
+    const paste = (files: File[], text = "") => fire(box, "paste", { clipboardData: { files, getData: () => text } });
+    const shot = new File([new Uint8Array([137, 80, 78, 71])], "image.png", { type: "image/png" });
+    expect([paste([shot]).defaultPrevented, got.at(-1)!.map((f) => f.name)]).toEqual([true, ["image.png"]]);
+    // A screen capture's picture with no name: the Hub refuses an upload without one — it is named by its type.
+    paste([new File([new Uint8Array([1])], "", { type: "image/png" })]);
+    expect(got.at(-1)!.map((f) => [/^screenshot-\d{14}\.png$/.test(f.name), f.type])).toEqual([[true, "image/png"]]);
+    paste([new File(["x"], "notes.txt", { type: "text/plain" })]);
+    expect(got.at(-1)!.map((f) => f.name)).toEqual(["notes.txt"]);
+    // Past 4,000 characters a text paste goes as a text file (the Fleet chat's rule); a short one stays text in the box.
+    const long = paste([], "y".repeat(4001));
+    expect([long.defaultPrevented, /^pasted-\d{14}\.txt$/.test(got.at(-1)![0]!.name), await got.at(-1)![0]!.text()]).toEqual([true, true, "y".repeat(4001)]);
+    const n = got.length, short = paste([], "y".repeat(4000));
+    expect([short.defaultPrevented, got.length]).toEqual([false, n]);
+    // A file with text beside it (a copy from an office app): the file is attached and the text still goes in.
+    expect(paste([shot], "caption").defaultPrevented).toBe(false);
+  });
+  it("M-3308: a room that takes no files leaves a paste to the box (nothing attached, nothing stopped)", async () => {
+    const fx = createHubRoomsFixture(), detail = { ok: true, ...(await (await fx.fetch("/hub/v1/rooms/room-weekly")).json()) };
+    const pg = page({ url: "http://127.0.0.1:19280/ui/hub", storage: { agend_tour_done: "1" } }); mounted.push(pg);
+    await pg.mount(h(composer.RoomComposer, { store: { send: async () => ({ ok: true }) }, detail })); await settle(5);
+    const box = pg.root.querySelector("#msgIn") as any;
+    expect(fire(box, "paste", { clipboardData: { files: [new File(["x"], "image.png", { type: "image/png" })], getData: () => "" } }).defaultPrevented).toBe(false);
+    expect(composer.pastedFile(new File(["x"], "named.png", { type: "image/png" })).name).toBe("named.png");
+  });
   it("the members panel's 「在這裡 @ 它」 puts the mention into the box, after what is there", async () => {
     const fx = createHubRoomsFixture(), detail = { ok: true, ...(await (await fx.fetch("/hub/v1/rooms/room-weekly")).json()) };
     const pg = page({ url: "http://127.0.0.1:19280/ui/hub", storage: { agend_tour_done: "1" } }); mounted.push(pg);
@@ -326,6 +570,14 @@ describe("a room on the page", () => {
     expect(box.value).toBe("Thanks @project-helper ");
     insert.current("@test-runner"); await settle(5);
     expect(box.value).toBe("Thanks @project-helper @test-runner ");
+  });
+  it.each([false,true])("personal questions use their owner's independent-run empty state (Answer only=%s)",async answerOnly=>{
+    const {pg,restore}=await roomPage("room-helper","en",answerOnly);
+    try{
+      const hint=pg.root.querySelector(".hub-room-empty .empty-hint")?.textContent??"";
+      expect(hint).toContain("It runs on Alex's computer");expect(hint).toContain("Each question is answered on its own");
+      expect(hint).not.toContain("project-helper");expect(hint).not.toContain("shares its one conversation");
+    }finally{restore();}
   });
   it("the Hub assistant's 1:1, first opened: what it is, in its own words (spec §10)", async () => {
     const { pg, restore } = await roomPage("room-assistant", "zh-TW");
@@ -340,12 +592,273 @@ describe("a room on the page", () => {
       expect(pg.root.querySelector(".hub-room-page")!.textContent).not.toContain("Hub assistant");
     } finally { restore(); }
   });
-  it("an archived room: the box says so, nothing to send", async () => {
+  it("M-3117: under the thread, the Fleet chat's dock — the box in its column, the hint on the line under it; the box has the focus", async () => {
+    const { pg, restore } = await roomPage("room-weekly");
+    try {
+      const col = pg.root.querySelector(".hub-room-page .hub-chat-main > .dock.hub-dock > .dock-col") as any;
+      expect(col, "the dock's column").toBeTruthy();
+      expect([...col.children].map((n: any) => n.className.split(" ")[0])).toEqual(["composer-box", "composer-row"]);
+      expect(col.querySelector(".composer-row .hint.hub-room-hint")!.textContent).toBe("Messages with no @agent are seen only by people in the room; agents will not answer.");
+      expect(col.querySelector(".composer-box .hub-room-hint")).toBeNull();
+      expect(pg.document.activeElement).toBe(col.querySelector("textarea"));
+    } finally { restore(); }
+  });
+  it("M-3117: the composer's Attach and waiting files (M-3125's slot) — ＋ left of the box, the files first in it; neither: no Attach", async () => {
+    const detail = { room: { id: "room-x", kind: "group", name: "X" }, me: { id: FIXTURE_ME.id, role: "member" }, members: [], settings: {} };
+    const pg = page({ url: "http://127.0.0.1:19280/ui/hub", storage: { agend_tour_done: "1" } }); mounted.push(pg);
+    await pg.mount(h("div", {}, h(composer.RoomComposer, { store: { send: async () => ({ ok: true }) }, detail }),
+      h("div", { class: "with" }, h(composer.RoomComposer, { store: { send: async () => ({ ok: true }) }, detail, attach: { title: "Attach files", onFiles() {} },
+        pending: h("div", { class: "pending-files" }, "a.png") }))));
+    await settle(3);
+    const [plain, withFiles] = [...pg.root.querySelectorAll(".composer-box")] as any[];
+    expect([plain.querySelector("#attachBtn"), plain.querySelector(".pending-files")]).toEqual([null, null]);
+    expect(withFiles.firstElementChild.className).toBe("pending-files");
+    const row = withFiles.querySelector(".composer") as any;
+    expect([row.firstElementChild.id, withFiles.querySelector("#attachBtn").getAttribute("aria-label")]).toEqual(["attachBtn", "Attach files"]);
+  });
+  it("M-3117: the stylesheet — no Hub copy of the thread's rule; a phone's hairline box and full-size Send; the room hint stays on a phone", () => {
+    const css = readFileSync(join(process.cwd(), "src/ui/shared/hub-chat.css"), "utf8");
+    expect(css).not.toMatch(/\.hub-scroller \.thread\s*\{/);
+    expect(css).toContain(".hub-dock .composer-box { border: 1px solid var(--border); }");
+    expect(css).toContain(".hub-dock .composer .btn-send { width: var(--tap); min-width: var(--tap); min-height: var(--tap); }");
+    expect(css).toContain(".hub-room-page .composer-row .hub-room-hint { display: inline; white-space: normal; }");
+  });
+  it("S-152: a message's menu, as the Fleet chat's — right-click (a phone's long press): Reply, Add reaction (M-3127), Copy text, Copy link (M-3311); Reply opens the reply bar", async () => {
+    const { pg, restore } = await roomPage("room-weekly");
+    try {
+      const msg = msgs(pg).filter((m) => !m.classList.contains("status-line")).at(-1);
+      fire(msg.querySelector(".body"), "contextmenu"); await settle(3);
+      const menu = pg.document.querySelector(".msg-menu") as any;
+      // M-3127: a room message also takes a reaction — the menu's React opens the quick picker under it (a phone's way).
+      expect([...menu.querySelectorAll("button")].map((b: any) => b.textContent)).toEqual(["Reply", "Add reaction", "Copy text", "Copy link"]);
+      // M-3311 (3): Copy link copies the message's address (the room, and the message a search hit opens: `&m=`).
+      const copied: string[] = [], nav = (globalThis as any).navigator, was = Object.getOwnPropertyDescriptor(nav, "clipboard");
+      Object.defineProperty(nav, "clipboard", { value: { writeText: async (v: string) => { copied.push(v); } }, configurable: true });
+      try {
+        fire(menu.querySelector('[data-item="copyLink"]'), "click"); await settle(6);
+        expect(copied.at(-1) ?? "").toMatch(/\/ui\/hub\?room=room-weekly&m=[A-Za-z0-9-]+$/);
+      } finally { if (was) Object.defineProperty(nav, "clipboard", was); else delete nav.clipboard; }
+      fire(msg.querySelector(".body"), "contextmenu"); await settle(3);
+      fire(pg.document.querySelector('.msg-menu [data-item="react"]') as any, "click"); await settle(4);
+      expect(pg.document.querySelector(".msg-menu")).toBeNull();
+      expect(msg.querySelector(".react-pick .react-opt")).toBeTruthy();
+      fire(msg.querySelector(".body"), "contextmenu"); await settle(3);
+      fire(pg.document.querySelector('.msg-menu [data-item="reply"]') as any, "click"); await settle(4);
+      expect(pg.document.querySelector(".msg-menu")).toBeNull();
+      expect(pg.root.querySelector(".hub-room-page .reply-bar")).toBeTruthy();
+    } finally { restore(); }
+  });
+  it.each(["en", "zh-TW"])("M-3311 (3): the room menu's Full width (%s, a desk) widens the conversation and is kept on this device", async (lang) => {
+    const { pg, restore } = await roomPage("room-weekly", lang);
+    try {
+      const page = pg.root.querySelector(".hub-room-page") as any;
+      expect(page.getAttribute("data-width")).toBeNull();
+      fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(4);
+      const items = () => [...pg.document.querySelectorAll(".menu-list [role^=menuitem]")] as any[];
+      const full = items().find((b) => (b.textContent || "").includes(lang === "en" ? "Full width" : "全寬"));
+      expect(full?.getAttribute("role")).toBe("menuitemcheckbox");
+      expect(full?.getAttribute("aria-checked")).toBe("false");
+      fire(full, "click"); await settle(6);
+      expect([page.getAttribute("data-width"), (globalThis as any).localStorage.getItem("agend_hub_chat_wide")]).toEqual(["full", "on"]);
+      // A checkbox item keeps the menu open (the Fleet's): toggled again from it.
+      fire(items().find((b) => (b.textContent || "").includes(lang === "en" ? "Full width" : "全寬")), "click"); await settle(6);
+      expect([page.getAttribute("data-width"), (globalThis as any).localStorage.getItem("agend_hub_chat_wide")]).toEqual([null, null]);
+    } finally { restore(); }
+  });
+  it.each([["en", "Enter to send · Shift+Enter for a new line"], ["zh-TW", "Enter 送出 · Shift+Enter 換行"]])("M-3311 (3): under the box, the Fleet chat's Enter hint (%s), then the room's @agent hint", async (lang, hint) => {
+    const { pg, restore } = await roomPage("room-weekly", lang);
+    try {
+      const hints = [...pg.root.querySelectorAll(".hub-room-page .composer-row .hint")].map((h: any) => h.textContent);
+      expect(hints).toEqual([hint, (await import("/ui/js/hub-room-strings.js") as any).hroom("composerHint")]);
+    } finally { restore(); }
+  });
+  it.each(["en", "zh-TW"])("M-3311 (4): a phone's room header is one row — text size and Notify move into ⋯ (%s); no Full width there", async (lang) => {
+    const { pg, restore } = await roomPage("room-weekly", lang, undefined, { matchNarrow: true });
+    try {
+      fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(4);
+      const items = () => [...pg.document.querySelectorAll(".menu-list [role^=menuitem]")].map((b: any) => (b.textContent || "").trim()).filter(Boolean);
+      const sizeLabel = (k: string) => i18n.t("app.textSize", i18n.t(`app.textSize_${k}`));
+      const header = await import("/assets/header-tools.js") as any, before = header.textSizeStore.get().size;
+      expect(items()).toContain(sizeLabel(before));
+      expect(items().some((x: string) => x.includes(lang === "en" ? "Full width" : "全寬")), "Full width is a desk's").toBe(false);
+      const item = [...pg.document.querySelectorAll(".menu-list [role^=menuitem]")].find((b: any) => (b.textContent || "").trim() === sizeLabel(before)) as any;
+      fire(item, "click"); await settle(4);
+      expect(header.textSizeStore.get().size).not.toBe(before);
+      header.setTextSize(before);
+    } finally { restore(); }
+  });
+  it("M-3311 (#4162 review): a phone's ⋯ has Notify where the browser can notify; its click turns it on", async () => {
+    const needs = await import("/assets/app-needs.js") as any, strings = await import("/ui/js/hub-room-strings.js") as any;
+    const { pg, restore } = await roomPage("room-weekly", "en", undefined, { matchNarrow: true, before: () => {
+      g.Notification = Object.assign(function Notification() {}, { permission: "granted", requestPermission: async () => "granted" });
+      Object.defineProperty(g, "isSecureContext", { value: true, configurable: true, writable: true });
+    } });
+    try {
+      expect(needs.notifySupport()).toBe("ok");
+      fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(4);
+      const item = () => [...pg.document.querySelectorAll(".menu-list [role^=menuitem]")].find((b: any) => (b.textContent || "").trim() === strings.hroom("notifyTitle")) as any;
+      expect(item()?.getAttribute("role")).toBe("menuitemcheckbox");
+      expect(item()?.getAttribute("aria-checked")).toBe("false");
+      fire(item(), "click"); await settle(6);
+      expect(needs.notifyStore.get().state).toBe("on");
+      expect(item()?.getAttribute("aria-checked")).toBe("true");
+    } finally { await needs.setNotify(false); delete g.Notification; restore(); }
+  });
+  it("M-3311 (#4162 review): a desk window narrowed to a phone's width with ⋯ open — it gains text size and drops Full width at once (and back)", async () => {
+    let narrow = false; const heard = new Set<() => void>();
+    const mq = (q: string) => ({ get matches() { return narrow && /max-width/.test(q); }, addEventListener: (_t: string, f: () => void) => { heard.add(f); }, removeEventListener: (_t: string, f: () => void) => { heard.delete(f); } });
+    const { pg, restore } = await roomPage("room-weekly", "en", undefined, { matchMedia: mq });
+    try {
+      const items = () => [...pg.document.querySelectorAll(".menu-list [role^=menuitem]")].map((b: any) => (b.textContent || "").trim());
+      const toggle = async () => { fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(4); };
+      const resize = async (on: boolean) => { narrow = on; for (const f of [...heard]) f(); await settle(4); };
+      const seen = () => [items().some((x) => /Text size/.test(x)), items().includes("Full width")];
+      // Opening ⋯ draws the page again (it read the width then); a resize while it is open is the case that needs the listener.
+      await toggle(); expect(seen()).toEqual([false, true]);
+      await resize(true); expect(seen()).toEqual([true, false]);
+      await resize(false); expect(seen()).toEqual([false, true]);
+    } finally { restore(); }
+  });
+  it("M-3311 (#4159 review): a room row's Copy link — only a message with an address (its room message id); none otherwise", () => {
+    const pg = page({ url: "http://127.0.0.1:19280/ui/hub?room=room-weekly" }), linkOf = thread.roomLinkOf("room-weekly");
+    try {
+      expect(linkOf({ id: 7, role: "user", roomMessage: "m-1" })).toBe("http://127.0.0.1:19280/ui/hub?room=room-weekly&m=m-1");
+      expect([linkOf({ id: 8, role: "user", text: "sending…" }), linkOf({ id: 9, role: "status", text: "" }), linkOf(null)]).toEqual([null, null, null]);
+    } finally { pg.restore(); }
+  });
+  it("M-3311 (4): a desk keeps its header's text size and Notify buttons; its ⋯ has no text size item", async () => {
+    const { pg, restore } = await roomPage("room-weekly");
+    try {
+      expect(pg.root.querySelector(".hub-room-page .hub-head-tools .hd-text")).toBeTruthy();
+      fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(4);
+      expect([...pg.document.querySelectorAll(".menu-list [role^=menuitem]")].some((b: any) => /Text size/.test(b.textContent || ""))).toBe(false);
+    } finally { restore(); }
+  });
+  // M-3340 (the user: personal pins): the Fleet chat's pin UX in a room — mine only, kept by a Hub with room-pins-v1.
+  const PINS = ["rooms-v1", "attachments-v1", "room-pins-v1"];
+  const menuOf = async (pg: AppPage, msg: any) => { fire(msg.querySelector(".body"), "contextmenu"); await settle(3); return [...pg.document.querySelectorAll(".msg-menu button")] as any[]; };
+  it.each([["en", "Pin", "Pinned messages", "Only you see your pins."], ["zh-TW", "釘選", "釘選的訊息", "只有你看得到你的釘選。"]])("M-3340: Pin in a message's menu (%s); the header's 📌 and ⋯ list it; the list says only I see it, shows the message, × unpins", async (lang, pinWord, title, only) => {
+    const { pg, fx, restore } = await roomPage("room-weekly", lang, undefined, { features: PINS });
+    try {
+      const msg = msgs(pg).filter((m) => !m.classList.contains("status-line")).at(-1);
+      expect(pg.root.querySelector(".hub-room-pins-btn"), "nothing pinned: no 📌").toBeNull();
+      const items = await menuOf(pg, msg);
+      const pinItem = items.find((b) => b.textContent === pinWord);
+      expect(pinItem, items.map((b) => b.textContent).join("|")).toBeTruthy();
+      fire(pinItem, "click"); await settle(8);
+      expect(fx.pinCalls.map((c: any) => c[0])).toEqual(["PUT"]);
+      const btn = pg.root.querySelector(".hub-room-pins-btn") as any;
+      expect(btn?.textContent).toBe("1");
+      fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(4);
+      expect([...pg.document.querySelectorAll(".menu-list [role^=menuitem]")].map((b: any) => (b.textContent || "").trim())).toContain(`${title} · 1`);
+      fire(pg.root.querySelector(".hub-room-menu button") as any, "click"); await settle(3);
+      fire(btn, "click"); await settle(4);
+      const dlg = pg.document.querySelector(".hub-room-pins-dlg") as any;
+      expect(dlg.querySelector(".hub-room-pins-only").textContent).toBe(only);
+      expect(dlg.querySelectorAll(".chat-pin")).toHaveLength(1);
+      expect((await menuOf(pg, msg)).some((b) => b.textContent === (lang === "en" ? "Unpin" : "取消釘選")), "pinned: the menu says Unpin").toBe(true);
+      fire(pg.document.querySelector('.msg-menu [data-item="unpin"]') ?? pg.document.body, "keydown", { key: "Escape" }); await settle(2);
+      fire(dlg.querySelector(".chat-pin-x"), "click"); await settle(8);
+      expect(fx.pinCalls.map((c: any) => c[0])).toEqual(["PUT", "DELETE"]);
+      expect(pg.root.querySelector(".hub-room-pins-btn")).toBeNull();
+    } finally { restore(); }
+  });
+  it("M-3340: a pin's row shows its message in the room (the thread reveals it) and closes the list", async () => {
+    const { pg, restore } = await roomPage("room-weekly", "en", undefined, { features: PINS });
+    try {
+      const msg = msgs(pg).filter((m) => !m.classList.contains("status-line")).at(-1);
+      fire((await menuOf(pg, msg)).find((b) => b.textContent === "Pin"), "click"); await settle(8);
+      fire(pg.root.querySelector(".hub-room-pins-btn") as any, "click"); await settle(4);
+      fire(pg.document.querySelector(".hub-room-pins-dlg .chat-pin-go") as any, "click"); await settle(4);
+      await new Promise((r) => setTimeout(r, 80)); await settle(4);
+      expect(pg.document.querySelector(".hub-room-pins-dlg")).toBeNull();
+      expect(msg.classList.contains("flash"), "revealed: flashed (the thread's reveal)").toBe(true);
+    } finally { restore(); }
+  });
+  it("M-3340: a Hub without room-pins-v1 (an older one): no Pin, no 📌, and its pins are never asked for", async () => {
+    const asked: string[] = [];
+    const { pg, restore } = await roomPage("room-weekly", "en", undefined, { before: () => { const f = g.fetch; g.fetch = (u: string, i?: any) => { asked.push(String(u)); return f(u, i); }; } });
+    try {
+      const msg = msgs(pg).filter((m) => !m.classList.contains("status-line")).at(-1);
+      expect((await menuOf(pg, msg)).map((b) => b.textContent)).toEqual(["Reply", "Add reaction", "Copy text", "Copy link"]);
+      expect([pg.root.querySelector(".hub-room-pins-btn"), asked.some((u) => u.includes("/pins"))]).toEqual([null, false]);
+    } finally { restore(); }
+  });
+  it("an archived room: the dock says so (a banner, as a closed chat's), nothing to send", async () => {
     const { pg, restore } = await roomPage("room-archived");
     try {
-      await until(() => pg.root.querySelector(".hub-room-page .composer-box .note"));
-      expect(pg.root.querySelector(".hub-room-page .composer-box .note")!.textContent).toBe("This room is archived; you can't send messages.");
+      await until(() => pg.root.querySelector(".hub-room-page .hub-dock .hub-banner"));
+      expect(pg.root.querySelector(".hub-room-page .hub-dock .hub-banner")!.textContent).toBe("This room is archived; you can't send messages.");
+      expect(pg.root.querySelector(".hub-room-page .composer-box")).toBeNull();
       expect(pg.root.querySelector(".hub-room-page textarea")).toBeNull();
     } finally { restore(); }
   });
+});
+
+it.each(["en","zh-TW"])("H6 missing-answer notice has locale-specific punctuation (%s)",lang=>{
+  i18n.setLang(lang,{store:false});
+  const input={id:"missing",roomId:"room",at:1,sequence:1,author:{kind:"agent",id:"notes",name:"Notes"},text:"",mentions:[],stage:"not-answered",reasonCode:"finished-without-answer"};
+  const rows=thread.toThreadMessages([input],{meId:"reader",ids:new Map()});
+  expect(rows[0].text).toBe(lang==="en"?"Notes finished without replying to this. You can ask again.":"Notes 處理完了，但沒有回覆這則。可以再問一次。");
+});
+
+it.each(["en","zh-TW"])("M-3639: muted direct chat keeps old posts and shows a named persistent notice (%s)",async lang=>{
+ const {pg,fx,restore}=await roomPage("room-helper",lang);
+ try{const before=msgs(pg).length,room=fx.rooms.find(r=>r.id==="room-helper")!;
+  fx.emit("room.changed",{roomId:room.id,room:{directMessagesMuted:true}});
+  await until(()=>pg.root.querySelector('.hub-dock .note[role="status"]'));
+  const line=pg.root.querySelector('.hub-dock .note[role="status"]')!;
+  expect(line.textContent).toContain(room.name);expect(line.textContent).toContain(lang==="en"?"your questions still get answers":"主動發來的訊息；你問的問題仍會回答");expect(msgs(pg).length).toBe(before);
+  fx.emit("room.changed",{roomId:room.id,room:{directMessagesMuted:false}});await until(()=>!pg.root.querySelector('.hub-dock .note[role="status"]'));expect(pg.root.querySelector('.hub-dock .note[role="status"]')).toBeNull();
+ }finally{restore();}
+});
+it("M3938 current direct threads show delivered text and neutral no-reply without error ticks",()=>{
+ i18n.setLang("en",{store:false});const person={kind:"person",id:"me",name:"Reader"},agent={kind:"agent",id:"notes",name:"Notes"};
+ const q={id:"q",roomId:"r",at:1,author:person,text:"Example question",mentions:["notes"],ask:{total:1,answered:0,working:1,later:0}};
+ const waiting={id:"a",roomId:"r",at:2,author:agent,text:"",mentions:[],answerTo:"q",stage:"working"};
+ const delivered=thread.toThreadMessages([q,waiting],{meId:"me",ids:new Map(),direct:true});expect(delivered[0]).not.toHaveProperty("delivery");expect(delivered.find((m:any)=>m.role==="status")?.text).toBe("Notes will see this when it finishes its current work");
+ const ended=thread.toThreadMessages([{...q,ask:{total:1,answered:0,working:0,later:0,failed:1,reason:"finished-without-answer"}},{...waiting,stage:"not-answered",reasonCode:"finished-without-answer"}],{meId:"me",ids:new Map(),direct:true});
+ expect(ended[0]).not.toHaveProperty("delivery");expect(ended.filter((m:any)=>m.role==="status")).toMatchObject([{bare:true,text:"Notes finished without replying to this. You can ask again."}]);expect(ended.find((m:any)=>m.action)).toBeUndefined();
+});
+
+it("M3977 direct answers draw buttons and use the negotiated direct click route",async()=>{
+  const b={id:"a".repeat(32),labels:["Keep","Revise","Stop"],state:"open",asker:{id:"me",name:"Alex"}};
+  const message={id:"q:answer",roomId:"direct",at:Date.now(),author:{kind:"agent",id:"agent",name:"Notes",owner:{name:"Owner"}},text:"Pick the next step",buttons:b};
+  expect(thread.toThreadMessages([message],{meId:"me",ids:new Map(),direct:true})[0].buttons).toMatchObject({id:b.id,labels:b.labels,state:"open"});
+  for(const enabled of [true,false]){
+    const calls:any[]=[];
+    const client={room:async()=>({ok:true,room:{id:"direct",kind:"direct",name:"Notes",features:enabled?["buttons-v1"]:[]},me:{id:"me"},members:[],settings:{}}),roomMessages:async()=>({ok:true,messages:[message],more:false}),chooseButtons:async(...args:any[])=>{calls.push(args);return {ok:true};},markRoomRead:async()=>({ok:true})};
+    const st=thread.createRoomStore("direct",{client});await until(()=>st.loaded());
+    try{const result=await st.clickButton(b.id,1);expect(result.ok).toBe(enabled);expect(calls).toHaveLength(enabled?1:0);if(enabled)expect(calls[0]).toEqual(["direct",expect.objectContaining({setId:b.id,index:1,idempotencyKey:expect.any(String)})]);else expect(result.code).toBe("unsupported");}finally{st.stop();}
+  }
+});
+
+// M-4052 (Sentinel's M-4048 #6): once the owner pauses (or freezes) the share, the asker's 1:1 chat keeps its history but
+// says so where the composer was, and its empty view no longer invites a first question; resuming brings the prompt back.
+it.each(["en","zh-TW"])("M-4052: a paused share keeps the history and explains the pause at the composer (%s)",async lang=>{
+ const {pg,fx,restore}=await roomPage("room-helper",lang);
+ try{const before=msgs(pg).length,room=fx.rooms.find(r=>r.id==="room-helper")!;
+  const box=()=>pg.root.querySelector(".hub-room-page #msgIn, .hub-room-page textarea");
+  const note=()=>pg.root.querySelector(".hub-room-page .hub-share-paused");
+  expect(box()).toBeTruthy();expect(note()).toBeNull();
+  fx.emit("room.changed",{roomId:room.id,room:{exposureState:"paused"}});await until(()=>note());
+  expect(note()!.getAttribute("role")).toBe("status");expect(note()!.textContent).toBe(i18n.t("hubSharing.pausedChat",room.name));
+  expect(box()).toBeNull();expect(msgs(pg).length).toBe(before);
+  fx.emit("room.changed",{roomId:room.id,room:{exposureState:"frozen"}});await until(()=>note()?.textContent!==i18n.t("hubSharing.pausedChat",room.name));
+  expect(note()!.textContent).toBe(i18n.t("hubChat.frozen",room.name));
+  fx.emit("room.changed",{roomId:room.id,room:{exposureState:"published"}});await until(()=>!note());
+  expect(box()).toBeTruthy();expect(msgs(pg).length).toBe(before);
+ }finally{restore();}
+});
+
+it("M-4052: an empty 1:1 chat whose share is paused says it is paused instead of inviting a first question",async()=>{
+ const {pg,fx,restore}=await roomPage("room-helper","en",false);   // personalAnswerOnly given: the room's messages are cleared
+ try{const room=fx.rooms.find(r=>r.id==="room-helper")!;
+  const title=()=>pg.root.querySelector(".hub-room-page .empty .empty-title")?.textContent;
+  await until(()=>title());const invite=title();
+  fx.emit("room.changed",{roomId:room.id,room:{exposureState:"paused"}});await until(()=>title()===i18n.t("hubSharing.paused"));
+  expect(pg.root.querySelector(".hub-room-page .empty .empty-hint")).toBeNull();   // said once, at the composer
+  expect(pg.root.querySelector(".hub-room-page .hub-share-paused")!.textContent).toBe(i18n.t("hubSharing.pausedChat",room.name));
+  fx.emit("room.changed",{roomId:room.id,room:{exposureState:"published"}});await until(()=>title()===invite);
+ }finally{restore();}
 });

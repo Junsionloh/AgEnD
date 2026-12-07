@@ -18,6 +18,7 @@ import type { Logger } from "../src/logger.js";
 import { Daemon } from "../src/daemon.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { removeFleetDir } from "./helpers/fleet-scratch-dir.js";
 
 const DIR = join(process.cwd(), "tests", "fixtures", "muse-1.4.6");
 const pane = (name: string) => readFileSync(join(DIR, `${name}.pane.txt`), "utf8");
@@ -554,7 +555,7 @@ describe("#1716: the stop reply and topic notice name the ended background work"
   it("the Classic /stop reply appends the sentence when work was ended", async () => {
     const fleet = await fleetWithMarker("muse-1", true);
     fleet.fleetConfig = { instances: { "muse-1": {} } };
-    fleet.classicChannels = { unregister: () => ({ instanceName: "muse-1" }), getAll: () => [] };
+    fleet.classicChannels = { getInstanceByChannel: () => "muse-1", unregister: () => ({ instanceName: "muse-1" }), getAll: () => [] };
     fleet.reregisterClassicChannels = vi.fn();
     const reply = await fleet.handleClassicStop("chan", "discord");
     expect(reply).toContain("Agent stopped");
@@ -564,7 +565,7 @@ describe("#1716: the stop reply and topic notice name the ended background work"
   it("the Classic /stop reply survives a stub that resolves nothing (web-favorites-1664 CI)", async () => {
     const fleet = await fleetWithMarker("muse-1", false);
     fleet.fleetConfig = { instances: { "muse-1": {} } };
-    fleet.classicChannels = { unregister: () => ({ instanceName: "muse-1" }), getAll: () => [] };
+    fleet.classicChannels = { getInstanceByChannel: () => "muse-1", unregister: () => ({ instanceName: "muse-1" }), getAll: () => [] };
     fleet.reregisterClassicChannels = vi.fn();
     fleet.stopInstance = vi.fn(async () => undefined);
     const reply = await fleet.handleClassicStop("chan", "discord");
@@ -575,7 +576,7 @@ describe("#1716: the stop reply and topic notice name the ended background work"
   it("the Classic /stop reply is unchanged when nothing was ended", async () => {
     const fleet = await fleetWithMarker("muse-1", false);
     fleet.fleetConfig = { instances: { "muse-1": {} } };
-    fleet.classicChannels = { unregister: () => ({ instanceName: "muse-1" }), getAll: () => [] };
+    fleet.classicChannels = { getInstanceByChannel: () => "muse-1", unregister: () => ({ instanceName: "muse-1" }), getAll: () => [] };
     fleet.reregisterClassicChannels = vi.fn();
     const reply = await fleet.handleClassicStop("chan", "discord");
     expect(reply).not.toContain("Background work");
@@ -624,6 +625,7 @@ describe("#1716: the stop reply and topic notice name the ended background work"
     const marker = await import("../src/update-marker.js");
     const { writeBackgroundWorkEndedMarker } = await import("../src/background-work-ended.js");
     const wdir = mkdtempSync(join(tmpdir(), "agend-1716-fallback-"));
+    let fm: any = null;   // M-4102: the extracted finishStartup tail leaves a write in flight; removeFleetDir waits for it
     try {
       const now = Date.now();
       marker.beginUpdateProgress(wdir, { adapterId: "a", chatId: "c", messageId: "A" }, now - 500);
@@ -633,7 +635,7 @@ describe("#1716: the stop reply and topic notice name the ended background work"
       writeBackgroundWorkEndedMarker(instDir, "stop", now - 100);
       const sendText = vi.fn().mockResolvedValue({ messageId: "fallback" });
       const adapter = { id: "a", editMessage: vi.fn().mockResolvedValue(undefined), sendText };
-      const fm: any = Object.create(FleetManager.prototype);
+      fm = Object.create(FleetManager.prototype);
       Object.assign(fm, {
         dataDir: wdir,
         fleetConfig: { instances: { one: {}, two: {} }, channel: { group_id: "c" } },
@@ -692,7 +694,7 @@ describe("#1716: the stop reply and topic notice name the ended background work"
       const text = String(sendText.mock.calls[0][1]);
       expect(text).toContain("Background work was running and was ended: one");
     } finally {
-      rmSync(wdir, { recursive: true, force: true });
+      await removeFleetDir(wdir, fm);
     }
   });
 });

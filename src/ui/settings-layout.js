@@ -11,6 +11,7 @@ register("settingsLayout", {
     lead_preferences: "Your identity, language and content preferences.",
     lead_look: "Choose how AgEnD looks and keep your workspace comfortable.",
     lead_agents: "Manage agents across runtimes, with their CLI, model and status in one place.",
+    "lead_agent-defaults-tail": "including agents you create later.",
     "lead_agent-defaults": "Changes here apply to every agent that has no setting of its own — including agents you create later.",
     lead_chat: "Connect chat services and choose how messages are received and delivered.",
     "lead_web-dashboard": "Manage fleet-wide dashboard features, branding and resource limits.",
@@ -20,7 +21,7 @@ register("settingsLayout", {
     preview: "Preview", previewHub: "The Hub is a preview in this release. It stays off until you set one up or connect to one, and its screens and behaviour may still change.",
     lead_notifications: "Choose when account usage reminders are sent, and to whom.",
     editor: "Configuration editor", effective: "Effective settings (read only)",
-    aiAccounts: "AI accounts and keys", aiAccountsHint: "Connected AI accounts and supported provider keys on the AgEnD host. Windows CLI status is shown under Runtime.",
+    aiAccounts: "AI accounts and keys", aiAccountsHint: "Listed per computer: this AgEnD host first, then each paired computer.",
     classicDefaults: "ClassicBot defaults and access",
   },
   "zh-TW": {
@@ -28,7 +29,8 @@ register("settingsLayout", {
     lead_preferences: "你的身分、語言與內容偏好。",
     lead_look: "調整顯示方式，保留你的工作習慣。",
     lead_agents: "集中管理各個 Runtime 的 Agent、CLI、模型與狀態。",
-    "lead_agent-defaults": "改了會套用到所有沒有自己設定的 Agent，包括之後新建立的。",
+    "lead_agent-defaults-tail": "包括之後新增的。",
+    "lead_agent-defaults": "設定會套用到所有未自行設定的 Agent，包括之後新增的。",
     lead_chat: "連接聊天服務，設定訊息如何進入與送出。",
     "lead_web-dashboard": "管理整個 Fleet 的網頁功能、品牌與資源限制。",
     lead_access: "管理登入、網頁授權、訪客與對外分享。",
@@ -37,22 +39,26 @@ register("settingsLayout", {
     preview: "預覽版", previewHub: "Hub 在這個版本是預覽版。設定或連接之前不會啟用，畫面與行為之後可能還會變動。",
     lead_notifications: "設定帳號用量提醒的時機與傳送對象。",
     editor: "設定編輯器", effective: "生效設定（唯讀）",
-    aiAccounts: "AI 帳號與金鑰", aiAccountsHint: "管理 AgEnD 主機上連接的 AI 帳號與支援的供應商金鑰；Windows CLI 狀態請到 Runtime 查看。",
+    aiAccounts: "AI 帳號與金鑰", aiAccountsHint: "依電腦列出：先是這台 AgEnD 主機，再來是每台已配對電腦。",
     classicDefaults: "ClassicBot 預設行為與存取",
   },
 });
 
 register("settingsLayout", {
   en: {
-    aiAccounts: "AI accounts and API keys", aiAccountsSummary: "AI accounts connected on the host and provider API keys, managed separately.",
-    aiHostScope: "Credentials on the AgEnD host and paired computers", aiAccountsHint: "Connected AI accounts are listed per computer: this AgEnD host, then each paired computer. Provider API keys belong to the host.", aiWindowsLink: "Manage Windows computers and their CLIs in Runtime",
-    apiKeysTitle: "Provider API keys", apiKeysHint: "API credentials for supported provider integrations.", apiKeysUnavailableState: "Not offered", apiKeysUnavailable: "Provider API key management is not offered in this session.",
+    lead_accounts: "Manage AI accounts per computer. Provider API keys are stored on the AgEnD host.",
+    agentsAccountsNote: "Which AI account an agent uses is chosen in its settings; connect and manage accounts and API keys in",
+    agentsAccountsLink: "AI accounts & keys",
+    aiHostScope: "AI accounts on the AgEnD host and paired computers", aiAccountsHint: "Listed per computer: this AgEnD host first, then each paired computer.", aiWindowsLink: "Manage Windows computers and their CLIs in Runtime",
+    apiKeysTitle: "Provider API keys", apiKeysHint: "Stored on the AgEnD host, for supported provider integrations.", apiKeysUnavailableState: "Not offered", apiKeysUnavailable: "Provider API key management is not offered in this session.",
     apiNewPlaceholder: "Enter an API key to verify", apiReplacePlaceholder: "Enter a replacement API key",
   },
   "zh-TW": {
-    aiAccounts: "AI 帳號與 API 金鑰", aiAccountsSummary: "分開管理主機上連接的 AI 帳號與供應商 API 金鑰。",
-    aiHostScope: "AgEnD 主機與已配對電腦上的憑證", aiAccountsHint: "連接的 AI 帳號依電腦列出：先是這台 AgEnD 主機，再來是每台已配對電腦。供應商 API 金鑰屬於主機。", aiWindowsLink: "前往 Runtime 管理 Windows 電腦與 CLI",
-    apiKeysTitle: "供應商 API 金鑰", apiKeysHint: "供支援的供應商整合功能使用的 API 憑證。", apiKeysUnavailableState: "目前未提供", apiKeysUnavailable: "此工作階段未提供供應商 API 金鑰管理。",
+    lead_accounts: "AI 帳號依電腦管理。供應商 API 金鑰儲存在 AgEnD 主機上。",
+    agentsAccountsNote: "Agent 要用哪個 AI 帳號，在它自己的設定裡選；連接與管理帳號、API 金鑰請到",
+    agentsAccountsLink: "AI 帳號與金鑰",
+    aiHostScope: "AgEnD 主機與已配對電腦上的 AI 帳號", aiAccountsHint: "依電腦列出：先是這台 AgEnD 主機，再來是每台已配對電腦。", aiWindowsLink: "前往 Runtime 管理 Windows 電腦與 CLI",
+    apiKeysTitle: "供應商 API 金鑰", apiKeysHint: "儲存在 AgEnD 主機上，供支援的供應商整合功能使用。", apiKeysUnavailableState: "目前未提供", apiKeysUnavailable: "此工作階段未提供供應商 API 金鑰管理。",
     apiNewPlaceholder: "輸入要驗證的 API 金鑰", apiReplacePlaceholder: "輸入替換用的 API 金鑰",
   },
 });
@@ -96,8 +102,11 @@ register("settingsLayout", {
 
 export function SettingsPageHead({ section, children }) {
   const scope = section === "preferences" ? "account" : section === "look" ? "personal" : "fleet";
+  const lead = layoutText(`lead_${section}`);
+  const tail = section === "agent-defaults" ? layoutText("lead_agent-defaults-tail") : "";
+  const leadContent = tail && lead.endsWith(tail) ? html`${lead.slice(0, -tail.length)}<span class="s-default-lead-tail">${tail}</span>` : lead;
   const hub = section === "hub";   // M-3108: the Hub is a preview in 2.4.0-beta.1
-  return html`<${PageHead} title=${t(`settings.sec_${section}`)} scope=${layoutText(scope)} lead=${layoutText(`lead_${section}`)}
+  return html`<${PageHead} title=${t(`settings.sec_${section}`)} scope=${layoutText(scope)} lead=${leadContent}
     tag=${hub ? layoutText("preview") : null} note=${hub ? layoutText("previewHub") : null}>${children}</${PageHead}>`;
 }
 
@@ -173,9 +182,9 @@ register("settingsLayout", {
     "revDashboard_log": "Agent log tab",
     "revDashboardHint_log": "Show prompts, replies, tool steps and fleet events. Secrets are masked; public links can also see it. Enabling needs confirmation.",
     "revDashboard_thinking": "Show thinking (admin only, off by default)",
-    "revDashboardHint_thinking": "Add the model's thinking to an agent's chat activity block and the Log. Only a signed-in admin receives it; never the public link or a guest. Also asks Claude Code to write thinking summaries, which can change what a turn costs.",
+    "revDashboardHint_thinking": "Add the model's thinking to an agent's chat activity block and the Log. Only a signed-in admin receives it (over the public link too); never a guest. Also asks Claude Code to write thinking summaries, which can change what a turn costs.",
     "revDashboard_usagePub": "Usage over the public link",
-    "revDashboardHint_usagePub": "Offer the fleet usage report over the temporary public link. Guests never see it.",
+    "revDashboardHint_usagePub": "Offer the fleet usage report to an admin over the public link (on by default). Guests never see it.",
     "revDashboard_levels": "Office levels",
     "revDashboardHint_levels": "Show each agent's lifetime work level on its Office name tag and profile.",
     "revDashboard_cdn": "CDN libraries in HTML previews",
@@ -184,9 +193,6 @@ register("settingsLayout", {
     "revAccessPolicy": "Loosening access needs fleet administrator confirmation. Tightening applies at once.",
     "revLoginSessions": "Sign-in sessions",
     "revSessionDetails": "Session rules and notifications",
-    "revRelatedAccess": "Other access settings",
-    "revRelatedGuests": "Choose who can sign in and which agents they see.",
-    "revRelatedSharing": "Manage the public entry and read-only shared links.",
     "revPublicEntry": "Fleet public entry",
     "revReadOnlySharing": "Time-limited read-only sharing",
     "revSharingOrigin": "Create new shares from the Office or an HTML preview. Manage existing links below.",
@@ -212,10 +218,10 @@ register("settingsLayout", {
   "zh-TW": {
     "revDashboard_log": "Agent 紀錄分頁",
     "revDashboardHint_log": "顯示提示、回覆、工具步驟與 Fleet 事件；機密值會遮蔽，公開連結也看得到。開啟需確認。",
-    "revDashboard_thinking": "顯示思考（僅 admin，預設關閉）",
-    "revDashboardHint_thinking": "把模型的思考加進 Agent 聊天裡的活動區塊與紀錄分頁；只有登入的 admin 會收到，公開連結和訪客一律不會。同時會請 Claude Code 寫出思考摘要，這可能改變每一輪的花費。",
+    "revDashboard_thinking": "顯示思考（僅管理員，預設關閉）",
+    "revDashboardHint_thinking": "把模型的思考加進 Agent 聊天裡的活動區塊與紀錄分頁；只有登入的管理員會收到（透過公開連結也一樣），訪客一律不會。同時會請 Claude Code 寫出思考摘要，這可能改變每一輪的花費。",
     "revDashboard_usagePub": "公開連結提供用量報告",
-    "revDashboardHint_usagePub": "透過臨時公開連結提供 Fleet 用量報告；訪客一律看不到。",
+    "revDashboardHint_usagePub": "透過公開連結提供 Fleet 用量報告給管理員（預設開啟）；訪客一律看不到。",
     "revDashboard_levels": "辦公室等級",
     "revDashboardHint_levels": "在辦公室名牌與名片上顯示 Agent 依終身工作量得到的等級。",
     "revDashboard_cdn": "HTML 預覽載入 CDN 函式庫",
@@ -224,9 +230,6 @@ register("settingsLayout", {
     "revAccessPolicy": "放寬存取需要 Fleet 管理員確認；收緊的變更立即生效。",
     "revLoginSessions": "登入工作階段",
     "revSessionDetails": "工作階段與通知規則",
-    "revRelatedAccess": "其他存取設定",
-    "revRelatedGuests": "管理可登入的訪客與可見 Agent。",
-    "revRelatedSharing": "管理公開入口與唯讀分享連結。",
     "revPublicEntry": "Fleet 公開入口",
     "revReadOnlySharing": "限時唯讀分享",
     "revSharingOrigin": "新分享請從辦公室或 HTML 預覽建立；在下方管理既有連結。",

@@ -5,21 +5,24 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { request, Server as HttpsServer } from "node:https";
+import { connect as tlsConnect } from "node:tls";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { connect, createServer as createNetServer, type Socket } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { verify, createPublicKey, randomUUID, createHash } from "node:crypto";
+import { verify, createPublicKey, randomUUID, createHash, randomBytes } from "node:crypto";
 import yaml from "js-yaml";
 import Database from "better-sqlite3";
 import { createHubInitializer } from "../src/hub/init/initializer.js";
 import { hubIdentityProvider } from "../src/hub/init/identity.js";
-import { HubRuntime, effectiveHubView, hubSwitchesOn, type HubHold } from "../src/hub/runtime.js";
+import { HubRuntime, S3B_HTTP_ENTRY, effectiveHubView, hubSwitchesOn, type HubHold } from "../src/hub/runtime.js";
 import { createHubServerFactory, hubServerDatabasePlan, type HubHttp, type HubHttpDeps, type HubHttpEntry } from "../src/hub/compose/server.js";
 import { HubDirectoryResponseOwner, type HubDirectoryResponse } from "../src/hub/directory-response-owner.js";
 import { HubServer } from "../src/hub/server.js";
 import type { HubMountedService } from "../src/hub/mount.js";
 import { ADMIN, makeTestCerts, type TestCerts } from "./support/hub-init-fixtures.js";
 import { freeHubPort } from "./helpers/hub-rig.js";
+import { hubListenerPorts } from "./helpers/hub-listener-ports.js";
 import { readHubSecretFile } from "../src/hub/init/secret-file.js";
 import { readPrivateFile } from "../src/hub/private-files.js";
 import { HUB_SESSION_EPOCH_MIGRATION } from "../src/hub/session-epoch.js";
@@ -30,27 +33,44 @@ import { atomicWriteFileSync } from "../src/atomic-write.js";
 import { hubSetCookie } from "../src/hub/sessions.js";
 import { SERVER_SET } from "../src/hub/compose/storage.js";
 import { createHubDirectorySettingsProof } from "../src/hub/settings-directory-proof.js";
+import { createHubDirectoryHostNotices } from "../src/hub/settings-directory-host-notices.js";
+import { takeHubOwnerLease } from "../src/hub/owner-lease.js";
 import { createHubDirectorySaveCoordinator } from "../src/hub/settings-directory-save.js";
 import { withHubDirectoryRecovery } from "../src/hub/settings-directory-recovery.js";
 import type { HubDirectorySettingsDecision } from "../src/hub/settings-directory-decision.js";
 import { createHubDirectorySettingsControl, type HubDirectorySettingsControl } from "../src/hub/settings-directory-control.js";
 import type { HubDirectoryProofContext } from "../src/hub/settings-directory-proof.js";
 import { hubTxDatabase } from "../src/hub/db.js";
+import { convertGroupPolicy } from "../src/hub/roles/convert.js";
 import { createHubRoleCutover } from "../src/hub/roles/cutover.js";
 import { parseRolePolicy } from "../src/hub/roles/model.js";
 import { RoomAssistantService } from "../src/hub/assistant/service.js";
 import { HUB_ROOM_INVITATIONS_MIGRATION } from "../src/hub/invitations.js";
 import { personKeyString } from "../src/hub/identity.js";
+import { RuntimeInstallService } from "../src/runtime-install.js";
+import { RUNTIME_CONNECT_PATH } from "../src/runtime-protocol.js";
+import { WebSocket } from "ws";
 
 const roots: string[] = [];
+const reservations: ReturnType<typeof hubListenerPorts>[] = [];
 let sourceCerts: TestCerts;
-beforeAll(() => {
+beforeAll(async () => {
   mkdirSync(".artifacts", { recursive: true });
   sourceCerts = makeTestCerts();
+  // Compile the real lazy HTTP component during fixture setup, not the first timed root-route case.
+  // No service, database or listener is created; each case still owns its fresh initialized Hub.
+  await S3B_HTTP_ENTRY();
 }, 120_000);
 afterAll(() => { if (sourceCerts) rmSync(sourceCerts.dir, { recursive: true, force: true }); });
-afterEach(() => {
-  for (const p of roots.splice(0)) rmSync(p, { recursive: true, force: true });
+afterEach(async () => {
+  const errors: unknown[] = [];
+  for (const ports of reservations.splice(0).reverse()) {
+    try { await ports.close(); } catch (error) { errors.push(error); }
+  }
+  for (const p of roots.splice(0)) {
+    try { rmSync(p, { recursive: true, force: true }); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "Compose fixture cleanup failed");
 });
 
 const BIND = "Bind-" + "z".repeat(20);
@@ -61,10 +81,9 @@ async function initializedHub(bindPassword = BIND) {
   chmodSync(home, 0o700);
   roots.push(home);
   const certs = sourceCerts;
-  // Two probes in a row may get the same just-freed port from the OS (a flake: "must use different addresses"): ask again.
-  const memberPort = await freeHubPort();
-  let webPort = await freeHubPort();
-  for (let i = 0; i < 20 && webPort === memberPort; i++) webPort = await freeHubPort();
+  const ports = hubListenerPorts(); reservations.push(ports);
+  // Keep both sockets bound through initialization; real TLS listeners adopt them.
+  const memberPort = await ports.next(), webPort = await ports.next();
   const plan = {
     name: "Compose Hub",
     webOrigin: `https://hub.example.test:${webPort}`,
@@ -82,7 +101,7 @@ async function initializedHub(bindPassword = BIND) {
   const c = await init.prepareConfirmation(plan, { bindPassword });
   await init.commit(plan, c.reference);
   const config = yaml.load(readFileSync(join(home, "fleet.yaml"), "utf8")) as { hub: Record<string, unknown> };
-  return { home, config, plan, webPort, memberPort, caPem: readFileSync(certs.caCert, "utf8") };
+  return { home, config, plan, webPort, memberPort, ports, caPem: readFileSync(certs.caCert, "utf8") };
 }
 
 /** Owned fixture images only: these older factory tests intentionally bypass HubMount and need a valid full seal now. */
@@ -165,7 +184,7 @@ describe.skipIf(process.platform !== "linux")("owned TCP refusal probe", () => {
   });
 });
 
-function factory(home: string, http?: HubHttpEntry, extra: Partial<Pick<import("../src/hub/compose/server.js").HubServerFactoryOptions, "retentionReady" | "retentionEveryMs" | "browserCertificateReady" | "createDirectory" | "directoryReady">> = {}) {
+function factory(home: string, http?: HubHttpEntry, extra: Partial<Pick<import("../src/hub/compose/server.js").HubServerFactoryOptions, "retentionReady" | "retentionEveryMs" | "browserCertificateReady" | "createDirectory" | "directoryReady" | "now" | "log">> = {}) {
   const reports: { code: string; detail: string }[] = [];
   const directories: { bindPassword: string }[] = [];
   const create = createHubServerFactory({
@@ -212,6 +231,41 @@ describe.skipIf(process.platform === "win32")("Hub server factory (S5b) over a r
       expect((await get(hub.webPort, "/hub/v1/ping", hub.caPem)).status).toBe(200);
     } finally { db.close(); await service.close(); }
   });
+  it("M-3975: mounts the people index for a directory that can list people: off by default, scoped to the policy's groups, and searches answer from it", async () => {
+    const hub = await initializedHub(), http = fakeHttp(), groupId = randomUUID();
+    (hub.config.hub.directory as Record<string, unknown>).profile = "ad";
+    sealFixtureHub(hub);
+    const reads: unknown[] = [], live = vi.fn(async (q: string) => ({ ok: true as const, people: [{ person: { realm: "corp", objectId: randomUUID() }, login: `live-${q}`, displayName: "Live" }], truncated: false }));
+    const f = factory(hub.home, http.entry, { createDirectory: () => ({ realm: "corp", groupPolicy: "ad-direct-guid", signIn: vi.fn(), close: async () => {},
+      checkEligibility: async () => ({ eligible: true, person: ADMIN }), readPolicyGroups: async () => ({ kind: "unknown" }), searchGrantPeople: live,
+      readIndexPeople: async (scope: unknown) => { reads.push(scope); return { ok: true, missingGroups: 0, people: [{ objectId: "00000000-0000-4000-8000-000000000009", login: "xming", displayName: "TX5-王小明" }] }; } }) });
+    const service = await f.create(hub.config.hub, () => true);
+    const db = new Database(join(hub.home, "hub/hub.sqlite"));
+    try {
+      await service.start();
+      const deps = http.state.deps!, index = deps.peopleIndex!, search = deps.directory.searchGrantPeople!;
+      expect(index.status()).toMatchObject({ enabled: false, state: "off" });
+      expect(await search("RD")).toMatchObject({ people: [{ login: "live-RD" }] });
+      const policy = JSON.parse((db.prepare("SELECT body FROM hub_group_policy").get() as { body: string }).body);
+      Object.assign(policy, { state: "enabled", revision: policy.revision + 1,
+        groups: [{ group: { realm: "corp", objectId: groupId }, dn: "CN=Members,DC=example,DC=test", allow: ["ask_agents"], maxFleets: 0 }] });
+      db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(policy));
+      index.setEnabled(true); expect(await index.refresh()).toMatchObject({ state: "ready", count: 1 });
+      expect(reads).toEqual([{ groups: [{ realm: "corp", objectId: groupId }] }]);
+      policy.groups[0].includeNested = true;
+      policy.revision++;
+      const put = db.prepare("UPDATE hub_group_policy SET body=?");
+      for (const image of [policy, convertGroupPolicy(policy, { root: ADMIN.key, now: 1, rolesActive: true })]) {
+        put.run(JSON.stringify(image));
+        expect(await index.refresh()).toMatchObject({ state: "ready", count: 1 });
+        expect(reads.at(-1)).toEqual({ groups: [{ realm: "corp", objectId: groupId, includeNested: true }] });
+      }
+      expect(deps.directory.searchGrantPeople).toBe(search);
+      expect(await search("王")).toMatchObject({ ok: true, people: [{ login: "xming" }] });
+      expect(live).toHaveBeenCalledTimes(1);
+      expect(statSync(join(hub.home, "hub/people-index.json")).mode & 0o777).toBe(0o600);
+    } finally { db.close(); await service.close(); }
+  });
   it.each(["\uFEFF Dummy-import-秘密\r\n", "Dummy-import-秘密\r\n"])("passes exact imported secret bytes through commit and runtime directory composition (%j)", async password => {
     const sourceHome = mkdtempSync(join(process.cwd(), ".artifacts/hub-secret-source-")); roots.push(sourceHome);
     const source = join(sourceHome, "bind"); writeFileSync(source, password, { mode: 0o600 });
@@ -227,6 +281,20 @@ describe.skipIf(process.platform === "win32")("Hub server factory (S5b) over a r
     const json = readPrivateFile(hub.home, "hub/json-control");
     expect(json).toBe('{"enabled":false}');
     expect(JSON.parse(json)).toEqual({ enabled: false });
+  });
+
+  // AD sign-in has exact UPN/mail fallback; OpenLDAP still uses its configured login.
+  it("loginWithEmail: set for an AD directory, never for OpenLDAP (uid)", async () => {
+    const hub = await initializedHub(), http = fakeHttp(), f = factory(hub.home, http.entry);
+    sealFixtureHub(hub);
+    const first = await f.create(hub.config.hub, () => true);
+    expect(http.state.deps!.config.loginWithEmail).toBeUndefined();
+    await first.close();
+    const ad = { ...hub.config.hub, directory: { ...(hub.config.hub.directory as object), profile: "ad" } };
+    sealFixtureHub(hub, ad);
+    const second = await f.create(ad, () => true);
+    expect(http.state.deps!.config.loginWithEmail).toBe(true);
+    await second.close();
   });
 
   it("composes group permits off by default, preserves intact never-enabled repair, and fences them on close", async () => {
@@ -277,6 +345,70 @@ describe.skipIf(process.platform === "win32")("Hub server factory (S5b) over a r
       expect(store.read()).toMatchObject({ revocationVersion: 1, fleets: [{ id: fleetId, status: "revoked" }] });
     } finally { refresh.mockRestore(); await service.close(); }
   });
+  it("M-4079: logs member link connected/held/reconnected with the Fleet label, owner login and durations — no keys or names", async () => {
+    const hub = await initializedHub(), http = fakeHttp(), logged: [string, string, Record<string, unknown>][] = [];
+    http.entry.migrations = [...http.entry.migrations, { component: "m4079-people", version: 1, up: (db) => db.exec("CREATE TABLE hub_people(person TEXT PRIMARY KEY, login_label TEXT NOT NULL, display_name TEXT NOT NULL)") }];
+    const f = factory(hub.home, http.entry, { log: (level, message, meta) => { logged.push([level, message, (meta ?? {}) as Record<string, unknown>]); } });
+    const service = await f.create(hub.config.hub, () => true);
+    let member: HubServer | undefined;
+    const start = HubServer.prototype.start, spy = vi.spyOn(HubServer.prototype, "start").mockImplementation(function (this: HubServer) { member = this; return start.call(this); });
+    try {
+      await service.start();
+      const { store } = http.state.deps!, fleetId = randomUUID(), owner = { realm: "corp", objectId: randomUUID() };
+      store.mutate({ at: Date.now(), requestId: randomUUID(), actor: { kind: "local-host" }, action: "test.fleet", result: "completed" }, state => {
+        state.fleets.push({ id: fleetId, owner, credentialHash: "a".repeat(64), generation: 1, status: "active", label: "Build box" });
+      });
+      const db = new Database(join(hub.home, "hub/hub.sqlite"));
+      db.prepare("INSERT INTO hub_people VALUES(?,?,?)").run(personKeyString(owner), "carol", "Carol Secret-Name"); db.close();
+      const options = (member as unknown as { options: { connected(l: unknown): void; hold(id: string | null, code: string): void } }).options;
+      const link = { fleetId, owner, linkEpoch: 1, features: new Set<string>(), current: () => true };
+      const linkLines = () => logged.filter(([, m]) => m.startsWith("Hub member link"));
+      options.connected(link);
+      options.hold(fleetId, "replaced"); // the old link of a reconnect: no timing taken from the live link
+      options.hold(fleetId, "unavailable");
+      options.connected(link);
+      expect(linkLines().map(([level, m, meta]) => [level, m, Object.keys(meta).sort()])).toEqual([
+        ["info", "Hub member link connected", ["fleet", "fleetId", "owner"]],
+        ["warn", "Hub member link held", ["code", "fleet", "fleetId", "owner"]],
+        ["warn", "Hub member link held", ["code", "fleet", "fleetId", "onlineMs", "owner"]],
+        ["info", "Hub member link reconnected", ["fleet", "fleetId", "offlineMs", "owner"]],
+      ]);
+      expect(linkLines()[2]![2]).toMatchObject({ fleetId, fleet: "Build box", owner: "carol", code: "unavailable" });
+      expect(linkLines()[2]![2].onlineMs).toEqual(expect.any(Number));
+      expect(linkLines()[3]![2].offlineMs).toEqual(expect.any(Number));
+      const text = JSON.stringify(logged);
+      for (const secret of [owner.objectId, "Carol Secret-Name", "a".repeat(64)]) expect(text).not.toContain(secret);
+    } finally { spy.mockRestore(); await service.close(); }
+  });
+
+  it("M-4079: a malformed target and a throwing handler each log the remote address and an 80-character target, and the Hub keeps serving", async () => {
+    const hub = await initializedHub(), http = fakeHttp(), logged: [string, string, Record<string, unknown>][] = [];
+    const create = http.entry.createHubHttp.bind(http.entry);
+    http.entry.createHubHttp = (deps: HubHttpDeps) => {
+      const h = create(deps);
+      return { ...h, handle(req: IncomingMessage, res: ServerResponse) { if (req.url?.startsWith("/hub/v1/boom")) throw new TypeError("secret=hunter2"); return h.handle(req, res); } };
+    };
+    const f = factory(hub.home, http.entry, { log: (level, message, meta) => { logged.push([level, message, (meta ?? {}) as Record<string, unknown>]); } });
+    const service = await f.create(hub.config.hub, () => true);
+    try {
+      await service.start();
+      const raw = (target: string) => new Promise<string>((resolve, reject) => {
+        const s = tlsConnect({ host: "127.0.0.1", port: hub.webPort, servername: "hub.example.test", ca: hub.caPem }, () => s.end(`GET ${target} HTTP/1.1\r\nHost: hub.example.test\r\nConnection: close\r\n\r\n`));
+        let out = ""; s.on("data", (d) => (out += d)); s.on("end", () => resolve(out.split("\r\n")[0]!)); s.on("error", reject);
+      });
+      expect(await raw("//a:b")).toBe("HTTP/1.1 400 Bad Request");
+      expect(await raw("//a:b")).toBe("HTTP/1.1 400 Bad Request");
+      expect(await raw(`/hub/v1/boom/${"p".repeat(120)}?q=Carol%20Secret-Name`)).toBe("HTTP/1.1 500 Internal Server Error");
+      expect((await get(hub.webPort, "/hub/v1/ping", hub.caPem)).status).toBe(200);
+      const web = logged.filter(([, m]) => m.startsWith("Hub HTTP"));
+      expect(web).toEqual([
+        ["info", "Hub HTTP malformed request", { remote: "127.0.0.1", target: "//a:b" }], // the repeat is folded
+        ["warn", "Hub HTTP request failed", { remote: "127.0.0.1", target: `/hub/v1/boom/${"p".repeat(67)}`, cause: "TypeError" }],
+      ]);
+      for (const secret of ["hunter2", "Carol", "q="]) expect(JSON.stringify(logged)).not.toContain(secret);
+    } finally { await service.close(); }
+  });
+
   it("wires the sharing writer's refresh to the existing live member listener", async () => {
     const hub = await initializedHub(), http = fakeHttp(), f = factory(hub.home, http.entry);
     const service = await f.create(hub.config.hub, () => true), refresh = vi.spyOn(HubServer.prototype, "refreshAuthorization");
@@ -320,6 +452,8 @@ describe.skipIf(process.platform === "win32")("Hub server factory (S5b) over a r
     expect(deps.issuer.keyId).toMatch(/\S/);
 
     expect(await get(hub.webPort, "/hub/v1/ping", hub.caPem)).toEqual({ status: 200, body: JSON.stringify({ name: "Compose Hub", transport: true }) });
+    expect(await get(hub.memberPort, "/hub/v1/display-name", readFileSync(join(hub.home, "hub/keys/tls-cert.pem"), "utf8")))
+      .toEqual({ status: 200, body: JSON.stringify({ name: "Compose Hub" }) });
     expect((await get(hub.webPort, "/web", hub.caPem)).status).toBe(404);
     expect(await refused(hub.memberPort)).toBe(false); // S1's member listener is up
 
@@ -366,6 +500,8 @@ describe.skipIf(process.platform === "win32")("Hub server factory (S5b) over a r
     const secret = factory(hub.home, fakeHttp().entry);
     await expect(secret.create(hub.config.hub, () => true)).rejects.toThrow(/bind secret/);
     expect(secret.reports[0]!.code).toBe("hub-directory-secret");
+    // No listener started; discard only these unclaimed fixture reservations before probing.
+    await hub.ports.release(hub.memberPort); await hub.ports.release(hub.webPort);
     expect(await refused(hub.memberPort)).toBe(true);
     expect(await refused(hub.webPort)).toBe(true);
   });
@@ -638,6 +774,54 @@ describe.skipIf(process.platform === "win32")("S5b PR 2: the real Hub web servic
 });
 
 describe.skipIf(process.platform === "win32")("Hub retention composition", () => {
+  it("retains a pending request hint and anchor, refuses retired protection, and purges after expiry", async () => {
+    const hub = await initializedHub(), real = await import("../src/hub/runtime.js").then(m => m.S3B_HTTP_ENTRY());
+    let at = Date.now(), deps!: HubHttpDeps, http!: HubHttp, control!: import("../src/hub/retention.js").HubRetentionControl, warnings = 0;
+    const people = [ADMIN, NOTICE_READER];
+    const entry: HubHttpEntry = { ...real, createHubHttp(input) { deps = input; http = real.createHubHttp(input); return http; } };
+    const f = factory(hub.home, entry, { now: () => at, retentionEveryMs: 20, retentionReady(value) { control = value; return () => {}; },
+      log: (_level, message) => { if (message === "Hub retention could not run") warnings++; },
+      createDirectory: () => ({ realm: "corp", signIn: async (login, password) => {
+        const person = people.find(p => p.login === login); return person && password === "Dummy-browser-only" ? { ok: true, person } : { ok: false, reason: "invalid-credentials" };
+      }, checkEligibility: async key => { const person = people.find(p => p.key.realm === key.realm && p.key.objectId === key.objectId); return person ? { eligible: true, person } : { eligible: false, reason: "disabled" }; }, close: async () => {} }) });
+    const service = await f.create(hub.config.hub, () => true);
+    try {
+      await service.start(); expect(http.retainedContentRefs).toBeTypeOf("function");
+      const browser = await directoryBrowser(hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
+      expect(browser.json.features).toContain("room-owner-requests-v1");
+      expect(browser.json.features).toContain("room-agent-discovery-v1");
+      const headers = { "X-AgEnD-Hub-CSRF": browser.json.csrf };
+      const room = await directoryBrowser(hub, browser.cookie, { name: "Example project" }, "/hub/v1/rooms", { headers });
+      const made = await directoryBrowser(hub, browser.cookie, { owner: personKeyString(NOTICE_READER.key), note: "Protected request hint", idempotencyKey: randomUUID() }, `/hub/v1/rooms/${room.json.room.id}/agent-requests`, { headers });
+      expect(made.status).toBe(200);
+      const refs = http.retainedContentRefs!(); expect(refs).toHaveLength(1);
+      const noise = deps.uow.atomic(tx => { const ref = deps.content.put(tx, { question: "Unrelated old content" });
+        deps.audit.append(tx, { id: randomUUID(), sequence: 0, at, requestId: randomUUID(), actor: { kind: "local-host" }, action: "example.content", result: "completed", policyVersion: 0, contentRef: ref }); return ref; });
+      control.update({ contentDays: 1, eventDays: 1, revision: control.read().revision }, () => true);
+      const provider = http.retainedContentRefs!;
+      http.retainedContentRefs = () => { throw Error("Retired provider"); };
+      at += 2 * 86_400_000;
+      await vi.waitFor(() => expect(warnings).toBeGreaterThan(0));
+      expect(deps.content.get(noise)).toEqual({ question: "Unrelated old content" });
+      http.retainedContentRefs = provider;
+      await vi.waitFor(() => expect(deps.content.get(noise)).toBeUndefined());
+      expect(deps.content.get(refs[0]!)).toEqual({ question: "Protected request hint" });
+      deps.uow.atomic(tx => { expect(hubTxDatabase(tx).prepare("SELECT id FROM hub_audit WHERE content_ref=?").get(refs[0])).toBeTruthy(); });
+      at += 6 * 86_400_000;
+      await vi.waitFor(() => expect(deps.content.get(refs[0]!)).toBeUndefined());
+      deps.uow.atomic(tx => { expect(hubTxDatabase(tx).prepare("SELECT id FROM hub_audit WHERE content_ref=?").get(refs[0])).toBeUndefined(); });
+    } finally { await service.close(); }
+  });
+  it("refuses a request-enabled entry with no protected retention port before publishing listeners", async () => {
+    const hub = await initializedHub(), real = await import("../src/hub/runtime.js").then(m => m.S3B_HTTP_ENTRY());
+    let closed = 0;
+    const entry: HubHttpEntry = { ...real, createHubHttp(deps) { const http = real.createHubHttp(deps); return { ...http, retainedContentRefs: undefined, close: async () => { closed++; await http.close(); } }; } };
+    await expect(factory(hub.home, entry).create(hub.config.hub, () => true)).rejects.toThrow("protected content retention");
+    expect(closed).toBe(1);
+    // Factory construction refused before either listener claimed its reservation.
+    await hub.ports.release(hub.memberPort); await hub.ports.release(hub.webPort);
+    expect(await refused(hub.webPort)).toBe(true);
+  });
   it("uses the saved policy at the next purge without changing the sealed initialization, then preserves it on reopen", async () => {
     const hub = await initializedHub(), http = fakeHttp();
     const originalSeal = readFileSync(join(hub.home, "hub/init-manifest.json"), "utf8");
@@ -737,18 +921,21 @@ describe.skipIf(process.platform === "win32")("browser certificate composition",
 });
 
 /** Actual S3 HTTPS + the existing writer; driver is inert and never contacts a real directory. */
+/** M-4150: the Hub holds no directory answer for this person (as after a settings save): their next check reads it. */
+const forgetKept = (r: { deps: HubHttpDeps }, key: { realm: string; objectId: string }) =>
+  r.deps.uow.atomic(tx => { hubTxDatabase(tx).prepare("UPDATE hub_people SET status='unknown' WHERE person=?").run(`${key.realm}/${key.objectId}`); });
 async function directoryRuntimeRig(wrap: (http: HubHttp, deps: HubHttpDeps) => HubHttp = http => http,
-  options: { people?: Array<typeof ADMIN>; noGroupHttp?: boolean; noDirectoryNotices?: boolean; now?: () => number;
-    beforeStart?: (hub: Awaited<ReturnType<typeof initializedHub>>, attempt: number) => Promise<void>;
+  options: { people?: Array<typeof ADMIN>; noGroupHttp?: boolean; noDirectoryNotices?: boolean; roleSettings?: boolean; now?: () => number;
+    beforeStart?: (hub: Awaited<ReturnType<typeof initializedHub>>) => Promise<void>;
     directorySettings?: () => Promise<HubDirectorySettingsControl> } = {}) {
-  let hub = await initializedHub();
+  const hub = await initializedHub();
   const real = await import("../src/hub/runtime.js").then(m => m.S3B_HTTP_ENTRY());
   let runtime: HubRuntime, writer: ReturnType<typeof createHubSettingsWriter>, crash: string | undefined, lastDeps: HubHttpDeps | undefined, lastHttp: HubHttp;
   let atStage: (() => void) | undefined;
   let creates = 0, eligibility = 0, signInGate: (() => Promise<void>) | undefined;
   let borrowed: HubDirectorySettingsDecision | null = null, refuseNextDirectory = false, refuseAllDirectories = false, coldBorrows = 0;
   const people = [ADMIN, ...options.people ?? []];
-  const entry: HubHttpEntry = { ...real, createHubHttp(deps) {
+  const entry: HubHttpEntry = { ...real, ...(options.roleSettings === false ? { roleSettingsV1: undefined } : {}), createHubHttp(deps) {
     lastDeps = { ...deps, ...(options.noGroupHttp ? { groupHttp: undefined } : {}), ...(options.noDirectoryNotices ? { directoryNotices: undefined } : {}) };
     lastHttp = wrap(real.createHubHttp(lastDeps), lastDeps); return lastHttp;
   } };
@@ -777,25 +964,10 @@ async function directoryRuntimeRig(wrap: (http: HubHttp, deps: HubHttpDeps) => H
     return runtime;
   };
   try {
-    for (let attempt = 0; ; attempt++) {
-      build();
-      await options.beforeStart?.(hub, attempt);
-      await runtime!.apply(hub.config);
-      const holds = runtime!.currentHolds();
-      // freeHubPort uses port 0, but its socket closes before initialization and mount.
-      // Another file may take that address. Retry only this initial allocation, with a
-      // fresh sealed home after fully closing the losing generation; never retry a
-      // readiness failure or any later lifecycle operation under test.
-      const collision = holds.length === 1 && holds[0]!.side === "server" && holds[0]!.code === "service-unavailable"
-        && [hub.memberPort, hub.webPort].some(port => holds[0]!.detail === `listen EADDRINUSE: address already in use 127.0.0.1:${port}`);
-      if (collision && attempt < 2) {
-        await runtime!.close();
-        hub = await initializedHub();
-        continue;
-      }
-      expect(runtime!.serverHealth(hub.config.hub), JSON.stringify(runtime!.currentHolds())).toBe("ready");
-      break;
-    }
+    build();
+    await options.beforeStart?.(hub);
+    await runtime!.apply(hub.config);
+    expect(runtime!.serverHealth(hub.config.hub), JSON.stringify(runtime!.currentHolds())).toBe("ready");
   }
   catch (err) { await runtime!.close(); throw err; }
   const candidate = () => ({ directory: { ...(hub.config.hub.directory as import("../src/hub/directory/config.js").HubDirectoryConfig), url: "ldaps://next.example.test" },
@@ -820,35 +992,80 @@ async function directoryRuntimeRig(wrap: (http: HubHttp, deps: HubHttpDeps) => H
     }, holdSignIn(gate?: () => Promise<void>) { signInGate = gate; }, entry, build, commit, candidate, actor };
 }
 
+describe.skipIf(process.platform === "win32")("Hub owner lease serving lifecycle", () => {
+  it("holds the owner lease while serving and releases it after Stop", async () => {
+    const r = await directoryRuntimeRig();
+    try {
+      expect((await get(r.hub.webPort, "/hub/v1/session", r.hub.caPem)).status).toBe(200);
+      expect(() => {
+        const unexpected = takeHubOwnerLease(r.hub.home);
+        unexpected.release();
+      }).toThrow(/Hub state is already in use/);
+    } finally { await r.runtime.close(); }
+    const owner = takeHubOwnerLease(r.hub.home);
+    try { expect(owner.held()).toBe(true); }
+    finally { owner.release(); }
+  });
+
+  it("restarts a role-enabled Hub after native streams have recorded the owner marker", async () => {
+    const r = await directoryRuntimeRig();
+    await r.runtime.close();
+    const owner = takeHubOwnerLease(r.hub.home);
+    try {
+      const db = new Database(join(r.hub.home, SERVER_SET.database), { fileMustExist: true });
+      try {
+        // Seed the durable result of stream activation while stopped so the test also
+        // runs on CI filesystems where native stream ownership cannot be enabled.
+        db.exec("INSERT INTO hub_schema(component,version) VALUES ('s5-owner-lease',1)");
+      } finally { db.close(); }
+    } finally { owner.release(); }
+
+    const restarted = r.build();
+    try {
+      await restarted.apply(r.hub.config);
+      expect(restarted.serverHealth(r.hub.config.hub), JSON.stringify(restarted.currentHolds())).toBe("ready");
+      const session = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
+      expect(session).toMatchObject({ status: 200, json: { signedIn: true, admin: true } });
+    } finally { await restarted.close(); }
+  });
+});
+
 describe.skipIf(process.platform === "win32")("initial directory fixture port allocation", () => {
-  it.each(["memberPort", "webPort"] as const)("reallocates a %s stolen between selection and startup", async side => {
+  it.each(["memberPort", "webPort"] as const)("keeps the first reserved %s through directory runtime startup", async side => {
     const blocker = createNetServer(), attempts: string[] = [];
-    let first: Awaited<ReturnType<typeof initializedHub>> | undefined;
     let r: Awaited<ReturnType<typeof directoryRuntimeRig>> | undefined;
     try {
-      r = await directoryRuntimeRig(undefined, { beforeStart: async (hub, attempt) => {
+      r = await directoryRuntimeRig(undefined, { beforeStart: async hub => {
         attempts.push(hub.home);
-        if (attempt !== 0) return;
-        first = hub;
-        await new Promise<void>((resolve, reject) => { blocker.once("error", reject); blocker.listen(hub[side], "127.0.0.1", resolve); });
+        const result = await new Promise<string>(resolve => {
+          blocker.once("error", error => resolve((error as NodeJS.ErrnoException).code ?? "unknown"));
+          blocker.listen(hub[side], "127.0.0.1", () => resolve("bound"));
+        });
+        expect(result).toBe("EADDRINUSE");
       } });
-      expect(attempts).toHaveLength(2); expect(new Set(attempts).size).toBe(2);
-      expect(blocker.listening).toBe(true); expect(r.hub[side]).not.toBe(first![side]);
+      expect(attempts).toEqual([r.hub.home]);
+      expect(blocker.listening).toBe(false);
       expect(r.runtime.serverHealth(r.hub.config.hub)).toBe("ready");
       expect((await get(r.hub.webPort, "/hub/v1/session", r.hub.caPem)).status).toBe(200);
-    } finally { await r?.runtime.close(); await new Promise<void>(resolve => blocker.close(() => resolve())); }
+    } finally {
+      await r?.runtime.close();
+      if (blocker.listening) await new Promise<void>(resolve => blocker.close(() => resolve()));
+    }
   });
-  it("fails with the original ready assertion after three stolen allocations", async () => {
+  it("fails once when an explicitly released web address is deliberately occupied", async () => {
     const blockers: ReturnType<typeof createNetServer>[] = [], homes: string[] = [];
     try {
       await expect(directoryRuntimeRig(undefined, { beforeStart: async hub => {
         homes.push(hub.home);
+        await hub.ports.release(hub.webPort);
         const blocker = createNetServer(); blockers.push(blocker);
         await new Promise<void>((resolve, reject) => { blocker.once("error", reject); blocker.listen(hub.webPort, "127.0.0.1", resolve); });
       } })).rejects.toThrow(/EADDRINUSE.*expected 'unavailable' to be 'ready'/);
-      expect(homes).toHaveLength(3); expect(new Set(homes).size).toBe(3);
-      expect(blockers.every(blocker => blocker.listening)).toBe(true);
-    } finally { await Promise.all(blockers.map(blocker => new Promise<void>(resolve => blocker.close(() => resolve())))); }
+      expect(homes).toHaveLength(1); expect(blockers).toHaveLength(1);
+      expect(blockers[0]!.listening).toBe(true);
+    } finally {
+      for (const blocker of blockers) if (blocker.listening) await new Promise<void>(resolve => blocker.close(() => resolve()));
+    }
   });
   it.each(["owned directory refusal", "listen EADDRINUSE: address already in use 127.0.0.1:1"])("does not retry %s", async detail => {
     let attempts = 0;
@@ -899,6 +1116,23 @@ describe.skipIf(process.platform === "win32")("directory decision joins the moun
       expect((await get(r.hub.webPort, "/hub/v1/session", r.hub.caPem)).status).toBe(200);
     } finally { await r.runtime.close(); }
     expect(r.runtime.directoryDecision()).toBeNull();
+  });
+  it("finishes an interrupted directory decision while the old server still owns the lease", async () => {
+    const r = await directoryRuntimeRig();
+    try {
+      const decision = r.runtime.directoryDecision();
+      const creates = r.creates;
+      expect(() => r.commit("directory-decision")).toThrow("stop:directory-decision");
+      expect(r.runtime.directoryDecision()).toBe(decision);
+      expect(r.writer.pendingDirectory()).toBe(true);
+      expect(await r.runtime.recoverSettings(r.hub.config)).toBe(true);
+      expect(r.runtime.directoryDecision()).toBe(decision);
+      expect(r.creates).toBe(creates);
+      expect(r.writer.pending()).toBe(false);
+      await r.runtime.apply(r.hub.config);
+      expect(r.runtime.serverHealth(r.hub.config.hub)).toBe("ready");
+      expect(r.runtime.directorySettings()!.source().epoch).toBe(1);
+    } finally { await r.runtime.close(); }
   });
   it.each(["staged", "directory-decision", "directory-secret", "manifest", "config"])("cold-recovers %s before any new listener or directory client", async point => {
     const r = await directoryRuntimeRig();
@@ -966,6 +1200,7 @@ describe.skipIf(process.platform === "win32")("directory decision joins the moun
     const held = new Promise<void>(resolve => { release = resolve; });
     const signed = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
     const mounted = r.runtime.directorySettings()!, pending = Array.from({ length: 4 }, () => mounted.withDirectoryRead(ADMIN.key, () => held));
+    forgetKept(r, ADMIN.key); // M-4150: management reads the kept answer; with none, it reads the directory through the shared owner
     const before = r.eligibility, actor = { kind: "directory" as const, person: ADMIN.key, sessionId: "owned-test-session" };
     try {
       const response = await directoryBrowser(r.hub, signed.cookie, undefined, "/hub/v1/admin/enrolment-codes");
@@ -1080,7 +1315,7 @@ const NOTICE_OTHER: typeof ADMIN = { ...NOTICE_READER, key: { realm: "corp", obj
   login: "notice-other", displayName: "Fictional Other", dn: "uid=notice-other,dc=example,dc=test" };
 const NOTICE_PATH = "/hub/v1/security-notices/directory";
 
-/** Private fixture cutover only. Runtime still registers no role migration or activation operation. */
+/** Explicit legacy-entry fixture: exercise the independent management composition before UI activation. */
 function provisionMountedRoles(r: Awaited<ReturnType<typeof directoryRuntimeRig>>) {
   const plan = hubServerDatabasePlan(r.hub.config.hub, r.entry.migrations);
   let owning!: Database.Database;
@@ -1101,7 +1336,7 @@ function provisionMountedRoles(r: Awaited<ReturnType<typeof directoryRuntimeRig>
 
 describe.skipIf(process.platform === "win32")("S129 mounted management factory", () => {
   it("keeps legacy root access and applies a join-only assignment on the actual HTTPS routes", async () => {
-    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER] });
+    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER], roleSettings: false });
     try {
       const root = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
       const join = await directoryBrowser(r.hub, undefined, { login: NOTICE_READER.login, password: "Dummy-browser-only" });
@@ -1131,7 +1366,7 @@ describe.skipIf(process.platform === "win32")("S129 mounted management factory",
   });
 
   it("uses the same role issuer and clock in the actual manual-enrollment preparation", async () => {
-    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER] });
+    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER], roleSettings: false });
     try {
       provisionMountedRoles(r);
       const prepared = await r.deps.groups!.prepareManualEnrollment({ kind: "fleet", id: randomUUID(), revision: 1, owner: NOTICE_READER.key },
@@ -1151,7 +1386,7 @@ describe.skipIf(process.platform === "win32")("S129 mounted management factory",
 
   it.each(["rollback", "settled"])("refuses a persisted role clock %s on a mounted root route", async mode => {
     let at = Date.now();
-    const r = await directoryRuntimeRig(undefined, { now: () => at });
+    const r = await directoryRuntimeRig(undefined, { now: () => at, roleSettings: false });
     try {
       const root = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
       provisionMountedRoles(r);
@@ -1166,7 +1401,7 @@ describe.skipIf(process.platform === "win32")("S129 mounted management factory",
 
 
   it.each(["legacy", "roles"])("keeps the generation repair exception restricted to an intact %s image", async image => {
-    const r = await directoryRuntimeRig();
+    const r = await directoryRuntimeRig(undefined, { roleSettings: false });
     try {
       const root = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
       if (image === "roles") provisionMountedRoles(r);
@@ -1181,7 +1416,7 @@ describe.skipIf(process.platform === "win32")("S129 mounted management factory",
   });
 
   it("retires a mounted write when join authority changes during its owned directory read", async () => {
-    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER] });
+    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER], roleSettings: false });
     let release!: () => void, entered!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; }), pendingRead = new Promise<void>(resolve => { entered = resolve; });
     let write: ReturnType<typeof directoryBrowser> | undefined;
@@ -1193,6 +1428,7 @@ describe.skipIf(process.platform === "win32")("S129 mounted management factory",
         entered(); await gate; return work();
       }));
       provisionMountedRoles(r);
+      forgetKept(r, NOTICE_READER.key); // M-4150: with no kept answer, the management check reads the directory (held here)
       write = directoryBrowser(r.hub, join.cookie, { enabled: true, expectedRevision: 1 }, "/hub/v1/admin/company-join",
         { method: "PUT", headers: { "X-AgEnD-Hub-CSRF": join.json.csrf } });
       await pendingRead;
@@ -1221,6 +1457,21 @@ const noticeSignIn = (r: Awaited<ReturnType<typeof directoryRuntimeRig>>, who = 
   directoryBrowser(r.hub, undefined, { login: who.login, password: "Dummy-browser-only" });
 
 describe.skipIf(process.platform === "win32")("directory security notices on real HTTPS", () => {
+  it("reads and acknowledges host notices through the serving Hub's owner connection", async () => {
+    const r = await directoryRuntimeRig();
+    try {
+      const owner = { kind: "host-session" as const, ownerKey: {}, sessionId: "owned-host-session",
+        authorityEpoch: 1, requestId: randomUUID(), current: () => true };
+      const notices = createHubDirectoryHostNotices({ home: r.hub.home, readHub: () => r.hub.config.hub,
+        current: () => true, mounted: () => r.runtime.directorySettings() });
+      expect(notices.read(owner).items).toEqual([]);
+      const id = await directoryNoticeCommit(r, 1);
+      expect(notices.read(owner).items).toEqual([expect.objectContaining({ id, acknowledged: false })]);
+      notices.acknowledge(owner, id);
+      expect(notices.read(owner).items).toEqual([expect.objectContaining({ id, acknowledged: true })]);
+    } finally { await r.runtime.close(); }
+  });
+
   it("allows only original eligible recipients with groups absent; ACK is CSRF protected, independent and durable", async () => {
     const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER, NOTICE_OTHER], noGroupHttp: true });
     try {
@@ -1265,6 +1516,9 @@ describe.skipIf(process.platform === "win32")("directory security notices on rea
       expect((await directoryBrowser(r.hub, reader.cookie, {}, NOTICE_PATH)).status).toBe(405);
       expect((await directoryBrowser(r.hub, reader.cookie, undefined, `${NOTICE_PATH}/${first}/ack`)).status).toBe(405);
       const eligibility = vi.spyOn(r.deps.directory, "checkEligibility").mockResolvedValue({ eligible: false, reason: "disabled" });
+      // M-4143: the Hub keeps each person's answer; with none kept, the request reads the directory (and is refused).
+      const people = new Database(join(r.hub.home, SERVER_SET.database));
+      try { people.prepare("UPDATE hub_people SET status='unknown'").run(); } finally { people.close(); }
       try { expect((await directoryBrowser(r.hub, reader.cookie, undefined, NOTICE_PATH)).status).toBe(401); }
       finally { eligibility.mockRestore(); }
     } finally { await r.runtime.close(); }
@@ -1622,6 +1876,8 @@ describe.skipIf(process.platform === "win32")("directory runtime review regressi
       await applying;
       expect(start).toHaveBeenCalledOnce(); expect(published).not.toHaveBeenCalled();
       expect(runtime.directorySettings()).toBeNull(); expect(runtime.serverHealth(hub.config.hub)).toBe("unavailable");
+      // Member already started: its probe must still depend on production teardown.
+      if (stage === "member-await") await hub.ports.release(hub.webPort);
       expect(await refused(hub.webPort)).toBe(true); expect(await refused(hub.memberPort)).toBe(true);
     } finally { release(); await runtime.close(); start.mockRestore(); }
   });
@@ -2010,7 +2266,7 @@ describe.skipIf(process.platform === "win32")("AD settings public HTTP with the 
     try {
       const signed = await noticeSignInForDirectory(r, ADMIN), headers = { "X-AgEnD-Hub-CSRF": signed.json.csrf };
       const readsBefore = r.eligibility, view = await directoryBrowser(r.hub, signed.cookie, undefined, DIRECTORY_SETTINGS_PATH);
-      expect(r.eligibility - readsBefore).toBe(1);
+      expect(r.eligibility - readsBefore).toBe(0); // M-4150: the management check reads the admin's kept answer (sign-in just read it)
       expect(view.status).toBe(200); expect(view.json.reauthentication).toBe("recent"); expect(view.json.bindPasswordSet).toBe(true);
       expect(view.json.directory.bindPasswordRef).toBeUndefined(); expect(JSON.stringify(view.json)).not.toContain(BIND);
       const { realm: _realm, profile: _profile, ...directory } = view.json.directory;
@@ -2195,7 +2451,7 @@ describe.skipIf(process.platform === "win32")("local directory settings while of
       if (first) { first = false;
         if (when === "constructor") refreshed = runtime.refresh(); else queueMicrotask(() => { refreshed = runtime.refresh(); });
         return { realm: ADMIN.key.realm, close: async () => { reached(); await held; } } as any; }
-      return { realm: ADMIN.key.realm, close: async () => {} } as any;
+      return { realm: ADMIN.key.realm, signIn: async () => ({ ok: false, reason: "invalid-credentials" }), checkEligibility: async () => ({ eligible: false, reason: "disabled" }), close: async () => {} } as any;
     });
     runtime = new HubRuntime({ home: r.hub.home, log: () => {}, readConfig: () => config, createDirectory, components: { http: async () => r.entry } });
     await runtime.apply(config);
@@ -2217,7 +2473,7 @@ describe.skipIf(process.platform === "win32")("local directory settings while of
     const close = vi.fn(async () => { if (++attempts === 1) throw Error("injected cleanup failure"); enter(); await held; });
     const createDirectory = vi.fn(() => {
       if (createDirectory.mock.calls.length === 1) { writeFileSync(secretPath, "changed during construction"); return { realm: ADMIN.key.realm, close } as any; }
-      return { realm: ADMIN.key.realm, close: async () => {} } as any;
+      return { realm: ADMIN.key.realm, signIn: async () => ({ ok: false, reason: "invalid-credentials" }), checkEligibility: async () => ({ eligible: false, reason: "disabled" }), close: async () => {} } as any;
     });
     const runtime = new HubRuntime({ home: r.hub.home, log: () => {}, readConfig: () => config, createDirectory, components: { http: async () => r.entry } });
     await runtime.apply(config);
@@ -2235,7 +2491,12 @@ describe.skipIf(process.platform === "win32")("local directory settings while of
       await Promise.race([entered, result.then(() => undefined)]); await new Promise<void>(resolve => setImmediate(resolve));
       expect(completed).toBe(false); expect(createDirectory).toHaveBeenCalledOnce(); expect(closeDb).not.toHaveBeenCalled();
       release(); await result;
-      expect(closeDb).toHaveBeenCalledOnce(); expect(createDirectory).toHaveBeenCalledTimes(mode === "Stop" ? 1 : 2);
+      // The state DB closes before the separate lease DB, even after a failed drain.
+      expect(closeDb.mock.contexts.map(db => (db as Database.Database).name)).toEqual([
+        join(r.hub.home, "hub", "hub.sqlite"),
+        join(realpathSync(r.hub.home), ".hub-owner.sqlite"),
+      ]);
+      expect(createDirectory).toHaveBeenCalledTimes(mode === "Stop" ? 1 : 2);
     } finally { release(); writeFileSync(secretPath, secret); await continuation?.catch(() => {}); await runtime.close(); closeDb.mockRestore(); probe.close(); }
   });
   it.each(["unchanged", "ABA", "Refresh", "Stop"])("a held cold selection has the expected lifetime after %s", async mode => {
@@ -2301,12 +2562,71 @@ describe.skipIf(process.platform === "win32")("directory Save decision borrowing
 
 /** Production factory wiring: no manual consent migration or dependency injection in this fixture. */
 describe.skipIf(process.platform === "win32")("room consent factory composition", () => {
+  it("keeps the personal-agent schema and refuses existing Runtime entry points", async () => {
+    const r = await directoryRuntimeRig();
+    try {
+      const plan = hubServerDatabasePlan(r.hub.config.hub, r.entry.migrations);
+      expect(plan.migrations.filter(m => m.component === "s3-personal-agents")).toHaveLength(1);
+      expect(r.deps.personalAgents).toBeUndefined();
+      r.deps.uow.atomic(tx => {
+        const db = hubTxDatabase(tx);
+        expect(db.prepare("SELECT version FROM hub_schema WHERE component='s3-personal-agents'").get()).toEqual({ version: 1 });
+        expect(db.prepare("SELECT COUNT(*) AS n FROM hub_personal_agents").get()).toEqual({ n: 0 });
+      });
+      const signed = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
+      expect(signed.json.features).not.toContain("personal-agents-v1");
+      expect((await directoryBrowser(r.hub, signed.cookie, undefined, "/hub/v1/admin/personal-agents")).status).toBe(404);
+      expect((await directoryBrowser(r.hub, signed.cookie, undefined, "/hub/v1/me/personal-agent")).status).toBe(410);
+      const retired = await directoryBrowser(r.hub, undefined, {}, "/runtime/v1/enroll-hello");
+      expect(retired).toMatchObject({ status: 410, json: { code: "hubPointer.personalRetired" } });
+      const closed = await new Promise<{ code: number; text: string }>((resolve, reject) => {
+        const tls = { servername: "hub.example.test", ca: r.hub.caPem };
+        const ws = new WebSocket(`wss://127.0.0.1:${r.hub.webPort}${RUNTIME_CONNECT_PATH}`, tls);
+        ws.once("error", reject);
+        ws.once("close", (code, reason) => resolve({ code, text: reason.toString() }));
+      });
+      expect(closed).toEqual({ code: 1008, text: "Personal agents are replaced by My AI apps: connect your own Claude Code or Codex there." });
+    } finally { await r.runtime.close(); }
+  });
+
+  it("freezes a previously published personal agent when the Hub starts again", async () => {
+    const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER] });
+    const exposureId = randomUUID(), agentId = randomUUID(), now = Date.now();
+    const owner = personKeyString(ADMIN.key), reader = personKeyString(NOTICE_READER.key);
+    const readExposure = (db: Database.Database) =>
+      db.prepare("SELECT state, frozen_through FROM hub_exposures WHERE id=?").get(exposureId);
+    try {
+      r.deps.uow.atomic(tx => {
+        const db = hubTxDatabase(tx);
+        db.prepare("INSERT INTO hub_personal_agents(id,owner,machine_id,cli,created_at,updated_at) VALUES(?,?,?,'codex',?,?)")
+          .run(agentId, owner, randomUUID(), now, now);
+        db.prepare(`INSERT INTO hub_exposures(id,owner,display_name,revision,state,updated_at,source_kind,personal_agent_id)
+          VALUES(?,?,?,3,'published',?,'personal',?)`).run(exposureId, owner, "Example personal agent", now, agentId);
+        db.prepare(`INSERT INTO hub_grants(id,revision,owner,exposure_id,exposure_revision,approved_by,approved_at,subject,permissions,starts_at,expires_at,state)
+          VALUES(?,1,?,?,3,?,?,?,'["ask"]',?,?,'active')`).run(randomUUID(), owner, exposureId, owner, now, reader, now, now + 60_000);
+      });
+      expect(r.deps.uow.atomic(tx => readExposure(hubTxDatabase(tx)))).toEqual({ state: "published", frozen_through: -1 });
+
+      await r.runtime.close();
+      r.build();
+      await r.runtime.apply(r.hub.config);
+      expect(r.runtime.serverHealth(r.hub.config.hub), JSON.stringify(r.runtime.currentHolds())).toBe("ready");
+      expect(r.deps.uow.atomic(tx => readExposure(hubTxDatabase(tx)))).toEqual({ state: "frozen", frozen_through: 3 });
+
+      const session = await directoryBrowser(r.hub, undefined, { login: NOTICE_READER.login, password: "Dummy-browser-only" });
+      expect(session.status).toBe(200);
+      expect(await directoryBrowser(r.hub, session.cookie, undefined, "/hub/v1/exposures"))
+        .toMatchObject({ status: 200, json: { askable: [] } });
+    } finally { await r.runtime.close(); }
+  });
+
   it("registers Team migrations and mounts Team routes through the sealed Hub factory", async () => {
     const r = await directoryRuntimeRig();
     try {
       const plan = hubServerDatabasePlan(r.hub.config.hub, r.entry.migrations);
       const names = plan.migrations.map(m => m.component);
       expect(names.filter(name => name === "s5-teams")).toHaveLength(1);
+      expect(names.filter(name => name === "s5-team-management")).toHaveLength(1);
       expect(names.filter(name => name === "s3-team-grants")).toHaveLength(1);
       expect(names.indexOf("s3-team-grants")).toBeGreaterThan(names.indexOf("s3-grant-subjects"));
       expect(Reflect.get(r.deps, "teams")).toBeTypeOf("function");
@@ -2318,6 +2638,19 @@ describe.skipIf(process.platform === "win32")("room consent factory composition"
       const root = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
       expect(root.json.features).toContain("teams-v1");
       expect((await directoryBrowser(r.hub, root.cookie, undefined, "/hub/v1/teams")).json).toEqual({ teams: [] });
+      const created = await directoryBrowser(r.hub, root.cookie, { name: "Allowed-list fixture" }, "/hub/v1/teams",
+        { headers: { "X-AgEnD-Hub-CSRF": root.json.csrf } });
+      expect(created.status).toBe(201);
+      const teamId = created.json.team.id;
+      // Private policy fixture only: pin the production factory's local Used-for callback, not another policy writer.
+      r.deps.uow.atomic(tx => {
+        const db = hubTxDatabase(tx), row = db.prepare("SELECT body FROM hub_group_policy").get() as { body: string };
+        const policy = JSON.parse(row.body);
+        policy.teams = [{ teamId, name: "Allowed-list fixture", allow: ["ask_agents"], maxFleets: 1 }];
+        db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(policy));
+      });
+      const detail = await directoryBrowser(r.hub, root.cookie, undefined, `/hub/v1/teams/${teamId}`);
+      expect(detail.json.team.impact.allowedList).toBe(true);
     } finally { await r.runtime.close(); }
   });
 
@@ -2338,7 +2671,7 @@ describe.skipIf(process.platform === "win32")("room consent factory composition"
     } finally { await r.runtime.close(); }
   });
 
-  it("retains pending consent across a sealed-Hub restart, then accepts and removes only the owner's agent over HTTPS", async () => {
+  it("retains pending consent across a sealed-Hub restart, then accepts and lets the linked owner remove its agent", async () => {
     const r = await directoryRuntimeRig(undefined, { people: [NOTICE_READER] });
     try {
       const root = await directoryBrowser(r.hub, undefined, { login: ADMIN.login, password: "Dummy-browser-only" });
@@ -2349,10 +2682,16 @@ describe.skipIf(process.platform === "win32")("room consent factory composition"
       r.deps.store.mutate({ at: Date.now(), requestId: randomUUID(), actor: { kind: "person", person: ADMIN.key }, action: "test.fleet", result: "completed" }, state => {
         state.fleets.push({ id: fleetId, owner: NOTICE_READER.key, credentialHash: "a".repeat(64), generation: 1, status: "active" });
       });
+      const fleetLink = { fleetId, owner: NOTICE_READER.key, linkEpoch: 1,
+        features: new Set(["welcome-caps-v1", "fleet-update-v1", "owner-manage-v1"]), current: () => true };
       await r.http.receive({ v: 1, type: "exposure.snapshot", requestId: randomUUID(), linkEpoch: 1, payload: { revision: 1,
         exposures: [{ id: exposureId, fleetId, owner: NOTICE_READER.key, displayName: "Project notes", revision: 1,
           state: "published", dataViewId: "agent", allowedTools: [], policyDigest: "b".repeat(64) }] } },
-      { fleetId, owner: NOTICE_READER.key, linkEpoch: 1, features: new Set(), current: () => true });
+      fleetLink);
+      const grant = await r.http.owner!({ op: "grant", operationId: randomUUID(), input: {
+        exposureId, exposureRevision: 1, login: ADMIN.login, days: 7, subject: { kind: "person", person: ADMIN.key },
+      } }, fleetLink);
+      expect(grant.result).toMatchObject({ ok: true });
       const invited = await directoryBrowser(r.hub, root.cookie, { agents: [exposureId] }, `/hub/v1/rooms/${roomId}/invitations`, { headers });
       expect(invited.status).toBe(200);
       const invitationId = invited.json.invited[0].id;
@@ -2371,13 +2710,151 @@ describe.skipIf(process.platform === "win32")("room consent factory composition"
         expect(db.prepare("SELECT COUNT(*) AS n FROM hub_room_members WHERE room_id=? AND kind='agent' AND subject=?").get(roomId, exposureId)).toEqual({ n: 1 });
         expect(db.prepare("SELECT 1 FROM hub_room_members WHERE room_id=? AND kind='person' AND subject=?").get(roomId, personKeyString(NOTICE_READER.key))).toBeUndefined();
       });
-      const rooms = await directoryBrowser(r.hub, owner.cookie, undefined, `/hub/v1/exposures/${exposureId}/rooms`);
-      expect(rooms.status).toBe(200); expect(rooms.json.rooms).toHaveLength(1);
-      expect(rooms.json.rooms[0]).toMatchObject({ id: roomId, name: "Consent project" });
-      const left = await directoryBrowser(r.hub, owner.cookie, undefined, `/hub/v1/rooms/${roomId}/members/${rooms.json.rooms[0].memberId}`,
-        { method: "DELETE", headers: ownerHeaders });
-      expect(left.status).toBe(200);
-      expect((await directoryBrowser(r.hub, owner.cookie, undefined, `/hub/v1/exposures/${exposureId}/rooms`)).json).toEqual({ rooms: [] });
+      const rooms = async () => (await r.http.owner!({ op: "rooms", input: { exposureId } }, fleetLink)).result;
+      expect(await rooms()).toMatchObject({ ok: true, value: { rooms: [{ id: roomId, name: "Consent project" }] } });
+      const left = await r.http.owner!({ op: "room-remove", operationId: randomUUID(), input: { exposureId, roomId } }, fleetLink);
+      expect(left.result).toMatchObject({ ok: true });
+      expect(await rooms()).toMatchObject({ ok: true, value: { rooms: [] } });
     } finally { await r.runtime.close(); }
   });
+});
+
+describe.skipIf(process.platform === "win32")("M-3118 member capability composition", () => {
+  it.each([false,true])("offers room-post only with its mounted HTTP feature (%s)", async offered => {
+    const hub=await initializedHub(), http=fakeHttp(), create=http.entry.createHubHttp;
+    http.entry.createHubHttp=(...args)=>({...create(...args),features:offered?["room-ask-v1","room-post-v1"]:[]});
+    let capabilities:readonly string[]=[];const original=HubServer.prototype.start;
+    const start=vi.spyOn(HubServer.prototype,"start").mockImplementation(async function(this:HubServer){ capabilities=(this as any).options.capabilities;return original.call(this); });
+    const service=await factory(hub.home,http.entry).create(hub.config.hub,()=>true);
+    try {await service.start();expect(capabilities.includes("room-post-v1")).toBe(offered);expect(capabilities.includes("room-ask-v1")).toBe(offered);}
+    finally {await service.close();start.mockRestore();}
+  });
+});
+
+describe.skipIf(process.platform!=="linux")("personal receiver registration seam (inert, unstarted factory)",()=>{
+  it.each([false,true])("retains registered personal state without mounting a Runtime: %s",async registered=>{
+    const hub=await initializedHub(),real=await import("../src/hub/runtime.js").then(m=>m.S3B_HTTP_ENTRY());
+    const {HUB_PERSONAL_AGENTS_MIGRATION,HUB_PERSONAL_ANSWER_ONLY_MIGRATION}=await import("../src/hub/personal/schema.js");
+    let deps:HubHttpDeps|undefined,http:HubHttp|undefined;
+    const entry:HubHttpEntry={...real,migrations:[...real.migrations.filter(m=>m.component!==HUB_PERSONAL_AGENTS_MIGRATION.component&&m.component!==HUB_PERSONAL_ANSWER_ONLY_MIGRATION.component),...(registered?[HUB_PERSONAL_AGENTS_MIGRATION,HUB_PERSONAL_ANSWER_ONLY_MIGRATION]:[])],
+      createHubHttp(value){deps=value;http=real.createHubHttp(value);return http;}};
+    const f=factory(hub.home,entry),service=await f.create(hub.config.hub,()=>true);
+    try{
+      expect(http!.features).not.toContain("personal-agents-v1");
+      expect(deps!.personalAgents).toBeUndefined();
+      expect(deps!.personalInstaller).toBeUndefined();
+      expect(existsSync(join(hub.home,"hub/personal-runtime"))).toBe(false);
+      if (registered) deps!.uow.atomic(tx => expect(hubTxDatabase(tx).prepare("SELECT enabled FROM hub_personal_settings").get()).toEqual({ enabled: 0 }));
+    }finally{await service.close();}
+  });
+});
+
+describe.skipIf(process.platform === "win32")("M3223 production role activation",()=>{
+ it.each(["root","auxiliary"] as const)("allows %s directory prepare/save across slow steps while keeping current authority",async who=>{
+  let at=1000,control:HubDirectorySettingsControl|undefined,r!:Awaited<ReturnType<typeof directoryRuntimeRig>>;
+  const create=async()=>control??=createHubDirectorySettingsControl({hubId:String(r.hub.config.hub.hubId),mounted:()=>r.runtime.directorySettings(),writer:()=>r.writer.directory!,current:()=>true,now:()=>at,
+   createDirectory:()=>({realm:"corp",checkEligibility:async()=>{at+=6000;return{eligible:true,person:ADMIN};},close:async()=>{}}) as any,
+   probeTls:async()=>{at+=6000;return"A".repeat(64);},withDecision:work=>r.runtime.withDirectoryDecision(String(r.hub.config.hub.hubId),work,()=>true),remount:()=>r.runtime.apply(r.hub.config)});
+  r=await directoryRuntimeRig(undefined,{people:[NOTICE_READER],now:()=>at,directorySettings:create});
+  try{
+   if(who==="auxiliary")r.deps.uow.atomic(tx=>{const db=hubTxDatabase(tx),policy=parseRolePolicy(JSON.parse((db.prepare("SELECT body FROM hub_group_policy").get() as {body:string}).body));policy.revision++;policy.assignments.push({id:"slow-admin",roleId:"builtin:admin",subject:{kind:"person",person:NOTICE_READER.key},scope:{kind:"hub"},maxFleets:null,startsAt:0,expiresAt:null,assignedBy:ADMIN.key,assignedAt:0});db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(policy));});
+   const signed=await noticeSignInForDirectory(r,who==="root"?ADMIN:NOTICE_READER),headers={"X-AgEnD-Hub-CSRF":signed.json.csrf};
+   const view=await directoryBrowser(r.hub,signed.cookie,undefined,DIRECTORY_SETTINGS_PATH);expect(view.status).toBe(200);
+   const {realm:_realm,profile:_profile,...directory}=view.json.directory;
+   const draft=await directoryBrowser(r.hub,signed.cookie,{directory:{...directory,baseDn:"ou=slow,dc=example,dc=test"}},DIRECTORY_SETTINGS_PATH+"/prepare",{headers});expect(draft.json).not.toHaveProperty("code");expect(draft.status).toBe(200);
+   const saved=await directoryBrowser(r.hub,signed.cookie,{ref:draft.json.ref},DIRECTORY_SETTINGS_PATH+"/save",{headers});expect(saved.status).toBe(200);expect(saved.json.state).toBe("ready");
+   expect(at).toBeGreaterThan(1000+12000);expect(r.runtime.directorySettings()!.source().config.baseDn).toBe("ou=slow,dc=example,dc=test");
+  }finally{await control?.close();await r.runtime.close();}
+ },60000);
+ it("lets a second administrator save directory settings, then requires fresh sign-in without a root successor cookie",async()=>{
+  let control:HubDirectorySettingsControl|undefined,r!:Awaited<ReturnType<typeof directoryRuntimeRig>>;
+  const create=async()=>control??=createHubDirectorySettingsControl({hubId:String(r.hub.config.hub.hubId),mounted:()=>r.runtime.directorySettings(),writer:()=>r.writer.directory!,current:()=>true,
+   createDirectory:()=>({realm:"corp",checkEligibility:async()=>({eligible:true,person:ADMIN}),close:async()=>{}}) as any,probeTls:async()=>"A".repeat(64),
+   withDecision:work=>r.runtime.withDirectoryDecision(String(r.hub.config.hub.hubId),work,()=>true),remount:()=>r.runtime.apply(r.hub.config)});
+  r=await directoryRuntimeRig(undefined,{people:[NOTICE_READER],directorySettings:create});
+  try{
+   r.deps.uow.atomic(tx=>{const db=hubTxDatabase(tx),policy=parseRolePolicy(JSON.parse((db.prepare("SELECT body FROM hub_group_policy").get() as {body:string}).body));
+    policy.revision++;policy.assignments.push({id:"directory-admin",roleId:"builtin:admin",subject:{kind:"person",person:NOTICE_READER.key},scope:{kind:"hub"},maxFleets:null,startsAt:0,expiresAt:null,assignedBy:ADMIN.key,assignedAt:0});db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(policy));});
+   const signed=await noticeSignInForDirectory(r,NOTICE_READER),headers={"X-AgEnD-Hub-CSRF":signed.json.csrf};
+   const view=await directoryBrowser(r.hub,signed.cookie,undefined,DIRECTORY_SETTINGS_PATH);expect(view.status).toBe(200);expect(view.json.reauthentication).toBe("recent");
+   const {realm:_realm,profile:_profile,...directory}=view.json.directory;
+   const draft=await directoryBrowser(r.hub,signed.cookie,{directory:{...directory,baseDn:"ou=people,dc=example,dc=test"}},DIRECTORY_SETTINGS_PATH+"/prepare",{headers});expect(draft.status).toBe(200);expect(draft.json.trust).toBeNull();
+   const saved=await directoryBrowser(r.hub,signed.cookie,{ref:draft.json.ref},DIRECTORY_SETTINGS_PATH+"/save",{headers});
+   expect(saved.status).toBe(200);expect(saved.json).toMatchObject({state:"ready",reauthenticationRequired:true});
+   expect(saved.cookie).toBe(`__Host-agend_hub_${r.hub.config.hub.hubId}=`); // Clear the retired cookie; no successor token.
+   expect((await directoryBrowser(r.hub,signed.cookie)).json.signedIn).toBe(false);
+   const next=await noticeSignInForDirectory(r,NOTICE_READER);expect(next.status).toBe(200);expect(next.json.admin).toBe(true);
+   expect(r.withDecision(d=>d.operation(saved.json.receiptId).actor)).toMatchObject({kind:"hub-administrator",person:NOTICE_READER.key});
+  }finally{await control?.close();await r.runtime.close();}
+ },60000);
+ it("migrates once, exposes checked roles and a second admin, and reopens the same graph",async()=>{
+  const installer=vi.spyOn(RuntimeInstallService.prototype,"installer").mockReturnValue({
+   version:"2.4.0-test",scriptSha256:"a".repeat(64),scriptBytes:10,bundleSha256:"b".repeat(64),
+  });
+  const r=await directoryRuntimeRig(undefined,{people:[NOTICE_READER,NOTICE_OTHER]});
+  try{
+   const root=await directoryBrowser(r.hub,undefined,{login:ADMIN.login,password:"Dummy-browser-only"});expect(root.status).toBe(200);expect(root.json.features).toContain("role-settings-v1");
+   const read=await directoryBrowser(r.hub,root.cookie,undefined,"/hub/v1/roles");expect(read.status).toBe(200);expect(read.json.view.policy).toMatchObject({rolesActive:true,state:"never-enabled",everEnabled:false,assignments:[]});
+   const proposal=structuredClone(read.json.view.policy);proposal.assignments.push({id:"second-admin",roleId:"builtin:admin",subject:{kind:"person",person:NOTICE_READER.key},scope:{kind:"hub"},maxFleets:null,startsAt:0,expiresAt:null,assignedBy:ADMIN.key,assignedAt:0});
+   const headers={"X-AgEnD-Hub-CSRF":root.json.csrf};
+   const preview=await directoryBrowser(r.hub,root.cookie,{policy:proposal},"/hub/v1/roles/preview",{headers});expect(preview.json).toMatchObject({ok:true});expect(preview.status).toBe(200);
+   const saved=await directoryBrowser(r.hub,root.cookie,{policy:proposal,previewDigest:preview.json.previewDigest},"/hub/v1/roles/apply",{headers});expect(saved.json).toMatchObject({ok:true,revision:2});
+   const second=await directoryBrowser(r.hub,undefined,{login:NOTICE_READER.login,password:"Dummy-browser-only"});expect(second.json.admin).toBe(true);expect(second.json.management).toContain("hub.admin");
+   const ordinary=await noticeSignInForDirectory(r,NOTICE_OTHER);
+   const adminReads=["/hub/v1/admin/hub","/hub/v1/admin/dashboard","/hub/v1/admin/overview","/hub/v1/admin/recommended-version","/hub/v1/admin/rooms","/hub/v1/admin/rooms/creators","/hub/v1/admin/company-join","/hub/v1/admin/enrolment-codes"];
+   let checked=0;
+   for(const path of adminReads){
+    expect((await directoryBrowser(r.hub,root.cookie,undefined,path)).status,path+" root").toBe(200);
+    expect((await directoryBrowser(r.hub,second.cookie,undefined,path)).status,path+" auxiliary").toBe(200);
+    expect((await directoryBrowser(r.hub,ordinary.cookie,undefined,path)).status,path+" ordinary").toBe(403);checked++;
+   }
+   expect(checked).toBe(adminReads.length);
+   const roomsPath="/hub/v1/rooms",groupPath="/hub/v1/admin/group-policy";
+   for(const [browser,allowed,tag] of [[root,true,"root"],[second,true,"second"],[ordinary,false,"ordinary"]] as const){
+    const headers={"X-AgEnD-Hub-CSRF":browser.json.csrf};
+    expect((await directoryBrowser(r.hub,browser.cookie,undefined,roomsPath+"?v=2")).json.me.canCreateRooms,tag).toBe(allowed);
+    expect((await directoryBrowser(r.hub,browser.cookie,{name:`${tag} room`},roomsPath,{headers})).status,tag).toBe(allowed?200:403);
+    expect((await directoryBrowser(r.hub,browser.cookie,undefined,groupPath)).status,tag).toBe(allowed?200:403);
+   }
+   for(const browser of [root,second])expect((await directoryBrowser(r.hub,browser.cookie,undefined,"/hub/v1/teams/settings")).json.settings.canConfigure).toBe(true);
+   expect((await directoryBrowser(r.hub,ordinary.cookie,undefined,"/hub/v1/teams/settings")).json.settings.canConfigure).toBe(false);
+   // S-305: Department is an AD group; the settings say whether this directory can list them (the editor draws the field only then).
+   // This rig's directory has no AD group policy, so no Department field.
+   expect((await directoryBrowser(r.hub,root.cookie,undefined,"/hub/v1/teams/settings")).json.settings.departments).toBe(false);
+   const audit=await directoryBrowser(r.hub,second.cookie,undefined,"/hub/v1/roles/audit");expect(audit.status).toBe(200);expect(JSON.stringify(audit.json)).not.toContain("contentRef");
+   await r.runtime.close();await r.build().apply(r.hub.config);expect(r.runtime.currentHolds()).toEqual([]);
+   const reopened=await directoryBrowser(r.hub,second.cookie,undefined,"/hub/v1/roles");expect(reopened.status).toBe(200);expect(reopened.json.view.policy.assignments).toMatchObject([{id:"second-admin"}]);
+   r.deps.uow.atomic(tx=>{const db=hubTxDatabase(tx);expect(db.prepare("SELECT COUNT(*) AS n FROM hub_audit WHERE action='role.migrated'").get()).toEqual({n:1});expect(db.prepare("SELECT COUNT(*) AS n FROM hub_role_cutover").get()).toEqual({n:1});});
+   const own=structuredClone(reopened.json.view.policy);own.assignments[0].maxFleets=1;
+   expect((await directoryBrowser(r.hub,second.cookie,{policy:own},"/hub/v1/roles/preview",{headers:{"X-AgEnD-Hub-CSRF":second.json.csrf}})).status).toBe(403);
+   r.deps.uow.atomic(tx=>{const db=hubTxDatabase(tx),policy=parseRolePolicy(JSON.parse((db.prepare("SELECT body FROM hub_group_policy").get() as {body:string}).body));policy.rolesActive=false;policy.revision++;db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(policy));});
+   for(const path of adminReads){
+    expect((await directoryBrowser(r.hub,second.cookie,undefined,path)).status,path+" roles off").toBe(403);
+    expect((await directoryBrowser(r.hub,root.cookie,undefined,path)).status,path+" root fallback").toBe(200);
+   }
+  }finally{installer.mockRestore();await r.runtime.close();}
+ },60000);
+ // S-300 (leader 12/5): reading another person's permissions is hub.admin only — a roles.assign or audit.view holder is refused.
+ it("S-300: one person's permissions: a second Hub administrator may read them; a roles.assign-only or audit.view-only holder may not",async()=>{
+  const installer=vi.spyOn(RuntimeInstallService.prototype,"installer").mockReturnValue({
+   version:"2.4.0-test",scriptSha256:"a".repeat(64),scriptBytes:10,bundleSha256:"b".repeat(64),
+  });
+  const r=await directoryRuntimeRig(undefined,{people:[NOTICE_READER,NOTICE_OTHER]});
+  try{
+   const root=await directoryBrowser(r.hub,undefined,{login:ADMIN.login,password:"Dummy-browser-only"});expect(root.status).toBe(200);
+   const read=await directoryBrowser(r.hub,root.cookie,undefined,"/hub/v1/roles");expect(read.status).toBe(200);
+   const proposal=structuredClone(read.json.view.policy),grant=(id:string,roleId:string,who:typeof ADMIN.key)=>({id,roleId,subject:{kind:"person",person:who},scope:{kind:"hub"},maxFleets:null,startsAt:0,expiresAt:null,assignedBy:ADMIN.key,assignedAt:0});
+   proposal.roles.push({id:"assigner",name:"Assigner",kind:"custom",permissions:["roles.assign"],defaultMaxFleets:0},{id:"auditor",name:"Auditor",kind:"custom",permissions:["audit.view"],defaultMaxFleets:0});
+   proposal.assignments.push(grant("a-assigner","assigner",NOTICE_READER.key),grant("a-auditor","auditor",NOTICE_OTHER.key));
+   const headers={"X-AgEnD-Hub-CSRF":root.json.csrf};
+   const preview=await directoryBrowser(r.hub,root.cookie,{policy:proposal},"/hub/v1/roles/preview",{headers});expect(preview.json).toMatchObject({ok:true});
+   expect((await directoryBrowser(r.hub,root.cookie,{policy:proposal,previewDigest:preview.json.previewDigest},"/hub/v1/roles/apply",{headers})).json).toMatchObject({ok:true});
+   const assigner=await directoryBrowser(r.hub,undefined,{login:NOTICE_READER.login,password:"Dummy-browser-only"}),auditor=await noticeSignInForDirectory(r,NOTICE_OTHER);
+   expect(assigner.json.management).toContain("roles.assign");expect(assigner.json.admin).not.toBe(true);
+   const ask=(b:{cookie:string;json:{csrf:string}})=>directoryBrowser(r.hub,b.cookie,{person:`${NOTICE_OTHER.key.realm}/${NOTICE_OTHER.key.objectId}`},"/hub/v1/admin/people/permissions",{headers:{"X-AgEnD-Hub-CSRF":b.json.csrf}});
+   expect((await ask(root)).status,"root").toBe(200);
+   expect((await ask(assigner)).status,"roles.assign only").toBe(403);
+   expect((await ask(auditor)).status,"audit.view only").toBe(403);
+  }finally{installer.mockRestore();await r.runtime.close();}
+ },60000);
 });

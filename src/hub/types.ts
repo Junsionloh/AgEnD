@@ -14,6 +14,7 @@ export type PersonId = string;    // personKeyString(key), not a login/name
 export interface HubFrame<T extends string, P> {
   v: 1; type: T; requestId: string; linkEpoch: Epoch; payload: P;
 }
+export interface HubFleetInfo { version: string; runsAsService: boolean; recommendations?: true; updatesAllowed?: boolean; ownerManage?: true }
 export interface HubHello {
   supportedVersions: readonly number[];
   capabilities: readonly string[]; // P1: identity-v1, receipts-v1, reconcile-v1
@@ -30,7 +31,7 @@ export interface HubWelcome {
 export interface HubAttachmentRef { id: string; name: string; size: number; mime: string; sha256: Sha256 }
 export interface HubAttachmentChunk { id: string; offset: number; total: number; sha256: Sha256; data: string }
 export interface HubExposureSnapshot {
-  revision: Epoch; exposures: readonly HubExposure[];
+  revision: Epoch; exposures: readonly HubFleetExposure[];
 }
 /** quota-band-v1: member-derived, coarse and ephemeral. Exact usage never crosses the link. */
 export interface HubQuota {
@@ -41,6 +42,7 @@ export interface HubExposureQuota { exposureId: ExposureId; quota: HubQuota }
 export interface HubQuestion {
   text: string; identity: HubAskerEnvelope;
   attachments?: readonly HubAttachmentRef[]; // attachments-v1 links only
+  askerName?: string; // asker-name-v1 links only (M-3594): the Hub directory's display name; not part of any digest
 }
 export type HubReceiptStage =
   | "queued" | "delivered" | "consumed" | "answered"
@@ -58,10 +60,34 @@ export interface HubAnswer {
 }
 /** Group room delivery has its own durable per-agent ID; it is not a direct grant-backed question. */
 export interface HubRoomContextRow { author: string; text: string; at: Millis; repliedTo?: true }
-export interface HubRoomAsk { messageId: MessageId; roomId: RoomId; roomName: string; exposureId: ExposureId;
-  asker: { name: string }; text: string; context: readonly HubRoomContextRow[] }
-export interface HubRoomAnswer { messageId: MessageId; roomId: RoomId; exposureId: ExposureId; answerId: string; text: string }
-export interface HubRoomAnswerAck { messageId: MessageId; answerId: string }
+export interface HubRoomAsk { askerIdentity?: import('./room-asker-identity-model.js').HubRoomAskerIdentity; messageId: MessageId; roomId: RoomId; roomName: string; exposureId: ExposureId;
+  asker: { name: string }; text: string; context: readonly HubRoomContextRow[]; attachments?: HubAttachmentRef[];
+  contextState?: import("./room-context-model.js").HubRoomContextState;brief?:import("./room-brief-model.js").RoomBrief }
+export interface HubRoomAnswer { notAnswered?:"finished-without-answer";messageId: MessageId; roomId: RoomId; exposureId: ExposureId; answerId: string; text: string;
+  /** M-3127: room-answer-buttons-v1 links only; bound into the answer digest like its text. */
+  buttons?: HubAnswerButtons; attachments?: HubAttachmentRef[]; mentionFeedback?: true }
+export interface HubRoomAnswerAck { messageId: MessageId; answerId: string; mentionRefusals?: import("./room-mention-feedback-model.js").HubRoomMentionFeedback }
+/** M-3127 (agent reactions, on room-answer-buttons-v1): the agent's reaction to the room question it was asked ("" takes it back). */
+export interface HubRoomReact { messageId: MessageId; roomId: RoomId; exposureId: ExposureId; emoji: string; acknowledge?: true }
+export interface HubRoomReactResult { messageId: MessageId; ok: boolean; acknowledged?: true; code?: "invalid" | "denied" | "not-found" | "archived" | "revoked" }
+/** Proactive group-room messages are scoped by the authenticated link and its own published exposure. */
+export type HubRoomPostRefusalCode = "invalid" | "denied" | "revoked" | "not-found" | "archived" | "ambiguous-room" | "rate-limited" | "conflict" | "unavailable" | "stale" | "backpressure";
+export interface HubRoomListRequest { exposureId: ExposureId }
+export type HubRoomListResult = { ok: true; exposureId: ExposureId; rooms: readonly { id: RoomId; name: string; kind?:"direct" }[]; truncated?: boolean }
+  | { ok: false; exposureId: ExposureId; code: HubRoomPostRefusalCode; retryAt?: Millis };
+export interface HubRoomPost { direct?:true; attachments?:HubAttachmentRef[]; exposureId: ExposureId; room: string; text: string; idempotencyKey: string; onBehalfOf?: { receiptId: string }; mentionFeedback?: true }
+export type HubRoomMembersRequest = { exposureId: ExposureId; room: string;v2?:true } & import("./room-members-model.js").RoomMemberOptions;
+export type HubRoomMembersResult = import("zod").z.infer<typeof import("./room-members-model.js").boundedRoomMembersSchema> | { ok: true; roomId: RoomId; members: readonly { id: string; kind: "person" | "agent" | "assistant"; name: string; presence: string; owner?: { name: string }; presenceReason?: string; presenceNote?: string }[] }
+  | { ok: false; code: HubRoomPostRefusalCode; retryAt?: Millis;message?:string; rooms?: readonly { id: RoomId; name: string }[] };
+export interface HubPeopleSearch { exposureId: ExposureId; q: string }
+export type HubPeopleSearchResult = { ok: true; people: readonly { id: string; name: string; login: string }[]; truncated: boolean }
+  | { ok: false; code: HubRoomPostRefusalCode; retryAt?: Millis };
+export interface HubRoomPostAnswer { id: string; idempotencyKey: string; postId: MessageId; roomId: RoomId; exposureId: ExposureId;
+  message: { id: MessageId; author: { name: string }; text: string; at: Millis }; receiptId?: string }
+export interface HubRoomPostAnswerAck { id: string }
+export type HubRoomPostResult = { ok: true; roomId: RoomId; messageId: MessageId; at: Millis; message?:string; mentionRefusals?: import("./room-mention-feedback-model.js").HubRoomMentionFeedback }
+  | { ok: false; code: HubRoomPostRefusalCode; message?:string; retryAt?: Millis; rooms?: readonly { id: RoomId; name: string }[] };
+
 export type HubAgentStateReason = "quota" | "auth" | "approval" | "update" | "operator" | "idle" | "capacity" | "error" | "stopped" | "crashed" | "stuck" | "unknown";
 export interface HubAgentState { exposureId: ExposureId; state: "idle" | "working" | "paused"; reason?: HubAgentStateReason; note?: string }
 export interface HubAnswerButtons {
@@ -106,9 +132,29 @@ export interface HubRevocation {
 }
 
 export type HubMemberFrame =
+  | HubFrame<"sharing-policy.wait", import("./sharing-wait-model.js").HubSharingWait>
+  | HubFrame<"question.close", import("./question-close-model.js").HubQuestionClose>
+  | HubFrame<"agent.intro", import("./agent-intro-model.js").HubAgentIntro>
+  | HubFrame<"agent.pictures", import("./agent-pictures-model.js").HubAgentPictures>
+  | HubFrame<"agent.picture", import("./agent-pictures-model.js").HubAgentPictureChunk>
+  | HubFrame<"agent.catalog", import("./agent-catalog-model.js").HubAgentCatalog>
+  | HubFrame<"exposure.request-result", import("./agent-catalog-model.js").HubExposureRequestResult>
+  | HubFrame<"exposure.undo", import("./agent-catalog-model.js").HubExposureUndo>
+  | HubFrame<"room.context-state", import("./room-context-model.js").HubRoomContextRequest>
+  | HubFrame<"room.context-input", import("./room-context-model.js").HubRoomContextInput>
+  | HubFrame<"room.list", HubRoomListRequest>
+  | HubFrame<"room.post", HubRoomPost>
+  | HubFrame<"room.history", import("./room-history-model.js").HubRoomHistory>
+  | HubFrame<"room.members", HubRoomMembersRequest>
+  | HubFrame<"people.search", HubPeopleSearch>
+  | HubFrame<"room.post-answer-ack", HubRoomPostAnswerAck>
   | HubFrame<"room.answer", HubRoomAnswer>
   | HubFrame<"agent.state", HubAgentState>
+  | HubFrame<"room.react", HubRoomReact>
   | HubFrame<"hello", HubHello>
+  | HubFrame<"fleet.update-status", import("./fleet-update-model.js").FleetUpdateStatus>
+  | HubFrame<"fleet.info", HubFleetInfo>
+  | HubFrame<"fleet.recommendation-ack", import("./recommendation-model.js").HubRecommendationAck>
   | HubFrame<"member.leave", Record<string, never>>
   | HubFrame<"exposure.snapshot", HubExposureSnapshot>
   | HubFrame<"receipt", HubReceipt>
@@ -120,16 +166,40 @@ export type HubMemberFrame =
   | HubFrame<"attachment.put", HubAttachmentChunk>
   | HubFrame<"exposure.quota", HubExposureQuota>
   | HubFrame<"pairing.notice-ack", { id: string }>
-  | HubFrame<"relocate.ack", { revision: Epoch; digest: Sha256 }>;
+  | HubFrame<"pairing.notice-review-ack", { id: string }>
+  | HubFrame<"relocate.ack", { revision: Epoch; digest: Sha256 }>
+  | HubFrame<"owner.request", import("./owner-manage-model.js").HubOwnerRequest>;
 export type HubPairingNotice = {
   id: string; fleetId: string; generation: number; label: string; at: number;  revoked: boolean;
 } & ({ source: "group" | "manual"; codeId?: never } | { source: "code"; codeId: string });
+export type HubPairingNoticeStatus = HubPairingNotice & { reviewed?: true };
 /** #3429 option B: an issuer-signed member-address relocation (member-origin.ts). */
 export interface HubRelocation { v: 1; from: string; to: string; spkiSha256: Sha256; revision: Epoch; signature: string }
 export type HubServerFrame =
+  | HubFrame<"question.close-result", import("./question-close-model.js").HubQuestionCloseResult>
+  | HubFrame<"agent.intro-result", import("./agent-intro-model.js").HubAgentIntroResult>
+  | HubFrame<"agent.pictures-result", import("./agent-pictures-model.js").HubAgentPicturesResult>
+  | HubFrame<"agent.picture-result", import("./agent-pictures-model.js").HubAgentPictureResult>
+  | HubFrame<"agent.catalog-refresh", Record<string, never>>
+  | HubFrame<"exposure.request", import("./agent-catalog-model.js").HubExposureRequest>
+  | HubFrame<"exposure.request-ack", { ok: true }>
+  | HubFrame<"exposure.undo-result", { ok: true }>
+  | HubFrame<"room.context-state-result", import("./room-context-model.js").HubRoomContextResult>
+  | HubFrame<"room.context-input-result", import("./room-context-model.js").HubRoomContextInputResult>
+  | HubFrame<"room.list-result", HubRoomListResult>
+  | HubFrame<"room.post-result", HubRoomPostResult>
+  | HubFrame<"room.history-result", import("./room-history-model.js").HubRoomHistoryResult>
+  | HubFrame<"room.members-result", HubRoomMembersResult>
+  | HubFrame<"people.search-result", HubPeopleSearchResult>
+  | HubFrame<"room.post-answer", HubRoomPostAnswer>
   | HubFrame<"room.ask", HubRoomAsk>
   | HubFrame<"room.answer-ack", HubRoomAnswerAck>
+  | HubFrame<"room.react-result", HubRoomReactResult>
   | HubFrame<"welcome", HubWelcome>
+  | HubFrame<"fleet.update", import("./fleet-update-model.js").FleetUpdateRequest>
+  | HubFrame<"fleet.update-cancel", { id: string; version: string }>
+  | HubFrame<"fleet.update-status-ack", import("./fleet-update-model.js").FleetUpdateStatusAck>
+  | HubFrame<"fleet.recommendation", import("./recommendation-model.js").HubRecommendation>
   | HubFrame<"question", HubQuestion>
   | HubFrame<"receipt", HubReceipt> // acknowledgment of durably retained member evidence
   | HubFrame<"reconcile", HubReconcileReply>
@@ -141,7 +211,10 @@ export type HubServerFrame =
   | HubFrame<"pairing.notice", HubPairingNotice & { source: "group" }>
   | HubFrame<"pairing.notice-v2", Exclude<HubPairingNotice, { source: "code" }>>
   | HubFrame<"pairing.notice-v3", HubPairingNotice>
-  | HubFrame<"relocate", HubRelocation>;
+  | HubFrame<"pairing.notice-reviewed", { id: string }>
+  | HubFrame<"hub.restarting", { version: string; expectedBy: number }>
+  | HubFrame<"relocate", HubRelocation>
+  | HubFrame<"owner.result", import("./owner-manage-model.js").HubOwnerResult>;
 export interface HubServerTransport {
   start(): Promise<void>;
   send(fleetId: FleetId, frame: HubServerFrame): Promise<void>;
@@ -176,17 +249,27 @@ export interface HubFleet {
   generation: Epoch; status: "pending" | "online" | "offline" | "revoked" | "frozen";
   approvedAt?: Millis;
 }
-export interface HubExposure {
-  id: ExposureId; fleetId: FleetId; owner: PersonKey; displayName: string;
+interface HubExposureCommon {
+  id: ExposureId; owner: PersonKey; displayName: string;
   revision: Epoch; state: "published" | "withdrawn" | "frozen" | "paused";
   /** Hub browser projection only; member snapshots cannot set a Hub-owned pause or its epoch. */
   sharingEpoch?: Epoch;
-  dataViewId: string; allowedTools: readonly string[]; policyDigest: Sha256;
 }
+export interface HubFleetExposure extends HubExposureCommon {
+  kind?: "fleet";
+  fleetId: FleetId;dataViewId:string;allowedTools:readonly string[];policyDigest:Sha256;
+}
+export interface HubPersonalExposure extends HubExposureCommon {
+  kind:"personal";personalAgentId:string;
+  /** Owner opted in; part of this immutable exposure revision. */
+  answerOnly?:true;
+  fleetId:null;dataViewId:null;allowedTools:readonly [];policyDigest:null;
+}
+export type HubExposure=HubFleetExposure|HubPersonalExposure;
 export interface HubGrant {
   id: GrantId; revision: Epoch; owner: PersonKey; exposureId: ExposureId;
   exposureRevision: Epoch; approvedBy: PersonKey; approvedAt: Millis;
-  subject: { kind: "person"; person: PersonKey } | { kind: "group"; group: PersonKey } | { kind: "team"; teamId: string };
+  subject: { kind: "person"; person: PersonKey } | { kind: "group"; group: PersonKey; includeNested?: boolean } | { kind: "team"; teamId: string };
   /** Presentation only; the immutable subject key, never this label, determines access. */
   subjectLabel?: string;
   permissions: readonly ("ask" | "read-own-room")[];
@@ -217,12 +300,14 @@ export type HubActor =
   | { kind: "local-host"; sessionId: string; directoryBinding: PersonKey | null };
 export interface HubRequestContext {
   readonly requestId: string;
+  /** Verified company-person app grant, constructed by the Hub OAuth door, never from request JSON. */
+  readonly application?: { readonly id: string; readonly name: string };
   /** Synchronous session/lifetime fence for a permit immediately before its effect; never directory authority. */
   isCurrent?(): boolean;
   /** Exact synchronous identity/session fence, not a directory or permission proof. */
   isIdentityCurrent?(person: PersonKey, sessionId: string): boolean;
   current(): Promise<HubActor>; // authenticates again, checks mode/session/body continuation
-  requirePerson(): Promise<PersonKey>; // fresh directory eligibility; host repair is not an asker
+  requirePerson(): Promise<PersonKey>; // directory eligibility as the Hub keeps it (M-4143); host repair is not an asker
   requireAdmin(): Promise<HubActor>; // current local host or explicit Hub admin assignment
 }
 export interface HubCatalog {

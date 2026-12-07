@@ -5,8 +5,11 @@ import { html, useEffect, useState } from "/assets/app-html.js";
 import { t, register, lang } from "/assets/app-i18n.js";
 import { appStore, createStore, useStore } from "/assets/app-store.js";
 import { identityOf, paintIdentity, useIdentityColors } from "/assets/identity-color.js";
+import { dotState } from "/assets/instance-nav.js";
 import { Dialog } from "/assets/ui-dialog.js";
 import { toast } from "/assets/ui-toast.js";
+import { Icon } from "/assets/ui-icons.js";
+import { sectionPath } from "/assets/app-route.js";
 
 register("tasks", {
   en: {
@@ -28,7 +31,7 @@ register("tasks", {
     emptyBoard: "No main tasks here yet", emptyFiltered: "No main tasks match the filter",
     emptyBoardHint: "A main task is an outcome you want. Assign it to an instance: it does a small one directly and splits a big one into sub tasks.",
     subProgress: "Sub tasks {0}/{1}", showSubs: "Show sub tasks", hideSubs: "Hide sub tasks", olderSubs: "{0} more finished earlier",
-    acceptance: "Acceptance", definition: "Definition of done", waitsFor: "Waits for {0}", comments: "Comments", agentReplied: "An instance replied",
+    acceptance: "Acceptance", definition: "Definition of done", waitsFor: "Waits for {0}", hiddenWait: "a card that is not public", hiddenWaitN: "{0} cards that are not public", comments: "Comments", agentReplied: "An instance replied",
     needsReview: "Needs review", needsReviewTitle: "Stops at review for your confirmation", urgentTag: "Urgent", highTag: "High",
     waitingTitle: "Waiting for you", waitingEmpty: "Nothing is waiting for you.", confirm: "Confirm", sendBack: "Send back", answer: "Answer",
     confirmed: "{0} confirmed", sentBack: "{0} sent back", answered: "Answered {0}",
@@ -42,6 +45,9 @@ register("tasks", {
     definitionHint: "One per line: conditions anyone can check", acceptanceHint: "One per line",
     context: "Context", contextHint: "Paths, related cards, decisions already made (pointers only)",
     assignee: "Assignee", assigneeHint: "Which instance", project: "Project", size: "Size", priority: "Priority",
+    boardOffNote: "The task board is switched off for {0}: cards cannot be handed to them, comments and @mentions do not wake them, and they get no [Task board] notices.",
+    boardOffCommentNote: "The task board is switched off for {0}, so this comment will not wake them.",
+    boardOffWhere: "Turn it on in {0} (every agent), or in the agent's own Settings → Advanced → Dashboard access.", boardOffWhereLink: "Settings → Shared agent settings",
     boardOff: "{0} (task board off)", boardOffHint: "Instances with the task board switched off cannot be handed cards: they have no task tool to read them with.",
     reviewBox: "Stop at review for my confirmation", created: "Opened {0}", titleRequired: "A title is required",
     search: "Search cards", searchHint: "Search titles, fields, checklists and comments", searchEmpty: "No cards match", inField: "in {0}",
@@ -52,9 +58,8 @@ register("tasks", {
     readOnly: "The public link shows the board read-only. To change it, open the dashboard on the machine running AgEnD.",
     tileHint: "Enter opens it · Alt+↑/↓ moves it in its column · Alt+←/→ to the next status",
     conflictAgain: "{0} changed meanwhile (it is now {1}). Your text is kept — send it again?", sendAgain: "Send again", conflictLabel: "What you wrote",
-    nowDoing: "Working on", nowBlocked: "Blocked", nowNext: "Next", ownerTip: "Main task owner: {0}", moreCards: "+{0}",
-    wrapTag: "To fill in", wrapLine: "Not wrapped up yet: {0}", gapUnchecked: "{0} checklist items unchecked", gapUncheckedOne: "1 checklist item unchecked",
-    gapNoResult: "no result", confirmGapTitle: "Confirm {0}?", confirmAnyway: "Confirm anyway",
+    nowDoing: "Working on", nowBlocked: "Blocked", nowNext: "Next", subWorkers: "Assigned to its sub tasks", moreCards: "+{0}",
+    checklist: "{0} of {1} checklist items ticked", confirmGapTitle: "Confirm {0}?", confirmAnyway: "Confirm anyway",
     confirmGapLabel: "{0}. You can send it back to have it filled in — or confirm anyway, with a note if you like",
     "err.too_long": "{0} is too long: {1} characters, at most {2}", "err.state_lines": "State is at most {0} lines (it has {1})",
     "err.acceptance_empty": "An acceptance item cannot be empty", "err.acceptance_max": "At most {0} acceptance items",
@@ -73,6 +78,14 @@ register("tasks", {
     "err.dep_cycle": "These dependencies would wait on each other forever: {0}", "err.conflict": "{0} was changed meanwhile (last by {1})",
     "err.signed_in_only": "The task board takes changes from a signed-in dashboard", "err.unavailable": "The task board is not available right now", "err.not_over_public_link": "The public link can only read the board",
     "err.assignee_board_off": "{0} has the task board switched off: it cannot read or move cards. Switch it on for {0} (Settings → the agent → Dashboard access), or hand it the work in the chat",
+    // The watchers a card's page sets (fleet-task-follow.js)
+    "err.watcher_unknown": "“{0}” is not one of the fleet's instances", "err.watcher_board_off": "{0} has the task board switched off: it cannot read or move cards, so a notice would reach nothing it can act on",
+    "err.watchers_max": "{0} can have at most {1} watchers", "err.watch_not_board": "{0} is not a card on the board: only cards can be watched",
+    // Comment threads (fleet-task-thread.js)
+    "err.comment_not_found": "{0} has no comment {1}", "err.comment_deleted": "Comment {0} was deleted", "err.comment_not_yours": "Only its author can edit comment {0}",
+    "err.comment_empty": "A comment cannot be empty", "err.comment_delete_forbidden": "Only its author or a person can delete comment {0}",
+    "err.resolve_root_only": "{0} is a reply: resolve the thread by its first comment", "err.reaction_invalid": "A reaction is one emoji",
+    "err.reaction_limit": "Comment {0} already has {1} different reactions", "err.reply_needs_comment": "A reply or a recipient goes with a comment",
     "note.review_waiting": "{0} “{1}”: every sub task is done — it waits for your confirmation",
     "note.back_to": "{0} has unfinished sub tasks again: it is back to {1}", "note.deps_done": "{0}'s dependencies are all done: it can start",
     "note.deps_unmet": "Note: {0} not done yet",
@@ -83,13 +96,15 @@ register("tasks", {
     workWaitsFor: "waits for {0}", workNone: "Nothing on the board", workNewComments: "Comments it has not read yet",
     workOutside: "Not in the fleet", workFailed: "Could not read who works on what: {0}", workJoin: ", ",
     detailsBoard: "Task board",
+    // The quick create (fleet-task-create.js)
+    quickHint: "A title is enough — fill in the rest on the card.", moreOptions: "More options", createMore: "Project, assignee and priority",
   },
   "zh-TW": {
     open: "待辦", claimed: "進行中", blocked: "卡住", review: "待確認", done: "完成", cancelled: "取消",
     reviewYou: "等你確認", reviewBy: "等 {0} 確認", reviewByTip: "由 {0} 確認，不是你",
     main: "主任務", sub: "子任務", urgent: "緊急", high: "高", normal: "一般", low: "低",
     sizeS: "小", sizeM: "中", sizeL: "大", sizeNone: "未定",
-    projects: "專案", noProject: "未分類", noProjectDesc: "fleet 在專案以外開的 task",
+    projects: "專案", noProject: "未分類", noProjectDesc: "Fleet 在專案以外開的任務",
     newProject: "新增專案", newMain: "主任務", archived: "已封存", archive: "封存", restore: "恢復",
     rename: "編輯專案", projectName: "名稱", projectDesc: "說明",
     projectLead: "負責的 Agent", projectLeadNone: "無（General）", projectLeadHint: "這個專案裡等你處理的卡片（待確認或卡住）會在負責 Agent 的頻道顯示按鈕；若卡片是某個 Agent 派出的，則顯示在派出者的頻道。", projectLeadGone: "{0}（已不在 fleet 中）", projectLeadChip: "負責：{0}", create: "建立", save: "儲存", cancel: "取消",
@@ -103,7 +118,7 @@ register("tasks", {
     emptyBoard: "這個專案還沒有主任務", emptyFiltered: "沒有符合篩選的主任務",
     emptyBoardHint: "主任務是你要的成果，可大可小。指派給 Agent，它會自己決定直接做，或先拆成子任務。",
     subProgress: "子任務 {0}/{1}", showSubs: "展開子任務", hideSubs: "收起子任務", olderSubs: "另有 {0} 張比較早完成",
-    acceptance: "驗收條件", definition: "完成定義", waitsFor: "等 {0} 完成", comments: "留言", agentReplied: "Agent 有新回覆",
+    acceptance: "驗收條件", definition: "完成定義", waitsFor: "等 {0} 完成", hiddenWait: "一張不公開的卡", hiddenWaitN: "{0} 張不公開的卡", comments: "留言", agentReplied: "Agent 有新回覆",
     needsReview: "需確認", needsReviewTitle: "做完要停在待確認，等你確認", urgentTag: "緊急", highTag: "優先",
     waitingTitle: "待你處理", waitingEmpty: "沒有等你處理的事。", confirm: "確認", sendBack: "退回", answer: "回覆",
     confirmed: "已確認 {0}", sentBack: "已退回 {0}", answered: "已回覆 {0}",
@@ -116,8 +131,11 @@ register("tasks", {
     goal: "目標", goalHint: "為什麼做、做完是什麼樣子", scope: "範圍", scopeHint: "做：…／不做：…",
     definitionHint: "一行一項：能客觀判斷是否達成的條件", acceptanceHint: "一行一項",
     context: "背景", contextHint: "檔案路徑、相關卡號、已經做的決定（只放指引）",
-    assignee: "負責人", assigneeHint: "交給哪個 Agent", project: "專案", size: "大小", priority: "優先度",
-    boardOff: "{0}（看板已關閉）", boardOffHint: "關閉任務看板的 Agent 不能被派卡：它沒有 task 工具，讀不到卡片。",
+    assignee: "負責人", assigneeHint: "交給哪個 Agent", project: "專案", size: "大小", priority: "優先級",
+    boardOffNote: "{0} 的任務板是關閉的：不能指派卡片給它，留言和 @ 也叫不醒它，它也收不到 [Task board] 通知。",
+    boardOffCommentNote: "{0} 的任務板是關閉的，這則留言不會叫醒它。",
+    boardOffWhere: "要打開：{0}（所有 Agent），或這個 Agent 自己的設定 → 進階 → 網頁儀表板權限。", boardOffWhereLink: "設定 → Agent 共用設定",
+    boardOff: "{0}（看板已關閉）", boardOffHint: "關閉任務看板的 Agent 不能被派卡：它沒有任務工具，讀不到卡片。",
     reviewBox: "做完要停在待確認，等我確認", created: "已開 {0}", titleRequired: "標題必填",
     search: "搜尋卡片", searchHint: "搜尋標題、各欄位、驗收條件和留言", searchEmpty: "沒有符合的卡片", inField: "在{0}",
     fieldgoal: "目標", fieldscope: "範圍", fieldcontext: "背景", fieldstate: "目前狀態", fieldresult: "產出", fieldblockedReason: "卡住原因",
@@ -127,9 +145,8 @@ register("tasks", {
     readOnly: "公開連結上的任務板只能看。要修改，請在執行 AgEnD 的那台機器上開啟儀表板。",
     tileHint: "Enter 打開 · Alt+↑/↓ 在欄內移動 · Alt+←/→ 移到前一個／下一個狀態",
     conflictAgain: "{0} 在這之間被改過（現在是{1}）。你寫的內容還在，要再送一次嗎？", sendAgain: "再送一次", conflictLabel: "你寫的內容",
-    nowDoing: "執行中", nowBlocked: "卡住", nowNext: "下一步", ownerTip: "主任務負責人：{0}", moreCards: "+{0}",
-    wrapTag: "待補齊", wrapLine: "負責人還沒補齊：{0}", gapUnchecked: "還有 {0} 項沒勾", gapUncheckedOne: "還有 1 項沒勾",
-    gapNoResult: "沒有產出總結", confirmGapTitle: "確認 {0}？", confirmAnyway: "還是確認",
+    nowDoing: "執行中", nowBlocked: "卡住", nowNext: "下一步", subWorkers: "子任務的負責人", moreCards: "+{0}",
+    checklist: "清單已勾 {0}/{1} 項", confirmGapTitle: "確認 {0}？", confirmAnyway: "還是確認",
     confirmGapLabel: "{0}。可以先退回請負責人補齊；還是要確認的話，可以留一句確認意見",
     "err.too_long": "{0}太長：{1} 字，上限 {2} 字", "err.state_lines": "目前狀態最多 {0} 行（現在 {1} 行）",
     "err.acceptance_empty": "驗收條件不能是空的", "err.acceptance_max": "驗收條件最多 {0} 項",
@@ -147,7 +164,13 @@ register("tasks", {
     "err.dep_own_main": "子任務不能相依自己的主任務 {0}", "err.dep_own_sub": "主任務不能相依自己的子任務 {0}",
     "err.dep_cycle": "相依會形成循環，大家會互相等待：{0}", "err.conflict": "{0} 已經被改過（最後由 {1} 修改）",
     "err.signed_in_only": "看板只接受已登入網頁的修改", "err.unavailable": "看板目前無法使用", "err.not_over_public_link": "公開連結只能看看板，不能修改",
-    "err.assignee_board_off": "{0} 關閉了任務看板，讀不到也動不了卡片。請先替 {0} 開啟（Settings → 該 agent → Dashboard access），或改在聊天中交辦",
+    "err.assignee_board_off": "{0} 關閉了任務看板，讀不到也動不了卡片。請先替 {0} 開啟（設定 → 該 Agent → 網頁儀表板權限），或改在聊天中交辦",
+    "err.watcher_unknown": "「{0}」不是 fleet 裡的 Agent", "err.watcher_board_off": "{0} 關閉了任務看板，讀不到也動不了卡片，通知送過去它也沒辦法處理",
+    "err.watchers_max": "{0} 最多只能有 {1} 個關注者", "err.watch_not_board": "{0} 不是任務板上的卡片，只有任務板上的卡片可以關注",
+    "err.comment_not_found": "{0} 沒有留言 {1}", "err.comment_deleted": "留言 {0} 已刪除", "err.comment_not_yours": "留言 {0} 只有作者能編輯",
+    "err.comment_empty": "留言不能是空的", "err.comment_delete_forbidden": "留言 {0} 只有作者或人能刪除",
+    "err.resolve_root_only": "{0} 是回覆：請對討論串的第一則留言解決", "err.reaction_invalid": "反應只能是一個 emoji",
+    "err.reaction_limit": "留言 {0} 已經有 {1} 種不同的反應", "err.reply_needs_comment": "回覆或收件對象要和留言一起送",
     "note.review_waiting": "{0}「{1}」的子任務都完成了，等你確認",
     "note.back_to": "{0} 又有沒完成的子任務，已回到{1}", "note.deps_done": "{0} 的相依都完成了，可以開始",
     "note.deps_unmet": "提醒：{0} 還沒完成",
@@ -158,6 +181,8 @@ register("tasks", {
     workWaitsFor: "等 {0}", workNone: "看板上沒有它的卡", workNewComments: "有它還沒看過的留言",
     workOutside: "不在 fleet 裡", workFailed: "讀不到工作清單：{0}", workJoin: "、",
     detailsBoard: "任務看板",
+    // 快速建立（fleet-task-create.js）
+    quickHint: "只要標題就能建立，其他欄位建立後在卡片上補。", moreOptions: "更多選項", createMore: "專案、負責人與優先級",
   },
 });
 
@@ -269,17 +294,25 @@ export function relTime(iso, now = Date.now()) {
 // ── Requests ──────────────────────────────────────────────
 
 /**
- * What a finished card still lacks for your confirmation, in words ("" when nothing): unchecked checklist items, no
- * result. A main task goes to review by itself when its last sub task is done — often a reviewer's — before its owner
- * wrapped it up (scheduler/task-board.ts wrapUpGap).
+ * S-310 (M-4164, rule 7093bf80): the one fact the person confirming a card needs, its checklist count — and only while
+ * items are unticked ("" otherwise). A main task can reach review by itself when its last sub task is done, before its
+ * owner ticked everything; a missing result is the agent's gap (scheduler/task-board.ts wrapUpGap), never shown here.
  */
-export function wrapUpText(card) {
-  const unchecked = (card.acceptance || []).filter((a) => !a.done).length;
-  const parts = [];
-  if (unchecked) parts.push(unchecked === 1 ? t("tasks.gapUncheckedOne") : t("tasks.gapUnchecked", unchecked));
-  if (!String(card.result || "").trim()) parts.push(t("tasks.gapNoResult"));
-  return parts.join(lang() === "zh-TW" ? "、" : ", ");
+export function checklistText(card) {
+  const items = card.acceptance || [];
+  const ticked = items.filter((a) => a.done).length;
+  return ticked < items.length ? t("tasks.checklist", ticked, items.length) : "";
 }
+
+/**
+ * What a card waits for. Over the public link a card kept out of sight is not numbered: `unmetDeps` leaves it
+ * out and `hiddenUnmet` counts those left out (absent on the dashboard and for an admin session). `waitsOn` is true while
+ * any dependency is unfinished — numbered or not — `hiddenWaits` words those left out ("a card that is not public": no
+ * number, ever; "" when none) and `waitsList` words them all: the numbers, then that.
+ */
+export const waitsOn = (card) => (card.unmetDeps || []).length > 0 || card.hiddenUnmet > 0;
+export const hiddenWaits = (card) => (card.hiddenUnmet > 0 ? t(card.hiddenUnmet === 1 ? "tasks.hiddenWait" : "tasks.hiddenWaitN", card.hiddenUnmet) : "");
+export const waitsList = (card, join) => [...(card.unmetDeps || []), hiddenWaits(card)].filter(Boolean).join(join);
 
 /**
  * Who works on a main task right now: its sub tasks in progress, else the blocked ones, else those that can start
@@ -293,8 +326,26 @@ export function currentWork(main, subs) {
     const cards = live.filter((s) => s.status === status);
     if (cards.length) return { label, tone, cards };
   }
-  const ready = live.filter((s) => s.status === "open" && !(s.unmetDeps || []).length);
+  const ready = live.filter((s) => s.status === "open" && !waitsOn(s));
   return ready.length ? { label: "tasks.nowNext", tone: "open", cards: ready } : null;
+}
+
+/**
+ * The ONE thing a board tile's status line says — the first that applies, so every tile has the same rows:
+ *   1. why it is stuck (its own reason, else a blocked sub task) → 2. whom it waits for (the person, or the agent that
+ *   confirms) → 3. what is running (the agent's mark and/or the sub task in progress) → 4. what is next →
+ *   5. its sub tasks' progress; `null` when there is nothing to say (the row stays, empty).
+ * `now`: `currentWork(card, subs)`; `run`: `runOf(card, …)`; `hasSubs`: the card follows sub tasks. Pure: tests import it.
+ */
+export function tileStatus(card, { now = null, run = null, hasSubs = false } = {}) {
+  if (card.status === "blocked" && card.blockedReason) return { kind: "blocked", reason: card.blockedReason, now: null };
+  if (now && now.tone === "blocked") return { kind: "blocked", reason: "", now };
+  if (card.status === "review") return { kind: "review", label: reviewLabel(card), you: waitsForYou(card) };
+  const running = !!run && run.state !== "idle";
+  const doing = now && now.tone === "claimed" ? now : null;
+  if (running || doing) return { kind: "running", run: running ? run : null, now: doing };
+  if (now) return { kind: "next", now };
+  return hasSubs ? { kind: "progress" } : null;
 }
 
 /** The instances behind some cards, each once ("" for a card nobody has taken). */
@@ -332,6 +383,28 @@ export function AssigneeOption({ name, boardOff = [] }) {
   return html`<option value=${name} disabled=${off} title=${off ? t("tasks.boardOffHint") : undefined}>${off ? t("tasks.boardOff", name) : name}</option>`;
 }
 
+/** The names a hint lists: the first few, then how many more. */
+export const boardOffList = (names) => (names.length > 5 ? `${names.slice(0, 5).join(", ")} +${names.length - 5}` : names.join(", "));
+/**
+ * Which of the instances this comment would reach have the task board switched off — the card's assignee (a
+ * comment on it wakes it) and any `@name` in the text (code spans and blocks are never read as a mention, as on the server).
+ * `names`: [{ name, off }]. Pure: tests import it.
+ */
+export function boardOffTargets(names, assignee, text) {
+  const prose = String(text || "").replace(/```[\s\S]*?(```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
+  const escaped = (n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (names || []).filter((n) => n.off && (n.name === assignee || new RegExp(`(^|[^\\w@./-])@${escaped(n.name)}(?![\\w-])`, "i").test(prose))).map((n) => n.name);
+}
+/**
+ * A quiet note, in the page's own style (`.tb-readonly`): which instances have the task board switched off, what
+ * that means for the thing the person is doing, and where to turn it on. Nothing when none does.
+ */
+export function BoardOffNote({ names, textKey = "tasks.boardOffNote" }) {
+  if (!names || !names.length) return null;
+  const [before, after] = t("tasks.boardOffWhere", "\u0000").split("\u0000");
+  return html`<p class="tb-readonly tb-boardoff" role="note"><${Icon} name="alert" size=${16} /><span>${t(textKey, boardOffList(names))} ${before}<a href=${sectionPath("agent-defaults")}>${t("tasks.boardOffWhereLink")}</a>${after}</span></p>`;
+}
+
 /** A refusal in the page's language when the board named it (tasks.err.<key>), else the board's own sentence. */
 export function errorText(err) {
   if (err && err.key) {
@@ -348,7 +421,14 @@ export const boardApi = {
   create: (spec) => boardCall("POST", "/ui/tasks/cards", spec),
   update: (id, patch) => boardCall("POST", `/ui/tasks/cards/${enc(id)}`, patch),
   move: (id, to, input = {}) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/move`, { to, ...input }),
+  /** Starts and stops instances watching a card (`add`, `remove`: names); a watch is not an edit, so it carries no version. */
+  watchers: (id, change) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/watchers`, change),
   reorder: (id, after, before) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/reorder`, { after, before }),
+  /** Comment threads: one comment of a card — its author's edit, a reaction (`on: false` takes it back), a thread resolved or opened, a deletion. */
+  commentEdit: (id, no, text) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/comments/${no}/edit`, { text }),
+  commentReact: (id, no, emoji, on) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/comments/${no}/react`, { emoji, on }),
+  commentResolve: (id, no, resolved) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/comments/${no}/resolve`, { resolved }),
+  commentDelete: (id, no) => boardCall("POST", `/ui/tasks/cards/${enc(id)}/comments/${no}/delete`, {}),
   search: (q) => boardCall("GET", `/ui/tasks/search?q=${enc(q)}`),
   /** #2246 step 3: each instance's work (its `task mine`), or one instance's. */
   work: (instance) => boardCall("GET", `/ui/tasks/work${instance ? `?instance=${enc(instance)}` : ""}`),
@@ -365,6 +445,15 @@ export function notesForPeople(notes) {
 
 /** Over the temporary public link the board is read-only (its writes are refused there). */
 export const onPublicLink = () => typeof document !== "undefined" && !!document.body && document.body.dataset.publicLink === "1";
+/**
+ * A viewer whose writes the host refuses — a guest, or a session over the public link that is not an admin's (an
+ * admin session over the link writes as itself, M-3278: the page marks it `data-link-media`). The Tasks tab takes it as its
+ * root permission (`writable`): nothing that edits, creates or moves a card is offered to them; they read.
+ */
+export const boardReadOnly = () => {
+  const d = typeof document !== "undefined" && document.body ? document.body.dataset : null;
+  return !!d && (d.tier === "guest" || (d.publicLink === "1" && d.linkMedia !== "1"));
+};
 
 // ── Asking for a line of text (a reason, an answer) ──────────
 
@@ -423,8 +512,8 @@ export async function moveCard(card, to, extra = {}) {
     if (r === null) return null;
     input.reason = r;
   }
-  // Confirming work that is not wrapped up (checklist unticked, no result) asks first; a note there is the approval's.
-  const gap = card.status === "review" && to === "done" && input.reason === undefined ? wrapUpText(card) : "";
+  // Confirming a card with unticked checklist items asks first; a note there is the approval's.
+  const gap = card.status === "review" && to === "done" && input.reason === undefined ? checklistText(card) : "";
   if (gap) {
     const r = await askText({ title: t("tasks.confirmGapTitle", card.id), label: t("tasks.confirmGapLabel", gap), confirmLabel: t("tasks.confirmAnyway") });
     if (r === null) return null;
@@ -495,16 +584,27 @@ export function StatusPill({ status, card = null }) {
  * Who a card is with, as taskhall shows it: a round initial, then the name. An instance's initial takes its identity
  * colour (#1958, the sidebar's), painted through the CSSOM; a person's, or anyone not in the fleet, stays grey.
  */
-export function Who({ name, title, empty = "—" }) {
-  const { instances } = useStore(appStore);
+export function Who({ name, title, empty = "—", plain = false, presence = false }) {
+  const { instances, exec, awaiting } = useStore(appStore);
   useIdentityColors();
   if (!name) return html`<span class="tb-person none"><span class="tb-who">${empty}</span></span>`;
   const it = (instances || []).find((i) => i.name === name);
   const id = it ? identityOf(it) : null;
-  return html`<span class="tb-person" title=${title || name}>
-    <span class="tb-av idc" aria-hidden="true" ref=${(el) => paintIdentity(el, id)}>${initialOf(name)}</span><span class="tb-who">${name}</span></span>`;
+  // `plain`: no tooltip of its own (the avatar's info card says more). `presence`: an instance the viewer sees has its state's dot
+  // on the avatar (the dashboard's own `dotState`); one they do not see has none — nothing is said of it.
+  const state = presence && it ? dotState(it, (exec || {})[name], (awaiting || {})[name]) : null;
+  return html`<span class="tb-person" title=${plain ? undefined : title || name}>
+    <span class="tb-av idc" aria-hidden="true" ref=${(el) => paintIdentity(el, id)}>${initialOf(name)}${state ? html`<span class=${`tb-av-dot st-${state}`}></span>` : null}</span><span class="tb-who">${name}</span></span>`;
 }
 const initialOf = (name) => (Array.from(name.trim())[0] || "?").toLocaleUpperCase();
+
+/**
+ * The element the task board's page scrolls in (the panel's body): a card's page starts at its top, and the board comes
+ * back to the place it was left. `from`: any element of the board (default: the board's root).
+ */
+export function scrollBox(from = typeof document !== "undefined" ? document.querySelector(".tb") : null) {
+  try { return (from && typeof from.closest === "function" && from.closest(".panel-body")) || null; } catch { return null; }
+}
 
 /** A per-device preference (localStorage may be unavailable: then nothing is remembered). */
 export function readStored(key, fallback) {

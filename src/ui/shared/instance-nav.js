@@ -22,11 +22,12 @@ import "./view-strings.js";
 import { themesShown, themesStore } from "./app-themes.js";
 import { machineName } from "./machine-name.js";
 import { identityClasses, identityOf, paintIdentity, useIdentityColors } from "./identity-color.js";
+import { dateTimeText } from "./clock-text.js";
 
 // Keep new copy beside its caller: a retained view-strings.js still links and renders the menu.
 register("agentRow", {
-  en: { actions: "Actions for {0}", add: "Add to favorites", remove: "Remove from favorites" },
-  "zh-TW": { actions: "{0} 的操作", add: "加入最愛", remove: "移出最愛" },
+  en: { actions: "Actions for {0}", add: "Add to favorites", remove: "Remove from favorites", contextAdd: "Add to favorites", contextRemove: "Remove from favorites" },
+  "zh-TW": { actions: "{0} 的操作", add: "加入最愛", remove: "移出最愛", contextAdd: "加到我的最愛", contextRemove: "從我的最愛移除" },
 });
 
 /** view.* text with named values. */
@@ -36,6 +37,7 @@ function tn(key, values = {}) {
   return s;
 }
 const stored = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const contextNow = () => globalThis.performance?.now?.() ?? Date.now();
 /** A row's instance name: `name` (status frames) or `instance_name` (View's roster). */
 const nameOf = (it) => (it && (it.name != null ? it.name : it.instance_name)) || "";
 
@@ -335,6 +337,49 @@ export function labelOf(it) {
   return d || nameOf(it);
 }
 
+// M-3129: a synced density choice; the same row links, groups and menus stay mounted.
+// M-3252 (the user, 11-16): the phone's drawer and the desktop's sidebar keep their own — nav.density is the desktop
+// sidebar's (the one value both had until now), nav.densityPhone the drawer's (a window under 900 px: the layout where the
+// sidebar is a drawer, app-shell's narrow()). Both still follow the person between devices. The user's defaults: the
+// desktop 精簡 (compact), the phone 詳細 (detailed). The split keeps a value already chosen as the desktop's; the phone
+// starts at 詳細 until one is chosen there. The list's ⋯ (自訂) and Settings → This device show and change the one for the
+// layout in force.
+const DENSITY_KEY = "agend_nav_density", PHONE_DENSITY_KEY = "agend_nav_density_phone";
+const DRAWER_MEDIA = "(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)";
+const drawerLayout = () => { try { return typeof matchMedia === "function" && matchMedia(DRAWER_MEDIA).matches; } catch { return false; } };
+const chosen = (v) => (v === "compact" || v === "detailed" ? v : null);
+function choiceOf(key, ls) { const p = prefInForce(key); return chosen(p ? p.value : stored(ls)); }
+function readSidebarDensity() {
+  return drawerLayout() ? (choiceOf("nav.densityPhone", PHONE_DENSITY_KEY) ?? "detailed") : (choiceOf("nav.density", DENSITY_KEY) ?? "compact");
+}
+const densityNow = () => ({ value: readSidebarDensity(), layout: drawerLayout() ? "phone" : "desk" });
+export const sidebarDensityStore = createStore(densityNow());
+/** The layout's own value again (a window that crossed 900 px; another device's change). */
+export const refreshDensity = () => { const n = densityNow(), c = sidebarDensityStore.get(); if (n.value !== c.value || n.layout !== c.layout) sidebarDensityStore.set(n); };
+export function setSidebarDensity(value) {
+  const density = value === "compact" ? "compact" : "detailed", phone = drawerLayout();
+  savePref(phone ? "nav.densityPhone" : "nav.density", density);
+  sidebarDensityStore.set({ value: density, layout: phone ? "phone" : "desk" });
+}
+onPrefsChanged((keys) => { if (keys.has("nav.density") || keys.has("nav.densityPhone")) refreshDensity(); });
+// A window that crosses 900 px (a tablet turned, a desktop window narrowed) shows that layout's own.
+try { const mq = typeof matchMedia === "function" ? matchMedia(DRAWER_MEDIA) : null; if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", refreshDensity); } catch { /* no media queries */ }
+
+// M-3212 (the user, 11-16): the phone's drawer — 滿版, the screen's width (the default since M-3211), or 窄版, 300 px with
+// the page beside it (as before). This browser's own choice (localStorage, not a synced pref: a phone and a tablet may
+// want different ones); a desk never shows the drawer, so it changes nothing there. Another tab's change follows.
+const PHONE_DRAWER_KEY = "agend_phone_drawer";
+const readPhoneDrawer = () => (stored(PHONE_DRAWER_KEY) === "narrow" ? "narrow" : "full");
+export const phoneDrawerStore = createStore({ value: readPhoneDrawer() });
+export function setPhoneDrawer(value) {
+  const v = value === "narrow" ? "narrow" : "full";
+  phoneDrawerStore.set({ value: v });
+  try { if (v === "narrow") localStorage.setItem(PHONE_DRAWER_KEY, v); else localStorage.removeItem(PHONE_DRAWER_KEY); } catch { /* storage off: this page only */ }
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (e) => { if (!e || e.key === PHONE_DRAWER_KEY || e.key === null) phoneDrawerStore.set({ value: readPhoneDrawer() }); });
+}
+
 // ── #1722: both names — which one leads is a synced preference (#1665 "names.primary", default the nickname) ──
 const NAMES_KEY = "agend_names_primary";
 function readNamesPrimary() {
@@ -350,6 +395,18 @@ export function setNamesPrimary(value) {
   savePref("names.primary", primary);
 }
 onPrefsChanged((keys) => { if (keys.has("names.primary")) namesStore.set({ primary: readNamesPrimary() }); });
+// One compact-name choice for both layouts. Unset preserves the existing leading-name behavior, including native rows.
+function readCompactName() {
+  const p = prefInForce("nav.compactName"), value = p ? p.value : stored("agend_nav_compact_name");
+  return value === "nickname" || value === "instance" ? value : null;
+}
+export const compactNameStore = createStore({ value: readCompactName() });
+export function setCompactName(value) {
+  const name = value === "instance" ? "instance" : "nickname";
+  compactNameStore.set({ value: name });
+  savePref("nav.compactName", name);
+}
+onPrefsChanged((keys) => { if (keys.has("nav.compactName")) compactNameStore.set({ value: readCompactName() }); });
 /**
  * An instance's two names as the web shows them: the one leading (`primary`) and the other (`secondary`), or "" when
  * there is no other — no nickname, or a nickname that is the instance name itself (one line).
@@ -419,6 +476,12 @@ export function InstanceAvatar({ it, state, cli = false }) {
       ? html`<span class="av-cli" aria-hidden="true" title=${backendLabel(it.backend)}>${CLI_MONOGRAM[it.backend] || "·"}</span>` : null}</span>`;
 }
 
+function InstanceStatusDot({ state }) {
+  const [cls] = DOT[state] || DOT.stopped;
+  const label = dotLabel(state);
+  return html`<span class=${`inst-status dot ${cls}`} role="img" aria-label=${label} title=${label}></span>`;
+}
+
 // ── The list ──
 
 const statusText = (facet) => (facet === "needs" ? t("app.needsYou") : facet === "starting" ? t("app.statusStarting") : facet === "working" ? t("app.statusWorking") : facet === "idle" ? t("app.statusIdle")
@@ -440,6 +503,31 @@ export function replyText(mins) {
   if (mins < 2880) return tn("replyYesterday");
   return tn("replyDays", { n: Math.floor(mins / 1440) });
 }
+/**
+ * M-3674: minutes since another agent last started a turn for the instance (a message it took up from another
+ * instance: the status frame's last_agent_turn), or null. Its last reply to a person (replyAge) counts only turns a
+ * person started, so an agent kept busy by others looked idle ("33 天").
+ */
+export function agentTurnAge(it, now = Date.now()) {
+  const at = it && typeof it.last_agent_turn === "string" ? Date.parse(it.last_agent_turn) : NaN;
+  return Number.isFinite(at) ? Math.max(0, (now - at) / 60000) : null;
+}
+/**
+ * The row's time (M-3707, the user 11-25: one time again, not M-3674's 人/Agent pair): the most recent response, to a
+ * person (last_reply) or to another agent (last_agent_turn), unlabelled, as a reply's time always read ("2 min ago");
+ * null for neither. `person`: the time shown is the reply to a person. The title says which kind each was, the newer
+ * first, each with its full time. Only a reply to a person highlights the row or moves it in "Recent" (replyAge, below):
+ * a turn another agent started updates the time silently.
+ */
+export function activityText(it, replyMins, agentMins) {
+  if (replyMins == null && agentMins == null) return null;
+  const at = (k) => dateTimeText(Date.parse(it[k]));
+  const agentNewer = agentMins != null && (replyMins == null || agentMins < replyMins);
+  const lines = [replyMins != null ? tn("whenPersonTitle", { time: at("last_reply") }) : null, agentMins != null ? tn("whenAgentTitle", { time: at("last_agent_turn") }) : null]
+    .filter(Boolean);
+  if (agentNewer) lines.reverse();
+  return { text: replyText(agentNewer ? agentMins : replyMins), title: lines.join("\n"), person: !agentNewer };
+}
 /** How strong the highlight is: 1 just after a reply, down to 0 at REPLY_FRESH_MIN minutes. */
 export function replyFade(mins) { return mins == null || mins >= REPLY_FRESH_MIN ? 0 : 1 - mins / REPLY_FRESH_MIN; }
 /** The highlight's strength on the row, through the CSSOM (style-src has no 'unsafe-inline'). */
@@ -459,9 +547,22 @@ function byRecentReply(age) {
 const RECENT_GROUP = "\u0000recent";
 
 /** #2179: the sort button and its menu — how the list sorts, said on the button. */
-function SortMenu({ sort }) {
+function SortMenu({ sort, phone = false }) {
   const [open, setOpen] = useState(false);
   const box = useRef(null);
+  const popup = useRef(null);
+  useLayoutEffect(() => {
+    if (!open || !popup.current || !window.innerHeight) return undefined;
+    const fit = () => {
+      const menu = popup.current;
+      if (!menu) return;
+      const clip = menu.closest(".side-section")?.getBoundingClientRect();
+      const bottom = Math.min(window.innerHeight, clip?.bottom ?? window.innerHeight);
+      menu.style.maxHeight = `${Math.max(0, bottom - menu.getBoundingClientRect().top - 8)}px`;
+    };
+    fit(); window.addEventListener("resize", fit); window.addEventListener("scroll", fit, true);
+    return () => { window.removeEventListener("resize", fit); window.removeEventListener("scroll", fit, true); };
+  }, [open]);
   useLayoutEffect(() => {
     if (!open) return undefined;
     const doc = box.current && box.current.ownerDocument;
@@ -473,18 +574,41 @@ function SortMenu({ sort }) {
     return () => { doc.removeEventListener("pointerdown", away, true); doc.removeEventListener("keydown", esc, true); };
   }, [open]);
   const recent = sort.mode === "recent";
+  // M-3164: the list's density, the same synced choice as Settings (nav.density, M-3129): either place changes it at once, for both.
+  // M-3252: the one for the layout in force (the drawer's on a phone, the sidebar's on a desktop).
+  const density = useStore(sidebarDensityStore).value;
+  const leadingName = useStore(namesStore).primary;
+  const compactName = useStore(compactNameStore).value ?? leadingName;
+  const drawer = useStore(phoneDrawerStore).value;   // M-3212
+  const drawerRadio = (value, label) => html`<label class="nav-sort-opt"><input type="radio" name="nav-sort-drawer" value=${value}
+      checked=${drawer === value} onChange=${() => setPhoneDrawer(value)} /><span>${label}</span></label>`;
+  const densityRadio = (value, label) => html`<label class="nav-sort-opt"><input type="radio" name="nav-sort-density" value=${value}
+      checked=${density === value} onChange=${() => setSidebarDensity(value)} /><span>${label}</span></label>`;
   const radio = (group, value, label, hint) => html`<label class="nav-sort-opt"><input type="radio" name=${`nav-sort-${group}`} value=${value}
       checked=${sort[group] === value} onChange=${() => setNavSort({ [group]: value })} /><span>${label}${hint ? html`<span class="nav-sort-hint">${hint}</span>` : null}</span></label>`;
-  return html`<div class="nav-sort" ref=${box}>
-    <button type="button" class=${`chip-btn nav-sort-btn${recent ? " on" : ""}`} aria-haspopup="dialog" aria-expanded=${open ? "true" : "false"}
-      title=${tn("sortTitle")} onClick=${() => setOpen(!open)}><${Icon} name="sort" size=${12} /><span>${tn(recent ? "sortRecent" : "sortCustom")}</span></button>
-    ${open ? html`<div class="nav-sort-menu" role="dialog" aria-label=${tn("sortTitle")}>
+  // M-3212: `phone` — the same menu from an icon beside the phone drawer's filter (its list header, with the chip, is hidden there).
+  return html`<div class=${`nav-sort${phone ? " nav-sort-phone" : ""}`} ref=${box}>
+    ${phone ? html`<button type="button" class=${`icon-btn nav-sort-btn${recent ? " on" : ""}`} aria-haspopup="dialog" aria-expanded=${open ? "true" : "false"}
+      aria-label=${`${tn("sortTitle")}: ${tn(recent ? "sortRecent" : "sortCustom")}`} title=${tn("sortTitle")} onClick=${() => setOpen(!open)}><${Icon} name="sort" /></button>`
+    : html`<button type="button" class=${`chip-btn nav-sort-btn${recent ? " on" : ""}`} aria-haspopup="dialog" aria-expanded=${open ? "true" : "false"}
+      title=${tn("sortTitle")} onClick=${() => setOpen(!open)}><${Icon} name="sort" size=${12} /><span>${tn(recent ? "sortRecent" : "sortCustom")}</span></button>`}
+    ${open ? html`<div ref=${popup} class="nav-sort-menu" role="dialog" aria-label=${tn("sortTitle")}>
       <fieldset><legend>${tn("sortTitle")}</legend>
         ${radio("mode", "custom", tn("sortCustom"), tn("sortCustomHint"))}
         ${radio("mode", "recent", tn("sortRecent"), tn("sortRecentHint"))}</fieldset>
       <fieldset><legend>${tn("sortFavs")}</legend>
         ${radio("favs", "fixed", tn("sortFavsFixed"), "")}
         ${radio("favs", "recent", tn("sortFavsRecent"), "")}</fieldset>
+      <fieldset><legend>${tn("sortDisplay")}</legend>
+        ${densityRadio("detailed", tn("sortDisplayDetailed"))}
+        ${densityRadio("compact", tn("sortDisplayCompact"))}
+        <fieldset class="nav-sort-sub"><legend>${t("app.compactName")}</legend>
+          ${["nickname", "instance"].map(value => html`<label class="nav-sort-opt"><input type="radio" name="nav-sort-compact-name" value=${value}
+            checked=${compactName === value} onChange=${() => setCompactName(value)} /><span>${t(value === "nickname" ? "app.compactNickname" : "app.compactInstance")}</span></label>`)}</fieldset>
+        ${/* M-3212: a phone's only (app.css hides it from 900 px): the drawer's width, this browser's own. */ ""}
+        <fieldset class="nav-sort-sub nav-sort-drawer"><legend>${tn("sortPhoneDrawer")}</legend>
+          ${drawerRadio("full", tn("sortPhoneDrawerFull"))}
+          ${drawerRadio("narrow", tn("sortPhoneDrawerNarrow"))}</fieldset></fieldset>
     </div>` : null}
   </div>`;
 }
@@ -495,11 +619,50 @@ function SortMenu({ sort }) {
  * `exec` / `awaiting`: live state by name (empty for the anonymous reader). `onPick`: a row was clicked (the drawer
  * closes).
  */
-export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting = {}, viewOnly = false, onPick }) {
+export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting = {}, viewOnly = false, onPick, onNew = null }) {
   const nav = useStore(navStore);
-  const workspace = useStore(appStore).chatWorkspace;
+  const app = useStore(appStore), workspace = app.chatWorkspace;
+  const [context, setContext] = useState(null);
+  const hold = useRef(null), heldClick = useRef(null), contextId = useRef(0);
+  const cancelHold = () => { if (hold.current) clearTimeout(hold.current.timer); hold.current = null; };
+  useLayoutEffect(() => {
+    const scroll = () => cancelHold();
+    window.addEventListener("scroll", scroll, true);
+    return () => { cancelHold(); window.removeEventListener("scroll", scroll, true); };
+  }, []);
+  useLayoutEffect(() => { cancelHold(); setContext(null); }, [route?.panel, route?.instance, viewOnly]);
+  const contextAllowed = () => !viewOnly && !guestPage() && typeof app.sidebarChatMenu === "function";
+  const openContext = (name, event) => {
+    if (!contextAllowed()) return false;
+    event.preventDefault(); event.stopPropagation(); cancelHold();
+    const row = event.currentTarget.closest?.("[data-agent-row]") || event.currentTarget;
+    const anchor = row.querySelector("a.inst");
+    if (!anchor) return false;
+    anchor.focus({ preventScroll: true });
+    setContext({name, anchor, id: ++contextId.current}); return true;
+  };
+  const contextEvents = name => ({
+    onContextMenu: event => openContext(name, event),
+    onKeyDown: event => { if (event.key === "Escape" && event.target.closest?.("dialog[open]")) { event.stopPropagation(); return; } if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) openContext(name, event); },
+    onPointerDown: event => {
+      cancelHold();
+      if (!contextAllowed() || event.pointerType !== "touch" || (event.button != null && event.button !== 0) || event.target.closest?.("button")) return;
+      const currentTarget = event.currentTarget, x = event.clientX, y = event.clientY;
+      hold.current = {name, x, y, pointerId:event.pointerId, timer:setTimeout(() => {
+        hold.current = null;
+        if (!currentTarget.isConnected || !contextAllowed()) return;
+        heldClick.current = {name, pointerId:event.pointerId, until:contextNow()+1000};
+        openContext(name, {currentTarget, preventDefault(){}, stopPropagation(){}});
+      }, 500)};
+    },
+    onPointerMove: event => { const h = hold.current; if (h && (Math.abs(event.clientX-h.x)>8 || Math.abs(event.clientY-h.y)>8)) cancelHold(); },
+    onPointerUp: cancelHold, onPointerCancel: cancelHold, onDragStart: cancelHold,
+    onClickCapture: event => { if (heldClick.current?.name === name && contextNow() < heldClick.current.until && (!event.target.closest?.("[role=menu],dialog") || event.pointerId === heldClick.current.pointerId)) { heldClick.current=null; event.preventDefault(); event.stopPropagation(); } },
+  });
   const styledMenus = typeof getComputedStyle === "function" && getComputedStyle(document.documentElement).getPropertyValue?.("--agent-menu-version")?.trim() === "1";
   const names = useStore(namesStore);   // #1722: which name leads
+  const compact = useStore(sidebarDensityStore).value === "compact";
+  const compactName = useStore(compactNameStore).value;
   useIdentityColors();                  // #1958: repaint when the host's colour settings or the themes switch change
   const filterRef = useRef(null);
   const list = useRef(null);
@@ -640,8 +803,8 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
   const row = (name, g, i, count) => {
     const it = byName.get(name);
     // #1722: both names, the preferred one first; one line when there is no other.
-    const preferred = namesOf(it, names.primary);
-    const label = it.runtime === "windows" ? it.display_name || preferred.primary : preferred.primary;
+    const preferred = namesOf(it, compact && compactName ? compactName : names.primary);
+    const label = compact && compactName ? preferred.primary : it.runtime === "windows" ? it.display_name || preferred.primary : preferred.primary;
     const secondary = it.runtime === "windows" ? backendLabel(it.backend) : preferred.secondary;
     const facet = facetOf(name);
     const waiting = own(awaiting, name) ? awaiting[name] : null;
@@ -653,7 +816,10 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
     // #2179 (B5, the user's pick): the % (and the ★ beside the row) on the name's line; the time of the last reply at the
     // end of the second line, highlighted for REPLY_FRESH_MIN minutes, fading by itself (a reply under a minute pulses once).
     const mins = ageOf(name), fade = replyFade(mins);
-    const two = !!secondary || mins != null;
+    // M-3674/M-3707: the time is the newer of that reply and the last turn another agent started (a busy agent no longer
+    // reads "33 天前"); the highlight and "Recent" stay the reply's.
+    const amins = viewOnly ? null : agentTurnAge(byName.get(name), now), act = activityText(byName.get(name) || {}, mins, amins);
+    const two = !!secondary || !!act;
     const menuItems = [
       canStar ? { key: "favorite", label: t(`agentRow.${starred ? "remove" : "add"}`), icon: "star", disabled: full,
         iconClass: starred ? "menu-starred" : undefined,
@@ -673,28 +839,34 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
           onSelect: () => { if (!shown.active && !favsSorted) { focusRow.current = name; moveFavorite(name, 1, known); } } },
       ] : []),
     ].filter(Boolean);
-    return html`<li key=${name} data-agent-row=${name} class=${`v-li${two ? " two-line" : ""}`}><a class=${`inst v-inst${on ? " active" : ""}${starred ? " inst-favorite" : ""}${fade > 0 ? " replied" : ""}${mins != null && mins < 1 ? " just" : ""} ${identityClasses(id)}`}
+    const favorite = menuItems.find(item => item.key === "favorite");
+    const contextFavorite = favorite ? { ...favorite, label: t(`agentRow.${starred ? "contextRemove" : "contextAdd"}`),
+      onSelect: () => { setContext(null); favorite.onSelect(); } } : null;
+    return html`<li key=${name} data-agent-row=${name} class=${`v-li${!compact && two ? " two-line" : ""}`} ...${contextEvents(name)}><a class=${`inst v-inst${on ? " active" : ""}${starred ? " inst-favorite" : ""}${fade > 0 ? " replied" : ""}${mins != null && mins < 1 ? " just" : ""} ${identityClasses(id)}`}
         ref=${(el) => { paintIdentity(el, id); paintReply(el, fade); }} href=${rowPath(name)} title=${instanceTooltip(it)}
+        aria-label=${compact ? [...new Set([label, name, labelOf(it)])].join(" · ") : undefined}
         aria-current=${on ? "page" : undefined} onClick=${onPick} ...${dragProps({ type: "instance", name, group: g }, !fav)}>
-      <${InstanceAvatar} it=${it} state=${dotState(it, own(exec, name) ? exec[name] : null, waiting)} cli=${true} />
+      ${compact ? html`<${InstanceStatusDot} state=${dotState(it, own(exec, name) ? exec[name] : null, waiting)} />`
+        : html`<${InstanceAvatar} it=${it} state=${dotState(it, own(exec, name) ? exec[name] : null, waiting)} cli=${true} />`}
       <span class="inst-text"><span class="inst-line"><span class="inst-name" title=${label}>${label}</span>
           ${it.cli_adapter === "acp" ? html`<span class="mode-badge" title=${tn("modeAcpTitle")}>${tn("modeAcp")}</span>` : null}
-          <span class="v-meta">${it.runtime === "windows" ? "Windows" : it.context_pct != null ? `${Math.round(it.context_pct)}%` : ""}</span></span>
-        ${two ? html`<span class="inst-line inst-line2"><span class="inst-alt" title=${secondary || undefined}>${secondary || ""}</span>
-          ${mins != null ? html`<span class=${`inst-when${fade > 0 ? " fresh" : ""}`} title=${tn("replyTitle", { time: new Date(Date.parse(it.last_reply)).toLocaleString() })}>${replyText(mins)}</span>` : null}</span>` : null}
-        ${it.machine_id ? html`<span class=${`inst-machine${it.machine_status !== "online" ? " offline" : ""}`} title=${tn("tooltipMachine",{value:machineName(it.machine_id,it.machine_name)})}><span class="inst-machine-name">${machineName(it.machine_id,it.machine_name)}</span>${it.machine_status !== "online" ? html`<span class="inst-machine-status">${tn(it.machine_status === "revoked" ? "machineRevoked" : "machineOffline")}</span>` : null}</span>` : null}
-        ${facet === "needs" ? html`<span class="inst-sub"><span class="badge-await" title=${waiting || t("app.approxNote")}>${t("app.needsYou")}</span></span>` : null}
+          ${!compact ? html`<span class="v-meta">${it.runtime === "windows" ? "Windows" : it.context_pct != null ? `${Math.round(it.context_pct)}%` : ""}</span>` : null}</span>
+        ${two ? html`<span class="inst-line inst-line2">${!compact ? html`<span class="inst-alt" title=${secondary || undefined}>${secondary || ""}</span>` : null}
+          ${act ? html`<span class=${`inst-when${fade > 0 && act.person ? " fresh" : ""}`} title=${act.title}>${act.text}</span>` : null}</span>` : null}
+        ${!compact && it.machine_id ? html`<span class=${`inst-machine${it.machine_status !== "online" ? " offline" : ""}`} title=${tn("tooltipMachine",{value:machineName(it.machine_id,it.machine_name)})}><span class="inst-machine-name">${machineName(it.machine_id,it.machine_name)}</span>${it.machine_status !== "online" ? html`<span class="inst-machine-status">${tn(it.machine_status === "revoked" ? "machineRevoked" : "machineOffline")}</span>` : null}</span>` : null}
+        ${!compact && facet === "needs" ? html`<span class="inst-sub"><span class="badge-await" title=${waiting || t("app.approxNote")}>${t("app.needsYou")}</span></span>` : null}
         <span class="sr-only">${tn("tooltipBackend", { value: backendLabel(it.backend) })}</span></span>
     </a>${menuItems.length ? html`<${Menu} cls=${`inst-workspace inst-row-menu agent-menu${starred ? " is-favorite" : ""}`} fit=${true} topLayer=${true}
       ownerKey=${name} label=${t("agentRow.actions", label)} items=${menuItems}
       trigger=${styledMenus ? html`<span class="inst-menu-star" aria-hidden="true">${starred ? html`<${Icon} name="star" size=${14} />` : null}</span><span class="inst-menu-more" aria-hidden="true"><${Icon} name="more" size=${16} /></span>` : undefined} />`
-      : starred ? html`<span class="inst-favorite-mark" aria-hidden="true"><${Icon} name="star" size=${14} /></span>` : null}</li>`;
+      : starred ? html`<span class="inst-favorite-mark" aria-hidden="true"><${Icon} name="star" size=${14} /></span>` : null}
+      ${contextAllowed() && context?.name === name ? html`<${app.sidebarChatMenu} key=${context.id} inst=${it} context=${context} favorite=${contextFavorite} onClose=${() => setContext(null)} />` : null}</li>`;
   };
   // #2401: an open list of two or more lines leaves room under the count for "shown" and Clear (stacked); otherwise compact.
   const facetSet = f.status.length > 0 || f.cli.length > 0;
   const stacked = (!viewOnly && facetOpen.status) || (facetOpen.cli && backends.length > 1);
   // The list scrolls; the filter under it stays in view (#999), so it sits outside the scrolling section.
-  return html`<div class=${`view-roster inst-nav${editing && canStar ? " fav-editing" : ""}`}>
+  return html`<div class=${`view-roster inst-nav${compact ? " compact" : ""}${editing && canStar ? " fav-editing" : ""}`}>
     <div data-trust="navigation" class="side-section" id="instanceList" ref=${list}>
     <div class="inst-head"><h2 class="side-label">${tn("instancesLabel")}</h2>
       ${canStar && items.length ? html`<${SortMenu} sort=${nav.sort} />`
@@ -736,6 +908,10 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
         ${f.q ? html`<button type="button" class="icon-btn v-filter-clear" aria-label=${tn("filterClear")} title=${tn("filterClear")}
           onClick=${() => { recordEdit(filterRef.current); setNavFilter({ q: "" }); filterRef.current && filterRef.current.focus(); }}><${Icon} name="close" size=${14} /></button>` : null}
       </label>
+      ${/* M-3212: 自訂 on a phone — beside the filter (app.css shows it in the phone drawer only). */ canStar && items.length ? html`<${SortMenu} sort=${nav.sort} phone=${true} />` : null}
+      ${/* M-3217 (the user, beta.6, a Fleet in a Hub): + on a phone is in the filter's own row (app.css shows it in the phone
+          drawer only). It was placed at a fixed height under the brand, so the Hub switch's row put it on top of the switch. */
+        onNew ? html`<button type="button" class="icon-btn v-filter-new" aria-label=${t("app.newAgent")} title=${t("app.newAgent")} onClick=${onNew}><${Icon} name="plus" /></button>` : null}
       <div class=${`nav-facets${stacked ? "" : " compact"}`}>
         <div class="nav-facet-groups">
           ${viewOnly ? null : chips("status", STATUS_FACETS, tn("filterStatus"), statusText)}

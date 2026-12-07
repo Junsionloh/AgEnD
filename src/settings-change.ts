@@ -1,12 +1,13 @@
 import { quotaNoticeProblem } from "./quota-notice-config.js";
+import { updatesLoosened, updatesProblems } from "./update-settings.js";
 import { createHash } from "node:crypto";
 import { t } from "./locale.js";
 import { SettingsConfirmationError, type SettingsChangeSection } from "./settings-confirmation.js";
 import { settingsFingerprint } from "./settings-transaction.js";
 import { STATUS_EMOJI_CONFIG_KEYS } from "./status-emojis.js";
-import { quickLinkEffective } from "./authority/web-authority.js";
+import { namedLinkEffective, quickLinkEffective } from "./authority/web-authority.js";
 import type { SettingsChangeAuthority } from "./settings-authority.js";
-import { LOCAL_SESSION_HOURS, localSessionPolicy, PUBLIC_LINK_SESSION_BOUNDS, publicLinkSessionPolicy } from "./web-session.js";
+import { GUEST_SESSION_BOUNDS, guestSessionPolicy, LOCAL_SESSION_HOURS, localSessionPolicy, PUBLIC_LINK_SESSION_BOUNDS, publicLinkSessionPolicy } from "./web-session.js";
 import { APPEARANCE_BOUNDS, APPEARANCE_DEFAULTS } from "./web-appearance-limits.js";
 import { DASHBOARD_FEATURES, SEPARATE_FEATURE_KEYS, dashboardFeatureDefault, featureConfigKey, separateAccessValue, type DashboardFeature } from "./dashboard-permissions.js";
 import { isCodexSpeed } from "./backend/codex-speed.js";
@@ -32,9 +33,11 @@ const immediate = new Set([
 export const SETTINGS_SECRET_KEY = /^(?:token|secret|password|api_key|bot_token|web_token|tunnel_token)$/i;
 const publicKeys = new Set(["id", "type", "group_id", "general_channel_id", "bot_token_env", "token_env", "mode",
   "working_directory", "project_roots", "adapter_id", "adapterId", "channelId", "instanceName", "createdBy", "createdAt",
-  "hostname", "tunnel_token_env", "origin_port", "allowed_hosts", "protocol", "name", "directory", "topic_name", "topic_id", "channel_id", "systemPrompt", "workflow", "primary", "pre_task_command", "instructions", "tool_permissions", "mcp_tools", "skip_permissions",
+  "hostname", "tunnel_token_env", "origin_port", "preview_hostname", "allowed_hosts", "protocol", "name", "directory", "topic_name", "topic_id", "channel_id", "systemPrompt", "operations", "workflow", "primary", "pre_task_command", "instructions", "tool_permissions", "mcp_tools", "skip_permissions",
   // #2346: which tools an agent gets (full: the fleet's own) — shown and confirmed, never applied quietly.
-  "tool_set"]);
+  "tool_set",
+  // Defaults.task_board.leader is an instance's name (the board's leader). Shown in the confirmation as it is, not hidden or refused.
+  "leader"]);
 const idLists = new Set(["allowed_users", "admin_users", "allowed_groups", "allowed_guilds"]);
 /** Literal text, never an ANSI/control sequence or a clickable mention. */
 export function settingsDisplay(value: unknown): string {
@@ -109,9 +112,11 @@ const DIRECTIONAL: ReadonlyArray<{ path: readonly string[]; def: number | boolea
   // #2122: the usage report over the public link applies at once either way. The default (off) is the gate — a link may
   // be shared with people who should not see 400 days of usage; the switch is reached only from a signed-in session on
   // the dashboard reached directly, and it shows counts and amounts, not content: a second confirmation stops nothing more.
-  { path: ["fleet", "web", "usage_report_on_public_link"], def: false, looser: () => false },
+  { path: ["fleet", "web", "usage_report_on_public_link"], def: true, looser: () => false },   // M-3278: on by default
   // M-2255: Settings → Runtime. Switching a Windows runtime on lets agents run more — this PC's Windows CLIs, or other
   // computers that pair with the fleet — so it waits for a General admin; switching one off applies at once.
+  { path: ["fleet", "monitoring", "enabled"], def: false, looser: () => false },
+  { path: ["fleet", "monitoring", "agent_footprint"], def: false, looser: () => false },
   { path: ["fleet", "runtimes", "windows_cli"], def: false, looser: (a, b) => b === true && a !== true },
   { path: ["fleet", "runtimes", "remote_runtime"], def: false, looser: (a, b) => b === true && a !== true },
   // #2953 1.8: how many Windows agents run at once on each computer applies at once either way — it is load, not reach
@@ -129,6 +134,10 @@ const DIRECTIONAL: ReadonlyArray<{ path: readonly string[]; def: number | boolea
   // scans it still has to be signed in as the verified owner to approve (the same approval, rate limits and entry
   // condition as typing the code). A confirmation would stop nothing more.
   { path: ["fleet", "web", "login_qr"], def: false, looser: () => false },
+  // M-3281: the archived chat files' size limit applies at once either way: it is disk space, not reach (who may read the
+  // archive does not change). Lowering it removes files, so the page asks first, naming how much goes, and the handler
+  // refuses a lowering that would remove any without that confirmation (`confirm_remove`).
+  { path: ["fleet", "web", "chat_archive", "files_max_gb"], def: 5, looser: () => false },
   // #1629 r4.1 Q3 (b): the card's upload limits and the picture quota — a lower one applies directly, a higher one is
   // confirmed. Judged as the limit they GIVE (clamped to the bounds, as the loader does): 9999 → 5000 changes nothing.
   ...Object.entries(APPEARANCE_BOUNDS).flatMap(([group, keys]) => Object.entries(keys as Record<string, readonly [number, number]>).map(([key, [floor, ceiling]]) => {
@@ -194,7 +203,7 @@ const GUESTS = ["fleet", "web", "guests"] as const;
 /** At the gate's root (fleet.web.guests) and at the fleet's (web.guests — settings-authority.ts walks a fleet alone). */
 const atGuests = (path: readonly string[]): boolean => (path.length === 3 && GUESTS.every((k, i) => path[i] === k))
   || (path.length === 2 && path[0] === "web" && path[1] === "guests");
-const GUEST_JUDGED: readonly string[] = ["enabled", "chat", "open_instances", "narrow", "grants"];
+const GUEST_JUDGED: readonly string[] = ["enabled", "chat", "open_instances", "narrow", "grants", "session"];
 /**
  * #1920 phase 3: guest sign-in is judged by what it lets guests reach. Confirmed: turning it on, letting guests chat,
  * naming more agents for an open connection, and widening or lifting one guest's narrowing. Applied directly: the
@@ -213,6 +222,26 @@ function guestsChange(old: unknown, next: unknown): Array<[string, unknown, unkn
     if (typeof x !== "boolean" || typeof y !== "boolean" || (y === true && x !== true)) out.push([key, a[key], b[key]]);
   };
   flag("enabled", false); flag("chat", true);
+  // M-3276: the session limits, judged as sessionChange judges the local ones — by the policy they GIVE
+  // (guestSessionPolicy): a longer sign-in or idle window is confirmed; a shorter one applies at once; a value the store
+  // would not take as written (out of bounds, not a number) is never applied quietly.
+  if (changed.includes("session")) {
+    const sa = a.session, sb = b.session;
+    if ((sa !== undefined && sa !== null && !object(sa)) || (sb !== undefined && sb !== null && !object(sb))) out.push(["session", sa, sb]);
+    else {
+      const x: Record<string, unknown> = object(sa) ? sa : {}, y: Record<string, unknown> = object(sb) ? sb : {};
+      const before = guestSessionPolicy(x), after = guestSessionPolicy(y);
+      const looser: Record<string, boolean> = { absolute_hours: after.absoluteMs > before.absoluteMs, idle_minutes: after.idleMs > before.idleMs };
+      const { absoluteHours: ah, idleMinutes: im } = GUEST_SESSION_BOUNDS;
+      const range: Record<string, { min: number; max: number }> = { absolute_hours: ah, idle_minutes: im };
+      for (const key of new Set([...Object.keys(x), ...Object.keys(y)])) {
+        if (same(x[key], y[key])) continue;
+        const v = y[key];
+        const taken = Object.hasOwn(range, key) && (v === undefined || v === null || (typeof v === "number" && Number.isFinite(v) && v >= range[key]!.min && v <= range[key]!.max));
+        if (!taken || looser[key]) out.push([`session.${key}`, x[key], y[key]]);
+      }
+    }
+  }
   const lists = (v: unknown): Record<string, unknown> => (object(v) ? v : {});
   const names = (v: unknown): string[] | null => (Array.isArray(v) && v.every(n => typeof n === "string") ? v as string[] : null);
   for (const key of ["open_instances", "narrow"] as const) {
@@ -273,7 +302,7 @@ function verifiedAuthorityChange(old: unknown, next: unknown): Array<[string, un
   const changed = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => !same(a[k], b[k]));
   if (changed.some(k => !["enabled", "loopback_only", "max_session_hours", "named_link", "quick_link"].includes(k))) return null;
   const held: Array<[string, unknown, unknown]> = [];
-  if (a.named_link !== true && b.named_link === true) held.push(["named_link", a.named_link, b.named_link]);
+  if (!namedLinkEffective(a) && namedLinkEffective(b)) held.push(["named_link", a.named_link, b.named_link]);
   if (!quickLinkEffective(a) && quickLinkEffective(b)) held.push(["quick_link", a.quick_link, b.quick_link]);
   return held;
 }
@@ -363,7 +392,7 @@ function visibilityWidening(before: unknown, after: unknown): SettingsSummaryLin
   return out;
 }
 const DASHBOARD = "dashboard";
-/** #2601/#2692: the features kept beside `dashboard` under their own key (office_access, office_pack_access). */
+/** #2601/#2692: the features kept beside `dashboard` under their own key (office_access, office_pack_access, scene_access). */
 const SEPARATE_KEYS: readonly string[] = Object.values(SEPARATE_FEATURE_KEYS);
 /** The defaults' or an agent's dashboard switches, whole or one feature: judged by dashboardWidening, not key by key. */
 const dashboardPath = (path: readonly string[]): boolean =>
@@ -484,6 +513,17 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
         return;
       }
     }
+    // M-3770 1.4 (#4487 review P1): Settings → Version and update. What lets an update go ahead sooner (automatic mode, a pin
+    // lifted or changed, a pause window removed or changed) is confirmed; what only holds updates back applies at once.
+    // At the fleet's root here and at the bare fleet's in the authority classifier (settings-authority.ts), as systemPrompt below.
+    if ((path.length === 2 && path[0] === "fleet" && path[1] === "updates") || (path.length === 1 && path[0] === "updates")) {
+      if (updatesProblems(next).length) throw new SettingsConfirmationError(400, "invalid_updates");
+      for (const key of updatesLoosened(old, next)) {
+        const was = object(old) ? old[key] : undefined, now = object(next) ? next[key] : undefined;
+        add(changeLine(`${settingsDisplay(`fleet.updates.${key}`)}: ${settingsDisplay(was ?? "none")} → ${settingsDisplay(now ?? "none")}`, [settingsDisplay(`fleet.updates.${key}`)], was, now, true));
+      }
+      return;
+    }
     const direction = loosens(path, old, next);
     if (direction === false) return;                             // #1620: tightening applies directly
     if (direction === true) { section = section === "secret" ? section : "access"; add(changeLine(`${settingsDisplay(path.join("."))}: ${settingsDisplay(old ?? "default")} → ${settingsDisplay(next ?? "default")}`, [settingsDisplay(path.join("."))], old, next, true)); return; }
@@ -533,6 +573,12 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
         : key === "native_adapter" ? value === "exec" || value === "pane"
         : key === "tags" ? Array.isArray(value) && value.length <= 32 && value.every(tag => typeof tag === "string" && tag.length > 0 && tag.length <= 64)
         : typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value));
+      if (!valid(old) || !valid(next)) throw new SettingsConfirmationError(400, "unsupported_sensitive_effect");
+      add(changeLine(`${label}: ${settingsDisplay(old)} → ${settingsDisplay(next)}`, [label], old, next)); return;
+    }
+    // Rollback-safe drive preference: only the exact schema-owned letter may be displayed.
+    if (["fleet.monitoring.wsl_drive", "monitoring.wsl_drive"].includes(path.join("."))) {
+      const valid = (value: unknown) => value === undefined || (typeof value === "string" && /^[A-Z]?$/.test(value));
       if (!valid(old) || !valid(next)) throw new SettingsConfirmationError(400, "unsupported_sensitive_effect");
       add(changeLine(`${label}: ${settingsDisplay(old)} → ${settingsDisplay(next)}`, [label], old, next)); return;
     }

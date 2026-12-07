@@ -5,7 +5,7 @@
 // desk and phone, light and dark, en and zh-TW. Checks per case:
 // - off by default: the Dialogue box unticked and, with a message published, none of its words drawn;
 // - on: the person's name and words drawn (typed out) in the bottom fifth of the stage, then the agent's reply;
-// - the screen-reader line says them; a click on the box opens the agent's card;
+// - the screen-reader line says them; a click on the box opens a fresh agent chat;
 // - reduced motion (one case): the words whole at once;
 // - no page errors, no horizontal overflow.
 // SKEW (both ways): a tab opened before this landed — the shell's assets (app.js, app-shell.js, app-stream.js, app.css,
@@ -18,6 +18,7 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { bootFixture, caseName, labelOf, matrix, mounted, shotPath, type MatrixCase } from "../smoke-fixture/index.mts";
+import { withDisplay } from "../smoke-fixture/office-display.mts";
 
 const SMOKE = "smoke-2861-office-dialogue";
 const fx = await bootFixture({ port: Number(process.env.HP ?? 48961), classic: false, instances: 6 });
@@ -76,7 +77,7 @@ const RECORD = `(() => { const w = window; w.__texts = []; const orig = CanvasRe
   CanvasRenderingContext2D.prototype.fillText = function (s, x, y) { if (this.canvas && this.canvas.classList && this.canvas.classList.contains("oo-canvas")) { const m = this.getTransform(); w.__texts.push({ s: String(s), y: m.d * y + m.f, at: performance.now() }); } return orig.apply(this, arguments); }; })();`;
 const drawn = (page: any, since = 0) => page.evaluate((t: number) => ((window as any).__texts as any[]).filter((x) => x.at >= t), since);
 const msg = (role: "user" | "agent", text: string, extra: Record<string, unknown> = {}) =>
-  fm.emitSseEvent("message", { instance: AGENT, role, sender: role === "user" ? "Han" : AGENT, text, ts: new Date().toISOString(), ...(role === "user" ? { from: "discord:42", channel: true } : {}), ...extra });
+  fm.emitSseEvent("message", { instance: AGENT, role, sender: role === "user" ? "Alex" : AGENT, text, ts: new Date().toISOString(), ...(role === "user" ? { from: "discord:42", channel: true } : {}), ...extra });
 
 async function openOffice(c: MatrixCase, style: string, opts: { reduced?: boolean; dialogue?: boolean; routes?: Array<[string, string, string]> } = {}) {
   const storage: Record<string, string> = { agend_org_mode: "office", ...(opts.dialogue === false ? {} : {}) };
@@ -90,12 +91,13 @@ async function openOffice(c: MatrixCase, style: string, opts: { reduced?: boolea
   await page.goto(`${fx.base}/ui/fleet/org`);
   if (!(await mounted(page, 30000))) throw new Error("the app did not mount");
   await page.waitForSelector(".oo-canvas", { timeout: 15000 });
-  const picker = page.locator(".oo-bar select").nth(1);
-  if ((await picker.inputValue()) !== style) await picker.selectOption(style);
+  // M-3556: Style and Dialogue are in ⚙ Display options on a desk.
+  const picker = page.locator("select.oo-style");
+  await withDisplay(page, async () => { if ((await picker.inputValue()) !== style) await picker.selectOption(style); });
   await page.waitForTimeout(2500);
   return { ctx, page, errors };
 }
-const tick = (page: any) => page.locator(".oo-dialogue input").check();
+const tick = (page: any) => withDisplay(page, () => page.locator(".oo-dialogue input").check());
 const setWorking = (page: any, on: boolean) => page.evaluate(async ([n, w]: [string, boolean]) => {
   const m = await import("/assets/app-store.js"); m.appStore.set((s: any) => ({ ...s, exec: { ...s.exec, [n]: w ? "working" : "idle" } }));
 }, [AGENT, on]);
@@ -106,8 +108,7 @@ const REPLY = { en: "Checked — two typos fixed, the rest reads well.", "zh-TW"
 for (const c of matrix(process.env.MATRIX ?? "desk-light-en,desk-dark-zh-TW,phone-dark-zh-TW,phone-light-en")) {
   for (const style of ["dialogue-demo", "cozy"]) {
     const { ctx, page, errors } = await openOffice(c, style);
-    const label = await page.locator(".oo-dialogue").textContent();
-    const off = !(await page.locator(".oo-dialogue input").isChecked());
+    const [label, off] = await withDisplay(page, async () => [await page.locator(".oo-dialogue").textContent(), !(await page.locator(".oo-dialogue input").isChecked())]);
     msg("user", `${WORDS[c.lang]} (off)`);
     await wait(1500);
     const offDrawn = (await drawn(page)).some((x: any) => x.s.includes("(off)") || (x.s.length > 4 && WORDS[c.lang].startsWith(x.s)));
@@ -139,20 +140,23 @@ for (const c of matrix(process.env.MATRIX ?? "desk-light-en,desk-dark-zh-TW,phon
     const queued = (await drawn(page, t2)).some((x: any) => x.s === "+1");
     fm.emitSseEvent("message", { instance: names[1], role: "agent", sender: names[1], text: "ok", ts: new Date().toISOString() });
     await wait(1500);
+    const opening = page.waitForEvent("popup");
     await page.mouse.click(sb!.x + sb!.width / 2, sb!.y + sb!.height - 30);
-    await wait(800);
-    const card = await page.locator(".oo-card").count();
+    const child = await opening;
+    await child.locator("#msgIn").waitFor();
+    const freshChat = /\/ui\/chat\//.test(new URL(child.url()).pathname) && new URL(page.url()).pathname === "/ui/fleet/org";
+    await child.close();
     record(`${caseName(c)} ${style}`, {
       "the toggle, in the case's language": label?.trim() === labelOf(c, { en: "Dialogue", zh: "對話框" }),
       "off by default": off,
       "off: none of a message's words drawn": !offDrawn,
-      "heard: the person's name drawn": low(heard).some((x: any) => x.s === "Han"),
+      "heard: the person's name drawn": low(heard).some((x: any) => x.s === "Alex"),
       "heard: their words drawn, low on the stage": said(heard, WORDS[c.lang]),
       "working: the status line": working,
       "answered: the reply drawn": said(answered, REPLY[c.lang]),
-      "read out (live region)": !!live1?.includes("Han") && !!live2?.includes(REPLY[c.lang].slice(0, 6)),
+      "read out (live region)": !!live1?.includes("Alex") && !!live2?.includes(REPLY[c.lang].slice(0, 6)),
       "two at once: +1 on the box": queued,
-      "a click on the box opens the card": card === 1,
+      "a click on the box opens fresh chat and retains Office": freshChat,
       "no horizontal overflow": await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       "no page errors": errors.length === 0,
     }, { live1, live2, errors: errors.slice(0, 3) });

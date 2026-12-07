@@ -147,6 +147,12 @@ export interface HubContentPayload {
 export interface HubContentStore {
   /** Encrypt and store inside `tx`; returns the S5-generated ref to use as the record's contentRef. */
   put(tx: HubTx, payload: HubContentPayload): string;
+  /** Internal message storage, not an audit disclosure. The caller appends its metadata-only event in this same transaction. */
+  bindMessage(tx: HubTx, ref: string, messageId: string): void;
+  /** Erase payloads for a message, while keeping the audit metadata. */
+  removeMessage(tx: HubTx, messageId: string, refs: readonly string[]): void;
+  removeContent(tx: HubTx, refs: readonly string[]): void;
+  redactRoomContext(tx: HubTx, ref: string, question: string): void;
   /** For S3's own room projection after its audience check. undefined once retention removed it. */
   get(ref: string): HubContentPayload | undefined;
 }
@@ -163,7 +169,8 @@ export interface HubAuditStore extends HubAuditSink {
    * Apply retention: content older than contentDays; a contiguous prefix of events older than eventDays, stopping at
    * the first one `retained` keeps (unresolved dedup/revocation evidence).
    */
-  purge(retention: { contentDays: number; eventDays: number }, retained?: (record: HubAuditRecord) => boolean): { content: number; events: number };
+  purge(retention: { contentDays: number; eventDays: number }, retained?: (record: HubAuditRecord) => boolean,
+    roots?: { protectedContentRefs(): readonly string[] }): { content: number; events: number };
 }
 
 export interface HubAuditOptions {
@@ -280,6 +287,33 @@ export function createHubAudit(options: HubAuditOptions): HubAuditStore {
       db.prepare("INSERT INTO hub_audit_content(ref, record_id, nonce, ciphertext, created_at) VALUES(?, NULL, ?, ?, ?)").run(ref, nonce, body, now());
       return ref;
     },
+    bindMessage(tx, ref, messageId) {
+      sameDb(tx);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(messageId)) throw new Error("Hub content: invalid message binding");
+      // Domain-separated from immutable audit-record UUIDs; still authenticated
+      // under both the generated ref and its one immutable owner. Never serve loose rows.
+      bindContent(ref, `message:${messageId}`);
+    },
+    removeMessage(tx, messageId, refs) {
+      sameDb(tx);
+      const remove = db.prepare("DELETE FROM hub_audit_content WHERE ref=?");
+      for (const ref of new Set(refs)) remove.run(ref);
+      db.prepare(`DELETE FROM hub_audit_content WHERE record_id=? OR ref IN (
+        SELECT content_ref FROM hub_audit WHERE message_id=? AND content_ref IS NOT NULL
+      )`).run(`message:${messageId}`, messageId);
+    },
+    removeContent(tx, refs) {
+      sameDb(tx);
+      const remove = db.prepare("DELETE FROM hub_audit_content WHERE ref=?");
+      for (const ref of new Set(refs)) remove.run(ref);
+    },
+    redactRoomContext(tx, ref, question) {
+      sameDb(tx);
+      const row = db.prepare("SELECT record_id FROM hub_audit_content WHERE ref=?").get(ref) as { record_id: string | null } | undefined;
+      if (!row || row.record_id === null) throw new Error("Hub content: missing room context");
+      const { nonce, body } = encrypt(ref, row.record_id, { question });
+      db.prepare("UPDATE hub_audit_content SET nonce=?,ciphertext=? WHERE ref=?").run(nonce, body, ref);
+    },
     get(ref) {
       if (typeof ref !== "string" || !/^[0-9a-f]{32}$/.test(ref)) return undefined;
       return readBound(ref);
@@ -287,7 +321,7 @@ export function createHubAudit(options: HubAuditOptions): HubAuditStore {
   };
 
   /**
-   * Who is asking: resolved asynchronously (fresh session and directory eligibility). The scope itself (auditor
+   * Who is asking: resolved asynchronously (fresh session; directory eligibility as the Hub keeps it, M-4143). The scope itself (auditor
    * assignment, ownership) is decided later, synchronously, in the same transaction that records the read and runs the
    * query: nothing is awaited between that check and the data leaving.
    */
@@ -385,18 +419,42 @@ export function createHubAudit(options: HubAuditOptions): HubAuditStore {
       write({ id: randomUUID(), sequence: 0, at: now(), requestId, actor: by, action: assigned ? "audit.auditor-assigned" : "audit.auditor-removed", result: "completed", policyVersion: 0, ownerAtEvent: person } as HubAuditRecord);
     },
 
-    purge(retention, retained) {
+    purge(retention, retained, roots) {
       for (const days of [retention.contentDays, retention.eventDays]) {
         if (!Number.isSafeInteger(days) || days < 1) throw new Error("Hub retention must be whole days (no default)");
       }
       const t = now();
       return db.transaction(() => {
+        const anchors = new Set<string>(), protectedRefs = new Set<string>();
+        if (roots) {
+          const refs: unknown = roots.protectedContentRefs();
+          if (refs && typeof (refs as { then?: unknown }).then === "function") {
+            void Promise.resolve(refs).catch(() => {}); throw new Error("Hub retention roots must be synchronous");
+          }
+          if (!Array.isArray(refs)) throw new Error("Hub retention roots must be an array");
+          const binding = db.prepare(`SELECT c.record_id,a.content_ref FROM hub_audit_content c
+            LEFT JOIN hub_audit a ON a.id=c.record_id WHERE c.ref=?`);
+          for (const ref of refs) {
+            if (typeof ref !== "string" || !/^[a-f0-9]{32}$/.test(ref)) throw new Error("Invalid Hub retention root");
+            const bound = binding.get(ref) as { record_id: string | null; content_ref: string | null } | undefined;
+            if (!bound?.record_id || bound.content_ref !== ref) throw new Error("Hub retention root has no matching audit anchor");
+            protectedRefs.add(ref); anchors.add(bound.record_id);
+          }
+        }
         const contentCut = t - retention.contentDays * DAY_MS;
-        const removedContent = db.prepare("DELETE FROM hub_audit_content WHERE created_at < ?").run(contentCut).changes;
+        let removedContent: number;
+        if (protectedRefs.size) {
+          db.exec("CREATE TEMP TABLE IF NOT EXISTS hub_retention_protected_content(ref TEXT PRIMARY KEY)");
+          db.prepare("DELETE FROM hub_retention_protected_content").run();
+          const insert = db.prepare("INSERT INTO hub_retention_protected_content(ref) VALUES(?)");
+          for (const ref of protectedRefs) insert.run(ref);
+          removedContent = db.prepare("DELETE FROM hub_audit_content WHERE created_at < ? AND ref NOT IN (SELECT ref FROM hub_retention_protected_content)").run(contentCut).changes;
+          db.prepare("DELETE FROM hub_retention_protected_content").run();
+        } else removedContent = db.prepare("DELETE FROM hub_audit_content WHERE created_at < ?").run(contentCut).changes;
         const eventCut = t - retention.eventDays * DAY_MS;
         let last: AuditRow | undefined;
         for (const row of db.prepare("SELECT * FROM hub_audit WHERE at < ? ORDER BY sequence").iterate(eventCut) as IterableIterator<AuditRow>) {
-          if (retained?.(toRecord(row))) break;
+          if (anchors.has(row.id) || retained?.(toRecord(row))) break;
           last = row;
         }
         let removedEvents = 0;

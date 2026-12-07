@@ -5,7 +5,9 @@
  * - `mine` — the caller's work; `projects` — the board's projects; `create_project`; `move_project` — main tasks to a
  *   project (or out of one), each card on its own (#3195);
  * - `move` — a card to another status, with the reason, result or comment the move needs;
- * - `create` or `update` naming a board field (a project, a parent, a checklist, state, a log line, a comment…);
+ * - `create` or `update` naming a board field (a project, a parent, a checklist, state, a log line, a comment…); a new main
+ *   task's project, when none is named, is settled by `placeNewMain` (the board's only project, the one the caller leads, or
+ *   a question back to the person);
  * - `get` of a card on the board — the card as text, with the comments new to its assignee.
  *
  * Everything else is the tool's own and is answered as before (undefined here). The caller is the instance the tool
@@ -13,15 +15,16 @@
  */
 import { listOptions, pageRows } from "./agent-list-output.js";
 import type { SchedulerDb } from "./scheduler/db.js";
-import { CARD_PRIORITIES, CARD_SIZES, CARD_STATUSES, TaskBoardError, type Actor, type Card, type CardPatch, type CardPriority, type CardSize, type CardStatus, type DispatcherInput, type NewCard } from "./scheduler/task-board.js";
-import { cardLine, cardText, myWorkText, projectsText, writeText } from "./scheduler/task-board-text.js";
+import { CARD_PRIORITIES, CARD_SIZES, CARD_STATUSES, TaskBoardError, type Actor, type Card, type CardPatch, type CardPriority, type CardSize, type CardStatus, type DispatcherInput, type NewCard, type Project, type TaskBoard } from "./scheduler/task-board.js";
+import { cardLine, cardText, myWorkText, oneLine, projectsText, sizeText, writeText } from "./scheduler/task-board-text.js";
 import { spanText } from "./dispatcher-liveness.js";
+import { TaskFileError } from "./scheduler/task-files.js";
 import { t } from "./locale.js";
 
 /** A `create` naming one of these opens a board card; without them it is the tool's plain task. */
 const BOARD_CREATE = ["project", "parent", "scope", "acceptance", "context", "needs_review", "size", "dispatcher"] as const;
 /** An `update` naming one of these edits the card on the board's terms; without them it is the tool's plain update. */
-const BOARD_UPDATE = ["title", "description", "scope", "context", "state", "acceptance", "check", "uncheck", "log", "comment", "needs_review", "size", "depends_on", "version", "dispatcher", "project"] as const;
+const BOARD_UPDATE = ["title", "description", "scope", "context", "state", "acceptance", "check", "uncheck", "log", "comment", "reply_to", "needs_review", "size", "depends_on", "version", "dispatcher", "project", "uploads"] as const;
 /**
  * The fields each action reads, through either door (this file and the plain task in fleet-manager.ts). Anything else
  * is refused by name before anything is written (#3195): a field the tool would ignore must never look like a saved
@@ -29,8 +32,12 @@ const BOARD_UPDATE = ["title", "description", "scope", "context", "state", "acce
  */
 export const ACTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   create: ["title", "description", "priority", "assignee", "depends_on", "project", "parent", "scope", "acceptance", "context", "needs_review", "size", "dispatcher"],
-  update: ["id", "title", "description", "priority", "assignee", "depends_on", "result", "status", "scope", "acceptance", "check", "uncheck", "context", "state", "log", "comment", "needs_review", "size", "dispatcher", "version", "project"],
-  move: ["id", "to", "status", "reason", "result", "comment", "version"],
+  update: ["id", "title", "description", "priority", "assignee", "depends_on", "result", "status", "scope", "acceptance", "check", "uncheck", "context", "state", "log", "comment", "reply_to", "needs_review", "size", "dispatcher", "version", "project", "attach"],
+  // Comment threads (docs/design/task-board.md): change the words of a comment of your own (its number is the `c12` `get` shows).
+  edit_comment: ["id", "comment_id", "comment"],
+  move: ["id", "to", "status", "reason", "result", "comment", "version", "attach"],
+  // files on a card. `attach` (paths) is read on the agent's side (task-attach-client.ts); the fleet takes `uploads`.
+  attach: ["id", "attach", "comment", "version"],
   claim: ["id"],
   done: ["id", "result"],
   get: ["id", "detail"],
@@ -39,13 +46,27 @@ export const ACTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   projects: [],
   create_project: ["name", "description"],
   move_project: ["ids", "project"],
+  watch: ["id", "watcher"],
+  unwatch: ["id", "watcher"],
 };
+/**
+ * the fleet never opens a path an agent names. `attach` (file paths) is read by the agent's own side, which stages
+ * the bytes (action `upload`, an internal action no agent is told of) and sends the write with `uploads`, the ids they were
+ * staged under, in its place.
+ */
+const FLEET_FIELD: Readonly<Record<string, string>> = { attach: "uploads" };
+const INTERNAL_ACTIONS: Readonly<Record<string, readonly string[]>> = { upload: ["name", "data_b64", "part"], release: ["uploads"] };
+
 /** What to do instead, for the fields agents reach for most. */
 const INSTEAD: Readonly<Record<string, string>> = {
   "update.parent": "a card's parent cannot be changed",
   "update.to": "use action \"move\" to change a card's status",
   "update.reason": "use action \"move\", which takes the reason with the status",
   "done.comment": "use action \"move\" with to: \"done\" and a comment, or comment with action \"update\"",
+  // A path reaches the fleet only after the agent's own side has read the file (task-attach-client.ts); a caller that did not do that is out of date.
+  "update.attach": "files are read on your side — use `agend-agent task attach`, or the task tool's attach, of this release",
+  "move.attach": "files are read on your side — use `agend-agent task attach`, or the task tool's attach, of this release",
+  "attach.attach": "files are read on your side — use `agend-agent task attach`, or the task tool's attach, of this release",
 };
 
 /**
@@ -54,7 +75,8 @@ const INSTEAD: Readonly<Record<string, string>> = {
  */
 export function unsupportedFields(args: Record<string, unknown>): string | null {
   const action = typeof args.action === "string" ? args.action : "";
-  const allowed = Object.prototype.hasOwnProperty.call(ACTION_FIELDS, action) ? ACTION_FIELDS[action]! : null;
+  const allowed = Object.prototype.hasOwnProperty.call(INTERNAL_ACTIONS, action) ? INTERNAL_ACTIONS[action]!
+    : Object.prototype.hasOwnProperty.call(ACTION_FIELDS, action) ? ACTION_FIELDS[action]!.map((f) => FLEET_FIELD[f] ?? f) : null;
   if (!allowed) return null;
   const extra = Object.keys(args).filter((k) => k !== "action" && args[k] !== undefined && !allowed.includes(k));
   if (!extra.length) return null;
@@ -71,6 +93,13 @@ const strs = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(
 const nums = (v: unknown): number[] | undefined => (Array.isArray(v) && v.every((x) => typeof x === "number") ? (v as number[]) : undefined);
 const int = (v: unknown): number | undefined => (typeof v === "number" && Number.isInteger(v) ? v : undefined);
 const bool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
+/** A comment's number as an agent writes it: 12, "12", "c12" or "#12" (what `get` shows is `c12`); anything else is refused by name. */
+function commentNo(v: unknown, field: string): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  const m = typeof v === "number" ? /^(\d+)$/.exec(String(v)) : typeof v === "string" ? /^\s*[c#]?(\d{1,12})\s*$/i.exec(v) : null;
+  if (!m || !Number(m[1])) throw new TaskBoardError("invalid", `"${field}" is a comment's number — the c12 that task get shows beside each comment; got ${JSON.stringify(v)}. Nothing was changed.`);
+  return Number(m[1]);
+}
 // A dispatcher or project of null is a value (nobody / no project), not an absent field.
 const has = (args: Record<string, unknown>, keys: readonly string[]) => keys.some((k) => args[k] !== undefined && (args[k] !== null || k === "dispatcher" || k === "project"));
 
@@ -105,7 +134,89 @@ function need(v: unknown, what: string): string {
   return s;
 }
 
+/** A project named on `create`: its id or name; "none" and null are no project (null), nothing said is undefined. */
+const explicitProject = (v: unknown): string | number | null | undefined =>
+  typeof v === "string" && v.trim().toLowerCase() === "none" ? null : (str(v) ?? (typeof v === "number" ? v : undefined));
+
+/** How a new main task's project was settled when the caller named none (see placeNewMain). */
+export type ProjectWhy = "only" | "lead";
+
+/**
+ * Where a new main task goes when `create` names no project: an agent used to drop it in "No
+ * project" without a word, where the person never looked. Now, counting the board's projects that are not archived:
+ *  - none: as before — the card is opened in no project;
+ *  - one: it goes there;
+ *  - several: the one the caller LEADS, when it leads exactly one of them (a project's lead is its main agent, set by a
+ *    person); otherwise the person is asked — an error that lists the projects, so the agent asks and creates again.
+ * Naming a project (its id or name) is taken as given; null / "none" is a deliberate "no project". A blank string is as good
+ * as nothing said, so it cannot be used to slip past the question. Returns the project and why, or null for no project.
+ */
+export function placeNewMain(board: Pick<TaskBoard, "listProjects">, instance: string, named: unknown): { project: Project; why: ProjectWhy } | null {
+  if (named !== undefined && !(typeof named === "string" && !named.trim())) return null;   // named (or "none"): the caller's own choice
+  const active = board.listProjects(false);
+  if (active.length === 0) return null;
+  if (active.length === 1) return { project: active[0]!, why: "only" };
+  const led = active.filter((p) => p.leadInstance === instance);
+  if (led.length === 1) return { project: led[0]!, why: "lead" };
+  const line = (p: Project) => `${p.id} ${p.name}${p.leadInstance ? ` (lead: ${p.leadInstance})` : ""}${p.description ? ` · ${oneLine(p.description, 80)}` : ""}`;
+  throw new TaskBoardError("invalid", [
+    `This board has ${active.length} projects and you did not say which one this card belongs to`
+      + (led.length > 1 ? ` (you lead ${led.length} of them, so none is yours by default)` : "")
+      + ". Ask the person which project it is for — do not guess — then create it again with project set to its id. "
+      + "Use project: \"none\" only when nobody can answer now (a scheduled or automated run) or the person says it belongs to no project. Nothing was created.",
+    "Projects:", ...active.map(line),
+  ].join("\n"));
+}
+
+/** A new main task's answer: the card, where it is and why, and what to tell the person ("#M-3" opens the card). */
+function createdText(board: Pick<TaskBoard, "getProject" | "listProjects">, card: Card, notes: string[], why: ProjectWhy | null): string {
+  const head = writeText(card, notes);
+  // A sub task follows its main task; a board with no project has nothing to say about one.
+  if (card.kind !== "main" || (card.projectId === null && !board.listProjects(false).length)) return head;
+  const project = card.projectId === null ? null : board.getProject(card.projectId);
+  const where = project ? `project ${project.id} ${project.name}` : "no project (the board's 未分類 / No project)";
+  const because = why === "only" ? " — the board's only project, chosen for you" : why === "lead" ? " — chosen for you: you lead this project" : "";
+  // In no project on a board that has projects: the person may not know, so the answer sends the agent to ask, and to remember.
+  const sort = project ? "" : " Unless they asked for none, ask which project it belongs to; once they say, move it (move_project) and add the rule to your soul.md Rules, so the next such card goes there.";
+  return `${head}\nIn ${where}${because}.\nTell the person: #${card.code} (opens the card) is in ${project ? `project ${project.name}` : "no project"}.${sort}`;
+}
+
+/** The writes whose words the person reads on the card (a path in them is one they cannot open). */
+const WORDS_ACTIONS = new Set(["create", "update", "move", "attach", "done", "edit_comment"]);
+
+/**
+ * The board's own actions and fields; the answer to a write carries one more line when the words it wrote name a path on
+ * the agent's machine and brought no file (pathHint).
+ */
 export function boardToolAction(db: SchedulerDb, instance: string, args: Record<string, unknown>): string | undefined {
+  const answer = onBoardAction(db, instance, args);
+  if (typeof answer !== "string" || !WORDS_ACTIONS.has(String(args.action))) return answer;
+  // Notes after a write that went through (never a refusal): a path the person cannot open; files that are not the finished thing.
+  const notes = [pathHint(args), attachHint(attachedNames(db, args))].filter((n): n is string => !!n);
+  return notes.length ? `${answer}\n${notes.join("\n")}` : answer;
+}
+
+/** The names of the files this write put on the card (the last ones on it), or none when it brought none. */
+function attachedNames(db: SchedulerDb, args: Record<string, unknown>): string[] {
+  const ids = strs(args.uploads);
+  const card = ids?.length && typeof args.id === "string" ? db.board.findCard(args.id) : undefined;
+  return ids && card ? db.board.attachments(card.uuid).slice(-ids.length).map((f) => f.name) : [];
+}
+
+/**
+ * an agent attached every source file of a game ("a pile of parts, not something to open"). Only a reminder — the write went
+ * through: more than 3 files in one write, or an `.html` with `.js` / `.css` beside it. The person wants the finished thing: one file,
+ * a web prototype as ONE `.html` (CSS and JS inline); the source stays in the agent's workspace or branch, linked in the comment.
+ */
+export const ATTACH_FILES_MAX = 3;
+export function attachHint(names: readonly string[]): string | null {
+  const parts = names.some((n) => /\.html?$/i.test(n)) && names.some((n) => /\.(?:m?js|cjs|css)$/i.test(n));
+  if (names.length <= ATTACH_FILES_MAX && !parts) return null;
+  return `note: ${names.length} files attached${parts ? " (an .html beside its .js / .css)" : ""}. Attach only the finished thing the person will open: usually one file, at most ${ATTACH_FILES_MAX}, `
+    + "never source, modules, config, logs or drafts. A web prototype is ONE .html with its CSS and JS inline; keep the source in your workspace or branch and link it in a comment.";
+}
+
+function onBoardAction(db: SchedulerDb, instance: string, args: Record<string, unknown>): string | undefined {
   // Before anything else, for every action and both doors: a field the action would not read is an error, not a no-op.
   const refused = unsupportedFields(args);
   if (refused) throw new TaskBoardError("invalid", refused);
@@ -146,6 +257,44 @@ export function boardToolAction(db: SchedulerDb, instance: string, args: Record<
       const notes = board.takeNotes().filter((n) => n !== "no change");
       return [`moved ${moved} of ${ids.length} to ${target}`, ...lines, ...notes].join("\n");
     }
+    case "upload": {
+      // a part of a file the agent's own side read, staged until a write names it (scheduler/task-files.ts).
+      const store = board.files();
+      if (!store) throw new TaskBoardError("invalid", "attachments are not available here (the fleet's scheduler holds the card files)");
+      try { return JSON.stringify(store.receive(instance, { name: args.name, data_b64: args.data_b64, part: args.part })); } catch (err) {
+        if (err instanceof TaskFileError) throw new TaskBoardError("invalid", err.message);
+        throw err;
+      }
+    }
+    case "release": {
+      // The agent's side gives back what a refused write did not use (task-attach-client.ts), so retries do not fill its room.
+      const store = board.files();
+      return JSON.stringify({ released: store ? store.release(instance, strs(args.uploads) ?? []) : 0 });
+    }
+    case "attach": {
+      const uploads = strs(args.uploads);
+      if (!uploads?.length) throw new TaskBoardError("invalid", "attach: name at least one file (attach: [\"./design.md\"]; agend-agent task attach M-3 ./design.md)");
+      const { card, notes } = board.updateCard(actor, need(args.id, "id"), { attach: uploads, comment: str(args.comment), version: int(args.version) });
+      const files = board.attachments(card.uuid).slice(-uploads.length);
+      return [writeText(card, notes.filter((n) => n !== "no change")), `attached to ${card.code}: ${files.map((f) => `${f.name} (${sizeText(f.size)})`).join(", ")}`].join("\n");
+    }
+    case "edit_comment": {
+      // Comment threads: the author changes its comment's words — an agent edits its own, never another's. Nobody is woken for the
+      // edit, except an instance the new words `@`-name that the old ones did not.
+      const no = commentNo(args.comment_id, "comment_id");
+      if (no === undefined) throw new TaskBoardError("invalid", "edit_comment: comment_id is the comment's number (the c12 that task get shows)");
+      const { card, notes, entry } = board.editComment(actor, need(args.id, "id"), no, need(args.comment, "comment"));
+      return [`ok ${card.code} c${entry.id} edited`, ...notes.filter((n) => n !== "no change"), ...(notes.includes("no change") ? ["(no change: the words are the same)"] : [])].join("\n");
+    }
+    case "watch":
+    case "unwatch": {
+      // Following a card (docs/design/task-board.md): a watcher hears when the card is finished, waits for confirmation,
+      // is sent back, is blocked or changes hands — itself by default; another instance only on a card the caller may edit.
+      const name = str(args.watcher)?.trim() || instance;
+      const { card, watchers, notes } = board.setWatchers(actor, need(args.id, "id"), args.action === "watch" ? { add: [name] } : { remove: [name] });
+      const said = notes.filter((n) => n !== "no change");
+      return [`ok ${card.code} watchers: ${watchers.length ? watchers.join(", ") : "none"}${notes.length > said.length ? " (no change)" : ""}`, ...said].join("\n");
+    }
     case "move": {
       const id = need(args.id, "id");
       let to = status(args.to ?? args.status);
@@ -153,12 +302,16 @@ export function boardToolAction(db: SchedulerDb, instance: string, args: Record<
       // the caller is the one who confirms it (#2434: an agent's card, by its dispatcher; nobody's, by its assignee).
       if (to === "done") { const held = board.findCard(id); if (held?.needsReview && held.status !== "review" && !board.confirms(held, actor)) to = "review"; }
       const { card, from, notes } = board.moveCard(actor, id, to, {
-        reason: str(args.reason), result: str(args.result), comment: str(args.comment), version: int(args.version),
+        reason: str(args.reason), result: str(args.result), comment: str(args.comment), version: int(args.version), attach: strs(args.uploads),
       });
       return writeText(card, notes, from);
     }
     case "create": {
-      if (!has(args, BOARD_CREATE)) return undefined;
+      const named = has(args, BOARD_CREATE);
+      const parent = str(args.parent);
+      // A main task with no project named: the board's only project, the one the caller leads, or a question back (placeNewMain).
+      const placed = parent ? null : placeNewMain(board, instance, args.project);
+      if (!named && !placed) return undefined;
       const spec: NewCard = {
         title: need(args.title, "title"),
         goal: str(args.description),
@@ -170,11 +323,12 @@ export function boardToolAction(db: SchedulerDb, instance: string, args: Record<
         dependsOn: strs(args.depends_on),
         needsReview: bool(args.needs_review),
         dispatcher: dispatcher(args.dispatcher),
-        ...(str(args.parent) ? { parent: str(args.parent) } : { project: str(args.project) ?? (typeof args.project === "number" ? args.project : undefined) }),
-        ...(args.assignee !== undefined ? { assignee: str(args.assignee) ?? null } : {}),
+        ...(parent ? { parent } : { project: placed ? placed.project.id : explicitProject(args.project) }),
+        // The plain task is unassigned unless asked; a project given by default must not change that.
+        ...(args.assignee !== undefined ? { assignee: str(args.assignee) ?? null } : !named ? { assignee: null } : {}),
       };
       const { cards, notes } = board.createCards(actor, { cards: [spec] });
-      return writeText(cards[0]!, notes);
+      return createdText(board, cards[0]!, notes, placed?.why ?? null);
     }
     case "update": {
       if (!has(args, BOARD_UPDATE)) return undefined;
@@ -191,6 +345,8 @@ export function boardToolAction(db: SchedulerDb, instance: string, args: Record<
         uncheck: nums(args.uncheck),
         log: str(args.log),
         comment: str(args.comment),
+        replyTo: commentNo(args.reply_to, "reply_to"),
+        attach: strs(args.uploads),
         needsReview: bool(args.needs_review),
         dispatcher: dispatcher(args.dispatcher),
         size: size(args.size),
@@ -258,6 +414,30 @@ export function boardToolAction(db: SchedulerDb, instance: string, args: Record<
   }
 }
 
+/**
+ * a path on the agent's own machine, in words the person reads (a card's comment, result, state, log, goal),
+ * is one they cannot open — an agent once wrote "設計文件路徑：/data/workspaces/…" and nothing else. Only where such files live
+ * are named: `/data/…`, `/home/…`, `/Users/…` (macOS's home), `~/…` and drive paths (`C:\…`); `/tmp`, `/usr` and the like read as ordinary prose in a comment and are
+ * left alone, and so is a path in code (a fence or backticks), being deliberate.
+ * Deliberately only a note, never a read: a file is read only when the agent names it with `attach`.
+ */
+const LOCAL_PATH = /(?<![\w.:/~-])((?:~\/|\/(?:data|home|Users)\/)[^\s"'`)\]>\u3000-\u303f\uff00-\uffef]{2,}|[A-Za-z]:[\\/][^\s"'`)\]>\u3000-\u303f\uff00-\uffef]{2,})/;
+const WORD_FIELDS = ["comment", "result", "state", "log", "description", "reason", "scope"] as const;
+export function pathHint(args: Record<string, unknown>): string | null {
+  if (strs(args.uploads)?.length || (Array.isArray(args.attach) && args.attach.length)) return null;
+  for (const field of WORD_FIELDS) {
+    const v = args[field];
+    if (typeof v !== "string") continue;
+    const plain = v.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+    const m = LOCAL_PATH.exec(plain);
+    if (m) {
+      return `note: your ${field} names a path on your machine (${oneLine(m[1]!, 80)}). The person cannot open it: paste the content into a comment (Markdown), and attach the file — `
+        + "`agend-agent task attach M-n <file>`, or `attach: [<file>]` on update / move (the task tool's attach).";
+    }
+  }
+  return null;
+}
+
 /** The activity log's line for a board action that changed work (as `created task:` / `claimed:` / `completed:` for plain tasks). */
 export function boardActivity(args: Record<string, unknown>): string | null {
   const id = typeof args.id === "string" ? args.id : "";
@@ -276,6 +456,47 @@ export function boardActivity(args: Record<string, unknown>): string | null {
 export function boardCardLimit(fleet: { instances?: Record<string, { board_cards_at_once?: unknown } | undefined> } | null | undefined, name: string): number {
   const own = fleet?.instances && Object.prototype.hasOwnProperty.call(fleet.instances, name) ? fleet.instances[name]?.board_cards_at_once : undefined;
   return typeof own === "number" && Number.isInteger(own) && own >= 1 ? own : 1;
+}
+
+/**
+ * `defaults.task_board.comment_wakes` (default on): whether a comment wakes its card's assignee and an `@<instance>` in it
+ * wakes the instance named (docs/design/task-board.md, "Comments and mentions"). Only an explicit `false` switches it off;
+ * the fleet reads it at every comment, so an edit applies to the next one.
+ */
+export function boardCommentWakesOn(fleet: { defaults?: { task_board?: { comment_wakes?: unknown } } } | null | undefined): boolean {
+  return fleet?.defaults?.task_board?.comment_wakes !== false;
+}
+
+/**
+ * Following a card (docs/design/task-board.md, "Following a card"): `defaults.task_board.progress_wakes`, on unless
+ * `false`; read at every write, so an edit applies to the next one.
+ */
+export function boardProgressWakesOn(fleet: { defaults?: { task_board?: { progress_wakes?: unknown } } } | null | undefined): boolean {
+  return fleet?.defaults?.task_board?.progress_wakes !== false;
+}
+
+/**
+ * `defaults.task_board.person_news` (default on): whether the person is told when a board main task finishes by itself or waits for
+ * them (a Notice on a web-only fleet, a line in General on a chat fleet; docs/design/task-board.md, "The person is told"). Only an
+ * explicit `false` turns it off; read at each write.
+ */
+export function boardPersonNewsOn(fleet: { defaults?: { task_board?: { person_news?: unknown } } } | null | undefined): boolean {
+  return fleet?.defaults?.task_board?.person_news !== false;
+}
+
+/**
+ * `defaults.task_board.person_confirms_main` (default off): whether every main task an instance opens waits for the person's
+ * confirmation when its sub tasks are done (docs/design/task-board.md, "Main tasks the person confirms"). Only an explicit
+ * `true` turns it on; the board reads it as each main task is opened.
+ */
+export function boardPersonConfirmsMain(fleet: { defaults?: { task_board?: { person_confirms_main?: unknown } } } | null | undefined): boolean {
+  return fleet?.defaults?.task_board?.person_confirms_main === true;
+}
+
+/** `defaults.task_board.leader`: the board's leader instance, or null when none is set. */
+export function boardLeader(fleet: { defaults?: { task_board?: { leader?: unknown } } } | null | undefined): string | null {
+  const leader = fleet?.defaults?.task_board?.leader;
+  return typeof leader === "string" && leader.trim() ? leader.trim() : null;
 }
 
 function cardTitle(card: Card) {

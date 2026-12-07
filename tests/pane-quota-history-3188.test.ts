@@ -50,6 +50,9 @@ function setup(kind: "codex" | "grok", pane: string) {
   const quota = () => errors.filter(e => e.type === "quota");
   const scan = (text = state.pane) => d.evaluateErrorPatterns(text, backend.getErrorPatterns(), backend.getReadyPattern(), Date.now() + 600_000);
   const admit = () => d.dismissDialogsUntilReady(15, 0);
+  // The error monitor as a full instance runs it: `lightweight` here only keeps the spawn inert. A lightweight instance
+  // (a ClassicBot room) runs that monitor for its runtime dialogs alone (#4761), without the error scan these tests read.
+  const monitor = () => { d.config.lightweight = false; d.startErrorMonitor(); };
   const record = (message = MESSAGE, extra: Record<string, unknown> = {}) => JSON.stringify({ timestamp: "2026-01-01T00:00:00Z", type: "event_msg", payload: {
     type: "task_complete", turn_id: "old-turn", error: { message, codex_error_info: "usage_limit_exceeded" }, ...extra } }) + "\n";
   const path = join(home, "sessions", `rollout-2026-01-01T00-00-00-${ID}.jsonl`);
@@ -67,13 +70,30 @@ function setup(kind: "codex" | "grok", pane: string) {
     d.bindInstanceStateOutputListener = () => { throw new Error("inert launch boundary"); };
     await expect(d.trySpawnInsideGate(reuse)).rejects.toThrow("inert launch boundary");
   };
-  return { d, backend, instance, state, tmux, quota, scan, admit, saved, spawn, record, path, logger };
+  return { d, backend, instance, state, tmux, quota, scan, admit, saved, spawn, record, path, logger, monitor };
 }
 
 describe("quota history at the actual resume admission boundary", () => {
+  it("keeps the requested thread identity when its indexed rollout is missing", async () => {
+    const f = setup("codex", OLD);
+    f.saved();
+    rmSync(f.path);
+    await f.spawn();
+    expect((f.backend as CodexBackend).codexTranscriptLocation().resumed).toEqual({ id: ID, path: null });
+  });
+
+  it("reports the model passed to a resumed CLI and exposes the same verified rollout to its monitor", async () => {
+    const f = setup("codex", OLD);
+    f.d.config.model = "example-model";
+    f.saved();
+    await f.spawn();
+    expect(f.tmux.createWindow.mock.calls.flat().join(" ")).toContain('model="example-model"');
+    expect(f.d.launchedModel()).toBe("example-model");
+    expect((f.backend as CodexBackend).codexTranscriptLocation().resumed).toMatchObject({ id: ID, path: f.path });
+  });
   it.each([OLD, LAST])("real Codex resume history is silent, including the last-error-only layout", async pane => {
     const f = setup("codex", pane); f.saved(); await f.spawn(); await f.admit();
-    vi.useFakeTimers(); f.d.startErrorMonitor(); await vi.advanceTimersByTimeAsync(6_000);
+    vi.useFakeTimers(); f.monitor(); await vi.advanceTimersByTimeAsync(6_000);
     expect(f.quota()).toEqual([]);
     expect(f.logger.debug.mock.calls.some(c => c[0]?.evidence === "before-resume")).toBe(true);
   });
@@ -87,19 +107,19 @@ describe("quota history at the actual resume admission boundary", () => {
       + "\n\n› Ask Codex to do anything\n  Context 100% left";
     const f = setup("codex", frame === "old-and-new" ? OLD + "\n" + current : current);
     f.saved(); await f.spawn(); await f.admit();
-    vi.useFakeTimers(); f.d.startErrorMonitor(); await vi.advanceTimersByTimeAsync(6_000);
+    vi.useFakeTimers(); f.monitor(); await vi.advanceTimersByTimeAsync(6_000);
     expect(f.quota()).toHaveLength(1);
     expect(f.quota()[0]).toMatchObject({ action: "pause" });
   });
   it("a genuine first monitor hit after resume admission still reports once", async () => {
     const f = setup("codex", OLD); f.saved(); await f.spawn(); await f.admit();
     f.state.pane += "\n› current turn\n" + HIT;
-    vi.useFakeTimers(); f.d.startErrorMonitor(); await vi.advanceTimersByTimeAsync(6_000);
+    vi.useFakeTimers(); f.monitor(); await vi.advanceTimersByTimeAsync(6_000);
     expect(f.quota()).toHaveLength(1);
   });
   it.each([HIT, HIT.replaceAll("’", "'")])("fresh first-monitor wrapped hits retain #1103 (both apostrophes)", async pane => {
     const f = setup("codex", pane); f.d.skipResume = true; await f.spawn(); await f.admit();
-    vi.useFakeTimers(); f.d.startErrorMonitor(); await vi.advanceTimersByTimeAsync(6_000);
+    vi.useFakeTimers(); f.monitor(); await vi.advanceTimersByTimeAsync(6_000);
     expect(f.quota()).toHaveLength(1);
   });
   it("a fresh retry on the same backend cannot retain a previous resume proof", async () => {
@@ -182,6 +202,20 @@ describe("quota history at the actual resume admission boundary", () => {
     await f.admit(); f.scan(); expect(f.quota()).toEqual([]);
     f.scan(GROK + "\n┃ out of credits (new call)\n│ ❯ │"); expect(f.quota()).toHaveLength(1);
   });
+  it.each([
+    "compact-401-usage-120", "compact-401-credits-120", "compact-401-usage-80", "compact-401-credits-80",
+    "1.0.88-compact-401-usage-80",
+  ])("Grok preserves the multiline quota history before wake: %s", async name => {
+    // Omit only the cosmetic header: the rig folder itself contains "401",
+    // which the historical broad auth rule also matches, outside this frame.
+    const pane = fixture(`grok-1.0.89-audit/panes/${name}.pane.txt`).split("\n").slice(1).join("\n");
+    const f = setup("grok", pane); writeFileSync(join(f.instance, "session-id"), ID);
+    await f.spawn(true); await f.admit(); f.scan();
+    expect(f.quota()).toEqual([]);
+    expect(f.logger.debug.mock.calls.some(c => c[0]?.evidence === "before-resume")).toBe(true);
+    f.scan(pane + "\n│ ❯ a new call │\n" + pane);
+    expect(f.quota()).toHaveLength(1);
+  });
   it("Grok has no history exemption without a resumed, readable preserved pane", async () => {
     const f = setup("grok", GROK); await f.spawn(true); await f.admit(); f.scan();
     expect(f.quota()).toHaveLength(1);
@@ -195,7 +229,7 @@ describe("quota history at the actual resume admission boundary", () => {
     const f = setup("grok", GROK); writeFileSync(join(f.instance, "session-id"), ID);
     await f.spawn(true); await f.admit(); f.scan(); f.state.pane = WEEKLY;
     f.tmux.sendKeys.mockImplementation(async () => { f.state.pane = "╭──────╮\n│ ❯    │\n╰──────╯\n  Shift+Tab:mode  │  Ctrl+x:shortcuts"; return true; });
-    vi.useFakeTimers(); f.d.startErrorMonitor(); await vi.advanceTimersByTimeAsync(16_000);
+    vi.useFakeTimers(); f.monitor(); await vi.advanceTimersByTimeAsync(16_000);
     expect(f.tmux.sendKeys).toHaveBeenCalledExactlyOnceWith("X");
     expect(f.quota()).toEqual([expect.objectContaining({ action: "pause", skipUsageVerify: true })]);
   });
@@ -215,7 +249,7 @@ describe("pre-input observation is committed only for this input's owner", () =>
     await vi.advanceTimersByTimeAsync(1000); await expect(input).resolves.toBe(true);
     expect(f.tmux.pasteBuffer).toHaveBeenCalledTimes(1); expect(f.d.sendDeliveryEnter).toHaveBeenCalledOnce();
     f.scan(); expect(f.quota()).toEqual([]);
-    f.state.pane = after; f.d.startErrorMonitor(); await vi.advanceTimersByTimeAsync(6000);
+    f.state.pane = after; f.monitor(); await vi.advanceTimersByTimeAsync(6000);
     expect(f.quota()).toEqual([expect.objectContaining({ action: "pause" })]);
   });
 
@@ -265,8 +299,19 @@ describe("pre-input observation is committed only for this input's owner", () =>
     const f = setup("grok", GROK);
     f.d.commitPreInputQuotaHistory(await f.d.capturePaneEvidence({ value: "next-request", unique: false }));
     const after = "│ ❯ next-request │\n┃ out of credits\n│ ❯ │";
-    const ep = f.backend.getErrorPatterns!().find(ep => ep.type === "quota")!;
+    const ep = f.backend.getErrorPatterns!().find(ep => ep.type === "quota" && ep.pattern.test("┃ out of credits"))!;
     expect((Daemon as any).countOccurrences(ep.pattern, GROK)).toBe(1); expect((Daemon as any).countOccurrences(ep.pattern, after)).toBe(1);
+    f.scan(after); f.scan(after); expect(f.quota()).toHaveLength(1);
+  });
+  it.each(["usage-120", "credits-120", "usage-80", "credits-80"])("Grok counts a new multiline compaction quota after input: %s", async kind => {
+    const pane = fixture(`grok-1.0.89-audit/panes/compact-401-${kind}.pane.txt`);
+    const f = setup("grok", pane);
+    f.d.commitPreInputQuotaHistory(await f.d.capturePaneEvidence({ value: "next-request", unique: false }));
+    const ep = f.backend.getErrorPatterns!().find(ep => ep.type === "quota" && ep.pattern.test(pane))!;
+    const frame = ep.pattern.exec(pane)![0];
+    const after = `│ ❯ next-request │\n${frame}\n│ ❯ │`;
+    expect((Daemon as any).countOccurrences(ep.pattern, pane)).toBe(1);
+    expect((Daemon as any).countOccurrences(ep.pattern, after)).toBe(1);
     f.scan(after); f.scan(after); expect(f.quota()).toHaveLength(1);
   });
 

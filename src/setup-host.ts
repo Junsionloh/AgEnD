@@ -37,7 +37,7 @@ import { spawn } from "./child-process.js";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadFleetConfig } from "./config.js";
+import { loadFleetConfig, NEW_FLEET_IDLE_MINUTES } from "./config.js";
 import { acquireFleetLock, releaseFleetLock, type FleetLockHandle, type FleetLockProbe } from "./fleet-lock.js";
 import { detectWizardBackends, handleQuickstartRequest, type QuickstartApiContext } from "./quickstart-api.js";
 import { markSetupComplete } from "./setup-marker.js";
@@ -59,7 +59,6 @@ import yaml from "js-yaml";
 import { writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { canonicalCliEntry } from "./cli-entry.js";
 import { dashboardLines, dashboardPort, webOnlyConfigFile } from "./next-steps.js";
-import { NEW_FLEET_DASHBOARD } from "./dashboard-permissions.js";
 import { BrowserBackendSignIns, type BrowserBackendSignInDeps } from "./browser-backend-signins.js";
 import { createStructuredSignInTransport } from "./structured-signin-transport.js";
 import { LOGIN_FLOWS, checkAuthStatus } from "./login-flows.js";
@@ -306,12 +305,11 @@ export class SetupHost {
   private log(message: string): void { (this.opts.log ?? console.log)(message); }
 
   /**
-   * The config the wizard edits: a file if there is one, otherwise a blank. A blank where there is no file yet is a new
-   * fleet, and says so (NEW_FLEET_DASHBOARD: the task board off until switched on); a file that does not load stays the
-   * plain blank it always was.
+   * The config the wizard edits: a file if there is one, otherwise a blank (a new fleet: nothing is written about the task
+   * board, which is on); a file that does not load stays the plain blank it always was.
    */
   private readConfig() {
-    if (!existsSync(this.opts.configPath)) return { defaults: { dashboard: { ...NEW_FLEET_DASHBOARD } }, instances: {} };
+    if (!existsSync(this.opts.configPath)) return { defaults: { auto_pause_after: NEW_FLEET_IDLE_MINUTES }, instances: {} };
     try { return loadFleetConfig(this.opts.configPath); }
     catch { return { defaults: {}, instances: {} }; }
   }
@@ -539,7 +537,10 @@ export class SetupHost {
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.boundPort}`);
+    // M-4078: an unparseable target is a 400, never a throw out of this synchronous listener.
+    let url: URL;
+    try { url = new URL(req.url ?? "/", `http://127.0.0.1:${this.boundPort}`); }
+    catch { res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" }).end("Bad request"); return; }
 
     // Everything below the sid, and nothing else. Checked before the idle timer
     // is touched, or a scanner that cannot find the page could still keep it

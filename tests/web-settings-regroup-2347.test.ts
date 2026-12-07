@@ -74,7 +74,7 @@ describe("#2347: the sections in two groups, and the old addresses", () => {
     const groups = p.root.querySelectorAll(".s-nav .s-nav-group").map((g: any) => [g.querySelector(".s-nav-head").textContent,
       g.querySelectorAll(".seg-item").map((a: any) => a.textContent.trim())]);
     expect(groups).toEqual([["You", ["Preferences", "Look"]],
-      ["Fleet", ["Agents", "Runtime", "Shared agent settings", "Notifications", "Chat & connections", "Web dashboard", "Access & security", "Hub", "Advanced"]]]);
+      ["Fleet", ["Agents", "Runtime", "AI accounts & keys", "Shared agent settings", "Notifications", "Chat & connections", "Web dashboard", "Access & security", "Hub", "Advanced"]]]);
     expect(p.root.querySelector(".s-nav .seg-item[aria-current=page]").textContent.trim()).toBe("Agents");
   });
   it("each old address names its new section, on the page and on the server; ClassicBot's carries its place", () => {
@@ -100,6 +100,16 @@ describe("#2347: the sections in two groups, and the old addresses", () => {
     expect([p.window.location.pathname, p.window.location.hash]).toEqual(["/settings/chat", "#classicbot"]);
     nav.navigate("/settings");
   });
+  it("AGEND-288: an old /settings/agents?backend_signins=… link (an open tab, an earlier install's printed link) goes to /settings/accounts, query kept", () => {
+    const q = "?backend_signins=codex%2Ckiro-cli";
+    expect([route.legacySettingsTarget("/settings/agents", q), route.legacySettingsTarget("/settings", q), route.legacySettingsTarget("/settings/agents", "?x=1"), route.legacySettingsTarget("/settings/agents"), route.legacySettingsTarget("/settings/access", q)])
+      .toEqual([`/settings/accounts${q}`, `/settings/accounts${q}`, null, null, null]);
+    nav.navigate(`/settings/agents${q}`);
+    expect([p.window.location.pathname, p.window.location.search, nav.navStore.get().route]).toEqual(["/settings/accounts", q, { panel: "settings", section: "accounts" }]);
+    nav.navigate("/settings/agents");
+    expect([p.window.location.pathname, p.window.location.search]).toEqual(["/settings/agents", ""]);
+    nav.navigate("/settings");
+  });
   it("going to an old address lands on the new one (the address bar too), with the place in it", () => {
     nav.navigate("/settings/general");
     expect([p.window.location.pathname, nav.navStore.get().route]).toEqual(["/settings/agent-defaults", { panel: "settings", section: "agent-defaults" }]);
@@ -113,7 +123,8 @@ describe("#2347: every card where it belongs", () => {
   it.each([
     ["preferences", ["#profile-name", "#pref-lang", "#pref-names", "#tourBtn", ".s-synced"], ["#pref-theme", "#fx-follow-reduced-motion", "#css-off-here", ".s-colors-off", "#g-locale"]],
     ["look", ["#pref-theme", "#fx-follow-reduced-motion", "#css-off-here", ".s-colors-off", ".s-owner-css"], ["#pref-lang", "#pref-names", ".s-app-icon"]],
-    ["agents", [".s-agent-filters", ".s-key"], [".s-conn", "#g-locale"]],     // the provider API keys moved here
+    ["agents", [".s-agent-filters", ".s-agents-accounts-link"], [".s-conn", "#g-locale", ".s-key", ".s-ai-accounts"]],   // AGEND-288: the accounts and provider API keys have a section of their own
+    ["accounts", [".s-ai-accounts", ".s-key"], [".s-agent-filters", ".s-conn", "#g-locale"]],
     ["agent-defaults", ["#g-locale", "#g-ll"], ["#g-cbe", "#webEchoToChannel"]],
     ["chat", [".s-conn", "#webEchoToChannel", "#classicbot", "#g-cbe"], ["#g-locale", ".s-key", "#webSessionAbsolute"]],
     ["web-dashboard", ["#webLogTab", "#webUsagePublic"], ["#webSessionAbsolute", "#webEchoToChannel"]],
@@ -193,19 +204,35 @@ describe("#2347 §7: the list of sections and a section on its own (phone)", () 
     const panel = () => p.root.querySelector(".p-settings");
     const atList = [panel().getAttribute("class"), panel().getAttribute("data-view"), p.root.querySelectorAll(".s-nav .seg-item").map((a: any) => a.getAttribute("href"))];
     nav.navigate("/settings/agent-defaults"); await open("agent-defaults");
-    const back = p.root.querySelector(".p-settings .panel-body .s-back");
-    expect([atList, panel().getAttribute("class"), panel().getAttribute("data-view"), back?.getAttribute("href"), back?.textContent.trim()]).toEqual([
+    const back = p.root.querySelector(".p-settings .panel-body .s-back");   // M-3245: no "‹ Settings" bar — the header's ← (phone)
+    expect([atList, panel().getAttribute("class"), panel().getAttribute("data-view"), back]).toEqual([
       // #1629: the root's class is the effects producer's, exactly — which view is shown is data-view.
-      ["panel p-settings", "index", ["/settings/preferences", "/settings/look", "/settings/agents", "/settings/runtimes", "/settings/agent-defaults", "/settings/notifications", "/settings/chat", "/settings/web-dashboard", "/settings/access", "/settings/hub", "/settings/advanced"]],
-      "panel p-settings", "section", "/settings", "SettingsShared agent settings"]);
+      ["panel p-settings", "index", ["/settings/preferences", "/settings/look", "/settings/agents", "/settings/runtimes", "/settings/accounts", "/settings/agent-defaults", "/settings/notifications", "/settings/chat", "/settings/web-dashboard", "/settings/access", "/settings/hub", "/settings/advanced"]],
+      "panel p-settings", "section", null]);
     nav.navigate("/settings");
+  });
+  // M-3245 (the user, beta.7: 「設定頁左上的左箭頭和漢堡選單 icon 意義不明」): on a phone a section's top-left button is ←
+  // back to the list (it was ☰, with a "‹ Settings" bar under it); the list itself keeps ☰, which opens the agents.
+  it("M-3245: on a phone a section's top-left is ← to Settings; the list's is ☰", async () => {
+    const was = (globalThis as any).matchMedia;
+    (globalThis as any).matchMedia = (q: string) => ({ matches: /max-width:\s*899px/.test(q), addEventListener() {}, removeEventListener() {} });
+    try {
+      nav.navigate("/settings/agent-defaults"); await open("agent-defaults");
+      const up = p.root.querySelector("#sbOpen");
+      expect([up?.tagName, up?.getAttribute("href"), up?.getAttribute("class"), up?.getAttribute("aria-label"), !!up?.querySelector(".ic-back"), p.root.querySelectorAll(".s-back").length])
+        .toEqual(["A", "/settings", "icon-btn sb-open sb-back sb-up", "Back to Settings", true, 0]);
+      await p.unmount();
+      nav.navigate("/settings"); await open("agents");
+      const menu = p.root.querySelector("#sbOpen");
+      expect([menu?.tagName, menu?.getAttribute("class"), menu?.getAttribute("aria-controls")]).toEqual(["BUTTON", "icon-btn sb-open", "sidebar"]);
+    } finally { (globalThis as any).matchMedia = was; }
   });
   it("the CSS: on a phone the list is alone at /settings, a section alone with ‹ Settings; the list marks no section", async () => {
     const { readFileSync } = await import("node:fs");
     const css = readFileSync(new URL("../src/ui/shared/app.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     const phone = css.slice(css.indexOf(".p-settings .s-back { display: none; }"));
     for (const rule of [/\.p-settings\[data-view="index"\] > \.panel-body\s*\{\s*display:\s*none/, /\.p-settings\[data-view="section"\] > \.s-nav\s*\{\s*display:\s*none/,
-      /\.p-settings\[data-view="index"\] > \.s-nav \.seg-item\.active::before\s*\{\s*display:\s*none/, /\.p-settings > \.panel-body \.s-back\s*\{\s*display:\s*flex/,
+      /\.p-settings\[data-view="index"\] > \.s-nav \.seg-item\.active::before\s*\{\s*display:\s*none/,
       // #2501 review: on a short screen the list takes the room there is and scrolls (it fills a tall one).
       /\.p-settings\[data-view="index"\] > \.s-nav\s*\{\s*flex:\s*1 1 auto;\s*min-height:\s*0;\s*overflow-y:\s*auto/]) expect(phone).toMatch(rule);
     expect(css.slice(css.indexOf(".p-settings .s-back { display: none; }") - 40, css.indexOf(".p-settings .s-back { display: none; }") + 200)).toMatch(/@media \(max-width: 899px\)/);

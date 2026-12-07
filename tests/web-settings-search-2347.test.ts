@@ -14,6 +14,7 @@ let p: AppPage;
 const realFetch = (globalThis as any).fetch;
 /** #2383 review: the message search's answer (null: an empty one), and a configuration read held until it opens. */
 let searchAnswer: "404" | "throw" | null = null;
+let monitoringPageAvailable=true;
 let rawHold: Promise<void> | null = null;
 /** The fleet's `web` as read, and the authority overview's named hostname — a named tunnel draws more fields. */
 let rawWeb: Record<string, unknown> = {}, namedHost: string | null = null;
@@ -26,7 +27,7 @@ const fakeFetch = async (path: string, init: { method?: string } = {}) => {
   if (path === "/api/settings/fleet/raw" && rawHold) { const held = rawHold; rawHold = null; await held; }
   const body = (() => {
     if (method !== "GET") return { ok: true };
-    if (path === "/api/settings/schema") return { ...schema, provider_secrets: true };
+    if (path === "/api/settings/schema") return { ...schema, provider_secrets: true, host_monitoring: true, host_monitoring_page: monitoringPageAvailable };
     if (path === "/api/settings/fleet/raw") return { defaults: { locale: "en" }, instances: {}, channels: [{ id: "main", type: "discord", bot_token_env: "T", group_id: "1" }], web: rawWeb };
     if (path === "/api/settings/classic") return { defaults: {}, channels: { "c1": { name: "ops", instanceName: "ops-t1", channelId: "1" } } };
     if (path === "/api/settings/provider-secrets") return [{ id: "openai", display_name: "OpenAI", verifier: "available", token_present: false }];
@@ -57,7 +58,7 @@ beforeAll(async () => {
   nav.startRouter(p.window);
 });
 afterAll(() => { p.restore(); (globalThis as any).fetch = realFetch; delete (globalThis as any).AgendPreview; delete (globalThis as any).AgendAuth; });
-beforeEach(() => { (globalThis as any).confirm = () => true; });
+beforeEach(() => { monitoringPageAvailable=true;(globalThis as any).confirm = () => true; });
 afterEach(async () => { await p.unmount(); });
 
 const open = async (section: string) => {
@@ -68,7 +69,7 @@ const open = async (section: string) => {
   await settle(20);
   if (section === "look") for (let i = 0; i < 40 && !p.root.querySelector(".s-effects"); i++) await new Promise((r) => setTimeout(r, 25));
 };
-const SECTIONS = ["preferences", "look", "agents", "agent-defaults", "chat", "web-dashboard", "access", "hub", "advanced"];
+const SECTIONS = ["preferences", "look", "agents", "accounts", "agent-defaults", "notifications", "chat", "web-dashboard", "access", "hub", "advanced"];
 
 /** What a section draws that no entry covers, and the entries whose element it does not draw. */
 async function coverage(sections: string[], skipAbsent: (e: any) => boolean = () => false) {
@@ -89,9 +90,9 @@ async function coverage(sections: string[], skipAbsent: (e: any) => boolean = ()
   return [missing, absent];
 }
 /** Drawn only with a fixed hostname (a named tunnel): checked by the named-tunnel case below. */
-const NAMED_ONLY = new Set(["access.public-auto-open", "access.authority-named-link"]);
+const NAMED_ONLY = new Set(["access.public-auto-open", "access.authority-named-link"]);   // M-4051: the preview address is found without one too (its prerequisite note)
 // Settings → Hub: Connect to a Hub is drawn only once membership is on and the page is marked a member (alpha.6 #2).
-const MEMBER_ONLY = new Set(["hub.connect"]);
+const MEMBER_ONLY = new Set(["hub.connect", "hub.page-sharing"]);
 
 describe("#2347 §6: the registry is what Settings draws", () => {
   it("every field with an id in a section has an entry, and every entry's element is drawn in its section", async () => {
@@ -130,6 +131,32 @@ describe("#2347 §6: what a search finds", () => {
   const ids = (q: string) => reg.searchSettings(q).map((e: any) => e.id);
   it("\"token\": the Cloudflare token, a connection's bot token and the provider API keys", () => {
     expect(ids("token")).toEqual(expect.arrayContaining(["access.cloudflare-token", "chat.new-connection", "agents.provider-keys"]));
+  });
+  it("AGEND-288: \"帳號\" and \"account\" find the AI accounts first — before Hub's company account", () => {
+    for (const q of ["帳號", "account", "accounts", "AI 帳號"]) {
+      const found = ids(q);
+      expect(found[0], q).toBe("accounts.ai-accounts");
+      if (found.includes("hub.company-address")) expect(found.indexOf("accounts.ai-accounts"), q).toBeLessThan(found.indexOf("hub.company-address"));
+    }
+  });
+  it.each([
+    ["claude", "accounts.ai-accounts"], ["Codex", "accounts.ai-accounts"], ["connect account", "accounts.ai-accounts"], ["CLI 登入", "accounts.ai-accounts"],
+    ["新增帳號", "accounts.add"], ["預設帳號", "accounts.default"], ["default account", "accounts.default"],
+    ["保持連線", "accounts.keepalive"], ["keep alive", "accounts.keepalive"],
+  ])("AGEND-288: \"%s\" finds %s, which opens the AI accounts section", (q, id) => {
+    expect(ids(q)).toContain(id);
+    expect(reg.SETTINGS_REGISTRY.find((e: any) => e.id === id).section).toBe("accounts");
+  });
+  it("AGEND-288: the API key words still go to the accounts section; the browser terminal, guests and Hub are still found; \"other access settings\" is gone", () => {
+    expect(reg.SETTINGS_REGISTRY.find((e: any) => e.id === "agents.provider-keys").section).toBe("accounts");
+    for (const q of ["api key", "API 金鑰"]) expect(ids(q), q).toContain("agents.provider-keys");
+    expect(ids("瀏覽器終端機")).toContain("access.terminal");
+    expect(ids("terminal")).toContain("access.terminal");
+    expect(ids("訪客")[0]).toMatch(/^guests\./);
+    expect(ids("hub")[0]).toMatch(/^hub\./);
+    expect([ids("other access settings"), ids("其他存取設定")]).toEqual([[], []]);
+    // no entry points at a removed card
+    expect(reg.SETTINGS_REGISTRY.filter((e: any) => /access-related|s-access-related|ovAccounts/.test(e.target))).toEqual([]);
   });
   it("\"語言\": the dashboard's language and the bots' reply language", () => {
     expect(ids("語言")).toEqual(expect.arrayContaining(["prefs.lang", "defaults.locale"]));
@@ -263,7 +290,7 @@ describe("#2347 §6: Ctrl K has a Settings group", () => {
       } finally { searchAnswer = null; }
     });
   }
-  it("the settings come first, from the registry (no request); opening one goes to it", async () => {
+  it("the settings come first, from the registry; opening one goes to it", async () => {
     const m = await import("/ui/js/search-dialog.js");
     let closed = 0;
     await p.mount(h(m.SearchDialog, { preset: {}, onClose: () => { closed++; } }));
@@ -274,5 +301,49 @@ describe("#2347 §6: Ctrl K has a Settings group", () => {
       group?.querySelector(".search-who").textContent]).toEqual(["Settings", true, "Settings › Access & security"]);
     group.querySelector(".search-row").click(); await settle(4);
     expect([closed, nav.navStore.get().route]).toEqual([1, { panel: "settings", section: "access" }]);
+  });
+});
+
+ describe('host monitoring has one visibility rule in both searches',()=>{
+  for(const surface of ['Settings','Ctrl K'])it.each([false,true])('%s: '+surface+' follows the actual page capability',async enabled=>{
+   monitoringPageAvailable=enabled;
+   if(surface==='Settings'){
+    await open('look');const input:any=p.root.querySelector('#settingsSearch');input.value='monitoring';fire(input,'input');await settle(12);
+    expect([...p.root.querySelectorAll('.s-find-label')].some((n:any)=>n.textContent==='Host monitoring')).toBe(enabled);
+   }else{
+    const m=await import('/ui/js/search-dialog.js');await p.mount(h(m.SearchDialog,{preset:{q:'monitoring'},onClose(){}}));await settle(12);
+    expect(p.root.querySelector('.search-settings')?.textContent.includes('Host monitoring')??false).toBe(enabled);
+   }
+   const schema={host_monitoring:true,host_monitoring_page:enabled};expect(reg.searchSettings('monitoring',schema).some((e:any)=>e.id==='host.monitoring')).toBe(enabled);
+  });
+ });
+
+describe("M-4051: Preview address from search lands on Public & sharing, with or without a fixed hostname", () => {
+  const box = () => p.root.querySelector("#settingsSearch") as any;
+  const tab = (id: string) => (p.root.querySelector(`[data-settings-tabs=access][data-settings-tab=${id}]`) as any).hidden;
+  const go = async (how: "click" | "Enter") => {
+    await open("agents");
+    box().value = "web.public_link.preview_hostname"; fire(box(), "input"); await settle(4);
+    const first = p.root.querySelector(".s-find-item.on") as any;
+    expect(first.querySelector(".s-find-label").textContent).toBe("Preview address");
+    if (how === "click") fire(first, "click");
+    else { const e = new MiniEvent("keydown", { bubbles: true, cancelable: true }); (e as any).key = "Enter"; box().dispatchEvent(e); }
+    await settle(4);
+    await open("access");
+  };
+  it.each(["click", "Enter"] as const)("without a fixed hostname (%s): Public & sharing opens and its prerequisite note takes focus", async (how) => {
+    await go(how);
+    const note = p.root.querySelector("#publicPreviewNeedsFixed") as any;
+    expect([nav.navStore.get().route.section, tab("overview"), tab("sharing"), !!note, p.document.activeElement === note, /s-flash/.test(note.closest(".card").getAttribute("class"))])
+      .toEqual(["access", true, false, true, true, true]);
+  });
+  it.each(["click", "Enter"] as const)("with a fixed hostname (%s): the editable field takes focus", async (how) => {
+    rawWeb = { public_link: { hostname: "chat.example.com", tunnel_token_env: "AGEND_CLOUDFLARE_TUNNEL_TOKEN" } }; namedHost = "chat.example.com";
+    try {
+      await go(how);
+      const field = p.root.querySelector("#publicWebPreviewHostname") as any;
+      expect([tab("overview"), tab("sharing"), !!field, p.document.activeElement === field, !!p.root.querySelector("#publicPreviewNeedsFixed")])
+        .toEqual([true, false, true, true, false]);
+    } finally { rawWeb = {}; namedHost = null; }
   });
 });

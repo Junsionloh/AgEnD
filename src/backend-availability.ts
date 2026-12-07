@@ -25,12 +25,16 @@
  * - Each pass still asks whether each binary is there (`which`, and one `sh` test of the install directories, both
  *   bounded children) — never a CLI.
  */
+import { parseVersion, parseRelease, staticBackendVersion, STATIC_VERSION_FILES } from "./backend-version-static.js";
+export { parseVersion, parseRelease, staticBackendVersion, STATIC_VERSION_FILES } from "./backend-version-static.js";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { createReadStream } from "node:fs";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { binaryProbe, spawnProbeCommand, PROBE_DEADLINE_MS, type ProbeChild } from "./binary-probe.js";
 import { BACKEND_INSTALLATION_INFO } from "./instance-lifecycle.js";
 import { KIRO_SUPPORTED_MIN } from "./backend/kiro.js";
+import { hostFacts } from "./cli-registry.js";
 
 export type AvailabilityState = "usable" | "not_installed" | "not_signed_in" | "too_old" | "unknown";
 /** A login's state: `not_required` — the CLI talks to a provider of its own (codex's custom provider), no login of ours. */
@@ -42,6 +46,11 @@ export interface BackendAvailability {
   /** The executable the launch would run (null: not found or not probed). */
   path: string | null;
   version: string | null;
+  /**
+   * AGEND-274: only for a CLI whose version is unknown and whose registry fact `host.structuredSignIn.marker` is set: whether the executable's own bytes hold that text (true), were read and do not
+   * (false), or could not be read (null). Absent: not asked (the version is known, or the CLI has no marker). It stands in for `minVersion` of the sign-in command only; nothing was started to learn it.
+   */
+  structuredLogin?: boolean | null;
   auth: AuthState;
   /** The oldest version AgEnD supports, when the state is too_old. */
   minVersion: string | null;
@@ -54,23 +63,6 @@ export const MIN_SUPPORTED_VERSION: Readonly<Record<string, string>> = { "kiro-c
 
 /** How old a snapshot may be before a read asks for a refresh (it is still served). */
 export const AVAILABILITY_STALE_MS = 10 * 60_000;
-
-/** "2.30.1" from "kiro-cli 2.30.1 (abc)"; null when there is no version in it. */
-export function parseVersion(text: string | null | undefined): string | null {
-  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(text ?? "");
-  return m ? `${m[1]}.${m[2]}.${m[3] ?? "0"}` : null;
-}
-
-/**
- * AGEND-144: the full release a launcher's own version file names — x.y.z WITH the build a CLI ships after it (Muse's `1.4.14-R7309.1`), so the page can tell an installed
- * `1.4.14-R7012.1` from the audited `1.4.14-R7309.1` (cli-audited.ts `versionOf`). Without a build it is `parseVersion`.
- */
-export function parseRelease(text: string | null | undefined): string | null {
-  const v = parseVersion(text);
-  if (!v) return null;
-  const build = /\d+\.\d+(?:\.\d+)?-R(\d{1,9}(?:\.\d{1,6})*)(?!\d)/.exec(text ?? "")?.[1];
-  return build ? `${v}-R${build}` : v;
-}
 
 /** a < b, for dotted numeric versions. */
 export function versionBelow(a: string, b: string): boolean {
@@ -93,6 +85,15 @@ export function versionAtLeast(version: string | null | undefined, min: string |
   return !!found && !versionBelow(found[1]!, min);
 }
 
+/**
+ * AGEND-274: whether the CLI in this row has the structured sign-in command: its version is at least `min`, or — only when no version could be had — its file holds the command's own help line
+ * (`structuredLogin`). A version that IS known and too old is never rescued by the marker: the version says so. Neither (unknown version, no marker found or not looked for): not offered.
+ */
+export function structuredSignInReady(row: { version: string | null | undefined; structuredLogin?: boolean | null }, min: string | undefined): boolean {
+  if (versionAtLeast(row.version, min)) return true;
+  return row.structuredLogin === true && !(typeof row.version === "string" && /\d/.test(row.version));
+}
+
 /** The state for what the probes answered. Pure. */
 export function availabilityState(a: { installed: boolean | null; version: string | null; auth: AuthState; minVersion: string | null }): AvailabilityState {
   if (a.installed === false) return "not_installed";
@@ -108,6 +109,8 @@ export interface AvailabilityProbes {
   resolve(backend: string): Promise<string | null | undefined>;
   /** `<path> --version`, parsed; null when there is no answer. */
   version(backend: string, path: string): Promise<string | null>;
+  /** AGEND-274: whether the file at `path` holds the CLI's sign-in command marker (null: no marker for this CLI, or unreadable). Reads bytes only. */
+  loginMarker?(backend: string, path: string): Promise<boolean | null>;
   /** The backend's default login, read offline (credential files, API-key variables). */
   auth(backend: string): Promise<AuthState>;
   /** What changes when the binary or its login changes (mtimes and sizes); null when it cannot be read. */
@@ -205,11 +208,13 @@ export class BackendAvailabilityStore {
     }
     // A version probe that failed keeps the version we knew for the same binary.
     if (path && version === null && previous.path === path) version = previous.version;
+    // AGEND-274: no version to be had (not on disk, and no network namespace to ask in): look for the sign-in command in the file's bytes — starts nothing, so it is allowed where the version probe is not.
+    const structuredLogin = path && version === null ? await this.probes.loginMarker?.(backend, path).catch(() => null) : undefined;
     const minVersion = MIN_SUPPORTED_VERSION[backend] ?? null;
     const state = availabilityState({ installed: path !== null, version, auth, minVersion });
-    const row = { backend, state, path, version, auth, minVersion: state === "too_old" ? minVersion : null, checkedAt: this.now(), signature };
+    const row = { backend, state, path, version, ...(structuredLogin === undefined ? {} : { structuredLogin }), auth, minVersion: state === "too_old" ? minVersion : null, checkedAt: this.now(), signature };
     this.rows.set(backend, row);
-    if (previous.state !== row.state || previous.path !== row.path || previous.version !== row.version || previous.auth !== row.auth) this.onChange();
+    if (previous.state !== row.state || previous.path !== row.path || previous.version !== row.version || previous.auth !== row.auth || previous.structuredLogin !== row.structuredLogin) this.onChange();
   }
 }
 
@@ -286,60 +291,6 @@ function canRunNetless(): Promise<boolean> {
 export const NO_UPDATE_ENV: Readonly<Record<string, string>> = {
   DISABLE_AUTOUPDATER: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", NO_UPDATE_NOTIFIER: "1", CI: "1",
 };
-/** A backend whose version is read from a file next to its launcher: starting it at all can update it (#2078 review). */
-export const STATIC_VERSION_FILES: Readonly<Record<string, (path: string) => string>> = {
-  muse: (path) => join(dirname(path), ".muse-version"),
-};
-
-/**
- * Grok's installer drops one file, `<grok home>/downloads/grok-<target>` (no version in its name), and the launcher `~/.grok/bin/grok` links to it. The CLI keeps the version that last
- * set up its home in `<grok home>/.metadata_version` (`1.0.77`; observed with grok 1.0.77, written on its first run). That records the installed version only while no newer binary
- * has been put there since: a file older than the binary it sits beside says nothing about it, so it is read only when it is at least as new as the binary (AGEND-223). Reading it starts
- * nothing. Null (unknown) when the binary is not in a grok home's `downloads/`, the file is missing, older than the binary, or not a plain x.y.z.
- */
-async function grokInstalledVersion(real: string): Promise<string | null> {
-  const downloads = dirname(real);
-  if (!downloads.endsWith("/downloads")) return null;
-  try {
-    const marker = join(dirname(downloads), ".metadata_version");
-    const [bin, meta] = await Promise.all([stat(real), stat(marker)]);
-    if (meta.mtimeMs < bin.mtimeMs) return null;
-    const text = (await readFile(marker, "utf8")).trim();
-    return /^\d+\.\d+\.\d+$/.test(text) ? text : null;
-  } catch { return null; }
-}
-
-/**
- * The version from what is on disk, starting nothing: a launcher's own version file (muse), else a version segment
- * the package.json of the npm package that owns the binary (under node_modules), else a version segment of the real
- * path in a layout we know (claude's `…/versions/2.1.302`, codex's `…/releases/0.162.1-<target>/`), else grok's `.metadata_version` beside its download. Null when none says.
- */
-export async function staticBackendVersion(backend: string, path: string): Promise<string | null> {
-  const file = STATIC_VERSION_FILES[backend];
-  if (file) { try { return parseRelease(await readFile(file(path), "utf8")); } catch { return null; } }
-  let real: string;
-  try { real = await realpath(path); } catch { return null; }
-  const parts = real.split("/");
-  if (backend === "grok") { const v = await grokInstalledVersion(real); if (v) return v; }
-  // An npm-installed CLI: the package that owns the binary (…/node_modules/<pkg> or …/node_modules/@scope/<pkg>). Read
-  // first: an nvm prefix puts Node's own version in the path (…/nvm/versions/node/v22.22.2/…, #2078 review).
-  const nm = parts.lastIndexOf("node_modules");
-  if (nm >= 0 && parts[nm + 1]) {
-    const pkgDir = parts.slice(0, nm + (parts[nm + 1]!.startsWith("@") ? 3 : 2)).join("/");
-    try {
-      const pkg = JSON.parse(await readFile(join(pkgDir, "package.json"), "utf8")) as { version?: unknown };
-      if (typeof pkg.version === "string") return parseVersion(pkg.version);
-    } catch { /* no package.json there */ }
-    return null;
-  }
-  // The versioned layouts we know: claude's …/versions/<v>, codex's …/releases/<v>-<target>/…. Only a segment whose
-  // parent is one of those names — never any version-looking directory on the way.
-  for (let i = parts.length - 1; i > 0; i--) {
-    if ((parts[i - 1] === "versions" || parts[i - 1] === "releases") && /^v?\d+\.\d+\.\d+(?:[-+.][\w.-]*)?$/.test(parts[i]!)) return parseVersion(parts[i]);
-  }
-  return null;
-}
-
 /**
  * The version, without letting any CLI change anything or reach the network (the leader's rule, #2078):
  * 1. what is on disk (staticBackendVersion) — every OS, every backend;
@@ -436,10 +387,47 @@ export async function availabilitySignature(backend: string, path: string, env: 
   return parts.join("|");
 }
 
+/** What a file's marker lookup answered, per file and the file's mtime and size: a 260 MB executable is read once per change, not once per probe. */
+const markerAnswers = new Map<string, boolean>();
+
+/**
+ * AGEND-274: whether the file holds `marker` as plain bytes, read in chunks (a chunk and the tail of the one before it, so a hit across the boundary counts). Nothing is started, nothing is asked of the
+ * network: the only way to learn anything from an executable that names no version, on a host where it may not be run (no network namespace, #2078). Null: the file could not be read.
+ */
+export async function fileHasMarker(path: string, marker: string): Promise<boolean | null> {
+  let key: string;
+  try { const st = await stat(path); if (!st.isFile()) return null; key = `${path}\0${st.mtimeMs}\0${st.size}\0${marker}`; } catch { return null; }
+  const known = markerAnswers.get(key);
+  if (known !== undefined) return known;
+  const needle = Buffer.from(marker, "utf8");
+  let found = false;
+  try {
+    let tail: Buffer = Buffer.alloc(0);
+    for await (const chunk of createReadStream(path, { highWaterMark: 4 * 1024 * 1024 })) {
+      const data = tail.length ? Buffer.concat([tail, chunk as Buffer]) : chunk as Buffer;
+      if (data.includes(needle)) { found = true; break; }
+      tail = Buffer.from(data.subarray(Math.max(0, data.length - (needle.length - 1))));
+    }
+  } catch { return null; }
+  if (markerAnswers.size > 32) markerAnswers.clear();
+  markerAnswers.set(key, found);
+  return found;
+}
+
+/** The marker the registry gives a CLI's sign-in command, looked up in the file the launch would run (symlinks followed). Null: this CLI has none, or the file cannot be read. */
+export async function structuredLoginMarker(backend: string, path: string): Promise<boolean | null> {
+  const marker = hostFacts(backend, "structuredSignIn")?.marker;
+  if (!marker) return null;
+  let real: string;
+  try { real = await realpath(path); } catch { return null; }
+  return fileHasMarker(real, marker);
+}
+
 /** The host's probes. */
 export const hostAvailabilityProbes: AvailabilityProbes = {
   resolve: resolveBackendBinary,
   version: probeBackendVersion,
+  loginMarker: structuredLoginMarker,
   auth: (backend) => probeOfflineAuth(backend),
   signature: (backend, path) => availabilitySignature(backend, path),
 };

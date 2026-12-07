@@ -40,6 +40,25 @@ it("adds only an owner's own published agent directly and projects portable pres
   const other = await r!.call(w.admin, "POST", `/hub/v1/rooms/${w.id}/members`, { kind: "agent", id: randomUUID() }); expect(other.status).toBe(404);
 });
 
+it("projects an owner decision as progress, preserves it across a stale setup clear and then accepts the answer", async () => {
+  const w = await world(), parent = await send(w);
+  await vi.waitFor(() => expect(asks()).toHaveLength(1));
+  const ask = lastAsk();
+  const status = (waiting: boolean, reason?: "owner-decision") => r!.http.receive(r!.frame("sharing-policy.wait", {
+    scope: "room", messageId: ask.messageId, exposureId: ask.exposureId, waiting, reason,
+  }, w.link) as never, w.link);
+  const reply = async () => (await r!.call(w.a, "GET", `/hub/v1/rooms/${w.id}/messages`)).json.messages.find((m: any) => m.answerTo === parent.id);
+  await status(true);
+  await status(true, "owner-decision");
+  await status(false);
+  expect(await reply()).toMatchObject({ reasonCode: "sharing-owner-decision", text: "" });
+  await status(false, "owner-decision");
+  expect(await reply()).not.toHaveProperty("reasonCode");
+  await r!.http.receive(r!.frame("room.answer", { messageId: ask.messageId, exposureId: ask.exposureId, roomId: w.id,
+    answerId: randomUUID(), text: "Final answer" }, w.link) as never, w.link);
+  expect(await reply()).toMatchObject({ text: "Final answer" });
+});
+
 it("routes @all plus the same explicit agent once and retains exact delivery bytes on reconnect", async () => {
   const w = await world(), post = await send(w, "Status?", ["all", w.e.id]);
   await vi.waitFor(() => expect(asks()).toHaveLength(1));
@@ -49,15 +68,41 @@ it("routes @all plus the same explicit agent once and retains exact delivery byt
   await reconnect(w, 2); await vi.waitFor(() => expect(asks()).toHaveLength(2)); expect(lastAsk()).toEqual(input);
 });
 
+it("shows a waiting reason only on the reporting Fleet's pending room delivery, then projects its expiry", async () => {
+  const w = await world(), parent = await send(w);
+  await vi.waitFor(() => expect(asks()).toHaveLength(1));
+  const body = {scope: "room", messageId: lastAsk().messageId, exposureId: w.e.id, waiting:true};
+  const page = async () => (await r!.call(w.a, "GET", `/hub/v1/rooms/${w.id}/messages`)).json.messages.find((m:any) => m.answerTo === parent.id);
+  const frame = (payload: typeof body) => r!.http.receive(r!.frame("sharing-policy.wait", payload, w.link) as never, w.link);
+  (w.link.features as Set<string>).add("sharing-policy-wait-v1");
+  await frame({...body, exposureId:randomUUID()});
+  expect((await page()).reasonCode).toBeUndefined();
+  await frame(body);
+  expect(await page()).toMatchObject({reasonCode:"sharing-policy-wait"});
+  await frame({...body, waiting:false});
+  expect((await page()).reasonCode).toBeUndefined();
+  await frame(body);
+  w.advance(86_400_001);
+  w.a = await r!.signIn("alex");
+  await reconnect(w, 2);
+  await vi.waitFor(async () => expect(await page()).toMatchObject({stage:"not-answered",reasonCode:"sharing-policy-expired"}));
+});
+
 it("persists one exact answer and ACKs retries without duplicate room posts", async () => {
   const w = await world(), parent = await send(w); await vi.waitFor(() => expect(asks()).toHaveLength(1));
+  const queued = (await r!.call(w.admin, "GET", `/hub/v1/rooms/${w.id}/messages`)).json.messages.find((m: any) => m.answerTo === parent.id);
+  expect(queued.askedBy).toBe(parent.author.id);
+  expect(parent.askedBy).toBeUndefined();
   const input = lastAsk(), answer = { messageId: input.messageId, roomId: w.id, exposureId: w.e.id, answerId: randomUUID(), text: "Ready" };
   const receive = () => r!.http.receive(r!.frame("room.answer", answer, w.link) as never, w.link);
   expect(await receive()).toMatchObject({ type: "room.answer-ack", payload: { messageId: input.messageId, answerId: answer.answerId } });
   expect(await receive()).toMatchObject({ type: "room.answer-ack" });
   const page = (await r!.call(w.a, "GET", `/hub/v1/rooms/${w.id}/messages`)).json.messages;
   expect(page.filter((m: any) => m.text === "Ready")).toHaveLength(1);
-  expect(page.find((m: any) => m.text === "Ready")).toMatchObject({ answerTo: parent.id, stage: "answered" });
+  expect(page.find((m: any) => m.text === "Ready")).toMatchObject({ answerTo: parent.id, askedBy: parent.author.id, stage: "answered" });
+  // Another device/viewer can identify the asker from an answer-only page, without retaining the question.
+  const other = (await r!.call(w.admin, "GET", `/hub/v1/rooms/${w.id}/messages?limit=1`)).json.messages;
+  expect(other).toHaveLength(1); expect(other[0]).toMatchObject({ text: "Ready", askedBy: parent.author.id });
   expect(page.find((m: any) => m.id === parent.id).ask).toEqual({ total: 1, answered: 1, working: 0, later: 0 });
   await expect(r!.http.receive(r!.frame("room.answer", { ...answer, text: "Changed" }, w.link) as never, w.link)).rejects.toThrow();
 });
@@ -98,7 +143,7 @@ it("attributes answers to their recorded owner in history and live events after 
     while (!events.includes(text) || !events.slice(events.indexOf(text)).includes("\n\n")) { const chunk = await reader.read(); if (chunk.done) throw Error("stream ended"); events += new TextDecoder().decode(chunk.value); }
     const live = events.split("\n\n").flatMap(block => block.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6))))
       .find(event => event.message?.text === text).message;
-    const expected = { answerTo: parent.id, author: { kind: "agent", name: "Notes", owner: { name: "Hub Admin" } } };
+    const expected = { answerTo: parent.id, askedBy: parent.author.id, author: { kind: "agent", name: "Notes", owner: { name: "Hub Admin" } } };
     expect.soft(live).toMatchObject(expected);
     const history = () => r!.call(w.a, "GET", `/hub/v1/rooms/${w.id}/messages`);
     expect.soft((await history()).json.messages.find((m: any) => m.text === text)).toMatchObject(expected);
@@ -173,9 +218,24 @@ it("counts a late agent answer as unread even for its owner after reading the pe
   expect((await r!.call(w.admin, "GET", "/hub/v1/rooms?v=2")).json.rooms[0].unread).toBe(1);
 });
 
+it("M-3260: an answer moves past a read of its waiting row; read by its own id, the room is read", async () => {
+  const w = await world(); await send(w); await vi.waitFor(() => expect(asks()).toHaveLength(1));
+  const messages = async () => (await r!.call(w.admin, "GET", `/hub/v1/rooms/${w.id}/messages`)).json.messages as any[];
+  const waiting = (await messages()).at(-1);
+  expect(waiting.stage).not.toBe("answered");
+  await r!.call(w.admin, "POST", `/hub/v1/rooms/${w.id}/read`, { upTo: waiting.id });    // the open room, before the answer
+  const input = lastAsk(); await r!.http.receive(r!.frame("room.answer", { messageId: input.messageId, roomId: w.id, exposureId: w.e.id, answerId: randomUUID(), text: "Late" }, w.link) as never, w.link);
+  const answered = (await messages()).at(-1);
+  expect([answered.id, answered.stage, answered.sequence > waiting.sequence]).toEqual([waiting.id, "answered", true]);
+  expect((await r!.call(w.admin, "GET", "/hub/v1/rooms?v=2")).json.rooms[0].unread).toBe(1);
+  await r!.call(w.admin, "POST", `/hub/v1/rooms/${w.id}/read`, { upTo: answered.id });   // what the open room now sends
+  expect((await r!.call(w.admin, "GET", "/hub/v1/rooms?v=2")).json.rooms[0].unread).toBe(0);
+});
+
 it("keeps a person's @ reminder separate from agent routing", async () => {
   const w = await world(), detail = (await r!.call(w.admin, "GET", `/hub/v1/rooms/${w.id}`)).json;
-  const me = detail.me.id; await send(w, "For you", [me]);
+  // M-3298 (#4132 review F1): the Hub reads who a person's @ reminds from the text; a person id the page sends is not trusted.
+  const me = detail.me.id; await send(w, "@Hub Admin for you", [me]);
   expect(asks()).toHaveLength(0);
   expect((await r!.call(w.admin, "GET", "/hub/v1/rooms?v=2")).json.rooms[0]).toMatchObject({ unread: 1, mentioned: true });
 });

@@ -17,7 +17,8 @@ import { applyPageTheme, pageNow, resolvedMode, themesStore } from "./app-themes
 import { ErrorState, Skeleton } from "./ui-states.js";
 import { StaleTabPrompt, isStaleModuleError } from "./stale-tab.js";
 import { Dialog } from "./ui-dialog.js";
-import { InstanceNav, RosterNav, namesStore, setNamesPrimary } from "./instance-nav.js";
+import { ThemePicker, paletteName } from "./theme-picker.js";
+import { InstanceNav, RosterNav, namesStore, phoneDrawerStore, setNamesPrimary, sidebarDensityStore, setSidebarDensity, compactNameStore, setCompactName } from "./instance-nav.js";
 import { usageRailStore } from "./header-tools.js";
 import { RightRail, sidePanelStore } from "./side-panel.js";
 import { OwnerCssKeepBar } from "./owner-css.js";
@@ -124,7 +125,7 @@ const searchRow = () => html`<button type="button" class="side-row side-search" 
   aria-keyshortcuts=${isMacLike() ? "Meta+K" : "Control+K"}><${Icon} name="search" /><span class="grow">${t("app.search")}</span><kbd class="kbd-hint" aria-hidden="true">${searchShortcut()}</kbd></button>`;
 
 function readCollapsed() { try { return localStorage.getItem("agend_sidebar") === "hidden"; } catch { return false; } }
-const narrow = () => typeof matchMedia === "function" && matchMedia("(max-width: 899px)").matches;
+const narrow = () => typeof matchMedia === "function" && matchMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)").matches;
 
 // ── #1722: the sidebar's width — this device's (the #1665 split: a width depends on the screen), through the CSSOM ──
 export const SIDEBAR_W = { min: 200, max: 480, def: 260, step: 16, mainMin: 480 };
@@ -308,8 +309,13 @@ function drawTitle() {
   document.title = `${titleCount ? `(${titleCount}) ` : ""}${titleBase ? `${titleBase} · AgEnD` : "AgEnD"}`;
 }
 export function setTitle(text) { titleBase = text || ""; drawTitle(); }
+// M-3710 (#4447 capture check): Needs you's "N contact requests need a verified browser" counts as its N requests, so a
+// count stays the same when the browser is verified and the requests replace the line.
+const needsWeight = (i) => (i?.type === "contact" && i.reason === "contact_verify_needed" ? Math.max(1, Math.floor(Number(i.contactVerify?.count) || 1)) : 1);
+const needsTotal = (needs) => needs.reduce((n, i) => n + needsWeight(i), 0);
 appStore.subscribe((s) => {
-  const n = Array.isArray(s.needs) ? s.needs.length : 0;
+  // #4487 review P3: AgEnD's own update item (app-update.js keeps it in appStore) counts in the tab's title too.
+  const n = (Array.isArray(s.needs) ? needsTotal(s.needs) : 0) + (s.updateNeeds ? 1 : 0);
   if (n !== titleCount) { titleCount = n; drawTitle(); }
 });
 
@@ -341,8 +347,8 @@ export function signInHref() {
 
 // ── AgEnD Hub P1 (docs/design/hub-ui-client.md): the page's mark, set by the listener that served it ──
 register("hubShell", {
-  en: { brand: "AgEnD Hub", ask: "Ask", exposures: "My shared agents", admin: "Administration", preview: "Preview" },
-  "zh-TW": { brand: "AgEnD Hub", ask: "提問", exposures: "我分享的 Agent", admin: "管理", preview: "預覽版" },
+  en: { brand: "AgEnD Hub", ask: "Ask", exposures: "My agents", admin: "Administration", preview: "Preview" },
+  "zh-TW": { brand: "AgEnD Hub", ask: "提問", exposures: "我的 Agent", admin: "管理", preview: "預覽版" },
 });
 function hubMarks() {
   const tokens = String((typeof document !== "undefined" && document.body?.dataset?.hub) || "").split(/\s+/);
@@ -350,9 +356,9 @@ function hubMarks() {
 }
 /**
  * The Hub workspace's sidebar — cid-hub-shell-parity (the user's approved mockup): the fleet dashboard's own, so the two
- * read as one product (style guide rule 1). The brand is one line ("AgEnD Hub"; the Hub's name, when it has one, is its
- * tooltip — never a second line, never repeated); the rows, the conversation list and the foot come from the Hub's lazy
- * module (HubSide, HubFoot). An older Hub module without them gets its HubNav and session row, or the three page links.
+ * read as one product (style guide rule 1). The brand: "AgEnD Hub" and, when it has one, the Hub's name on a small line under it
+ * (M-3190, Argon: it replaced the welcome's greeting on 對話); the rows, the conversation list and the foot come from the Hub's lazy
+ * module (HubSide, HubFoot). An older Hub module without them gets its HubNav and session row, or the page links.
  */
 function HubSidebar({ route }) {
   const name = String(document.body?.dataset?.hubName || "").trim();
@@ -361,10 +367,10 @@ function HubSidebar({ route }) {
     aria-current=${tab === key ? "page" : undefined} onClick=${closeDrawer}><${Icon} name=${icon} /><span class="grow">${t(`hubShell.${key}`)}</span></a>`;
   return html`<aside id="sidebar" class="sidebar" aria-label=${t("app.menu")}>
     <div class="side-head" data-trust="navigation">
-      <a class="brand" href="/ui/hub" title=${name || undefined} onClick=${closeDrawer}>${t("hubShell.brand")}</a><span class="tag warn hub-preview-tag">${t("hubShell.preview")}</span>
+      <span class="side-brand"><span class="side-brand-line"><a class="brand" href="/ui/hub" onClick=${closeDrawer}>${t("hubShell.brand")}</a><span class="tag warn hub-preview-tag">${t("hubShell.preview")}</span></span>${name ? html`<small class="side-brand-name" title=${name}>${name}</small>` : null}</span>
       <button type="button" class="icon-btn side-collapse" onClick=${toggleSidebar} aria-label=${narrow() ? t("app.closeMenu") : t("app.collapse")} title=${narrow() ? t("app.closeMenu") : t("app.collapse")} aria-controls="sidebar"><${Icon} name=${narrow() ? "close" : "sidebar"} /></button>
     </div>
-    <${HubSideSlot} fallback=${html`<nav data-trust="navigation" class="side-nav" aria-label=${t("app.menu")}>${row("ask", "/ui/hub", "chat")}${row("exposures", "/ui/hub/exposures", "globe")}${row("admin", "/ui/hub/admin", "key")}</nav>`} />
+    <${HubSideSlot} fallback=${html`<nav data-trust="navigation" class="side-nav" aria-label=${t("app.menu")}>${row("ask", "/ui/hub", "chat")}${row("admin", "/ui/hub/admin", "key")}</nav>`} />
     <div class="side-foot" data-trust="navigation"><${HubFootSlot} /></div>
     <${SidebarResize} />
   </aside>`;
@@ -405,6 +411,8 @@ function MemberPairingNoticesSlot() {
 
 function Sidebar({ route, onNewInstance, viewOnly }) {
   const app = useStore(appStore);
+  // M-3212: 窄版 — the phone's drawer as it was before M-3211 (app.css; a desk never shows the drawer).
+  const narrowDrawer = useStore(phoneDrawerStore).value === "narrow";
   const shell = useStore(shellStore);
   const canCreate = useCanCreate();
   const on = (panel) => !!route && route.panel === panel;
@@ -413,7 +421,7 @@ function Sidebar({ route, onNewInstance, viewOnly }) {
     aria-current=${on(panel) ? "page" : undefined} aria-label=${count ? `${label} (${t(countText, count)})` : undefined} onClick=${closeDrawer}>
     <${Icon} name=${icon} /><span class="grow">${label}</span>${count ? html`<span class="nav-count" aria-hidden="true">${count}</span>` : null}</a>`;
   // alpha.2 (M-2300): an agent's request waiting for this web-only fleet's owner counts too (only the owner's page has any).
-  const needsCount = (Array.isArray(app.needs) ? app.needs.length : 0) + (Array.isArray(app.proposals) ? app.proposals.length : 0);
+  const needsTotal = needsCount(app);
   // View-only (an anonymous reader, #1408 §3): View and a way to sign in — nothing that needs a session is rendered.
   if (viewOnly) {
     return html`<aside id="sidebar" class="sidebar" aria-label=${t("app.menu")}>
@@ -433,7 +441,7 @@ function Sidebar({ route, onNewInstance, viewOnly }) {
   // #1920 phase 3: a guest's sidebar — its own agents to pick from, who it is signed in as, and its session; no fleet,
   // Needs you, View, Settings, new agent or widget (each is an admin's, and the server refuses a guest them anyway).
   if (guestPage()) {
-    return html`<aside id="sidebar" class="sidebar" aria-label=${t("app.menu")}>
+    return html`<aside id="sidebar" class=${`sidebar fleet-side${narrowDrawer ? " drawer-narrow" : ""}`} aria-label=${t("app.menu")}>
       <div class="side-head" data-trust="navigation">
         <a class="brand" href="/ui" onClick=${closeDrawer}>${t("app.brand")}</a>
         <button type="button" class="icon-btn side-collapse" onClick=${toggleSidebar} aria-label=${narrow() ? t("app.closeMenu") : t("app.collapse")} title=${narrow() ? t("app.closeMenu") : t("app.collapse")} aria-controls="sidebar"><${Icon} name="sidebar" /></button>
@@ -453,24 +461,27 @@ function Sidebar({ route, onNewInstance, viewOnly }) {
   // one Fleet entry ("Fleet" / "Fleet 概覽"), on the tab this device used last (the Org chart the first time); an agent's
   // View, Log and Details are its header's tabs, so the sidebar has no "Fleet" (Details) or "View" row of its own.
   const onFleet = !!route && route.panel === "fleet";
+  // The cards someone answered, named this person on or handed them (docs/design/task-board.md, "Unread"; task-unread.js): a number on
+  // the Fleet row, hidden at 0 and for a session that cannot write. A phone's drawer shows no counts (M-3166): the Tasks page says it there.
+  const taskUnread = app.taskUnread && app.taskUnread.enabled ? app.taskUnread.total | 0 : 0;
   const overview = html`<a class=${`side-row side-overview${onFleet ? " active" : ""}`} href=${fleetEntryPath(route)}
-    aria-current=${onFleet ? "page" : undefined} onClick=${closeDrawer}><${Icon} name="org" /><span class="grow">${t("app.fleetOverview")}</span></a>`;
-  return html`<aside id="sidebar" class="sidebar" aria-label=${t("app.menu")}>
+    aria-current=${onFleet ? "page" : undefined} aria-label=${taskUnread ? `${t("app.fleetOverview")} (${taskUnread === 1 ? t("app.taskUnreadOne") : t("app.taskUnreadCount", taskUnread)})` : undefined} onClick=${closeDrawer}><${Icon} name="org" /><span class="grow">${t("app.fleetOverview")}</span>${taskUnread ? html`<span class="nav-count task-unread-count" aria-hidden="true" title=${taskUnread === 1 ? t("app.taskUnreadOne") : t("app.taskUnreadCount", taskUnread)}>${taskUnread}</span>` : null}</a>`;
+  return html`<aside id="sidebar" class=${`sidebar fleet-side${narrowDrawer ? " drawer-narrow" : ""}`} aria-label=${t("app.menu")}>
     <div class="side-head" data-trust="navigation">
       <a class="brand" href="/ui" onClick=${closeDrawer}>${t("app.brand")}</a>
-      <button type="button" class="icon-btn side-collapse" onClick=${toggleSidebar} aria-label=${narrow() ? t("app.closeMenu") : t("app.collapse")} title=${narrow() ? t("app.closeMenu") : t("app.collapse")} aria-controls="sidebar"><${Icon} name="sidebar" /></button>
+      <button type="button" class="icon-btn side-collapse" onClick=${toggleSidebar} aria-label=${narrow() ? t("app.closeMenu") : t("app.collapse")} title=${narrow() ? t("app.closeMenu") : t("app.collapse")} aria-controls="sidebar"><${Icon} name="sidebar" cls="ic-sidebar" /><${Icon} name="close" cls="ic-close" /></button>
     </div>
     ${/* AgEnD Hub P1: a member fleet's "My fleet ↔ Hub" (shown once paired; nothing loads when the switch is off) */ hubMarks().member ? html`<${HubSwitcherSlot} />` : null}
     <nav data-trust="navigation" class="side-nav" aria-label=${t("app.menu")}>
       ${overview}
-      ${navLink("needs", NEEDS_PATH, "inbox", t("app.needsNav"), needsCount)}
+      ${navLink("needs", NEEDS_PATH, "inbox", t("app.needsNav"), needsTotal)}
       ${/* #2910 D2: a web-only fleet (no chat connection) has Notices — what General would have said. AGEND-122: a chat fleet too, while one is unread (a confirmation from another device that nothing else could carry). */
         (app.connections === 0 || (app.notices && app.notices.unread > 0)) && app.notices && app.notices.enabled ? navLink("notices", NOTICES_PATH, "bell", t("app.noticesNav"), app.notices.unread | 0, "app.noticesCount") : null}
       ${searchOffered(canCreate) ? searchRow() : null}
       ${canCreate && onNewInstance ? html`<button type="button" class="side-row side-new" onClick=${onNewInstance}><${Icon} name="plus" /><span class="grow">${t("app.newAgent")}</span></button>` : null}
     </nav>
     ${shell.side ? html`<${shell.side.Component} />` : html`<${InstanceNav} route=${route} items=${app.instances} loaded=${app.ready !== false}
-        exec=${app.exec} awaiting=${app.awaiting} onPick=${closeDrawer} />`}
+        exec=${app.exec} awaiting=${app.awaiting} onPick=${closeDrawer} onNew=${canCreate && onNewInstance ? onNewInstance : null} />`}
     <${SidebarWidget} app=${app} />
     <div class="side-foot" data-trust="navigation">
       ${navLink("settings", settingsPath(), "settings", t("app.settings"))}
@@ -508,22 +519,35 @@ function ViewOnlyNav({ route }) {
  */
 export function DevicePrefs({ labels = false, fields = ["theme", "language", "names"] } = {}) {
   const [theme, setTheme] = useState(typeof AgendTheme !== "undefined" ? AgendTheme.get() : "system");
+  const [palette, setPalette] = useState(globalThis.AgendTheme?.getPalette?.() || ""), [coloursOpen, setColoursOpen] = useState(false);
   const [l, setL] = useState(lang());
   const names = useStore(namesStore);   // #1722
+  const density = useStore(sidebarDensityStore).value;
+  const compactName = useStore(compactNameStore).value ?? names.primary;
   // #1665: what is in force, as it changes — another device's choice arriving while this is open is shown at once.
-  useEffect(() => (typeof AgendTheme !== "undefined" && typeof AgendTheme.onChange === "function" ? AgendTheme.onChange(setTheme) : undefined), []);
+  useEffect(() => globalThis.AgendTheme?.onChange?.(value => { setTheme(value); setPalette(globalThis.AgendTheme.getPalette?.() || ""); }), []);
   useEffect(() => onLang(setL), []);
   const shows = (field) => fields.includes(field);
   return html`<div class=${`prefs${labels ? " labelled" : ""}`}>
     ${shows("theme") ? html`<label class="pref"><${Icon} name="sun" size=${16} /><span class=${labels ? "pref-label" : "sr-only"}>${t("app.theme")}</span>
-      <select id=${labels ? "pref-theme" : undefined} value=${theme} aria-label=${t("app.theme")} onChange=${(e) => { setTheme(e.target.value); if (typeof AgendTheme !== "undefined") AgendTheme.set(e.target.value); savePref("theme", e.target.value); }}>
-        <option value="system">${t("app.themeSystem")}</option><option value="light">${t("app.themeLight")}</option><option value="dark">${t("app.themeDark")}</option></select></label>` : null}
+      <select id=${labels ? "pref-theme" : undefined} value=${theme} aria-label=${t("app.theme")} onChange=${(e) => { const value = e.target.value; if (value === "other") { e.target.value = theme; setColoursOpen(true); return; } setTheme(value); if (typeof AgendTheme !== "undefined") AgendTheme.set(value); savePref("theme", value); }}>
+        <option value="system">${t("app.themeSystem")}</option><option value="light">${t("app.themeLight")}</option><option value="dark">${t("app.themeDark")}</option>
+        <option value="other">${palette ? t("app.themeOtherActive", paletteName(palette)) : t("app.themeOther")}</option></select></label>` : null}
+    ${coloursOpen ? html`<${ThemePicker} onClose=${() => setColoursOpen(false)} />` : null}
     ${shows("language") ? html`<label class="pref"><${Icon} name="globe" size=${16} /><span class=${labels ? "pref-label" : "sr-only"}>${t("app.language")}</span>
       <select id=${labels ? "pref-lang" : undefined} value=${l} aria-label=${t("app.language")} onChange=${(e) => { setL(e.target.value); setLang(e.target.value); savePref("lang", e.target.value); }}>
         <option value="en">English</option><option value="zh-TW">中文</option></select></label>` : null}
     ${shows("names") ? html`<label class="pref"><${Icon} name="user" size=${16} /><span class=${labels ? "pref-label" : "sr-only"}>${t("app.names")}</span>
       <select id=${labels ? "pref-names" : undefined} value=${names.primary} aria-label=${t("app.names")} onChange=${(e) => setNamesPrimary(e.target.value)}>
         <option value="nickname">${t("app.namesNickname")}</option><option value="instance">${t("app.namesInstance")}</option></select></label>` : null}
+    ${shows("density") ? html`<label class="pref"><${Icon} name="sidebar" size=${16} /><span class=${labels ? "pref-label" : "sr-only"}>${t("app.sidebarDensity")}</span>
+      <select id=${labels ? "pref-density" : undefined} value=${density} aria-label=${t("app.sidebarDensity")} onChange=${(e) => setSidebarDensity(e.target.value)}>
+        <option value="detailed">${t("app.sidebarDetailed")}</option><option value="compact">${t("app.sidebarCompact")}</option></select></label>` : null}
+    ${shows("compactName") ? html`<div class="pref"><span class=${labels ? "pref-label" : "sr-only"}>${t("app.compactName")}</span>
+      <div id=${labels ? "pref-compact-name" : undefined} class="pref-name-options" role="radiogroup" aria-label=${t("app.compactName")}>
+        ${["nickname", "instance"].map(value => html`<label class="check"><input type="radio" name="pref-compact-name" value=${value}
+          checked=${compactName === value} onChange=${() => setCompactName(value)} /><span>${t(value === "nickname" ? "app.compactNickname" : "app.compactInstance")}</span></label>`)}
+      </div></div>` : null}
   </div>`;
 }
 
@@ -539,8 +563,29 @@ function PrefsPopover() {
  * The header every panel shows: ☰ (phone, or a collapsed sidebar), its title and status, then its actions. `nav`
  * (#1523 N2): an instance page's view switch — beside the title on a wide screen, a row of tabs under it on a phone.
  */
-export function PanelHeader({ title, sub, children, headingRef, nav, notice, pageControls, pageActions }) {
+// M-3115 (phone v2): inside an agent's pages a phone has no bottom tabs; the header's first button goes back to the
+// agents (the drawer) — with no count since M-3166. Kept beside its caller: a retained dictionary has no such word.
+// M-3245 (the user, beta.7: 「左箭頭和漢堡選單 icon 意義不明」): one rule for a phone's top-left button. ☰ opens the agents
+// (the drawer) on a page with nothing above it; ← goes back one level (an agent's pages → the agents; a Settings section →
+// Settings); ✕ closes the drawer. A page with a level above passes `back` ({ href, label }) to PanelHeader.
+register("phoneNav", {
+  en: { back: "Back to your agents" },
+  "zh-TW": { back: "回到 Agent 清單" },
+});
+/** What Needs you counts: its items and the agents' proposals (the tab's badge, the sidebar's). */
+/** M-3381: the rooms' restricted-mode suggestions count once (one group on the page), however many rooms. */
+export function needsCount(app) {
+  const needs = Array.isArray(app.needs) ? app.needs : [], proposals = Array.isArray(app.proposals) ? app.proposals : [];
+  const suggestions = needs.filter(i => i?.type === "contact" && i.reason === "contact_restricted_suggestion").length;
+  // #4487 review P2: AgEnD's own update item (app-update.js keeps it in appStore), counted once.
+  return needsTotal(needs) - suggestions + (suggestions ? 1 : 0) + proposals.length + (app.updateNeeds ? 1 : 0);
+}
+
+export function PanelHeader({ title, sub, children, headingRef, nav, notice, pageControls, pageActions, back = null }) {
   const shell = useStore(shellStore);
+  const { route } = useStore(navStore);
+  // M-3166 (the user, round 2): no counts or badges on the Fleet side — ← goes back to the agents without a number.
+  const agent = !!openInstanceOf(route) && !guestPage();
   const admin = useCanCreate();
   const canCreate = admin && !!newInstanceOpener;
   const pane = paneContext.usePane?.();
@@ -549,8 +594,12 @@ export function PanelHeader({ title, sub, children, headingRef, nav, notice, pag
   if (pane?.Header) return html`<${pane.Header} title=${title} sub=${sub} headingRef=${headingRef} nav=${nav} notice=${notice}
     pageControls=${pageControls} pageActions=${pageActions} />`;
   return html`<header data-trust="header" class=${`panel-head${shell.collapsed ? " collapsed" : ""}`}>
-    <button type="button" id="sbOpen" class="icon-btn sb-open" onClick=${() => (narrow() ? openDrawer() : toggleSidebar())}
-      aria-label=${narrow() ? t("app.openMenu") : t("app.expand")} title=${narrow() ? t("app.openMenu") : t("app.expand")} aria-controls="sidebar" aria-expanded=${shell.drawer ? "true" : "false"}><${Icon} name="menu" /></button>
+    ${back && narrow() && !agent ? html`<a id="sbOpen" class="icon-btn sb-open sb-back sb-up" href=${back.href} aria-label=${back.label} title=${back.label}
+      ><${Icon} name="menu" cls="ic-menu" /><${Icon} name="back" cls="ic-back" /></a>`
+    : html`<button type="button" id="sbOpen" class=${`icon-btn sb-open${agent ? " sb-back" : ""}`} onClick=${() => (narrow() ? openDrawer() : toggleSidebar())}
+      aria-label=${narrow() ? agent ? t("phoneNav.back") : t("app.openMenu") : t("app.expand")}
+      title=${narrow() ? agent ? t("phoneNav.back") : t("app.openMenu") : t("app.expand")} aria-controls="sidebar" aria-expanded=${shell.drawer ? "true" : "false"}><${Icon} name="menu" cls="ic-menu" />${agent
+        ? html`<${Icon} name="back" cls="ic-back" />` : null}</button>`}
     ${canCreate && shell.collapsed ? html`<button type="button" class="icon-btn sb-new" onClick=${requestNewInstance} aria-label=${t("app.newAgent")} title=${t("app.newAgent")}><${Icon} name="plus" /></button>` : null}
     ${searchOffered(admin) ? html`<button type="button" class="icon-btn sb-search" onClick=${() => openSearch()} aria-label=${t("app.search")} title=${t("app.searchTitle", searchShortcut())}><${Icon} name="search" /></button>` : null}
     <div class="panel-title"><h1 ref=${headingRef} tabindex="-1">${title}</h1>${sub ? html`<div class="panel-sub">${sub}</div>` : null}</div>
@@ -594,7 +643,7 @@ function BottomTabs({ route, viewOnly }) {
   // last tab), Settings.
   return html`<nav data-trust="navigation" class="tabs" aria-label=${t("app.menu")}>
     ${tab(chatHref, "chat", t("app.chat"), !!open || (!!route && route.panel === "chat"), anyAwaiting)}
-    ${tab(NEEDS_PATH, "inbox", t("app.needsTab"), route && route.panel === "needs", (app.needs || []).length + (app.proposals || []).length, t("app.needsCount", (app.needs || []).length + (app.proposals || []).length))}
+    ${tab(NEEDS_PATH, "inbox", t("app.needsTab"), route && route.panel === "needs", needsCount(app), t("app.needsCount", needsCount(app)))}
     ${tab(fleetEntryPath(route), "fleet", t("app.fleet"), route && route.panel === "fleet")}
     ${tab(settingsPath(), "settings", t("app.settings"), route && route.panel === "settings")}
   </nav>`;
@@ -650,15 +699,17 @@ const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Ma
 // #3511: the immutable diff stays in the Fleet's locale; this known line is display-only in the page's locale.
 // Own dictionary also works when app-i18n.js was cached before the Hub connection flow shipped.
 register("pendingHub", {
-  en: { connect: "Connect this Fleet to Hub {0} using your company account. Agent sharing stays separate." },
-  "zh-TW": { connect: "以公司帳號將這個 Fleet 連接到 Hub {0}。分享 Agent 需另外選擇。" },
+  en: { connect: "Connect this Fleet to Hub {0} using your organization account. Agent sharing stays separate." },
+  "zh-TW": { connect: "以組織帳號將這個 Fleet 連接到 Hub {0}。分享 Agent 需另外選擇。" },
 });
 // Optional presentation only. Own namespace works with a retained app-i18n.js; no new import is required.
 register("pendingSummary", {
   en: {
     "host_cli.install_confirm": "Install {0} on the AgEnD host",
-    "host_cli.update": "Update {0} on the AgEnD computer to {1}, the release AgEnD has audited (the registry's update command, run unattended). Only this CLI changes; nothing the page sent is run.",
-    "host_cli.update_latest": "Update {0} on the AgEnD computer to the LATEST release (not audited by AgEnD): the registry's update command for this CLI, run unattended; the CLI's own updater cannot choose a release. Only this CLI changes; nothing the page sent is run.",
+    "host_cli.update": "Update {0} on the AgEnD computer to {1}, the release AgEnD has audited (the registry's update command, run unattended). Only this CLI changes, using AgEnD's own command.",
+    "host_cli.update_latest": "Update {0} on the AgEnD computer to the LATEST release (not audited by AgEnD): the registry's update command for this CLI, run unattended; the CLI's own updater picks the release. Only this CLI changes, using AgEnD's own command.",
+    "host_cli.native_switch": "Switch Claude Code on the AgEnD computer from its npm install to Claude's native install: run claude.ai/install.sh for {0}, the release AgEnD has audited (unattended). The npm copy stays until you remove it in a separate step.",
+    "host_cli.npm_remove": "Remove the npm copy of Claude Code from the AgEnD computer (npm -g uninstall @anthropic-ai/claude-code, in that copy's own npm prefix). Only after `claude` already runs from the native install.",
     "runtime_cli.install": "Install {0} {1} on the paired Windows computer {2}: the version AgEnD pins, checked on that computer (its pinned hashes, the registry's signatures, the publisher's signature). Only this CLI is installed; nothing the page sent is run. That computer's owner's own switch still has to allow it.",
     "runtime_cli.update_latest": "If {0} is already on the paired Windows computer {1}, this updates it to the vendor's LATEST release (not audited by AgEnD): the Runtime downloads the release the vendor's own manifest names and checks its checksum and the publisher's signature on that computer before switching to it.",
     "hub.browserCertificate.replace": "Replace the Hub browser certificate. The member transport identity stays the same.",
@@ -674,14 +725,30 @@ register("pendingSummary", {
     "hub.preview.off": "Stop serving HTML previews on this Hub.",
     "hub.membership.enable": "Enable this fleet's Hub membership. Connecting and sharing an agent are separate choices.",
     "hub.membership.disable": "Disable this fleet's Hub membership. New Hub work and answer disclosure stop; existing agent conversations remain.",
-    "hub.companyJoin.confirm": "Connect this Fleet to Hub {0} using your company account. Agent sharing stays separate.",
-    "hub.companyJoin.repair": "Replace the saved identity of Hub {0} using the new company link. This does not connect a Fleet.",
+    "hub.companyJoin.confirm": "Connect this Fleet to Hub {0} using your organization account. Agent sharing stays separate.",
+    "hub.companyJoin.repair": "Replace the saved identity of Hub {0} using the new organization link. This does not connect a Fleet.",
     "general_location.confirm_host": "Run General on this host again? The Windows process must stop first. Its conversation is kept. General resumes this host’s saved conversation, or starts one if this host has none.",
-    "general_location.confirm_windows": "Run General on {0}? Its current process must stop first. The chat stays here. The host conversation is kept; Windows uses its own conversation. Pending or uncertain input will not be sent to the other conversation.",
+    "general_location.confirm_windows": "Run General on {0}? Its current process must stop first. The chat stays here. The host conversation is kept; Windows uses its own conversation. Waiting input stops at the switch: resend failed input if it still matters, and check uncertain input before resending it.",
     "general_location.history": "Host and Windows conversations stay separate. Switching does not copy or merge their history.",
     "hub.exposure.summary.share": "Share \"{0}\" with the Hub",
+    "hub.exposure.summary.contactLimited": "While answering a Hub question, this agent may not contact other agents",
+    "hub.exposure.summary.contactAllowed": "While answering a Hub question, this agent may contact other agents",
+    "hub.exposure.summary.classicRoom": "Share the agent of the ClassicBot room \"{0}\" with the Hub. People you allow on the Hub can ask it. Their questions and its answers are not posted in the room. It may use what people said in the room when it answers them. What it learns from Hub questions may also come up in the room.",
     "hub.exposure.summary.context": "Hub questions go to this agent's own conversation, with its folder and Settings tools",
     "hub.exposure.summary.revision": "Revision: {0}",
+    "hub.owner.summary.grant": "Allow {0} to ask \"{1}\" for {2}\u00a0days",
+    "hub.owner.summary.grantGroupNested": "Allow the group {0} in {1} (including nested groups) to ask \"{2}\" for {3}\u00a0days",
+    "hub.owner.summary.grantGroupDirect": "Allow the group {0} in {1} (direct members only) to ask \"{2}\" for {3}\u00a0days",
+    "hub.owner.summary.grantGroupNestedDn": "Allow the group {0} ({1}) in {2} (including nested groups) to ask \"{3}\" for {4}\u00a0days",
+    "hub.owner.summary.grantGroupDirectDn": "Allow the group {0} ({1}) in {2} (direct members only) to ask \"{3}\" for {4}\u00a0days",
+    "hub.owner.summary.grantTeam": "Allow the team \"{0}\" to ask \"{1}\" for {2}\u00a0days",
+    "hub.owner.summary.extend": "Extend access to \"{1}\" for {0}, so it ends {2}\u00a0days from now",
+    "hub.owner.summary.grantPerson": "Allow {0} ({1}) to ask \"{2}\" for {3}\u00a0days",
+    "hub.owner.summary.extendPerson": "Extend access to \"{2}\" for {0} ({1}), so it ends {3}\u00a0days from now",
+    "hub.owner.summary.resume": "Resume sharing \"{0}\"",
+    "hub.owner.summary.findable": "Let rooms find \"{0}\"",
+    "hub.owner.summary.previous": "Add back the people who could ask \"{0}\" before sharing stopped",
+    "hub.owner.summary.madeAs": "These changes are made as this Fleet's Hub owner.",
     "hub.pairing.summary.connect": "Connect this fleet to the Hub at {0}",
     "hub.pairing.summary.approval": "It asks the Hub's owner and administrator to approve it",
     "hub.pairing.summary.confirm": "Confirm the pairing fingerprint for {0}",
@@ -698,10 +765,12 @@ register("pendingSummary", {
   },
   "zh-TW": {
     "host_cli.install_confirm": "在 AgEnD 主機上安裝 {0}",
-    "host_cli.update": "在 AgEnD 這台電腦上把 {0} 更新到 {1}（AgEnD 稽核過的版本），使用登錄表裡的更新指令（無人值守執行）。只會更新這個 CLI；頁面送來的內容不會被執行。",
-    "host_cli.update_latest": "在 AgEnD 這台電腦上把 {0} 更新到「最新版」（未經 AgEnD 稽核）：使用登錄表裡這個 CLI 的更新指令（無人值守執行）；這個 CLI 自己的更新器無法指定版本。只會更新這個 CLI；頁面送來的內容不會被執行。",
+    "host_cli.update": "在 AgEnD 這台電腦上把 {0} 更新到 {1}（AgEnD 稽核過的版本），使用登錄表裡的更新指令（無人值守執行）。只會更新這個 CLI，使用 AgEnD 自己的指令。",
+    "host_cli.update_latest": "在 AgEnD 這台電腦上把 {0} 更新到「最新版」（未經 AgEnD 稽核）：使用登錄表裡這個 CLI 的更新指令（無人值守執行），版本由 CLI 自己的更新器決定。只會更新這個 CLI，使用 AgEnD 自己的指令。",
+    "host_cli.native_switch": "把 AgEnD 這台電腦上的 Claude Code 從 npm 安裝改成 Claude 的原生安裝：以 claude.ai/install.sh 安裝 {0}（AgEnD 稽核過的版本，無人值守執行）。npm 那份會留著，等你另外移除。",
+    "host_cli.npm_remove": "從 AgEnD 這台電腦移除 npm 安裝的 Claude Code（在那份所在的 npm 目錄執行 npm -g uninstall @anthropic-ai/claude-code）。只有在 `claude` 已經改用原生安裝時才會執行。",
     "runtime_cli.install": "在已配對的 Windows 電腦 {2} 上安裝 {0} {1}：AgEnD 固定的版本，並在那台電腦上檢查（固定的雜湊、registry 簽章、發行者簽章）。只會安裝這個 CLI；頁面送來的內容不會被執行。仍需要那台電腦主人自己的開關允許。",
-    "runtime_cli.update_latest": "如果已配對的 Windows 電腦 {1} 上已經有 {0}，這會把它更新到廠商的「最新版」（未經 AgEnD 稽核）：Runtime 會下載廠商自己的 manifest 指定的版本，並在那台電腦上檢查它的雜湊與發行者簽章，才會切換過去。",
+    "runtime_cli.update_latest": "如果已配對的 Windows 電腦 {1} 上已經有 {0}，這會把它更新到廠商的「最新版」（未經 AgEnD 稽核）：Runtime 會下載廠商自己的資訊清單指定的版本，並在那台電腦上檢查它的雜湊與發行者簽章，才會切換過去。",
     "hub.browserCertificate.replace": "更換 Hub 瀏覽器憑證；成員傳輸身分保持不變。",
     "hub.browserCertificate.fingerprint": "SHA-256 指紋：{0}",
     "hub.browserCertificate.expires": "到期時間：{0}",
@@ -715,14 +784,30 @@ register("pendingSummary", {
     "hub.preview.off": "停止在這個 Hub 提供 HTML 預覽。",
     "hub.membership.enable": "啟用這個 Fleet 的 Hub 成員功能。連接與分享 Agent 需另外選擇。",
     "hub.membership.disable": "停用這個 Fleet 的 Hub 成員功能。停止新的 Hub 工作與回答傳送；既有 Agent 對話會保留。",
-    "hub.companyJoin.confirm": "以公司帳號將這個 Fleet 連接到 Hub {0}。分享 Agent 需另外選擇。",
-    "hub.companyJoin.repair": "使用新的公司連結，更換 Hub {0} 已儲存的身分。這項操作不會連接 Fleet。",
+    "hub.companyJoin.confirm": "以組織帳號將這個 Fleet 連接到 Hub {0}。分享 Agent 需另外選擇。",
+    "hub.companyJoin.repair": "使用新的組織連結，更換 Hub {0} 已儲存的身分。這項操作不會連接 Fleet。",
     "general_location.confirm_host": "要讓 General 回到這台主機執行嗎？必須先停止 Windows 程序，其對話會保留。General 會繼續這台主機儲存的對話；若主機沒有既有對話，才開啟新對話。",
-    "general_location.confirm_windows": "要讓 General 在 {0} 執行嗎？必須先停止目前的程序。聊天位置不變。主機上的對話會保留，Windows 使用自己的對話。待處理或結果不明的輸入不會送到另一段對話。",
+    "general_location.confirm_windows": "要讓 General 在 {0} 執行嗎？必須先停止目前的程序。聊天位置不變。主機上的對話會保留，Windows 使用自己的對話。切換時等待中的輸入會停止：失敗且仍需要的請再送一次；結果不明的請先確認，再決定是否重送。",
     "general_location.history": "主機與 Windows 各自保留對話，切換時不會複製或合併對話紀錄。",
     "hub.exposure.summary.share": "將「{0}」分享給 Hub",
+    "hub.exposure.summary.contactLimited": "回答 Hub 提問時，這個 Agent 不能聯絡其他 Agent",
+    "hub.exposure.summary.contactAllowed": "回答 Hub 提問時，這個 Agent 可以聯絡其他 Agent",
+    "hub.exposure.summary.classicRoom": "將 ClassicBot 房間「{0}」的 Agent 分享給 Hub。你在 Hub 允許的人可以問它。他們的提問和它的回答不會貼到房間裡。它回答時，可能用到房間裡的人說過的內容。它從 Hub 提問中得知的內容，也可能在房間裡提到。",
     "hub.exposure.summary.context": "Hub 提問會送到這個 Agent 自己的對話，使用其資料夾與設定的工具",
     "hub.exposure.summary.revision": "修訂版本：{0}",
+    "hub.owner.summary.grant": "允許 {0} 向「{1}」提問，為期 {2}\u00a0天",
+    "hub.owner.summary.grantGroupNested": "允許 {1} 的群組 {0}（含巢狀群組）向「{2}」提問，為期 {3}\u00a0天",
+    "hub.owner.summary.grantGroupDirect": "允許 {1} 的群組 {0}（僅直接成員）向「{2}」提問，為期 {3}\u00a0天",
+    "hub.owner.summary.grantGroupNestedDn": "允許 {2} 的群組 {0}（{1}）（含巢狀群組）向「{3}」提問，為期 {4}\u00a0天",
+    "hub.owner.summary.grantGroupDirectDn": "允許 {2} 的群組 {0}（{1}）（僅直接成員）向「{3}」提問，為期 {4}\u00a0天",
+    "hub.owner.summary.grantTeam": "允許團隊「{0}」向「{1}」提問，為期 {2}\u00a0天",
+    "hub.owner.summary.extend": "延長 {0} 向「{1}」提問的權限，到 {2}\u00a0天後結束",
+    "hub.owner.summary.grantPerson": "允許 {0}（{1}）向「{2}」提問，為期 {3}\u00a0天",
+    "hub.owner.summary.extendPerson": "延長 {0}（{1}）向「{2}」提問的權限，到 {3}\u00a0天後結束",
+    "hub.owner.summary.resume": "繼續分享「{0}」",
+    "hub.owner.summary.findable": "讓房間可以找到「{0}」",
+    "hub.owner.summary.previous": "把停止分享前可以向「{0}」提問的人加回來",
+    "hub.owner.summary.madeAs": "這些變更會以這個 Fleet 的 Hub 擁有者身分進行。",
     "hub.pairing.summary.connect": "將這個 Fleet 連接到 {0} 的 Hub",
     "hub.pairing.summary.approval": "需要 Hub 的擁有者與管理員核准",
     "hub.pairing.summary.confirm": "確認 {0} 的配對指紋",
@@ -742,6 +827,8 @@ const pendingSummaryArguments = Object.fromEntries([
   ["host_cli.install_confirm", "s"],
   ["host_cli.update", "ss"],
   ["host_cli.update_latest", "s"],
+  ["host_cli.native_switch", "s"],
+  ["host_cli.npm_remove", ""],
   ["runtime_cli.install", "sss"],
   ["runtime_cli.update_latest", "ss"],
   ["hub.browserCertificate.replace", ""],
@@ -763,8 +850,24 @@ const pendingSummaryArguments = Object.fromEntries([
   ["general_location.confirm_windows", "s"],
   ["general_location.history", ""],
   ["hub.exposure.summary.share", "s"],
+  ["hub.exposure.summary.classicRoom", "s"],
+  ["hub.exposure.summary.contactLimited", ""],
+  ["hub.exposure.summary.contactAllowed", ""],
   ["hub.exposure.summary.context", ""],
   ["hub.exposure.summary.revision", "n"],
+  ["hub.owner.summary.grant", "ssn"],
+  ["hub.owner.summary.grantGroupNested", "sssn"],
+  ["hub.owner.summary.grantGroupDirect", "sssn"],
+  ["hub.owner.summary.grantGroupNestedDn", "ssssn"],
+  ["hub.owner.summary.grantGroupDirectDn", "ssssn"],
+  ["hub.owner.summary.grantTeam", "ssn"],
+  ["hub.owner.summary.extend", "ssn"],
+  ["hub.owner.summary.grantPerson", "sssn"],
+  ["hub.owner.summary.extendPerson", "sssn"],
+  ["hub.owner.summary.resume", "s"],
+  ["hub.owner.summary.findable", "s"],
+  ["hub.owner.summary.previous", "s"],
+  ["hub.owner.summary.madeAs", ""],
   ["hub.pairing.summary.connect", "s"],
   ["hub.pairing.summary.approval", ""],
   ["hub.pairing.summary.confirm", "s"],
@@ -775,10 +878,13 @@ const pendingSummaryArguments = Object.fromEntries([
   ["settings_confirm.summary.in_effect", "s"], ["settings_confirm.summary.inherit", "ns"], ["settings_confirm.summary.more", "n"],
 ]);
 function legacyPendingSummaryLine(line) {
-  const known = /^(?:Connect this Fleet to Hub (.+) using your company account\. Agent sharing stays separate\.|以公司帳號將這個 Fleet 連接到 Hub (.+)。分享 Agent 需另外選擇。)$/.exec(line);
+  const known = /^(?:Connect this Fleet to Hub (.+) using your (?:organization|company) account\. Agent sharing stays separate\.|以(?:組織|公司)帳號將這個 Fleet 連接到 Hub (.+)。分享 Agent 需另外選擇。)$/.exec(line);   // M-4040: the old wording too (an older server)
   return known ? t("pendingHub.connect", known[1] ?? known[2]) : line;
 }
-function pendingSummaryLine(line, descriptor) {
+/** S-333 (Prism #4898 P3): the argument of these keys that is a group's DN — the only text the card gives DN break points. */
+const PENDING_SUMMARY_DN_ARG = { "hub.owner.summary.grantGroupNestedDn": 1, "hub.owner.summary.grantGroupDirectDn": 1 };
+/** `dns`, when given, collects each DN argument and marks its place in the line (\u0000index\u0000) for pendingSummaryNodes. */
+function pendingSummaryLine(line, descriptor, dns) {
   if (typeof line !== "string") return line;
   if (descriptor != null) {
     if (descriptor.v !== 1 || descriptor.fallback !== line || !Array.isArray(descriptor.parts) || !descriptor.parts.length || descriptor.parts.length > 64) return legacyPendingSummaryLine(line);
@@ -791,13 +897,44 @@ function pendingSummaryLine(line, descriptor) {
         const shape = pendingSummaryArguments[part.key];
         if (part.args.length !== shape.length || !part.args.every((arg, i) => shape[i] === "s" ? typeof arg === "string" : typeof arg === "number" && Number.isFinite(arg))) return legacyPendingSummaryLine(line);
         units += part.args.reduce((sum, arg) => sum + String(arg).length, 0);
-        rendered.push(t(`pendingSummary.${part.key}`, ...part.args));
+        const dnAt = dns && Object.prototype.hasOwnProperty.call(PENDING_SUMMARY_DN_ARG, part.key) ? PENDING_SUMMARY_DN_ARG[part.key] : -1;
+        const args = dnAt < 0 ? part.args : part.args.map((arg, i) => i === dnAt ? `\u0000${dns.push(arg) - 1}\u0000` : arg);
+        rendered.push(t(`pendingSummary.${part.key}`, ...args));
       }
       if (units > 8192) return legacyPendingSummaryLine(line);
     }
     return rendered.join("");
   }
   return legacyPendingSummaryLine(line);
+}
+const unescapeSummary = text => text.replace(/\\([\\`*_~[\]()<>|])/g, "$1");
+/**
+ * S-333 (Prism #4898 P3): a group's DN with a break opportunity (<wbr>) after each comma that ends an RDN — not one
+ * escaped (`\,`, read in escape pairs so `\\,` still ends one) — so a long DN wraps there, not inside a word. The DN
+ * stays its raw text (Prism #4898 r2): the card's markdown unescape would turn `\\,` into what reads as `\,`.
+ */
+function dnBreaks(dn) {
+  const out = [];
+  let from = 0;
+  for (let i = 0; i < dn.length; i++) {
+    if (dn[i] === "\\") { i++; continue; }
+    if (dn[i] === "," && /^[A-Za-z][A-Za-z0-9-]*=/.test(dn.slice(i + 1))) { out.push(dn.slice(from, i + 1), html`<wbr />`); from = i + 1; }
+  }
+  out.push(dn.slice(from));
+  return out;
+}
+/** A summary line for the card: its text, with break points only inside the DN arguments (presentation only; chat's text is unchanged). */
+function pendingSummaryNodes(line, descriptor) {
+  const dns = [], text = String(pendingSummaryLine(line, descriptor, dns));
+  if (!dns.length) return unescapeSummary(text);
+  return text.split(/\u0000(\d+)\u0000/).map((piece, i) => i % 2 === 0 ? unescapeSummary(piece) : Number(piece) < dns.length ? dnBreaks(dns[Number(piece)]) : piece);
+}
+/** Presentation only: the server's canonical On summary identifies this irreversible consequence. */
+function pendingRequestContextEnable(p) {
+  if (p.section !== "access" || !Array.isArray(p.summary) || !Array.isArray(p.summary_i18n) || p.summary.length !== p.summary_i18n.length) return false;
+  const keys = p.summary_i18n.flatMap((line, index) => line?.v === 1 && line.fallback === p.summary[index] && Array.isArray(line.parts)
+    ? line.parts.filter(part => part && typeof part === "object" && Array.isArray(part.args) && part.args.length === 0).map(part => part.key) : []);
+  return keys.includes("requestContextControl.enableTitle") && keys.includes("requestContextControl.floorBefore");
 }
 export function PendingChanges({ inline = false } = {}) {
   const { pendingChanges } = useStore(appStore);
@@ -823,7 +960,8 @@ export function PendingChanges({ inline = false } = {}) {
       ${p.state === "pending" ? html`<span class="pending-left">${t("app.pendingLeft", mmss(p.deadline - NOW()))}</span>` : null}
       ${p.dismiss ? html`<button type="button" class="icon-btn" aria-label=${t("app.close")} title=${t("app.close")} onClick=${p.dismiss}><${Icon} name="close" size=${14} /></button>` : null}</div>
     ${p.label ? html`<div class="pending-label">${p.label}</div>` : null}
-    ${Array.isArray(p.summary) && p.summary.length ? html`<details class="pending-details"><summary>${t("pendingHost.details")}</summary><ul class="pending-summary">${p.summary.map((line, i) => html`<li key=${i}>${String(pendingSummaryLine(line, Array.isArray(p.summary_i18n) && p.summary_i18n.length === p.summary.length ? p.summary_i18n[i] : null)).replace(/\\([\\`*_~[\]()<>|])/g, "$1")}</li>`)}</ul></details>` : null}
+    ${pendingRequestContextEnable(p) ? html`<p class="notice warn">${t("pendingHost.requestContextFloor")}</p>` : null}
+    ${Array.isArray(p.summary) && p.summary.length ? html`<details class="pending-details" open=${Array.isArray(p.summary_i18n)&&p.summary_i18n.some(line=>line?.v===1&&Array.isArray(line.parts)&&line.parts.some(part=>part&&typeof part==="object"&&part.key==="hub.exposure.summary.classicRoom"))}><summary>${t("pendingHost.details")}</summary><ul class="pending-summary">${p.summary.map((line, i) => html`<li key=${i}>${pendingSummaryNodes(line, Array.isArray(p.summary_i18n) && p.summary_i18n.length === p.summary.length ? p.summary_i18n[i] : null)}</li>`)}</ul></details>` : null}
     ${p.state === "pending" ? html`<${PendingHow} p=${p} />` : null}
     ${(p.state === "applying" || p.state === "applied") && p.confirmation && p.confirmation.kind === "web" ? html`<p class="note">${t("app.pendingWeb")}</p>` : null}
     ${p.state !== "pending" && p.state !== "applying" && p.state !== "applied" ? html`<${PendingEnded} p=${p} />` : null}
@@ -864,6 +1002,7 @@ function whereText(where) {
 // would let it through — never "type this command on the host". The host's command stays folded under Advanced, a last resort.
 register("pendingHost", {
   en: {
+    requestContextFloor: "Once on, AgEnD can't go back to an older version.",
     no_chat: "This fleet has no chat app connected, so there is no General to send the confirm card to.",
     no_chat_do: "To confirm from Discord or Telegram instead, connect one in Settings → Chat & connections.",
     cross_platform: "This change affects chat apps on more than one platform, so no single General can confirm it.",
@@ -896,6 +1035,7 @@ register("pendingHost", {
     moreHost: "On the computer running AgEnD, open AgEnD in its own browser and press Apply now on this card.",
   },
   "zh-TW": {
+    requestContextFloor: "開啟後就不能再降回舊版 AgEnD。",
     no_chat: "這個 Fleet 沒有連接聊天平台，所以沒有 General 可以接收確認卡。",
     no_chat_do: "若要改從 Discord 或 Telegram 確認，請到「設定 → 聊天與連線」連接其中一個。",
     cross_platform: "這項變更涉及多個聊天平台，沒有單一的 General 可以確認。",
@@ -1008,7 +1148,7 @@ function PendingHow({ p }) {
   const mode = p.applyNow ? "apply" : p.confirmWithCode ? "code" : p.totpNotSetUp ? "setup" : p.onHost ? "link" : p.hostOnly ? "hostOnly" : "none";
   if (!cli && (mode === "none" || mode === "apply")) {
     const lead = c.kind === "posting" ? t("app.pendingPosting") : t("app.pendingChatWhere", whereText(c.where));
-    return html`<p class="note">${lead}</p>
+    return html`${!p.applyNow ? html`<p class="note">${lead}</p>` : null}
       ${p.applyNow ? html`<div class="pending-self"><span class="note">${t("app.pendingSelf")}</span>
         <button type="button" class="btn btn-sm btn-primary" onClick=${apply}>${t("app.pendingApplyNow")}</button></div>` : null}
       ${refused && !p.applyNow ? html`<p class="note" role="status">${t("app.pendingApplyRefused")}</p>` : null}
@@ -1117,7 +1257,7 @@ export function retryable(load) {
 }
 
 /** Shows the panel for the route, loading its module the first time; Retry is a real new attempt. */
-export function Outlet({ route, seq, panels }) {
+export function Outlet({ route, seq, panels, loading = null }) {
   const [attempt, setAttempt] = useState(0);
   const [, force] = useState(0);
   const entry = route ? panels.get(route.panel) : null;
@@ -1137,7 +1277,7 @@ export function Outlet({ route, seq, panels }) {
   // #3822: a panel that would not link (this tab is older than AgEnD) needs a reload, not a Retry that loads the same old copy.
   if (entry && entry.error && !entry.loading) return html`<div class="panel">${isStaleModuleError(entry.error) ? html`<${StaleTabPrompt} />`
     : html`<${ErrorState} onRetry=${() => setAttempt(n => n + 1)} />`}</div>`;
-  if (!entry || !entry.Component) return html`<div class="panel"><${Skeleton} lines=${4} /></div>`;
+  if (!entry || !entry.Component) return loading ?? html`<div class="panel"><${Skeleton} lines=${4} /></div>`;
   const C = entry.Component;
   return html`<${C} route=${route} navKey=${`${routeKey(route)}|${seq}|${lang()}`} />`;
 }
@@ -1198,6 +1338,22 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
   // A language switch re-renders everything and gives the panel a new lease (its key includes the language).
   useEffect(() => onLang(() => relang(n => n + 1)), []);
   useEffect(() => { closeDrawer(); }, [nav.seq]);
+  // ── Typing on a phone: the invariants (M-3265 — each of these broke at least once; every change here keeps all of them) ──
+  //  1. A keystroke moves nothing: a view reading that comes and goes with a key (the suggestion or candidate bar, a pan,
+  //     one full-height reading) changes neither the shell's height or place nor kb-open (#4011, #4026 M-3206).
+  //  2. A reading that holds DOWN_HOLD_MS (300 ms) — that reading itself, not the first one that differed — is followed; a
+  //     change of NUDGE_PX or less is no move while typing (M-3265: 注音 nudges the view on every key while candidates show).
+  //     The keyboard coming up (a keyboard shorter) and a turn (a new width) are followed at once (#4026).
+  //  3. Mid-composition the box is never under the keyboard or its candidate bar: a view that got shorter is followed (#4057
+  //     M-3244); the shell grows back only after compositionend.
+  //  4. With an IME, a character is not a move: growing back by a bar's height after a composition waits IME_GROW_HOLD_MS
+  //     (2 s), so the next character's bar comes first; when typing stops it goes back once (M-3265).
+  //  5. With the keyboard up the shell is the view itself (no band between the box and the keyboard: M-3111), and the
+  //     composer's box writes its height only when its line count changes (#4026).
+  // Pinned per keystroke by tests/web-typing-steady-m3265.test.ts and tests/web-keyboard-fit-3111.test.ts, and in the real app
+  // (WebKit) by smoke-phone-kb-steady, smoke-phone-ime-keyboard-m3244 and smoke-phone-typing-steady-m3265.
+  // M-3357: every past keyboard case, each with the fix undone as a revert that must turn its tests red, is
+  // scripts/ci/keyboard-suite.mjs (CI's keyboard-suite job; docs/dev/iphone-keyboard-suite.md) — a fix here adds its case.
   // The bottom tabs (and the line under the composer) give their room to the keyboard on a phone (#2478).
   useEffect(() => {
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
@@ -1211,40 +1367,285 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
     // Once up, the keyboard stays up while the field keeps focus: an IME's candidate bar (or the predictive row) coming and
     // going moves the view by tens of px on every keystroke, and must never take the tabs out and back. Only leaving the
     // field, or the view growing from its lowest by more than a keyboard (put away), takes it down. While an IME composes
-    // nothing changes at all; what the view says then is applied at compositionend — or as soon as the field it composes
+    // the keyboard's state does not change (the shell's height still follows a view that got shorter: M-3244, in fit);
+    // what the view says then is applied at compositionend — or as soon as the field it composes
     // in has lost focus or left the page (a composition can end without its compositionend: #2517 review).
-    let width = -1, tallest = 0, held = false, lowest = 0, upLowest = 0, composing = null;
+    let width = -1, tallest = 0, held = false, lowest = 0, upLowest = 0, composing = null, downSince = 0, downTimer = 0;
+    // beta.4 (the user, iPhone): a keystroke can move the view (the predictive or candidate bar, the caret panned into view)
+    // so that one reading says "no keyboard" while the field still has focus. Taken at its word, the keyboard came down and
+    // went up again on every key, and the page re-aligned each time. While the field keeps focus, "down" now has to hold
+    // for DOWN_HOLD_MS (judged again then); leaving the field still takes it down at once.
+    const DOWN_HOLD_MS = 300;
     const coarse = () => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+    // M-3111 (iPhone, alpha.4): with the keyboard up, and while it rises or falls, the shell is the visible view itself —
+    // its height and where the browser has panned it, set on the shell itself only then (its stylesheet height otherwise:
+    // no transform the rest of the time, so nothing fixed inside it moves; a browser without dvh is untouched). The page's own height
+    // (100dvh) is not that view then: iOS (under this page's interactive-widget=resizes-content) sized it a toolbar short of
+    // the keyboard, so the page's background showed between the composer and the keyboard, and on the way down it stayed
+    // short until the keyboard had gone, then snapped. Pinch-zoomed, the view is not the screen: nothing is set then.
+    // The keyboard rises and falls over a few hundred ms, and the view's resize comes when it has settled (iOS): for that
+    // long after a field gains or loses focus the shell follows the view every frame — both ways — instead of jumping.
+    const FOLLOW_MS = 800;
+    // M-3206 (the user, iPhone, beta.5): with "down" on hold, typing still flickered. While typing, iOS reports the view a
+    // little differently from key to key (the suggestion bar, a few px of pan) and the shell followed each reading — its
+    // height and its place — so the box (and what is above it) moved on every key and back. Once the keyboard has settled
+    // (past the follow window, the field still focused, the same width), the shell's height and place change only when a
+    // new reading has held for DOWN_HOLD_MS; one that comes and goes with a keystroke moves nothing. The keyboard coming up
+    // (the view a keyboard shorter) and a turn (a new width) are followed at once.
+    let raf = 0, followUntil = 0, fitH = 0, fitTop = 0, fitW = -1, moveSince = 0, moveTimer = 0;
+    // #4894: a touch tap's focus change, held until its click (focusChanged below). While one is held, no path (a resize,
+    // a pan, a follow frame) lays the shell out for the focus the tap moved: they would read the new activeElement and
+    // move the control before the click (Prism #4895). A focused text field is fitted at once regardless.
+    let tapAt = 0, tapTimer = 0, tapQueue = [];
+    const tapHeld = () => tapQueue.length > 0 && !isTextEntry(document.activeElement);
+    // M-4054 (the user's iPhone recording, home-screen app, 注音): turned to landscape and back, the next keyboard covered the
+    // composer for as long as it was up — while the header stayed put. iOS neither panned the page nor shrank the visual
+    // viewport: in a home-screen app WebKit's view goes stale after a turn (WebKit bugs 218983 and 259902), and the shell,
+    // which is the view's height while typing, stayed the whole screen. Safari tabs are not affected. So in a home-screen
+    // app, after a turn, a text field focused for STALE_MS on a touch screen with the view still at its tallest is taken as
+    // the keyboard iOS did not report: the shell is the tallest view less the keyboard this phone last showed in this
+    // orientation (kept on this device), or an estimate before one was seen. The first real keyboard reading ends it.
+    // Prism #4689: only where it is seen (an iOS home-screen app), only after a real turn between portrait and landscape at
+    // normal zoom (not a window resized in the same orientation, not a zoom), and only for the first time a field is typed in
+    // after it: leaving that field ends it, whatever came of it (WebKit 218983: one keyboard after the turn heals the view).
+    // Never while a keyboard is held through the turn (its view is real) or before the new width has a tallest view.
+    const STALE_MS = 700, KB_SEEN = "agend_kb_px";
+    let turned = false, focusedAt = 0, staleTimer = 0, facing = "", learned = null, settledKb = null, pendingKb = null;
+    const ios = () => typeof navigator !== "undefined" && (/iP(hone|ad|od)/.test(navigator.userAgent || "") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+    const standalone = () => (typeof navigator !== "undefined" && navigator.standalone === true)
+      || (typeof matchMedia === "function" && matchMedia("(display-mode: standalone)").matches);
+    const affected = () => ios() && standalone();
+    const unzoomed = () => Math.abs((Number(vv.scale) || 1) - 1) < 0.01;
+    const orientation = () => (vv.width > tallest ? "landscape" : "portrait");
+    // The keyboards this device reported, per orientation: read from storage once, kept in memory; the latest settled reading
+    // of an episode is written once, when its field is left (never on the typing path, never the largest ever seen).
+    const kbLearned = () => {
+      if (learned) return learned;
+      try { const v = JSON.parse(localStorage.getItem(KB_SEEN) || "{}"); learned = v && typeof v === "object" ? { ...v } : {}; } catch { learned = {}; }
+      return learned;
+    };
+    // Prism #4689: a keyboard is learned only once its reading has held DOWN_HOLD_MS at normal zoom — a closing keyboard's
+    // reading just before the field is left (the view half grown) is never kept.
+    const noteKb = (key, px) => {
+      const t = now();
+      if (pendingKb && t - pendingKb.since >= DOWN_HOLD_MS) settledKb = { key: pendingKb.key, px: pendingKb.px };
+      if (!pendingKb || pendingKb.key !== key || Math.abs(pendingKb.px - px) > NUDGE_PX) pendingKb = { key, px, since: t };
+    };
+    // A pending reading that stops being a keyboard (the view grew back, or a zoom) is retired: kept only if it had already
+    // held, never left to age into a settled one after it is gone (Prism #4689, third review).
+    const retireKb = () => {
+      if (pendingKb && now() - pendingKb.since >= DOWN_HOLD_MS) settledKb = { key: pendingKb.key, px: pendingKb.px };
+      pendingKb = null;
+    };
+    const keepKb = () => {
+      if (pendingKb && now() - pendingKb.since >= DOWN_HOLD_MS) settledKb = { key: pendingKb.key, px: pendingKb.px };
+      const last = settledKb; settledKb = null; pendingKb = null;
+      if (!last || Number(kbLearned()[last.key]) === last.px) return;
+      learned[last.key] = last.px;
+      try { localStorage.setItem(KB_SEEN, JSON.stringify(learned)); } catch { /* storage refused: kept in memory */ }
+    };
+    // Still typing, for the stand-in: a field has the focus, or the focus is passing from one text field to another (its
+    // focusout came, its focusin not yet) — the keyboard stays up then (Prism #4689).
+    const typingOn = (typing) => typing || (focusedAt > 0 && !leaving);
+    const unreported = (typing) => turned && typingOn(typing) && !held && tallest > 2 * KEYBOARD_MIN_PX && focusedAt > 0 && now() - focusedAt >= STALE_MS
+      && coarse() && unzoomed() && affected() && tallest - vv.height <= KEYBOARD_MIN_PX;
+    /** The view's height, or — the keyboard up but unreported (M-4054) — the tallest view less the keyboard. */
+    const viewHeight = (typing) => {
+      if (!unreported(typing)) return vv.height;
+      const seen = Number(kbLearned()[orientation()]);
+      const kb = seen > KEYBOARD_MIN_PX && seen < tallest * 0.75 ? seen : Math.round(tallest * (orientation() === "landscape" ? 0.6 : 0.43));
+      return Math.max(tallest - kb, Math.round(tallest / 4));
+    };
+    // M-3265 (the user, iPhone, beta.9: typing flickers again): with M-3244 the shell follows an IME's candidate bar (the view
+    // a bar shorter) mid-composition, and once the composition ended the bar went and the shell grew back after the 300 ms
+    // hold — so with 注音 every character moved the box twice: up for its bar, down after it was chosen. After a composition,
+    // the view growing back by no more than a bar waits IME_GROW_HOLD_MS from compositionend: the next character's
+    // composition (its bar again) comes first and nothing moves; when typing stops, the box goes back down once.
+    const IME_GROW_HOLD_MS = 2000;
+    // M-3265 (the same report, the user's detail: "each new 注音 key flickers while candidates are showing"): each key changes
+    // the candidate row, and the view with it, by a few px. #4026's hold counted from the first reading that differed, so once
+    // that was 300 ms old every later reading was taken at once — a move per key. Now a reading must itself hold (a reading
+    // more than NUDGE_PX away starts the hold again), and while typing a change of NUDGE_PX or less is no move at all.
+    const NUDGE_PX = 12;
+    let composedAt = -Infinity, pendH = 0, pendTop = 0;
+    const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const frame = typeof requestAnimationFrame === "function" ? requestAnimationFrame : null;
+    // M-3327 (the user's iPhone recording, beta.11): the shell no longer chases the browser's pan with translateY(offsetTop).
+    // iOS animates its pan (to show the box) and takes it back once the shell is the view's height; the transform followed
+    // the readings, not the pan on screen, so the header dropped to mid-screen over a black band, the box was pushed under
+    // the keyboard (which panned again: a runaway), then everything snapped back. The shell stays at the top, the view's
+    // height, and a pan is undone (scrollTo 0) — the box is in view without one.
+    const unpan = (top) => { if (top > 0 && typeof window.scrollTo === "function") { try { window.scrollTo(0, 0); } catch { /* not scrollable */ } } };
+    // M-3327: the keyboard going away (the field left for something that is not a text field): iOS reports the taller view
+    // only once the keyboard has gone (~350 ms), so following the view held the box mid-air over the page's background, then
+    // dropped it in one frame. Now the shell takes its full height (the tallest view at this width) at the focusout, easing
+    // down (data-kb-closing: app.css) while the keyboard slides away over it (the keyboard state is down already: no field).
+    // The ease lasts its own time once started (CLOSE_MS ≥ app.css's 0.26 s), whenever iOS's late reading comes: taking the
+    // attribute away mid-way would cut the transition short (a snap) — so the result never depends on the event order.
+    const CLOSE_MS = 320;
+    let leaving = false, closingUntil = 0;
+    const closing = (el, on) => { if (el?.setAttribute) { if (on) el.setAttribute("data-kb-closing", ""); else el.removeAttribute("data-kb-closing"); } };
+    const unfit = (el) => { if (el?.style) { el.style.removeProperty("height"); el.style.removeProperty("transform"); el.style.removeProperty("--view-h"); } closing(el, false); closingUntil = 0; };
+    const fit = () => {
+      const el = root.current;
+      if (!el?.style || tapHeld()) return;
+      // While typing (a text field focused on a touch screen) the shell keeps being the view, whatever the keyboard state
+      // says for the moment: a reading that dips must not hand the height back to the stylesheet for one frame.
+      const typingNow = coarse() && isTextEntry(document.activeElement);
+      const on = coarse() && (shellStore.get().keyboard || typingNow || now() < followUntil) && Math.abs((Number(vv.scale) || 1) - 1) < 0.01;
+      if (!on) { unfit(el); fitH = 0; fitTop = 0; fitW = -1; moveSince = 0; return; }
+      // M-3244 (the user, iPhone, Zhuyin): while an IME composes, the keyboard's state waits for compositionend (check) — the
+      // shell's height does not. The keyboard coming up, or its candidate bar, mid-composition made the view shorter while the
+      // shell kept the height it had (the whole screen, or the view before the bar), and the box sat under the keyboard for
+      // the whole composition. Composing, the shell follows a view that got shorter; it grows back only once the IME is done.
+      const composingNow = !!composing && composing.isConnected !== false && document.activeElement === composing;
+      const seen = Math.round(viewHeight(typingNow)), top = Math.max(0, Math.round(Number(vv.offsetTop) || 0)), w = Math.round(vv.width);
+      const h = composingNow && fitH && w === fitW && seen > fitH ? fitH : seen;
+      const settled = fitH && typingNow && w === fitW && now() >= followUntil;
+      if (settled && Math.abs(h - fitH) <= NUDGE_PX && Math.abs(top - fitTop) <= NUDGE_PX) { moveSince = 0; return; }   // a nudge
+      // M-3327: a pan of a keyboard's height is the keyboard coming up (a tap on a box that already had the focus: no focus
+      // event, so no follow window), never a key's nudge — undone at once, like the keyboard's own height.
+      if (settled && (h !== fitH || top !== fitTop) && !(fitH - h > KEYBOARD_MIN_PX) && !(top - fitTop > KEYBOARD_MIN_PX)) {
+        if (!moveSince || Math.abs(h - pendH) > NUDGE_PX || Math.abs(top - pendTop) > NUDGE_PX) { moveSince = now(); pendH = h; pendTop = top; }
+        const held = DOWN_HOLD_MS - (now() - moveSince);
+        const growWait = h > fitH && h - fitH <= KEYBOARD_MIN_PX ? composedAt + IME_GROW_HOLD_MS - now() : 0;
+        if (held > 0 || growWait > 0) {                                // not held yet: the shell stays as it is
+          // Held, but a grow after a composition still waits: the place (a pan) is followed now, the height later.
+          if (held <= 0 && Math.abs(top - fitTop) > NUDGE_PX) { fitTop = top; unpan(top); }
+          const left = held > 0 ? held : growWait;
+          if (!moveTimer && typeof setTimeout === "function") moveTimer = setTimeout(() => { moveTimer = 0; fit(); }, left + 20);
+          return;
+        }
+      }
+      moveSince = 0;
+      // A reading that says "down" while the field keeps focus is on hold (below): until it holds, the shell keeps the height
+      // it had, so the box does not drop under a keyboard that is still there.
+      const pending = downSince && now() - downSince < DOWN_HOLD_MS && fitH;
+      // Leaving the field: the full height at once (not the view, which is still the keyboard's for a while).
+      // Leaving the field: the full height whatever the view says. Eased only while the view still says keyboard (iOS's
+      // reading comes once it has gone: then the keyboard is still on screen, sliding away over the shell); a view already
+      // grown (its reading came first) means the keyboard has gone — at once.
+      const left = leaving && !typingNow && !composingNow;
+      const gone = left && tallest > h;
+      if (gone && !(now() < closingUntil) && tallest - fitH > KEYBOARD_MIN_PX) closingUntil = now() + CLOSE_MS;
+      fitH = gone ? tallest : left ? h : pending ? fitH : h;
+      fitTop = top; fitW = w;
+      closing(el, now() < closingUntil);
+      el.style.setProperty("height", `${fitH}px`);
+      el.style.setProperty("--view-h", `${fitH}px`);   // M-4055: the composer's box keeps to this view (app.css)
+      el.style.removeProperty("transform");
+      unpan(top);
+    };
+    const follow = () => {
+      if (!frame || !coarse()) return;
+      followUntil = now() + FOLLOW_MS;
+      if (raf) return;
+      const step = () => { raf = 0; check(); if (now() < followUntil) raf = frame(step); };
+      raf = frame(step);
+    };
     const check = () => {
-      if (composing && composing.isConnected !== false && document.activeElement === composing) return;
+      if (tapHeld()) return;
+      if (composing && composing.isConnected !== false && document.activeElement === composing) { fit(); return; }
       composing = null;
-      const w = Math.round(vv.width), h = vv.height;
       const typing = coarse() && isTextEntry(document.activeElement);
+      const w = Math.round(vv.width), h = vv.height;
       if (w !== width) {                                              // turned, or a new width: measured again
         held = width !== -1 && typing && shellStore.get().keyboard;
-        width = w; tallest = 0; lowest = h;
+        // M-4054: a turn is a change between portrait and landscape at normal zoom (not the first measure, not a resize).
+        const face = vv.width > vv.height ? "landscape" : "portrait";
+        if (facing && face !== facing && unzoomed() && !typing) turned = true;
+        facing = face; width = w; tallest = 0; lowest = h;
       }
+      if (!held) tallest = Math.max(tallest, window.innerHeight || 0, typing ? 0 : h);   // the view itself only when not typing
+      // M-4054: a real keyboard reading ends the stand-in; on the affected platform it is remembered for this orientation.
+      const reading = typing && tallest > 0 && tallest - h > KEYBOARD_MIN_PX;
+      if (reading) turned = false;
+      if (reading && affected() && unzoomed()) noteKb(orientation(), Math.round(tallest - h)); else retireKb();
+      const shown = viewHeight(typing);                                // what the person sees: h, or the stand-in (M-4054)
       if (held) {
         lowest = Math.min(lowest, h);
         if (!typing || h - lowest > KEYBOARD_MIN_PX) held = false;    // left the field, or the keyboard was put away
       }
-      if (!held) tallest = Math.max(tallest, window.innerHeight || 0, typing ? 0 : h);   // the view itself only when not typing
       const was = shellStore.get().keyboard;
-      let up = held || keyboardUp(h, tallest, typing);
+      // The stand-in stays up while the focus passes from one text field to another (typingOn: Prism #4689).
+      let up = held || keyboardUp(shown, tallest, typing || unreported(typing));
       if (!up && was && typing && h - upLowest <= KEYBOARD_MIN_PX) up = true;          // a bar's height, not the keyboard
+      if (!up && was && typing) {                                                      // still in the field: "down" must hold
+        if (!downSince) downSince = now();
+        if (now() - downSince < DOWN_HOLD_MS) {
+          up = true;
+          if (!downTimer && typeof setTimeout === "function") downTimer = setTimeout(() => { downTimer = 0; check(); }, DOWN_HOLD_MS + 20);
+        }
+      } else downSince = 0;
       upLowest = up ? (was ? Math.min(upLowest, h) : h) : 0;
       if (up !== was) shellStore.set({ keyboard: up });
+      fit();
+    };
+    // #4894 (a phone's first tap on a tab, right after typing in a search, did nothing): a tap moves the focus at its
+    // mousedown, and the shell refitted there (the keyboard going down, the follow window) moved the control under the
+    // finger before its mouseup, so the click landed on the parent. A focus change that a touch-screen tap makes is taken
+    // after that tap's click (or TAP_MS at most, if no click comes); one with no tap (a key, a script) at once, as before.
+    // The focus reaching a text field (its keyboard coming up, or staying up from field to field) is never held: what was
+    // held is taken first, then it, at once.
+    // Only a touch (or pen) pointer arms it: a mouse on a touch-capable device doesn't. A cancelled touch (a scroll took it)
+    // or a key ends it, so a keyboard's focus that follows is taken at once (Prism #4895).
+    const TAP_MS = 350;
+    const tapped = (e) => { if (coarse() && (e?.pointerType === "touch" || e?.pointerType === "pen")) tapAt = now(); };
+    const untapped = () => { tapAt = 0; if (tapQueue.length) flushTap(); };
+    const flushTap = () => {
+      if (tapTimer && typeof clearTimeout === "function") clearTimeout(tapTimer);
+      tapTimer = 0; tapAt = 0;
+      const queue = tapQueue; tapQueue = [];
+      for (const run of queue) run();
+    };
+    const clicked = () => { if (tapQueue.length && typeof setTimeout === "function") setTimeout(flushTap, 0); else tapAt = 0; };
+    // M-3327: a focusout whose focus goes to another text field is not the keyboard going away (it stays up).
+    const focusChanged = (e) => {
+      const toText = e?.type === "focusin" ? isTextEntry(e.target) : isTextEntry(e?.relatedTarget);
+      if (toText) { if (tapQueue.length) flushTap(); focusTaken(e); return; }
+      if (tapAt && now() - tapAt < TAP_MS && typeof setTimeout === "function") {
+        tapQueue.push(() => focusTaken(e));
+        if (!tapTimer) tapTimer = setTimeout(flushTap, TAP_MS);
+        return;
+      }
+      focusTaken(e);
+    };
+    const focusTaken = (e) => {
+      leaving = e?.type === "focusout" && !isTextEntry(e.relatedTarget);
+      // M-4054: when a text field took the focus — judged again STALE_MS later, as no reading of the view may come.
+      if (e?.type === "focusin" && isTextEntry(e.target)) {
+        // From one text field to another with the stand-in already up: it stays (the keyboard never went down).
+        if (!(focusedAt > 0 && now() - focusedAt >= STALE_MS)) focusedAt = now();
+        if (staleTimer && typeof clearTimeout === "function") clearTimeout(staleTimer);
+        if (typeof setTimeout === "function") staleTimer = setTimeout(() => { staleTimer = 0; check(); }, STALE_MS + 20);
+      } else if (leaving) { focusedAt = 0; turned = false; keepKb(); }   // the episode after the turn is over
+      check(); follow();
     };
     const start = (e) => { composing = (e && e.target) || document.activeElement || null; };
-    const end = () => { composing = null; check(); };
+    const end = () => { composing = null; composedAt = now(); check(); };
     check();
     vv.addEventListener("resize", check);
-    document.addEventListener("focusin", check);
-    document.addEventListener("focusout", check);
+    vv.addEventListener("scroll", fit);
+    document.addEventListener("focusin", focusChanged);
+    document.addEventListener("focusout", focusChanged);
+    document.addEventListener("pointerdown", tapped, true);
+    document.addEventListener("pointerup", tapped, true);
+    document.addEventListener("pointercancel", untapped, true);
+    document.addEventListener("keydown", untapped, true);
+    document.addEventListener("click", clicked, true);
     document.addEventListener("compositionstart", start, true);
     document.addEventListener("compositionend", end, true);
     return () => {
-      vv.removeEventListener("resize", check); document.removeEventListener("focusin", check); document.removeEventListener("focusout", check);
+      vv.removeEventListener("resize", check); vv.removeEventListener("scroll", fit); document.removeEventListener("focusin", focusChanged); document.removeEventListener("focusout", focusChanged);
+      document.removeEventListener("pointerdown", tapped, true); document.removeEventListener("pointerup", tapped, true); document.removeEventListener("click", clicked, true);
+      document.removeEventListener("pointercancel", untapped, true); document.removeEventListener("keydown", untapped, true);
+      if (tapTimer && typeof clearTimeout === "function") clearTimeout(tapTimer);
+      tapQueue = [];
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      if (downTimer && typeof clearTimeout === "function") clearTimeout(downTimer);
+      if (moveTimer && typeof clearTimeout === "function") clearTimeout(moveTimer);
+      if (staleTimer && typeof clearTimeout === "function") clearTimeout(staleTimer);
+      unfit(root.current);
       document.removeEventListener("compositionstart", start, true); document.removeEventListener("compositionend", end, true);
     };
   }, []);
@@ -1252,7 +1653,9 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
   // AgEnD Hub P1 (S3b): a Hub workspace has none of the fleet's lines, rails, tabs or bars (their endpoints are the fleet's).
   const hub = hubMarks().hub;
   const popout = shell.popout === true && !!openInstanceOf(nav.route);
-  const cls = ["shell", popout ? "chat-popout" : "", shell.collapsed ? "sb-collapsed" : "", shell.drawer ? "sb-open" : "", shell.keyboard ? "kb-open" : "", guest ? "guest" : ""].filter(Boolean).join(" ");
+  // M-3115: an agent's own pages (its chat, View, Log, Details) — a phone shows them without the bottom tabs.
+  const inAgent = !!openInstanceOf(nav.route) && !guest;
+  const cls = ["shell", popout ? "chat-popout" : "", shell.collapsed ? "sb-collapsed" : "", shell.drawer ? "sb-open" : "", shell.keyboard ? "kb-open" : "", guest ? "guest" : "", inAgent ? "in-agent" : ""].filter(Boolean).join(" ");
   return html`<div ref=${root} class=${cls}>
     <a data-trust="navigation" class="skip" href="#main">${t("app.skip")}</a>
     ${popout ? null : html`<${Sidebar} route=${nav.route} onNewInstance=${onNewInstance} viewOnly=${viewOnly} />`}

@@ -13,6 +13,12 @@ import { fire, settle } from "./helpers/mini-dom.js";
 import type { AppPage } from "./helpers/app-harness.js";
 // @ts-expect-error — a page module: plain JS, no declarations (as the other ../src/ui imports)
 import { CHAT_COMMANDS, needsArgument, paletteFor, parseCommandLine } from "../src/ui/chat-commands.js";
+// M-3770: an update launch proves the machine's pre-flight first (#4480 §4); here the machine is one that may update
+// itself, and no probe (npm, systemctl) runs.
+vi.mock("../src/update-readiness.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../src/update-readiness.js")>();
+  return { ...real, runUpdatePreflight: vi.fn(async () => real.summarize([{ id: "P1", ok: true }, { id: "P2", ok: true }, { id: "P3", ok: true }, { id: "P4", ok: true }, { id: "P8", ok: true }, { id: "P9", ok: true }], Date.now())) };
+});
 
 describe("the palette's rules (pure)", () => {
   it("opens on a leading '/' and only while the command's name is typed; filters by prefix", () => {
@@ -25,7 +31,7 @@ describe("the palette's rules (pure)", () => {
     expect(parseCommandLine("/compact keep the notes")).toEqual({ command: "compact", args: "keep the notes" });
     expect(parseCommandLine("  /ctx  ")).toEqual({ command: "ctx", args: "" });
     expect(parseCommandLine("/steer line one\nline two")).toEqual({ command: "steer", args: "line one\nline two" });
-    for (const d of ["/raw ls", "/status", "/foo", "hello /ctx", "/ctxx", "/compact-x", "/"]) expect(parseCommandLine(d), d).toBeNull();
+    for (const d of ["/raw ls", "/foo", "hello /ctx", "/ctxx", "/compact-x", "/"]) expect(parseCommandLine(d), d).toBeNull();
     expect([needsArgument("btw"), needsArgument("steer"), needsArgument("save"), needsArgument("compact"), needsArgument("ctx")]).toEqual([true, true, true, false, false]);
   });
 });
@@ -77,19 +83,67 @@ describe("the chat's commands (the real page modules)", () => {
     const sends = () => fx.calls.filter((c) => c.path === "/ui/send");
     /** Run the timers set for `ms` so far (each once). */
     const elapse = async (ms: number) => { for (const t of timers.splice(0).filter((x) => { const due = x.ms === ms; if (!due) timers.push(x); return due; })) t.fn(); await settle(); };
-    return { p, fx, box, type, key, commands, sends, panel, stream, timers, elapse, card: () => p.root.querySelector(".cmd-card"), options: () => p.root.querySelectorAll(".cmd-palette li[role=option]") };
+    return { p, fx, box, type, key, commands, sends, panel, stream, timers, elapse, card: () => p.root.querySelector(".cmd-card"), options: () => p.root.querySelectorAll(".cmd-palette li[role=option]"),
+      menu: () => p.root.querySelector(".model-menu") };   // M-3166 PR 3: /model's list is a menu
   }
 
   it("M-2731: title Refresh and separate More are typed actions; failed refresh retains selected model chips", async () => {
     const c = await chatPage({ model: "sonnet" });
     c.fx.respond = (_path: string, body: any) => body?.action ? { error: "offline" } : { choices: { current: "sonnet", options: [{ id: "sonnet", label: "Sonnet" }], actions: ["refresh", "more"] } };
     await c.type("/model"); await c.key("Enter");
-    expect(c.card().querySelector('.cmd-choices .current')!.getAttribute("aria-current")).toBe("true");
-    const refresh = c.card().querySelector('.cmd-head [data-model-action="refresh"]'); expect(refresh).not.toBeNull();
-    expect(c.card().querySelector('.cmd-choices [data-model-action]')).toBeNull();
+    expect(c.menu().querySelector('.model-menu-row.on')!.getAttribute("aria-checked")).toBe("true");
+    const refresh = c.menu().querySelector('.model-menu-head [data-model-action="refresh"]'); expect(refresh).not.toBeNull();
+    expect(c.menu().querySelector('.model-menu-row[data-model-action]')).toBeNull();
+    expect(c.menu().querySelector('[data-model-action="more"]')).not.toBeNull();   // More: its own action, apart from the rows
     fire(refresh, "click"); await settle(8);
     expect(c.commands().at(-1)!.body).toEqual({ instance: "w", command: "model", action: "refresh" });
-    expect(c.card().textContent).toContain("offline"); expect(c.card().querySelector('.cmd-choices .current')).not.toBeNull();
+    expect(c.menu().textContent).toContain("offline"); expect(c.menu().querySelector('.model-menu-row.on')).not.toBeNull();
+  });
+
+  it("M-3425 offers system commands and renders report values as safe text", async () => {
+    const c = await chatPage();
+    await c.type("/sysinfo");
+    expect(c.options().map((o: any) => o.id)).toContain("cmd-sysinfo");
+    c.fx.respond = () => ({ report: { title: "System information", columns: ["Metric", "Value"], rows: [["Example", "<img src=x onerror=alert(1)>"]], notes: ["No live processes"] } });
+    await c.key("Enter");
+    expect(c.commands().at(-1)?.body).toEqual({ instance: "w", command: "sysinfo" });
+    expect(c.card().querySelector(".cmd-report")?.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(c.card().querySelector("img")).toBeNull();
+    expect(c.sends()).toEqual([]);
+  });
+
+  it.each(["close", "escape"])("M-3425 scale: filters 80 entries and restores trigger focus after %s without rerunning", async dismiss => {
+    const c = await chatPage();
+    c.fx.respond = () => ({ report: { title: "Fleet status", columns: ["Instance", "Backend", "Model", "Ctx", "Effort", "State"],
+      rows: Array.from({ length: 80 }, (_, i) => ["example-worker-" + i, "codex", "example-model", "-", "medium", i % 2 ? "paused" : "idle"]),
+      notes: ["Paused instances: 40"],
+    } });
+    await c.type("/status"); await c.key("Enter");
+    expect(c.card().querySelector(".cmd-report-count")?.textContent).toContain("80");
+    const search = c.card().querySelector('.cmd-report input[type="search"]');
+    expect(search).not.toBeNull();
+    search.value = "worker-79"; fire(search, "input"); await settle();
+    expect(c.card().querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(c.card().querySelector("tbody").textContent).toContain("example-worker-79");
+    const trigger = c.card().querySelector("[data-report-expand]");
+    trigger.focus();
+    fire(trigger, "click"); await settle();
+    expect(c.card().querySelector("dialog")).not.toBeNull();
+    expect(c.card().querySelectorAll("tbody tr")).toHaveLength(1);
+    if (dismiss === "close") fire(c.card().querySelector(".dlg-x"), "click");
+    else fire(c.card().querySelector("dialog"), "cancel");
+    await settle();
+    expect(c.card().querySelector("dialog")).toBeNull();
+    expect(c.p.root.ownerDocument.activeElement).toBe(c.card().querySelector("[data-report-expand]"));
+    const again = c.card().querySelector('.cmd-report input[type="search"]');
+    expect(again.value).toBe("worker-79");
+    again.value = "no such entry"; fire(again, "input"); await settle();
+    expect(c.card().querySelectorAll("tbody tr")).toHaveLength(0);
+    expect(c.card().textContent).toContain("No matching entries");
+    again.value = ""; fire(again, "input"); await settle();
+    expect(c.card().querySelectorAll("tbody tr")).toHaveLength(80);
+    expect(c.commands()).toHaveLength(1);
+    expect(c.sends()).toEqual([]);
   });
 
   it("M-2738 (D3): /update + Enter opens AgEnD's Update dialog — never a message or an agent command", async () => {
@@ -232,8 +286,9 @@ describe("the chat's commands (the real page modules)", () => {
     c.fx.respond = (path: string, body: any) => (path !== "/ui/command" ? {} : body.args ? { text: `Model set to ${body.args}` }
       : { choices: { current: "a", options: [{ id: "a", label: "✓ Alpha" }, { id: "b", label: "Beta" }] } });
     await c.type("/model"); await c.key("Enter");
-    const opts = c.card().querySelectorAll(".cmd-choices .btn");
-    expect(opts.map((b: any) => [b.textContent, b.getAttribute("aria-current")])).toEqual([["Alpha", "true"], ["Beta", null]]);
+    expect(c.card(), "the list is a menu, not the card").toBeNull();
+    const opts = c.menu().querySelectorAll(".model-menu-row");
+    expect(opts.map((b: any) => [b.querySelector("b").textContent, b.getAttribute("aria-checked")])).toEqual([["Alpha", "true"], ["Beta", "false"]]);
     fire(opts[1], "click"); await settle();
     expect(c.commands().at(-1)!.body).toEqual({ instance: "w", command: "model", args: "b" });
     expect(c.card().querySelector(".cmd-text").textContent).toBe("Model set to b");
@@ -243,61 +298,112 @@ describe("the chat's commands (the real page modules)", () => {
     expect(c.card().className).toContain("bad");
   });
 
-  describe("a phone's model list with each model's effort (AGEND-176)", () => {
+  // A discovery that outlasts the menu's wait ends behind the open menu; the `models` event is the menu's cue to read again.
+  describe("the open /model menu and a late `models` event", () => {
+    const rows = (c: any) => c.menu().querySelectorAll(".model-menu-row").map((b: any) => b.querySelector("b").textContent);
+    async function open(c: any, first: unknown) {
+      let list: any = first; const reads: any[] = [];
+      c.fx.respond = (path: string, body: any) => { if (path === "/ui/command") reads.push(body); return path !== "/ui/command" ? {} : body.args ? { text: `Model set to ${body.args}` } : { choices: list }; };
+      await c.type("/model"); await c.key("Enter");
+      return { reads, later(next: unknown) { list = next; } };
+    }
+    it("an empty menu fills when discovery ends — without closing it or pressing Refresh", async () => {
+      const c = await chatPage();
+      const m = await open(c, { current: "a", options: [], actions: ["refresh"] });
+      expect(rows(c)).toEqual([]);
+      m.later({ current: "a", options: [{ id: "a", label: "✓ Alpha" }, { id: "b", label: "Beta" }], actions: ["refresh"] });
+      c.stream.emit("models", { backend: "claude-code" }); await settle(8);
+      expect(rows(c)).toEqual(["Alpha", "Beta"]);
+      expect(c.p.root.querySelector(".model-menu")).not.toBeNull();
+      expect(m.reads.every((b: any) => !b.action && !b.args)).toBe(true);           // the plain read: no Refresh, nothing applied
+    });
+    it("a stale list is replaced; another backend's event reads nothing", async () => {
+      const c = await chatPage();
+      const m = await open(c, { current: "a", options: [{ id: "a", label: "✓ Alpha" }], actions: ["refresh"] });
+      c.stream.emit("status", { uptime: 1, instances: [inst("w")] });
+      m.later({ current: "a", options: [{ id: "a", label: "✓ Alpha" }, { id: "c", label: "Gamma" }], actions: ["refresh"] });
+      c.stream.emit("models", { backend: "codex" }); await settle(8);
+      expect(rows(c)).toEqual(["Alpha"]); expect(m.reads).toHaveLength(1);
+      c.stream.emit("models", { backend: "claude-code" }); await settle(8);
+      expect(rows(c)).toEqual(["Alpha", "Gamma"]);
+    });
+    it("a read that comes back after the person picked a model, or closed the menu, changes nothing", async () => {
+      const c = await chatPage();
+      let release: (v: unknown) => void = () => {}; let held = false;
+      c.fx.respond = (path: string, body: any) => path !== "/ui/command" ? {} : body.args ? { text: `Model set to ${body.args}` }
+        : held ? new Promise((r) => { release = r; }) : { choices: { current: "a", options: [{ id: "a", label: "✓ Alpha" }, { id: "b", label: "Beta" }], actions: ["refresh"] } };
+      await c.type("/model"); await c.key("Enter");
+      held = true; c.stream.emit("models", { backend: "claude-code" }); await settle(8);
+      held = false; fire(c.menu().querySelectorAll(".model-menu-row")[1], "click"); await settle(8);
+      release({ choices: { current: "a", options: [{ id: "x", label: "Stale" }], actions: ["refresh"] } }); await settle(8);
+      expect(c.p.root.querySelector(".model-menu"), "the pick's card is not replaced by the late list").toBeNull();
+      expect(c.card().querySelector(".cmd-text").textContent).toBe("Model set to b");
+      // …and a menu dismissed while its read is out stays dismissed
+      await c.type("/model"); await c.key("Enter");
+      held = true; c.stream.emit("models", { backend: "claude-code" }); await settle(8);
+      fire(c.p.root.querySelector(".model-menu-scrim"), "click"); await settle(8);
+      release({ choices: { current: "a", options: [{ id: "x", label: "Stale" }] } }); await settle(8);
+      expect(c.p.root.querySelector(".model-menu")).toBeNull();
+    });
+    it("the 'more' view and /backend's steps are not read again", async () => {
+      const c = await chatPage();
+      const m = await open(c, { current: "a", options: [{ id: "a", label: "✓ Alpha" }], actions: ["refreshAll"] });
+      c.stream.emit("models", { backend: "claude-code" }); await settle(8);
+      expect(m.reads).toHaveLength(1);
+    });
+  });
+
+  // #4003 review: the menu is /model's list. A model being switched to — a pick from the menu, or a typed "/model <id>" — is
+  // the card while it runs, never an empty "Loading models…" menu placed by the last control clicked.
+  it("a pick in flight, or a typed /model <id>: the card while it runs, not the menu", async () => {
+    const c = await chatPage();
+    let release: (v: unknown) => void = () => {};
+    c.fx.respond = (path: string, body: any) => (path !== "/ui/command" ? {} : body.args ? new Promise((r) => { release = r; })
+      : { choices: { current: "a", options: [{ id: "a", label: "✓ Alpha" }, { id: "b", label: "Beta" }] } });
+    await c.type("/model"); await c.key("Enter");
+    fire(c.menu().querySelectorAll(".model-menu-row")[1], "click"); await settle();
+    expect([!!c.p.root.querySelector(".model-menu"), !!c.card()], "picked: switching shows as the card").toEqual([false, true]);
+    release({ text: "Model set to b" }); await settle();
+    expect(c.card().querySelector(".cmd-text").textContent).toBe("Model set to b");
+    await c.type("/model a"); await c.key("Enter");
+    expect([!!c.p.root.querySelector(".model-menu"), !!c.card()], "typed with an id: the card").toEqual([false, true]);
+    release({ text: "Model set to a" }); await settle();
+  });
+
+  // M-3166 PR 3 (the user's OK of round 2): the model in use's effort is one segmented row in the menu (it replaced the
+  // phone's per-model "›" list): /effort <level> alone. Another model's effort is chosen after switching to it.
+  describe("the menu's effort (AGEND-176, M-3166)", () => {
     const options = [
       { id: "a", label: "✓ Alpha", effort: { levels: ["low", "medium", "high", "xhigh"], current: "medium" } },
       { id: "b", label: "Beta", effort: { levels: ["low", "high"], current: null } },
       { id: "c", label: "Gamma" },
     ];
-    const open = async () => {
+    const open = async (current = "a") => {
       const c = await chatPage();
-      c.fx.respond = (path: string, body: any) => (path !== "/ui/command" ? {} : body.args ? { text: `ok ${body.command} ${body.args}` } : { choices: { current: "a", options } });
+      c.fx.respond = (path: string, body: any) => (path !== "/ui/command" ? {} : body.args ? { text: `ok ${body.command} ${body.args}` } : { choices: { current, options } });
       await c.type("/model"); await c.key("Enter");
       return c;
     };
-    const rows = (c: any) => c.card().querySelectorAll(".cmd-choices > .cmd-choice, .cmd-choices > .btn");
+    const levels = (c: any) => c.menu().querySelectorAll(".model-menu-seg button");
 
-    it("a model with an effort has its row's effort and a ›; one without is the plain button; the model button still applies it", async () => {
+    it("one row per model; the model in use's efforts, the set one pressed; a model button applies it", async () => {
       const c = await open();
-      expect(rows(c).map((r: any) => r.textContent.replace(/\s+/g, " ").trim())).toEqual(["AlphaMedium ›", "BetaAuto ›", "Gamma"]);
-      const go = c.card().querySelectorAll(".cmd-effort-go");
-      expect(go).toHaveLength(2);
-      expect(go[1].getAttribute("aria-label")).toContain("Beta");
-      fire(rows(c)[1].querySelector(".btn"), "click"); await settle();
+      expect(c.menu().querySelectorAll(".model-menu-row").map((r: any) => r.querySelector("b").textContent)).toEqual(["Alpha", "Beta", "Gamma"]);
+      expect(levels(c).map((b: any) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["Low", "false"], ["Medium", "true"], ["High", "false"], ["XHigh", "false"]]);
+      fire(c.menu().querySelectorAll(".model-menu-row")[1], "click"); await settle();
       expect(c.commands().at(-1)!.body).toEqual({ instance: "w", command: "model", args: "b" });
     });
 
-    it("› opens that model's efforts (the set one marked), ‹ goes back to the models", async () => {
+    it("an effort is /effort <level> alone, for the model in use", async () => {
       const c = await open();
-      fire(c.card().querySelectorAll(".cmd-effort-go")[0], "click"); await settle();
-      const levels = c.card().querySelectorAll(".cmd-effort-levels .btn");
-      expect(levels.map((b: any) => [b.textContent, b.getAttribute("aria-current")])).toEqual([["Low", null], ["Medium", "true"], ["High", null], ["XHigh", null]]);
-      expect(c.card().querySelector(".cmd-sub-back").textContent).toContain("Alpha");
-      expect(c.card().querySelector(".cmd-effort-go")).toBeNull();
-      fire(c.card().querySelector(".cmd-sub-back"), "click"); await settle();
-      expect(rows(c)).toHaveLength(3);
-    });
-
-    it("an effort of the model in use is /effort <level> alone; of another model, the model first, then the effort", async () => {
-      const c = await open();
-      fire(c.card().querySelectorAll(".cmd-effort-go")[0], "click"); await settle();
-      fire(c.card().querySelectorAll(".cmd-effort-levels .btn")[3], "click"); await settle();
+      fire(levels(c)[3], "click"); await settle();
       expect(c.commands().map((x) => x.body)).toEqual([{ instance: "w", command: "model" }, { instance: "w", command: "effort", args: "xhigh" }]);
       expect(c.card().querySelector(".cmd-text").textContent).toBe("ok effort xhigh");
     });
-    it("another model: /model b, then /effort high", async () => {
-      const c = await open();
-      fire(c.card().querySelectorAll(".cmd-effort-go")[1], "click"); await settle();
-      fire(c.card().querySelectorAll(".cmd-effort-levels .btn")[1], "click"); await settle();
-      expect(c.commands().map((x) => x.body)).toEqual([{ instance: "w", command: "model" }, { instance: "w", command: "model", args: "b" }, { instance: "w", command: "effort", args: "high" }]);
-    });
-    it("a refused model switch leaves the effort unsent", async () => {
-      const c = await open();
-      c.fx.respond = (path: string, body: any) => (path !== "/ui/command" ? {} : body.command === "model" && body.args ? { error: "no such model" } : { choices: { current: "a", options } });
-      fire(c.card().querySelectorAll(".cmd-effort-go")[1], "click"); await settle();
-      fire(c.card().querySelectorAll(".cmd-effort-levels .btn")[0], "click"); await settle();
-      expect(c.commands().map((x) => x.body.command + (x.body.args ? ` ${x.body.args}` : ""))).toEqual(["model", "model b"]);
-      expect(c.card().getAttribute("role")).toBe("alert");
+
+    it("a model in use without efforts: no effort row", async () => {
+      const c = await open("c");
+      expect(c.menu().querySelector(".model-menu-seg")).toBeNull();
     });
   });
 
@@ -471,6 +577,70 @@ describe("the chat's commands (the real page modules)", () => {
     expect(c.card().querySelector(".wait").textContent).toBe("Running /ctx…");
     release(); await settle();
     expect(c.card().querySelector(".cmd-text").textContent).toBe("ok");
+  });
+
+  // M-3192: a desk's menu takes the keyboard, and gives focus back where it came from; the control that opened it is that
+  // opening's only (#4003 review: a later typed /model is placed by the box, not by a control clicked earlier).
+  describe("the desk menu's keyboard and its anchor (M-3192)", () => {
+    const LIST = { choices: { current: "b", options: [{ id: "a", label: "Alpha" }, { id: "b", label: "✓ Beta" }, { id: "c", label: "Gamma" }], actions: ["more"] } };
+    const focused = (c: any) => { const a = c.p.window.document.activeElement as any; return a?.classList?.contains("model-menu-row") ? a.querySelector("b").textContent : a?.className || a?.id || null; };
+    const press = async (c: any, k: string) => { fire(c.p.window.document.activeElement, "keydown", { key: k, bubbles: true }); await settle(); };
+    it("opened from the header's chip: focus on the model in use; ↓ ↑ Home End move (wrapping); Escape closes and focus goes back to the chip", async () => {
+      const c = await chatPage({ model: "claude-opus-5-5" });
+      c.fx.respond = (path: string, body: any) => (path === "/ui/command" && !body.args ? LIST : {});
+      const chip = c.p.root.querySelectorAll(".hd-chip")[1];
+      fire(chip, "click"); await settle(); await settle();
+      expect(c.menu(), "the menu").toBeTruthy();
+      expect(focused(c), "the model in use").toBe("Beta");
+      await press(c, "ArrowDown"); expect(focused(c)).toBe("Gamma");
+      await press(c, "ArrowDown"); expect(focused(c), "then More").toBe("model-menu-more");
+      await press(c, "ArrowDown"); expect(focused(c), "wraps to the top").toBe("Alpha");
+      await press(c, "ArrowUp"); expect(focused(c), "and back").toBe("model-menu-more");
+      await press(c, "Home"); expect(focused(c)).toBe("Alpha");
+      await press(c, "End"); expect(focused(c)).toBe("model-menu-more");
+      fire(c.p.window.document.activeElement, "keydown", { key: "Escape", bubbles: true }); await settle();
+      expect(c.menu(), "Escape closed it").toBeNull();
+      expect(c.p.window.document.activeElement, "focus is back on the chip").toBe(chip);
+    });
+    // M-3202 (Fable on #4024): focus goes back to the opener only from inside the menu. One the person already moved (a click
+    // in the box, another field) is theirs: closing the menu leaves it there.
+    it("closed after the person moved focus elsewhere (the box): focus stays there, not pulled back to the chip", async () => {
+      const c = await chatPage({ model: "claude-opus-5-5" });
+      c.fx.respond = (path: string, body: any) => (path === "/ui/command" && !body.args ? LIST : {});
+      const chip = c.p.root.querySelectorAll(".hd-chip")[1];
+      fire(chip, "click"); await settle(); await settle();
+      expect(focused(c), "the menu took focus").toBe("Beta");
+      const box = c.p.root.querySelector("#msgIn") as any;
+      box.focus(); fire(box, "focusin"); await settle();
+      expect(c.p.window.document.activeElement).toBe(box);
+      fire(c.p.root.querySelector(".model-menu-scrim"), "click"); await settle();
+      expect(c.menu(), "closed").toBeNull();
+      expect(c.p.window.document.activeElement, "focus left where the person put it").toBe(box);
+    });
+    it("a later typed /model is placed by the box, not by the chip clicked before (the anchor goes with the menu)", async () => {
+      const c = await chatPage({ model: "claude-opus-5-5" });
+      c.fx.respond = (path: string, body: any) => (path === "/ui/command" && !body.args ? LIST : {});
+      fire(c.p.root.querySelectorAll(".hd-chip")[1], "click"); await settle(); await settle();
+      const byChip = (c.p.root.querySelector(".model-menu-pop") as any).style.left;
+      fire(c.p.root.querySelector(".model-menu-scrim"), "click"); await settle();
+      expect(c.menu()).toBeNull();
+      await c.type("/model"); await c.key("Enter"); await settle();
+      const byBox = (c.p.root.querySelector(".model-menu-pop") as any).style.left;
+      // In this DOM every rect is 0: by a control the menu keeps 8 px from the edge; by the box it takes the box's left (0).
+      expect([byChip, byBox]).toEqual(["8px", "0px"]);
+    });
+    it("M-3304: by the header's model button the menu opens under it, at its left, its height capped to the room below (a long list scrolls in it)", async () => {
+      const c = await chatPage({ model: "claude-opus-5-5" });
+      c.fx.respond = (path: string, body: any) => (path === "/ui/command" && !body.args ? LIST : {});
+      const chip = c.p.root.querySelectorAll(".hd-chip")[1] as any, g = globalThis as any, was = [g.innerWidth, g.innerHeight];
+      chip.getBoundingClientRect = () => ({ left: 762, right: 950, top: 12, bottom: 38, width: 188, height: 26, x: 762, y: 12 });
+      g.innerWidth = 1920; g.innerHeight = 1080;
+      try {
+        fire(chip, "click"); await settle(); await settle();
+        const pop = c.p.root.querySelector(".model-menu-pop") as any;
+        expect([pop.style.left, pop.style.top, pop.style["max-height"] ?? pop.style.maxHeight]).toEqual(["762px", "44px", "1028px"]);
+      } finally { g.innerWidth = was[0]; g.innerHeight = was[1]; }
+    });
   });
 
   it("the header shows the model and effort it runs; each opens its list (/model, /effort)", async () => {
@@ -663,7 +833,7 @@ describe("the chat's commands (the real page modules)", () => {
       c.fx.respond = (path: string) => (path === "/ui/command" ? answer : {});
       await c.type(`/${command}`); await c.key("Enter"); await settle();
       for (const ms of [6000, 8000, 12000, 11 * 60_000]) await c.elapse(ms);
-      expect(!!c.card()).toBe(true);
+      expect(!!(c.card() || c.menu())).toBe(true);   // M-3166 PR 3: /model's list stays as its menu
       expect(phase(c)).toBeNull();
     });
 });
@@ -677,7 +847,7 @@ describe("#2855: a guest's commands — the table's \"anyone\" cells, nothing el
       expect(guestWebCommands(scope, platform), `${scope} ${platform}`).toEqual(anyone(scope, platform));
       for (const c of ["clear", "compact", "model", "backend", "effort", "pause", "wake", "save"]) expect(guestWebCommands(scope, platform), `${scope} ${platform} ${c}`).not.toContain(c);
     }
-    expect(guestWebCommands("fleet", "discord")).toEqual(["ctx", "cancel", "btw", "steer"]);
+    expect(guestWebCommands("fleet", "discord")).toEqual(["sysinfo", "ctx", "cancel", "btw", "steer"]);
   });
   it("runWebCommand for a guest: an \"anyone\" command runs; any other is refused (403) before it does anything", async () => {
     const { runWebCommand } = await import("../src/web-commands.js");

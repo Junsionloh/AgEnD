@@ -115,8 +115,11 @@ export async function announcePostLoginRecovery(
   recover: () => Promise<PostLoginRecovery>,
   send: (text: string) => Promise<unknown>,
   deadlineMs = POST_LOGIN_RECOVERY_DEADLINE_MS,
+  /** M-3238: the same outcome as data, for a dashboard dialog that says it in one plain line. */
+  report?: (outcome: WebLoginRecovery) => void,
+  /** M-3249: an agent by the name people see (its display name); the dialog's data keeps the instance names. */
+  label: (name: string) => string = (name) => name,
 ): Promise<void> {
-  const none = t("login.none");
   let result: PostLoginRecovery;
   try {
     result = await recover();
@@ -125,20 +128,31 @@ export async function announcePostLoginRecovery(
     // the user still needs to know where that leaves them.
     result = { woken: [], restarted: [], pending: [], failed: String((err as Error)?.message ?? err) };
   }
-  const list = (names: string[]) => (names.length ? names.join(", ") : none);
+  const named = (names: string[]) => names.map((n) => { try { return label(n) || n; } catch { return n; } }).join(", ");
+  const tell = (outcome: WebLoginRecovery) => { try { report?.(outcome); } catch { /* the dialog's line only */ } };
   if (result.failed) {
-    await send(t("login.recover_failed", backend, result.failed));
+    tell({ woken: [], restarted: [], pending: [], failed: true });
+    await send(t("login.recover_failed", result.failed));
     return;
   }
   // Defensive on shape, deliberately: this function exists to guarantee the
   // user hears an outcome, so it must not be the thing that throws.
   const pending = result.pending ?? [];
   if (pending.length) {
-    await send(t("login.recover_pending", backend, String(Math.round(deadlineMs / 1000)), pending.join(", ")));
+    tell({ woken: result.woken ?? [], restarted: result.restarted ?? [], pending, failed: false });
+    await send(t("login.recover_pending", String(Math.round(deadlineMs / 1000)), named(pending)));
     return;
   }
-  await send(t("login.recovered", backend, list(result.woken), list(result.restarted)));
+  tell({ woken: result.woken ?? [], restarted: result.restarted ?? [], pending: [], failed: false });
+  // M-3249 (the leader, after #4051): one plain line, as the dialog says it — no "instance", no woke / restarted split
+  // (both are "reloaded" to the person), no ✅ repeating the headline above it.
+  const back = [...(result.woken ?? []), ...(result.restarted ?? [])];
+  await send(back.length ? t("login.recovered", named(back)) : t("login.recovered_none"));
 }
+
+/** M-3238: what the post-login recovery did, for the dashboard's dialog: the agents woken or restarted onto the new
+ * credentials, those still coming back, or that it could not be done (no error text: the dialog says it plainly). */
+export interface WebLoginRecovery { woken: string[]; restarted: string[]; pending: string[]; failed: boolean }
 
 export interface LoginChat {
   adapter: ChannelAdapter;
@@ -165,8 +179,10 @@ export interface WebLoginSink {
   hint(url: string, code: string | null): void;
   /** The browser terminal is listening (no secret in the URL; the token is read back with webAccessToken). */
   terminal(info: { url: string; ttlMinutes: number; command: string; loopback: boolean; public: boolean }): void;
-  /** The session ended (any way); its words still come through adapter.sendText. */
-  ended(result: { ok: boolean }): void;
+  /** The session ended (any way); its words still come through adapter.sendText. `cleanupFailed`: the login process could not be confirmed closed. */
+  ended(result: { ok: boolean; cleanupFailed?: boolean }): void;
+  /** M-3238: after a good sign-in, what bringing its agents back did (announcePostLoginRecovery's outcome, as data). */
+  recovered?(outcome: WebLoginRecovery): void;
   /** AGEND-203: the start was refused because a sign-in for `backend` is in progress — the dialog offers a button to end it (chat says `/login cancel`). */
   busy?(backend: string): void;
 }
@@ -224,6 +240,8 @@ export interface LoginControllerDeps {
   eventLog: () => { insert(instance: string, type: string, payload?: Record<string, unknown>): void } | null;
   /** Wake/restart the instances on the login just signed in (the backend's default one, or `profile`). */
   recoverBackendInstances(backend: string, profile?: string): Promise<PostLoginRecovery>;
+  /** M-3249: an agent by the name people see (its display name, else its instance name), for the outcome line. */
+  agentLabel?(name: string): string;
   /** Post nonce buttons (FleetManager.postNonceButtonPrompt). Rejects when the platform refused. */
   postButtons(opts: {
     prefix: string; instanceName: string; chat: LoginChat; message: string;
@@ -308,6 +326,11 @@ function safeErr(err: unknown): { errorKind: "error"; errno?: number | string } 
   return { errorKind: "error" };
 }
 
+/** #4145: what a pasted access token reads as wherever the message goes on to (the agent, logs, the search index). */
+export const PASTED_TOKEN_MASK = "[sign-in token hidden]";
+/** #4145: at most this many taken-back tokens are kept for one sign-in (each paste takes back one). */
+const MAX_RETIRED_TOKENS = 8;
+
 export class LoginController {
   private active: ActiveLogin | null = null;
   /** True between shutdown() and reopen(): no new work is accepted. */
@@ -318,6 +341,8 @@ export class LoginController {
    * I started in is gone" — so a stopAll→startAll cannot resurrect old work.
    */
   private shutdownGeneration = 0;
+  /** #4145: access tokens taken back during the running sign-in (tokenPasted), still hidden by screenToken until it ends. */
+  private retiredTokens: string[] = [];
   private readonly backendFactory = new TmuxTerminalBackend();
   private readonly startTimes = new Map<string, number[]>();
   /** One tunnel owner for the process: the lease it writes is fleet-wide, so this must not be per-login. */
@@ -594,7 +619,7 @@ export class LoginController {
         // is over must not leave its listener reachable while the fleet believes it is free.
         await this.closeTunnel(entry);
         this.releaseEntry(entry);
-        try { chat.web?.ended({ ok: result.ok }); } catch { /* the dialog's state only */ }
+        try { chat.web?.ended({ ok: result.ok, ...(result.cleanupFailed ? { cleanupFailed: true } : {}) }); } catch { /* the dialog's state only */ }
         if (!entry.silent) await this.reportDone(chat, entry, result);
       },
       onAudit: (event, fields) => this.audit(event.replace(/^web_terminal_/, ""), fields),
@@ -781,6 +806,63 @@ export class LoginController {
     return this.abort(entry, t("login.web_token_resend_failed", entry.backend), "token resend failed");
   }
 
+  /**
+   * #4145: `text` with this fleet's sign-in access token hidden — the live one, and any taken back during this sign-in
+   * (another copy of the same pasted message: a sibling bot's, a retry) — matched exactly against what AgEnD issued,
+   * either case (the terminal page takes either); null when there is none in it. `live`: the live one was there, so the
+   * caller takes it back (tokenPasted). Synchronous, so nothing can log the text between the paste and the mask.
+   */
+  screenToken(text: string): { text: string; live: boolean } | null {
+    if (!text) return null;
+    const live = this.active?.session.peekAccessToken() ?? null;
+    let out = text, hitLive = false;
+    for (const token of live ? [live, ...this.retiredTokens] : this.retiredTokens) {
+      const re = new RegExp(token.replace(/[^A-Za-z0-9]/g, "\\$&"), "gi");
+      const next = out.replace(re, PASTED_TOKEN_MASK);
+      if (next !== out && token === live) hitLive = true;
+      out = next;
+    }
+    return out === text ? null : { text: out, live: hitLive };
+  }
+
+  /**
+   * #4145: the live access token was pasted somewhere people (and agents) read: take it back — a new one replaces it at
+   * once — and send the new one the way the first went (privately, or to the dashboard window that asked). The one line
+   * for the chat it was pasted in; null when there is nothing to take back (redeemed meanwhile, no sign-in). A new token
+   * that cannot be delivered ends the sign-in, as a failed resend does.
+   */
+  async tokenPasted(): Promise<string | null> {
+    const entry = this.active;
+    if (!entry) return null;
+    const old = entry.session.peekAccessToken();
+    if (old === null || !entry.session.rotateAccessToken()) return null;
+    this.retiredTokens.push(old);
+    if (this.retiredTokens.length > MAX_RETIRED_TOKENS) this.retiredTokens.shift();
+    this.audit("token_pasted", { backend: entry.backend, requester: entry.requesterUserId });
+    const ok = await this.sendToken(entry, { offerResend: false, isResend: true });
+    if (ok) return t(entry.chat.web ? "login.token_pasted_web" : "login.token_pasted", entry.shown);
+    return this.abort(entry, t("login.token_pasted_closed", entry.shown), "token pasted, resend failed");
+  }
+
+  /**
+   * M-3313: tokenPasted for a token seen where AgEnD has no reply of its own in that place (a Hub room, a 1:1 Hub
+   * question): taken back and replaced the same way, and the sign-in's own chat told. True when one was taken back.
+   */
+  async tokenPastedElsewhere(): Promise<boolean> {
+    const entry = this.active;
+    if (!entry) return false;
+    const notice = await this.tokenPasted();
+    if (notice === null) return false;
+    // M-3313: pasted where AgEnD cannot answer (a Hub room or a 1:1 Hub question): the chat the sign-in was started from is
+    // told, in its own words. A dashboard sign-in's window shows the new token by itself.
+    const ok = this.active === entry;                     // a new token that could not go privately ended the sign-in
+    if (!entry.chat.web) {
+      await entry.chat.adapter.sendText(entry.chat.chatId, ok ? t("login.token_pasted_hub", entry.shown) : notice, { threadId: entry.chat.threadId })
+        .catch(err => this.deps.logger.warn(safeErr(err), "Pasted sign-in token (Hub) notice failed"));
+    }
+    return true;
+  }
+
   // ── Internals ──
 
   private admitRate(userId: string): boolean {
@@ -796,7 +878,7 @@ export class LoginController {
   }
 
   private releaseEntry(entry: ActiveLogin): void {
-    if (this.active === entry) this.active = null;          // identity guard: never clear a newer owner
+    if (this.active === entry) { this.active = null; this.retiredTokens = []; }   // identity guard: never clear a newer owner
     this.deps.releaseWindow(entry.claim);
     entry.tunnelReservation?.releaseUnused();
   }
@@ -1109,7 +1191,9 @@ export class LoginController {
       await send(t("login.completed", backend));
       await announcePostLoginRecovery(backend, () => (entry.profile
         ? this.deps.recoverBackendInstances(entry.backend, entry.profile)
-        : this.deps.recoverBackendInstances(entry.backend)), send);
+        : this.deps.recoverBackendInstances(entry.backend)), send, POST_LOGIN_RECOVERY_DEADLINE_MS,
+        chat.web?.recovered ? (outcome) => chat.web?.recovered?.(outcome) : undefined,
+        (name) => this.deps.agentLabel?.(name) ?? name);
       if (result.cleanupFailed) await send(t("login.web_cleanup_failed", backend));
       return;
     }

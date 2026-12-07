@@ -14,6 +14,7 @@ import { IpcServer } from "../src/channel/ipc-bridge.js";
 import type { InstanceConfig } from "../src/types.js";
 import { setUsageFetcherForTests } from "../src/usage/usage-api.js";
 import { DeliveryOutbox } from "../src/delivery-outbox.js";
+import { settleFleetWrites } from "./helpers/fleet-scratch-dir.js";
 
 /**
  * An InstanceConfig as loadFleetConfig would hand it over: the three fields
@@ -502,15 +503,15 @@ describe("FleetManager", () => {
      */
     it("does not seed a scheduled reply target that belongs to another channel world", async () => {
       const fm = new FleetManager(tmpDir);
-      const discordConfig = { id: "discord", type: "discord", group_id: "1496407196106494055" } as any;
-      const telegramConfig = { id: "telegram", type: "telegram", group_id: "-1003833855730" } as any;
+      const discordConfig = { id: "discord", type: "discord", group_id: "1000000000000000201" } as any;
+      const telegramConfig = { id: "telegram", type: "telegram", group_id: "-1000000000201" } as any;
       const discord = { id: "discord", type: "discord", sendText: vi.fn().mockResolvedValue({ messageId: "m" }) } as any;
       const telegram = { id: "telegram", type: "telegram", sendText: vi.fn().mockResolvedValue({ messageId: "m" }) } as any;
       fm.fleetConfig = {
         defaults: {},
         channels: [discordConfig, telegramConfig],
         instances: {
-          "doupo-leader": { working_directory: tmpDir, topic_id: "1503382159321464899", channel_id: "discord" },
+          "games-leader": { working_directory: tmpDir, topic_id: "1500000000000464899", channel_id: "discord" },
         },
       } as any;
       fm.adapter = discord;
@@ -522,8 +523,8 @@ describe("FleetManager", () => {
 
       await (fm as any).handleScheduleTrigger({
         id: "d399355e", cron: "0 9 * * *", at: null,
-        message: "daily work log", source: "doupo-leader-t245", target: "doupo-leader",
-        reply_chat_id: "-1003833855730",   // Telegram group
+        message: "daily work log", source: "games-leader-t245", target: "games-leader",
+        reply_chat_id: "-1000000000201",   // Telegram group
         reply_thread_id: "245",            // Telegram forum topic
         label: "Dopo 每日工作日誌回報", enabled: true, timezone: "Asia/Taipei", silent: false,
         created_at: "2026-08-17T00:00:00.000Z", last_triggered_at: null, last_status: null,
@@ -540,14 +541,14 @@ describe("FleetManager", () => {
 
     it("still seeds a reply target that is in the target's own world", async () => {
       const fm = new FleetManager(tmpDir);
-      const discordConfig = { id: "discord", type: "discord", group_id: "1496407196106494055" } as any;
-      const telegramConfig = { id: "telegram", type: "telegram", group_id: "-1003833855730" } as any;
+      const discordConfig = { id: "discord", type: "discord", group_id: "1000000000000000201" } as any;
+      const telegramConfig = { id: "telegram", type: "telegram", group_id: "-1000000000201" } as any;
       const discord = { id: "discord", type: "discord", sendText: vi.fn().mockResolvedValue({ messageId: "m" }) } as any;
       fm.fleetConfig = {
         defaults: {},
         channels: [discordConfig, telegramConfig],
         instances: {
-          "doupo-leader": { working_directory: tmpDir, topic_id: "1503382159321464899", channel_id: "discord" },
+          "games-leader": { working_directory: tmpDir, topic_id: "1500000000000464899", channel_id: "discord" },
         },
       } as any;
       fm.adapter = discord;
@@ -558,16 +559,16 @@ describe("FleetManager", () => {
 
       await (fm as any).handleScheduleTrigger({
         id: "same-world", cron: "0 9 * * *", at: null,
-        message: "daily work log", source: "doupo-leader", target: "doupo-leader",
-        reply_chat_id: "1496407196106494055",
-        reply_thread_id: "1503382159321464899",
+        message: "daily work log", source: "games-leader", target: "games-leader",
+        reply_chat_id: "1000000000000000201",
+        reply_thread_id: "1500000000000464899",
         label: "in-world", enabled: true, timezone: "Asia/Taipei", silent: false,
         created_at: "2026-08-17T00:00:00.000Z", last_triggered_at: null, last_status: null,
       });
 
       const meta = (deliver.mock.calls[0][1] as any).meta;
-      expect(meta.chat_id).toBe("1496407196106494055");
-      expect(meta.thread_id).toBe("1503382159321464899");
+      expect(meta.chat_id).toBe("1000000000000000201");
+      expect(meta.thread_id).toBe("1500000000000464899");
     });
 
     /**
@@ -579,8 +580,8 @@ describe("FleetManager", () => {
      */
     it("still seeds a reply target that matches no configured group", async () => {
       const fm = new FleetManager(tmpDir);
-      const discordConfig = { id: "discord", type: "discord", group_id: "1496407196106494055" } as any;
-      const telegramConfig = { id: "telegram", type: "telegram", group_id: "-1003833855730" } as any;
+      const discordConfig = { id: "discord", type: "discord", group_id: "1000000000000000201" } as any;
+      const telegramConfig = { id: "telegram", type: "telegram", group_id: "-1000000000201" } as any;
       const discord = { id: "discord", type: "discord", sendText: vi.fn().mockResolvedValue({ messageId: "m" }) } as any;
       fm.fleetConfig = {
         defaults: {},
@@ -615,7 +616,7 @@ describe("FleetManager", () => {
      */
     it("seeds a persona instance whose guild is shared with the primary bot", async () => {
       const fm = new FleetManager(tmpDir);
-      const guild = "1496407196106494055";
+      const guild = "1000000000000000201";
       const primaryConfig = { id: "discord", type: "discord", group_id: guild } as any;
       const personaConfig = { id: "persona", type: "discord", group_id: guild } as any;
       const primary = { id: "discord", type: "discord", sendText: vi.fn().mockResolvedValue({ messageId: "m" }) } as any;
@@ -624,7 +625,7 @@ describe("FleetManager", () => {
         defaults: {},
         channels: [primaryConfig, personaConfig],
         instances: {
-          "persona-bound": { working_directory: tmpDir, topic_id: "1503382159321464899", channel_id: "persona" },
+          "persona-bound": { working_directory: tmpDir, topic_id: "1500000000000464899", channel_id: "persona" },
         },
       } as any;
       fm.adapter = primary;
@@ -637,14 +638,14 @@ describe("FleetManager", () => {
       await (fm as any).handleScheduleTrigger({
         id: "persona-schedule", cron: "0 9 * * *", at: null,
         message: "daily", source: "persona-bound", target: "persona-bound",
-        reply_chat_id: guild, reply_thread_id: "1503382159321464899",
+        reply_chat_id: guild, reply_thread_id: "1500000000000464899",
         label: "persona", enabled: true, timezone: "Asia/Taipei", silent: false,
         created_at: "2026-08-17T00:00:00.000Z", last_triggered_at: null, last_status: null,
       });
 
       const meta = (deliver.mock.calls[0][1] as any).meta;
       expect(meta.chat_id, "the persona shares this guild — it is not another world").toBe(guild);
-      expect(meta.thread_id).toBe("1503382159321464899");
+      expect(meta.thread_id).toBe("1500000000000464899");
       expect(meta.adapter_id).toBe("persona");
     });
 
@@ -935,8 +936,10 @@ describe("FleetManager", () => {
     (fm as any).handleSighup();
     expect(reconcile).not.toHaveBeenCalled();
 
-    (fm as any).finishStartup();
-    await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1));
+    try {
+      (fm as any).finishStartup();
+      await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1));
+    } finally { await settleFleetWrites(fm); }   // M-4102: finishStartup leaves a write in flight; the teardown removes the dir
   });
 
   it("coalesces concurrent SIGHUP reconciliations into one follow-up run", async () => {
@@ -968,7 +971,7 @@ describe("FleetManager", () => {
     const debug = vi.spyOn(fm.logger, "debug").mockImplementation(() => {});
     await (fm as any).reconcileInstances();
     const said = (spy: typeof info, msg: string) => spy.mock.calls.filter(c => c[1] === msg).map(c => (c[0] as { name: string }).name);
-    expect(said(info, "New instance in config — starting")).toEqual(["fresh-one"]);
+    expect(said(info, "Instance not running — starting")).toEqual(["fresh-one"]);
     expect(said(debug, "Paused instance in config — not started")).toEqual(["paused-one"]);
     expect(info.mock.calls.some(c => (c[0] as { name?: string })?.name === "paused-one")).toBe(false);
   });
@@ -1551,7 +1554,7 @@ describe("FleetManager", () => {
       const classicChannels = new ClassicChannelManager(tmpDir, fm.logger);
       classicChannels.setPrimaryAdapterId("telegram");
       fm.classicChannels = classicChannels;
-      vi.spyOn(fm as any, "startClassicInstance").mockResolvedValue(undefined);
+      const start = vi.spyOn(fm as any, "startClassicInstance").mockResolvedValue(undefined);
       const promptUser = vi.fn().mockResolvedValue("menu-1");
       const adapter = {
         id: "telegram",
@@ -1578,6 +1581,17 @@ describe("FleetManager", () => {
         messageId: "menu-1",
         userId: "owner",
       });
+      expect(start).not.toHaveBeenCalled();
+      const mode = promptUser.mock.calls.at(-1)![2] as Array<{ id: string }>;
+      await (fm as any).handleClassicModeSelection({
+        callbackData: mode.find(choice => choice.id.endsWith(":restricted"))!.id,
+        chatId: "12345",
+        messageId: "menu-1",
+        userId: "owner",
+      });
+      expect(start).toHaveBeenCalledOnce();
+      expect(classicChannels.get("12345", "telegram")?.backend).toBe("codex");
+      expect(classicChannels.get("12345", "telegram")?.restrictedMode).toBe(true);
     } finally {
       process.env.PATH = originalPath;
     }
@@ -1599,6 +1613,8 @@ describe("FleetManager", () => {
       fm.classicChannels = classicChannels;
       const start = vi.spyOn(fm as any, "startClassicInstance").mockResolvedValue(undefined);
       const respond = vi.fn().mockResolvedValue(undefined);
+      const respondButtons = vi.fn().mockResolvedValue("mode-1");
+      const retireButtons = vi.fn().mockResolvedValue(undefined);
 
       await (fm as any).handleClassicStartSlash({
         command: "start",
@@ -1608,13 +1624,22 @@ describe("FleetManager", () => {
         userId: "owner",
         options: { backend: "opencode" },
         respond,
+        respondButtons,
+        retireButtons,
       }, "discord");
 
-      expect(respond.mock.calls[0][0]).toContain("opencode");
-      expect(respond.mock.calls[0][0]).toContain("curl -fsSL https://opencode.ai/install | bash");
-      expect(respond).toHaveBeenCalledTimes(2);
-      expect(respond.mock.calls.at(-1)?.[0]).toContain("opencode");
+      expect(start).not.toHaveBeenCalled();
+      expect(respondButtons.mock.calls[0][0]).toContain("opencode");
+      expect(respondButtons.mock.calls[0][0]).toContain("curl -fsSL https://opencode.ai/install | bash");
+      const restricted = (respondButtons.mock.calls[0][1] as Array<{ id: string }>).find(choice => choice.id.endsWith(":restricted"))!;
+      await (fm as any).handleClassicModeSelection({
+        callbackData: restricted.id,
+        chatId: "channel-1",
+        messageId: "mode-1",
+        userId: "owner",
+      });
       expect(start).toHaveBeenCalledWith(expect.any(String), "opencode", undefined, undefined, undefined);
+      expect(retireButtons.mock.calls.at(-1)?.[0]).toContain("opencode");
     } finally {
       process.env.PATH = originalPath;
     }
@@ -1695,7 +1720,24 @@ describe("FleetManager", () => {
       messageId: "menu-1",
       userId: "owner",
     });
+    expect(start).not.toHaveBeenCalled();
+    expect(classicChannels.get("12345", "telegram")).toBeUndefined();
+    const restricted = promptUser.mock.calls.at(-1)![2].find((choice: { id: string }) => choice.id.endsWith(":restricted"));
+    await (fm as any).handleClassicModeSelection({
+      callbackData: restricted.id,
+      chatId: "12345",
+      messageId: "menu-1",
+      userId: "someone-else",
+    });
+    expect(start).not.toHaveBeenCalled();
+    await (fm as any).handleClassicModeSelection({
+      callbackData: restricted.id,
+      chatId: "12345",
+      messageId: "menu-1",
+      userId: "owner",
+    });
     expect(classicChannels.get("12345", "telegram")?.backend).toBe("codex");
+    expect(classicChannels.get("12345", "telegram")?.restrictedMode).toBe(true);
     expect(start).toHaveBeenCalledOnce();
     expect(editMessageRemoveButtons).toHaveBeenCalledWith("12345", "menu-1", expect.any(String));
   });

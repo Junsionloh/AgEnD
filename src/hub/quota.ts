@@ -1,5 +1,5 @@
 /** Hub quota is a volatile hint, never audit content or exposure consent. Only visibility is durable. */
-import { exposureOf, grantApplies, grantOf, readExposure, readGrant } from "./catalog.js";
+import { exposureOf, grantApplies, grantOf, readExposure, readDirectAccess } from "./catalog.js";
 import { personKeyString } from "./identity.js";
 import { exposureQuotaSchema } from "./protocol.js";
 import { HubProtocolError, validated } from "./validation.js";
@@ -44,38 +44,43 @@ export class HubQuotaService {
     });
   }
   /** Called only after the caller's room/catalog authorization. Hidden always omits the whole value. */
-  projection(exposureId: string): { quota?: HubQuota } {
-    return this.core.atomic(db => {
+  projection(exposureId: string, batchDb?: import("better-sqlite3").Database): { quota?: HubQuota } {
+    const read = <T>(work: (db: import("better-sqlite3").Database) => T): T => batchDb ? work(batchDb) : this.core.atomic(work);
+    return read(db => {
       const setting = db.prepare("SELECT visible FROM hub_quota_preferences WHERE exposure_id=?").get(exposureId) as { visible: number } | undefined;
       if (setting?.visible === 0) return {};
       const e = readExposure(db, exposureId), value = this.values.get(exposureId);
-      const link = e ? this.links.get(e.fleet_id) : null;
+      if(e?.source_kind==="personal")return {};
+      const link = e?.fleet_id ? this.links.get(e.fleet_id) : null;
       if (!e || e.state === "withdrawn" || !link?.current() || value?.link !== link) return { quota: { band: "unknown" } };
       // A passed reset cannot still promise capacity. The next changed band from the member replaces this hint.
       if (value.quota.resetsAt !== undefined && value.quota.resetsAt <= this.core.now()) return { quota: { band: "unknown" } };
       return { quota: structuredClone(value.quota) };
     });
   }
-  visible(exposureId: string): boolean {
-    return this.core.atomic(db => (db.prepare("SELECT visible FROM hub_quota_preferences WHERE exposure_id=?").get(exposureId) as { visible: number } | undefined)?.visible !== 0);
+  visible(exposureId: string, batchDb?: import("better-sqlite3").Database): boolean {
+    const read = <T>(work: (db: import("better-sqlite3").Database) => T): T => batchDb ? work(batchDb) : this.core.atomic(work);
+    return read(db => (db.prepare("SELECT visible FROM hub_quota_preferences WHERE exposure_id=?").get(exposureId) as { visible: number } | undefined)?.visible !== 0);
   }
   roomProjection(room: HubRoom, proof?: HubGrantSubjectProof): { quota?: HubQuota } {
     const allowed = this.core.atomic(db => {
-      const e = readExposure(db, room.exposureId), g = readGrant(db, room.grantId);
+      const e = readExposure(db, room.exposureId), g = readDirectAccess(db, room.grantId);
       return room.state === "active" && !!e && !!g && exposureOf(e).state === "published"
         && grantApplies(grantOf(g), exposureOf(e), room.asker, this.core.now(), proof) && grantOf(g).permissions.includes("read-own-room");
     });
     return allowed ? this.projection(room.exposureId) : {};
   }
-  async setVisible(ctx: HubRequestContext, exposureId: string, revision: number, visible: boolean): Promise<void> {
+  async setVisible(ctx: HubRequestContext, exposureId: string, revision: number, visible: boolean, record?: import("./catalog.js").HubOwnerRecord<{ visible: boolean }>): Promise<void> {
     const owner = personKeyString(await ctx.requirePerson());
-    this.core.atomic(db => {
+    const permit = { assertCurrent: () => { if (ctx.isCurrent && !ctx.isCurrent()) throw new HubProtocolError("revoked"); } };
+    this.core.atomic((db, tx) => {
       const e = readExposure(db, exposureId);
       if (!e || e.owner !== owner) throw new HubProtocolError("not-found");
       if (e.revision !== revision) throw new HubProtocolError("conflict");
       db.prepare(`INSERT INTO hub_quota_preferences(exposure_id, visible) VALUES(?,?)
         ON CONFLICT(exposure_id) DO UPDATE SET visible=excluded.visible`).run(exposureId, visible ? 1 : 0);
-    });
+      record?.(db, tx, { visible });
+    }, permit);
   }
   prune(): void {
     this.core.atomic(db => {

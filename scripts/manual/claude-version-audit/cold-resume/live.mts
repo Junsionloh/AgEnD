@@ -7,7 +7,7 @@
 // scratch CA (flags.mjs). The home is claude.ai-shaped with FAKE tokens; no real account, nothing leaves the host.
 // IS_SANDBOX=1 only because the namespace maps us to uid 0 and Claude refuses --dangerously-skip-permissions as root.
 //
-//   RIG=<dir with sock, envs3, h1-aged-backup, w1, proxy.port, ca.pem, flags.json> BIN=<dir with 2.1.318/2.1.319/2.1.322> \
+//   RIG=<dir with sock, envs3, h1-aged-backup, w1, proxy.port, ca.pem, flags.json> BIN=<dir with 2.1.318/2.1.319/2.1.322/2.1.325> \
 //     npx tsx scripts/manual/claude-version-audit/cold-resume/live.mts [case ...]
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
@@ -19,7 +19,7 @@ const RIG = process.env.RIG!, BIN = process.env.BIN!, SOCK = join(RIG, "sock");
 const tmux = (...a: string[]) => execFileSync("tmux", ["-S", SOCK, ...a], { encoding: "utf8" });
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const TIER = { fiveHourCredits: { default_claude_max_20x: 1000 }, creditsPerMillionTokens: { "claude-opus-5-5": 1000 } };
-const CASES: Record<string, { v: string; width: number; flags: Record<string, unknown> }> = {
+const CASES: Record<string, { v: string; width: number; flags: Record<string, unknown>; userSettings?: Record<string, unknown> }> = {
   "319-lookup": { v: "319", width: 160, flags: { tengu_amber_tally: TIER } },
   "319-nolookup": { v: "319", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
   "319-summary-lookup": { v: "319", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
@@ -31,6 +31,56 @@ const CASES: Record<string, { v: string; width: number; flags: Record<string, un
   "322-lookup": { v: "322", width: 160, flags: { tengu_amber_tally: TIER } },
   "322-summary-lookup": { v: "322", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
   "322-summary-newfocus": { v: "322", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "325-lookup": { v: "325", width: 160, flags: { tengu_amber_tally: TIER } },
+  "325-summary-lookup": { v: "325", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "325-summary-newfocus": { v: "325", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "326-lookup": { v: "326", width: 160, flags: { tengu_amber_tally: TIER } },
+  "327-lookup": { v: "327", width: 160, flags: { tengu_amber_tally: TIER } },
+  "326-summary-lookup": { v: "326", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "327-summary-lookup": { v: "327", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "326-summary-newfocus": { v: "326", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "327-summary-newfocus": { v: "327", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "327-summary-newfocus-80": { v: "327", width: 80, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  // 2.1.329 audit (M-3477): the same cases on 2.1.328 and 2.1.329.
+  "328-lookup": { v: "328", width: 160, flags: { tengu_amber_tally: TIER } },
+  "329-lookup": { v: "329", width: 160, flags: { tengu_amber_tally: TIER } },
+  "329-summary-lookup": { v: "329", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "328-summary-newfocus": { v: "328", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "329-summary-newfocus": { v: "329", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "329-summary-newfocus-80": { v: "329", width: 80, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  // 2.1.330 audit (M-3501).
+  "330-lookup": { v: "330", width: 160, flags: { tengu_amber_tally: TIER } },
+  "330-summary-lookup": { v: "330", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "330-summary-newfocus": { v: "330", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "330-summary-newfocus-80": { v: "330", width: 80, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  // 2.1.331 audit (M-3652): the summary row is gone; tengu_eager_brooks no longer adds a third option.
+  "331-lookup": { v: "331", width: 160, flags: { tengu_amber_tally: TIER } },
+  "331-nolookup": { v: "331", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "331-summary-lookup": { v: "331", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "331-summary-newfocus": { v: "331", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  "331-summary-newfocus-80": { v: "331", width: 80, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_stateful_mitten: true } },
+  // With the flag, 2.1.331 compacts a cold --continue on its own, with no dialog, unless idleCompaction is off.
+  "331-summary-noidle": { v: "331", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // 2.1.332 audit (M-3753): the same cases on 2.1.332.
+  "332-lookup": { v: "332", width: 160, flags: { tengu_amber_tally: TIER } },
+  "332-nolookup": { v: "332", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "332-summary-lookup": { v: "332", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "332-summary-noidle": { v: "332", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // 2.1.333 audit (M-4043): the same cases on 2.1.333.
+  "333-lookup": { v: "333", width: 160, flags: { tengu_amber_tally: TIER } },
+  "333-nolookup": { v: "333", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "333-summary-lookup": { v: "333", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "333-summary-noidle": { v: "333", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // 2.1.334 audit (M-4089): the same cases on 2.1.334.
+  "334-lookup": { v: "334", width: 160, flags: { tengu_amber_tally: TIER } },
+  "334-nolookup": { v: "334", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "334-summary-lookup": { v: "334", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "334-summary-noidle": { v: "334", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // 2.1.337 audit (M-4172): the same cases on 2.1.337.
+  "337-lookup": { v: "337", width: 160, flags: { tengu_amber_tally: TIER } },
+  "337-nolookup": { v: "337", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "337-summary-lookup": { v: "337", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "337-summary-noidle": { v: "337", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
 };
 const logger = { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } } as any;
 
@@ -40,6 +90,7 @@ async function run(name: string): Promise<boolean> {
   const home = join(RIG, `acc-${name}`), inst = join(RIG, `acc-inst-${name}`), work = join(RIG, "w1");
   rmSync(home, { recursive: true, force: true }); rmSync(inst, { recursive: true, force: true });
   cpSync(join(RIG, "h1-aged-backup"), home, { recursive: true }); mkdirSync(inst, { recursive: true });
+  if (c.userSettings) { const f = join(home, ".claude", "settings.json"); writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), ...c.userSettings })); }
   // An instance that has run before: its session marker, so buildCommand resumes (--continue).
   writeFileSync(join(inst, "session-id"), "acc\n");
   const envs = readFileSync(join(RIG, "envs3"), "utf8").trim().replaceAll(join(RIG, "h1"), home);

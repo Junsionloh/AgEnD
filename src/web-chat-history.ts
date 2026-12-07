@@ -1,3 +1,5 @@
+import {requestProvenanceView,type RequestProvenanceView} from "./request-context-view.js";
+import { replyPreviews, type ReplyPreviewSpec } from "./reply-preview-spec.js";
 /**
  * What the web chat has said, kept so that a reload — or a dropped SSE stream — does not leave the chat empty.
  *
@@ -19,8 +21,18 @@
  * after it.
  */
 import { randomBytes } from "node:crypto";
+import type { ContactBadge } from "./contact-auth-types.js";
+function contactBadge(value: unknown): ContactBadge | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const row = value as ContactBadge;
+  return typeof row.id === "string" && /^R[a-f0-9-]{36}$/.test(row.id)
+    && ["pending", "approved", "delivered", "declined", "expired", "unknown"].includes(row.state)
+    ? { id: row.id, state: row.state } : undefined;
+}
 import { webTextLinks, type TextLink } from "./topic-link.js";
 import { WEB_REACTIONS_MAX, webReactionsOf } from "./web-reactions.js";
+import { join } from "node:path";
+import { KEPT_FILE, type ArchivedLine, type WebChatArchive } from "./web-chat-archive.js";
 
 /** A file shown with a message: an id the dashboard can fetch, never a path. */
 export interface WebChatAttachment { id: string; kind: "photo" | "document"; name: string; size: number; mime: string; width?: number; height?: number }
@@ -105,11 +117,27 @@ function webChatButtons(raw: unknown): WebChatButtons | undefined {
   };
 }
 
+/** Retry ownership is assigned by the accepted server path, never by a message body. */
+export interface WebChatRetry { owner: string; attempt: number; failedAt?: number; acknowledged?: true }
+function retryInfo(raw: unknown): WebChatRetry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.owner !== "string" || !r.owner || r.owner.length > 256 || /\s/.test(r.owner)
+    || !Number.isSafeInteger(r.attempt) || (r.attempt as number) < 0) return null;
+  const failedAt = typeof r.failedAt === "number" && Number.isFinite(r.failedAt) && r.failedAt > 0 ? r.failedAt : undefined;
+  return { owner: r.owner, attempt: r.attempt as number, ...(failedAt ? { failedAt } : {}), ...(r.acknowledged === true ? { acknowledged: true as const } : {}) };
+}
+
 export interface WebChatMessage {
+  contactTicket?: ContactBadge;
+  requestProvenance?:RequestProvenanceView;
+  wrap?:true;
   /** Files shown with the message (absent when none); a restored one that cannot be served again is `gone` (#1565). */
   attachments?: Array<WebChatAttachment | WebChatGoneAttachment>;
   /** #1266: an agent reply's buttons (agent messages only). */
   buttons?: WebChatButtons;
+  /** Inert relative file references, delivered by the agent; read only after an admin clicks. */
+  previews?: ReplyPreviewSpec[];
   /**
    * A person's click on a reply button (user messages only): the page shows the button's label as a chip instead of
    * `text` — the line the agent was given, value and all. `of`: the buttons' set id, to link to the reply (live only).
@@ -126,6 +154,8 @@ export interface WebChatMessage {
   sentAt?: string;
   /** AGEND-279: a message that asked to interject, and how it went (see WebSteerState). A person's messages only. */
   steer?: WebSteerState;
+  /** A new attempt explicitly resets the tick on the same retained bubble. */
+  retry?: WebChatRetry;
   id: number;
   instance: string;
   /** A live web delivery id, or a native runtime turn's durable history identity. */
@@ -168,7 +198,7 @@ export interface WebChatMessage {
   /**
    * #2272: the message a person's message replies to — its row (`boot`, `id`) and what the bubble quotes: who wrote it
    * and its first words, taken by the server from that row when the reply was sent (never from the page). `media`: a
-   * row with files and no text. A person's messages only.
+   * row with files and no text. A person's messages, and (M-3491) an agent's reply whose `reply_to` names a kept row.
    */
   replyTo?: WebChatReplyRef;
   /**
@@ -176,6 +206,11 @@ export interface WebChatMessage {
    * Distinct emojis of the web set (web-reactions.ts), at most WEB_REACTIONS_MAX, in the order they were added.
    */
   reactions?: string[];
+  /**
+   * M-3272: read back from the archive (past the 500-message window): its buttons are closed. M-3281: its files are the
+   * copies the archive kept (served under ids of their own), or — past the archive's size limit — no longer kept (`gone`).
+   */
+  archived?: true;
   /**
    * #2341 review: a status line that names task board cards (the board's daily summary) — their numbers, so the public
    * link withholds the line while one of them is hidden there (web-api.ts visibleMessages). Kept on disk with the row.
@@ -303,6 +338,13 @@ export interface WebChatHistoryOptions {
 export interface StoredWebChatMessage {
   /** AGEND-279: see WebChatMessage.steer. */
   steer?: WebSteerState;
+  contactTicket?: ContactBadge;
+  requestProvenance?:RequestProvenanceView;
+  wrap?:true;
+  previews?: ReplyPreviewSpec[];
+  retry?: { info: WebChatRetry; messageId: string; delivery: WebDeliveryState };
+  /** Import/reference identities only: never accepted by delivery status lookup. */
+  retiredNativeIds?: string[];
   boot: string;
   id: number;
   instance: string;
@@ -342,6 +384,10 @@ export interface WebChatFiles {
   restore(entry: { id: string; path: string; name: string; mime: string; kind: string }, instance: string): { id: string; kind: "photo" | "document"; size: number; mime: string; width?: number; height?: number } | null;
   /** These ids are no longer shown: nothing is served under them. */
   drop(ids: string[]): void;
+  /** M-3281: the file served under `id`, put at `dest` for its archived message (a hard link, or a copy); false: not kept. */
+  keep?(id: string, dest: string): boolean;
+  /** M-3281: an archived message's kept file served under its id (only from `keptDir`); null: no longer kept. */
+  restoreKept?(entry: { id: string; path: string; name: string; mime: string; kind: string }, instance: string, keptDir: string): { id: string; kind: "photo" | "document"; size: number; mime: string; width?: number; height?: number } | null;
 }
 
 /** #1565: what the history needs of its disk store. */
@@ -351,6 +397,8 @@ export interface WebChatPersistence {
 }
 
 export const WEB_CHAT_TEXT_MAX = 16_000;
+// /ui/send accepts 16 KiB of text. A retry must retain that complete payload.
+const WEB_CHAT_RETRY_TEXT_MAX = 16_384;
 
 /** A native turn id is inert history identity, never a revived web delivery or interactive control. */
 function nativeHistoryMessageId(value: unknown, role: WebChatRole): value is string {
@@ -360,6 +408,8 @@ function nativeHistoryMessageId(value: unknown, role: WebChatRole): value is str
 }
 
 export interface NativeHistoryMessage {
+  replyTo?:WebChatReplyRef;
+  requestProvenance?:RequestProvenanceView;
   messageId: string;
   role: WebChatRole;
   sender: string;
@@ -394,6 +444,9 @@ export class WebChatHistory {
   private readonly restoredBoots = new Map<string, string>();
   /** #2281: each row's platform posts, beside it (never a field of it). Gone with the row. */
   private readonly posts = new WeakMap<WebChatMessage, WebChatPost[]>();
+  private readonly retiredNativeIds = new WeakMap<WebChatMessage, string[]>();
+  /** M-3272: where messages leaving the window go (web-chat-archive.ts); none: they are dropped, as before. */
+  private archive: WebChatArchive | null = null;
 
   constructor(opts: WebChatHistoryOptions = {}) {
     this.perInstance = opts.perInstance ?? 500;
@@ -410,17 +463,33 @@ export class WebChatHistory {
   /** #1565: the file ledger (set at fleet start, before restore()). */
   setFiles(files: WebChatFiles | null): void { this.files = files; }
 
+  /** M-3272: archive the messages that leave the window from now on (the fleet sets it at start, beside the store). */
+  setArchive(archive: WebChatArchive | null): void { this.archive = archive; }
+
   private persist(instance: string): void {
     if (!this.store) return;
     this.store.schedule(instance, () => (this.byInstance.get(instance)?.messages ?? []).map((m) => this.stored(m)));
+  }
+  updateContactTicket(instance: string, id: string, state: ContactBadge["state"]): void {
+    let changed = false;
+    for (const message of this.byInstance.get(instance)?.messages ?? []) if (message.contactTicket?.id === id && message.contactTicket.state !== state) {
+      message.contactTicket = { id, state }; changed = true;
+    }
+    if (changed) this.persist(instance);
   }
 
   /** #1565: what was said, with no interactive state or web delivery ids; native turn identity is durable. */
   private stored(m: WebChatMessage): StoredWebChatMessage {
     const row: StoredWebChatMessage = { boot: m.boot, id: m.id, instance: m.instance, role: m.role, sender: m.sender, text: m.text, ts: m.ts, ...(m.anchor ? { anchor: m.anchor } : {}), ...(m.click ? { click: { label: m.click.label } } : {}), ...(m.links ? { links: m.links } : {}),
       ...(m.channel ? { channel: true as const } : {}), ...(m.from ? { from: m.from } : {}), ...(m.seenSeq !== undefined ? { seenSeq: m.seenSeq } : {}),
-      ...(m.steer ? { steer: m.steer } : {}), ...(m.replyTo ? { replyTo: m.replyTo } : {}), ...(m.reactions?.length ? { reactions: [...m.reactions] } : {}), ...(m.cards?.length ? { cards: [...m.cards] } : {}) };
+      ...(m.steer ? { steer: m.steer } : {}), ...(m.replyTo ? { replyTo: m.replyTo } : {}), ...(m.reactions?.length ? { reactions: [...m.reactions] } : {}), ...(m.cards?.length ? { cards: [...m.cards] } : {}), ...(m.role === "agent" && m.previews?.length ? { previews: m.previews } : {}) };
     if (nativeHistoryMessageId(m.messageId, m.role)) row.messageId = m.messageId;
+    const retired = this.retiredNativeIds.get(m);
+    if (retired?.length) row.retiredNativeIds = [...retired];
+    if (m.contactTicket) row.contactTicket = { ...m.contactTicket };
+    if(m.requestProvenance)row.requestProvenance={...m.requestProvenance};
+    if(m.wrap)row.wrap=true;
+    if (m.retry?.failedAt && m.messageId && m.delivery) row.retry = { info: { ...m.retry }, messageId: m.messageId, delivery: m.delivery };
     const posts = this.posts.get(m);
     if (posts?.length) row.posts = posts.map(p => ({ ...p }));
     if (m.attachments?.length) {
@@ -456,7 +525,7 @@ export class WebChatHistory {
   /**
    * #1565: the messages this instance had in an earlier fleet process, as stored (web-chat-store.ts) — validated
    * here, never trusted: a row that is not ours in shape is dropped; text is cut; the role is kept as stored and is
-   * never made `agent` (anything else is a person's message); nothing interactive comes back (no buttons, no ticks).
+   * never made `agent` (anything else is a person's message); legacy rows restore no interactive state. A bounded owned failed-delivery descriptor is the exception: it keeps the retry attempt and attention episode.
    * Bounds as for record(). Then each kept message's files are served again under their ids, by the file ledger's
    * checks; a file that fails one — or is missing — is `gone` (its name shown as unavailable). Returns how many
    * messages it restored. Only for an instance with nothing recorded yet in this process.
@@ -464,7 +533,7 @@ export class WebChatHistory {
   restore(instance: string, rows: unknown[] | null): number {
     if (!Array.isArray(rows) || this.byInstance.has(instance)) return 0;
     const seen = new Set<string>();
-    const out: Array<{ message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[] }> = [];
+    const out: Array<{ message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[]; retiredNativeIds: string[] }> = [];
     for (const raw of rows) {
       const r = restoredRow(raw, instance, this.boot);
       if (!r) continue;
@@ -479,6 +548,7 @@ export class WebChatHistory {
     const kept = out.slice(from).map((r) => {
       const message = this.restoreFiles(r, instance);
       if (r.posts.length) this.posts.set(message, r.posts);
+      if (r.retiredNativeIds.length) this.retiredNativeIds.set(message, r.retiredNativeIds);
       return message;
     });
     if (!kept.length) return 0;
@@ -526,7 +596,7 @@ export class WebChatHistory {
   get lastId(): number { return this.nextId - 1; }
 
   /** Record one message; returns it with its id. Text beyond WEB_CHAT_TEXT_MAX is cut. */
-  record(msg: { instance: string; sender: string; text: string; ts: string; steer?: unknown; attachments?: WebChatAttachment[]; messageId?: string; anchor?: string; role?: string; buttons?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown }): WebChatMessage {
+  record(msg: { instance: string; sender: string; text: string; ts: string; steer?: unknown; contactTicket?: unknown; requestProvenance?:unknown; wrap?:unknown; attachments?: WebChatAttachment[]; messageId?: string; anchor?: string; role?: string; retryOwner?: unknown; buttons?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown }): WebChatMessage {
     return this.recordEntry(msg);
   }
 
@@ -548,7 +618,7 @@ export class WebChatHistory {
       // Anything not one of the three — or absent — is a person's message.
       role: typeof msg.role === "string" && ROLES.has(msg.role) ? msg.role as WebChatRole : "user",
       sender: String(msg.sender),
-      text: String(msg.text ?? "").slice(0, WEB_CHAT_TEXT_MAX),
+      text: msg.retryOwner ? String(msg.text ?? "").slice(0, WEB_CHAT_RETRY_TEXT_MAX) : String(msg.text ?? "").slice(0, WEB_CHAT_TEXT_MAX),
       ts: String(msg.ts),
       ...(msg.attachments && msg.attachments.length ? { attachments: msg.attachments.slice(0, 20).map(a => ({ id: a.id, kind: a.kind, name: a.name, size: a.size, mime: a.mime, ...drawnSize(a) })) } : {}),
       ...(typeof msg.messageId === "string" && msg.messageId ? { messageId: msg.messageId.slice(0, 64) } : {}),
@@ -556,8 +626,18 @@ export class WebChatHistory {
     // AGEND-181: a web person's message is anchored by the id the agent was given for it; any row by the `anchor` given.
     const anchor = typeof msg.anchor === "string" && msg.anchor ? msg.anchor : entry.messageId;
     if (anchor && ANCHOR_ID.test(anchor)) entry.anchor = anchor.slice(0, 80);
+    if (entry.role === "user" && entry.messageId && typeof msg.retryOwner === "string") {
+      const retry = retryInfo({ owner: msg.retryOwner, attempt: 0 });
+      if (retry) entry.retry = retry;
+    }
     const buttons = msg.role === "agent" ? webChatButtons(msg.buttons) : undefined;
     if (buttons) entry.buttons = buttons;
+    const previews = entry.role === "agent" ? replyPreviews(msg.previews) : null;
+    const badge = contactBadge(msg.contactTicket);
+    if (badge) entry.contactTicket = badge;
+    const provenance=entry.role==="status"?requestProvenanceView(msg.requestProvenance):undefined;if(provenance)entry.requestProvenance=provenance;
+    if(entry.role==="status"&&msg.wrap===true)entry.wrap=true;
+    if (previews?.length) entry.previews = previews;
     const click = entry.role === "user" ? webChatClick(msg.click) : undefined;
     if (click) entry.click = click;
     // #1990: only a status line (the server's own text) links; never an agent's or a person's message.
@@ -569,8 +649,8 @@ export class WebChatHistory {
     // #1920: only `true` marks a channel's message; only a person's message names its account.
     if (msg.channel === true) entry.channel = true;
     if (entry.role === "user" && typeof msg.from === "string" && FROM.test(msg.from)) entry.from = msg.from;
-    // #2272: only a person's message replies to another.
-    const replyTo = entry.role === "user" ? webChatReplyRefOf(msg.replyTo) : undefined;
+    // #2272: a person's message replies to another; M-3491: so does an agent's reply (its `reply_to`, resolved by the server).
+    const replyTo = entry.role === "user" || entry.role === "agent" ? webChatReplyRefOf(msg.replyTo) : undefined;
     if (replyTo) entry.replyTo = replyTo;
     if (entry.role === "user" && isWebSteerState(msg.steer)) entry.steer = msg.steer;
     // #2281: where it is on a platform, beside the row (the caller that sent or received it knows).
@@ -592,6 +672,8 @@ export class WebChatHistory {
       slot.chars -= old.text.length;
       evicted.push(old);
     }
+    // M-3272: archived, not dropped (before its files go: M-3281, the line keeps them — kept by the archive now).
+    if (evicted.length && this.archive) this.archive.append(entry.instance, evicted.map(m => this.archived(m)));
     // #1565: a file leaves with its message — nothing is served under its id any more.
     if (evicted.length) this.dropFiles(entry.instance, evicted);
     this.persist(entry.instance);
@@ -673,6 +755,28 @@ export class WebChatHistory {
     this.persist(instance);
   }
 
+  /**
+   * M-3491: the kept message an agent's `reply_to` names. An agent may quote any message it was shown: by its web
+   * `message_id` (a web message or click), by the id its own `reply` call returned (`anchor`), or by any platform copy's
+   * id (`posts`: a Discord or Telegram message, buttons message included). Newest first; undefined when none matches.
+   */
+  findByReplyId(instance: string, id: string): WebChatMessage | undefined {
+    if (!id) return undefined;
+    const messages = this.byInstance.get(instance)?.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.messageId === id || m.anchor === id || this.retiredNativeIds.get(m)?.includes(id) || this.posts.get(m)?.some(p => p.messageId === id)) return m;
+    }
+    return undefined;
+  }
+
+  /** Native journal imports may recognize a superseded attempt without accepting its status reports. */
+  findByNativeHistoryId(instance: string, messageId: string): WebChatMessage | undefined {
+    const current = this.findByMessageId(instance, messageId);
+    if (current || !nativeHistoryMessageId(messageId, "user")) return current;
+    return this.byInstance.get(instance)?.messages.find(m => this.retiredNativeIds.get(m)?.includes(messageId));
+  }
+
   findByMessageId(instance: string, messageId: string): WebChatMessage | undefined {
     const messages = this.byInstance.get(instance)?.messages ?? [];
     for (let i = messages.length - 1; i >= 0; i--) if (messages[i]!.messageId === messageId) return messages[i];
@@ -746,6 +850,19 @@ export class WebChatHistory {
   instances(): string[] { return [...this.byInstance.keys()]; }
 
   /** The most recent `limit` messages of one instance, oldest first. */
+  /**
+   * M-4159: who wrote as a person in the kept window (role `user`), the newest first, each name once (as written; the
+   * caller folds case). Names only: never the account (`from`), never an agent's or the daemon's rows.
+   */
+  personSenders(): string[] {
+    const rows: Array<{ sender: string; ts: string; id: number }> = [];
+    for (const slot of this.byInstance.values()) {
+      for (const m of slot.messages) if (m.role === "user" && typeof m.sender === "string" && m.sender.trim()) rows.push({ sender: m.sender.trim(), ts: m.ts, id: m.id });
+    }
+    rows.sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : b.id - a.id));
+    return [...new Set(rows.map(r => r.sender))];
+  }
+
   list(instance: string, limit = this.perInstance): WebChatMessage[] {
     const slot = this.byInstance.get(instance);
     if (!slot) return [];
@@ -783,6 +900,50 @@ export class WebChatHistory {
    * A delivery report for one of this instance's messages. Returns the message when its state changed (so the
    * caller tells the pages), null when there is no such message or the report would move it back.
    */
+  /** Claim one failed attempt synchronously: two tabs cannot enqueue two resends. */
+  beginResend(instance: string, boot: string, id: number, attempt: number, owner: string, messageId: string, nativeJournalIds?: ReadonlySet<string>):
+    { kind: "started" | "already"; message: WebChatMessage } | { kind: "refused" } {
+    const m = this.find(instance, boot, id), r = m?.retry;
+    if (!m || m.role !== "user" || !r || r.owner !== owner) return { kind: "refused" };
+    if (r.attempt === attempt + 1 && m.delivery !== "failed") return { kind: "already", message: m };
+    if (m.delivery !== "failed" || r.attempt !== attempt || r.attempt >= Number.MAX_SAFE_INTEGER || !r.failedAt) return { kind: "refused" };
+    const previousId = m.messageId, previousRetired = this.retiredNativeIds.get(m);
+    // WindowsAgents keeps ten journal turns. Keep that same bounded import
+    // horizon privately, including through reloads; never expose it as status authority.
+    if (nativeHistoryMessageId(previousId, "user")) {
+      const aliases = [...new Set([...(previousRetired ?? []), previousId])];
+      this.retiredNativeIds.set(m, aliases.filter(id => !nativeJournalIds || nativeJournalIds.has(id)).slice(-10));
+    }
+    r.attempt++; m.messageId = messageId; m.delivery = "queued";
+    // failedAt survives queued/processing: attention clears only on confirmed delivery.
+    try { this.persist(instance); } catch (error) { r.attempt--; m.messageId = previousId; m.delivery = "failed"; if (previousRetired) this.retiredNativeIds.set(m, previousRetired); else this.retiredNativeIds.delete(m); throw error; }
+    return { kind: "started", message: m };
+  }
+
+  failedWebDeliveries(since: number): Array<{ deliveryId: string; state: "failed"; source: string; target: string; kind: string; finishedAt: number }> {
+    const out = [];
+    for (const [instance, slot] of this.byInstance) for (const m of slot.messages) {
+      if (m.retry?.failedAt && !m.retry.acknowledged && m.retry.failedAt >= since) out.push({
+        deliveryId: `web:${m.boot}:${m.id}`, state: "failed" as const, source: m.sender, target: instance,
+        kind: "web", finishedAt: m.retry.failedAt,
+      });
+    }
+    return out.sort((a, b) => b.finishedAt - a.finishedAt).slice(0, 50);
+  }
+
+  acknowledgeWebDelivery(deliveryId: string): boolean {
+    const match = /^web:([0-9a-f]{1,32}):([1-9][0-9]*)$/.exec(deliveryId);
+    if (!match) return false;
+    for (const [instance, slot] of this.byInstance) {
+      const m = slot.messages.find(row => row.boot === match[1] && row.id === Number(match[2]));
+      if (!m?.retry?.failedAt || m.retry.acknowledged) continue;
+      m.retry.acknowledged = true;
+      try { this.persist(instance); } catch (error) { delete m.retry.acknowledged; throw error; }
+      return true;
+    }
+    return false;
+  }
+
   setDelivery(instance: string, messageId: string, state: WebDeliveryState): WebChatMessage | null {
     const messages = this.byInstance.get(instance)?.messages ?? [];
     let m: WebChatMessage | undefined;
@@ -793,6 +954,10 @@ export class WebChatHistory {
     // A message that waited and is now with the agent: its place in the thread is this moment (AGEND-279).
     if (m.delivery === "queued" && !m.sentAt && (next === "processing" || next === "delivered")) m.sentAt = new Date().toISOString();
     m.delivery = next;
+    if (m.retry) {
+      if (next === "failed") { m.retry.failedAt = Date.now(); delete m.retry.acknowledged; }
+      if (next === "delivered") { delete m.retry.failedAt; delete m.retry.acknowledged; }
+    }
     this.persist(instance);
     return m;
   }
@@ -834,10 +999,10 @@ export class WebChatHistory {
    * the stream sends it on every (re)connect and each poll carries it (#1253 review). Ticks only move forward on
    * the page, so receiving it twice changes nothing.
    */
-  deliveries(): Array<{ instance: string; messageId: string; delivery: WebDeliveryState; sentAt?: string; steer?: WebSteerState }> {
-    const out: Array<{ instance: string; messageId: string; delivery: WebDeliveryState; sentAt?: string; steer?: WebSteerState }> = [];
+  deliveries(): Array<{ instance: string; messageId: string; delivery: WebDeliveryState; sentAt?: string; steer?: WebSteerState; boot?: string; id?: number; retry?: WebChatRetry }> {
+    const out: ReturnType<WebChatHistory["deliveries"]> = [];
     for (const [instance, slot] of this.byInstance) {
-      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined) out.push({ instance, messageId: m.messageId, delivery: m.delivery, ...(m.sentAt ? { sentAt: m.sentAt } : {}), ...(m.steer ? { steer: m.steer } : {}) });
+      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined) out.push({ instance, messageId: m.messageId, delivery: m.delivery, ...(m.sentAt ? { sentAt: m.sentAt } : {}), ...(m.steer ? { steer: m.steer } : {}), ...(m.retry ? { boot: m.boot, id: m.id, retry: { ...m.retry } } : {}) });
     }
     return out;
   }
@@ -862,6 +1027,121 @@ export class WebChatHistory {
     this.byInstance.delete(instance);
     this.dropFiles(instance, messages);
     if (this.store) void this.store.remove(instance);
+    if (this.archive) void this.archive.forget(instance);           // M-3272: its archive too
+  }
+
+  /**
+   * M-3272: a message leaving the window, as its archive line — the key first (the archive's scan reads it unparsed),
+   * then what web-chat.json keeps of it (stored(), its platform posts aside), its buttons as they last were and closed
+   * for good (an archived reply's buttons and poll are read-only), and its files — M-3281: each one still served, kept by
+   * the archive now (synchronously: the window lets go of it right after), named by the archive's new id and file; one
+   * not kept (none was served, the limit is 0, the copy failed) by name only, as before.
+   */
+  private archived(m: WebChatMessage): ArchivedLine {
+    const { posts: _posts, attachments: _files, messageId: _mid, ...kept } = this.stored(m);
+    const files = this.files, archive = this.archive;
+    const keep = (a: WebChatAttachment | WebChatGoneAttachment) => {
+      const gone = { gone: true as const, kind: a.kind, name: a.name, size: a.size, mime: a.mime };
+      if (!("id" in a) || !files?.keep || !archive) return gone;
+      const got = archive.keepFile(m.instance, (dest) => files.keep!(a.id, dest));
+      return got ? { id: got.id, file: got.file, kind: a.kind, name: a.name, size: a.size, mime: a.mime, ...drawnSize(a) } : gone;
+    };
+    return {
+      key: `${m.boot}-${m.id}`, ...kept,
+      ...(m.attachments?.length ? { attachments: m.attachments.map(keep) } : {}),
+      ...(m.buttons ? { buttons: { ...m.buttons, labels: [...m.buttons.labels], state: m.buttons.state === "open" ? "expired" as const : m.buttons.state } } : {}),
+    };
+  }
+  /** M-3272: an archive line as the page reads a message (`archived: true`); null when it no longer checks. */
+  private fromArchive(line: ArchivedLine, instance: string): WebChatMessage | null {
+    const k = /^([0-9a-f]{1,32})-(\d{1,15})$/.exec(line.key);
+    const role = line.role, text = line.text, sender = line.sender, ts = line.ts;
+    if (!k || typeof role !== "string" || !ROLES.has(role) || typeof text !== "string" || typeof sender !== "string" || typeof ts !== "string") return null;
+    const { key: _key, attachments: files, ...rest } = line;
+    const attachments = Array.isArray(files) ? files.slice(0, 20).flatMap(f => this.archivedFile(f, instance)) : [];
+    return { ...(rest as object), ...(attachments.length ? { attachments } : {}), boot: k[1]!, id: Number(k[2]), instance, role: role as WebChatRole, sender, text: text.slice(0, WEB_CHAT_TEXT_MAX), ts, archived: true } as WebChatMessage;
+  }
+  /**
+   * M-3281: an archived message's file as the page reads it — the archive's kept copy served under its id (the file ledger's
+   * checks: within this instance's kept files, still a regular file), or `gone` (named only: past the size limit, or kept
+   * by name only). Nothing else of the line is taken as a file: an id and a kept name of the archive's own shape only.
+   */
+  private archivedFile(f: unknown, instance: string): Array<WebChatAttachment | WebChatGoneAttachment> {
+    if (!f || typeof f !== "object") return [];
+    const a = f as Record<string, unknown>;
+    const kind = a.kind === "photo" || a.kind === "document" ? a.kind : null;
+    if (!kind || typeof a.name !== "string") return [];
+    const name = a.name.slice(0, 255), size = typeof a.size === "number" && a.size >= 0 ? a.size : 0, mime = typeof a.mime === "string" ? a.mime : "application/octet-stream";
+    const gone: WebChatGoneAttachment = { gone: true, kind, name, size, mime };
+    if (typeof a.id !== "string" || !/^[0-9a-f]{32}$/.test(a.id) || typeof a.file !== "string" || !KEPT_FILE.test(a.file) || !a.file.endsWith(`-${a.id}`)) return [gone];
+    const dir = this.archive?.keptDirOf(instance);
+    const served = dir && this.files?.restoreKept ? this.files.restoreKept({ id: a.id, path: join(dir, ...a.file.split("/")), name, mime, kind }, instance, dir) : null;
+    if (!served || served.id !== a.id) return [gone];
+    return [{ id: served.id, kind: served.kind, name, size: served.size, mime: served.mime, ...drawnSize(served) }];
+  }
+  private keyOf(m: WebChatMessage): string { return `${m.boot}-${m.id}`; }
+  /** Whether the instance has archived messages at all. */
+  private archiveHasAny(instance: string): boolean { return !!this.archive && this.archive.older(instance, null, 1).lines.length > 0; }
+
+  /**
+   * M-3272: up to `limit` messages older than `before` (`<boot>-<id>`), oldest first — the window's, then (past its
+   * start) the archive's. `more`: older ones remain. Null: `before` is in neither.
+   */
+  older(instance: string, before: string, limit: number): { messages: WebChatMessage[]; more: boolean } | null {
+    const window = this.byInstance.get(instance)?.messages ?? [];
+    const i = window.findIndex(m => this.keyOf(m) === before);
+    if (i >= 0) {
+      const fromWindow = window.slice(Math.max(0, i - limit), i);
+      const need = limit - fromWindow.length;
+      if (need <= 0) return { messages: fromWindow, more: i - limit > 0 || this.archiveHasAny(instance) };
+      const arch = this.archive ? this.archive.older(instance, null, need) : { lines: [], more: false };
+      const archived = arch.lines.map(l => this.fromArchive(l, instance)).filter((m): m is WebChatMessage => !!m);
+      return { messages: [...archived, ...fromWindow], more: arch.more };
+    }
+    if (!this.archive) return null;
+    const arch = this.archive.older(instance, before, limit);
+    if (!arch.found) return null;
+    return { messages: arch.lines.map(l => this.fromArchive(l, instance)).filter((m): m is WebChatMessage => !!m), more: arch.more };
+  }
+  /**
+   * M-3272: up to `limit` messages newer than `after`, oldest first — the archive's (when `after` is archived), then the
+   * window's. `more`: newer ones remain. Null: `after` is in neither.
+   */
+  newer(instance: string, after: string, limit: number): { messages: WebChatMessage[]; more: boolean } | null {
+    const window = this.byInstance.get(instance)?.messages ?? [];
+    const i = window.findIndex(m => this.keyOf(m) === after);
+    if (i >= 0) return { messages: window.slice(i + 1, i + 1 + limit), more: i + 1 + limit < window.length };
+    if (!this.archive) return null;
+    const arch = this.archive.around(instance, after, 0, limit);
+    if (!arch) return null;
+    const archived = arch.lines.slice(1).map(l => this.fromArchive(l, instance)).filter((m): m is WebChatMessage => !!m);
+    const need = limit - archived.length;
+    const fromWindow = arch.newerMore || need <= 0 ? [] : window.slice(0, need);
+    return { messages: [...archived, ...fromWindow], more: arch.newerMore || fromWindow.length < window.length };
+  }
+  /**
+   * M-3272: the page around one message (a search or pin jump to one no longer loaded): `key` with up to half of `limit`
+   * older and the rest newer, oldest first, from the archive and the window alike. Null: `key` is in neither.
+   */
+  around(instance: string, key: string, limit: number): { messages: WebChatMessage[]; olderMore: boolean; newerMore: boolean } | null {
+    const window = this.byInstance.get(instance)?.messages ?? [];
+    const half = Math.max(0, Math.floor((limit - 1) / 2)), rest = Math.max(0, limit - 1 - half);
+    const i = window.findIndex(m => this.keyOf(m) === key);
+    if (i >= 0) {
+      const from = Math.max(0, i - half), to = Math.min(window.length, i + 1 + rest);
+      const need = half - (i - from);
+      const arch = need > 0 && this.archive ? this.archive.older(instance, null, need) : { lines: [], more: false };
+      const archived = arch.lines.map(l => this.fromArchive(l, instance)).filter((m): m is WebChatMessage => !!m);
+      return { messages: [...archived, ...window.slice(from, to)], olderMore: from > 0 || (need > 0 ? arch.more : this.archiveHasAny(instance)), newerMore: to < window.length };
+    }
+    if (!this.archive) return null;
+    const arch = this.archive.around(instance, key, half, rest);
+    if (!arch) return null;
+    const archived = arch.lines.map(l => this.fromArchive(l, instance)).filter((m): m is WebChatMessage => !!m);
+    const at = archived.findIndex(m => this.keyOf(m) === key), newerCount = at < 0 ? 0 : archived.length - at - 1;
+    const need = rest - newerCount;
+    const fromWindow = arch.newerMore || need <= 0 ? [] : window.slice(0, need);
+    return { messages: [...archived, ...fromWindow], olderMore: arch.olderMore, newerMore: arch.newerMore || fromWindow.length < window.length };
   }
 
   /** The SSE cursor for one message: `<boot>-<n>`, n its place in its boot's sequence (id, or seenSeq once later). */
@@ -914,11 +1194,12 @@ interface RestoredFile { id?: string; path?: string; kind: "photo" | "document";
  * Only what was said comes back: no buttons, delivery tick or ordinary web delivery id. A strict native turn id is
  * inert history identity and survives. #2305: the instance's reactions (what was answered) survive too. Restored
  * messages keep their original boot/id rather than taking a new cursor in this process.
+ * Validated owned failed-delivery descriptors also retain their retry attempt.
  */
 /** An anchor id: what a transcript can name a message by (web-…, a platform's digits, a tool result's id). */
 const ANCHOR_ID = /^[A-Za-z0-9._:-]{1,80}$/;
 
-function restoredRow(raw: unknown, instance: string, thisBoot: string): { message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[] } | null {
+function restoredRow(raw: unknown, instance: string, thisBoot: string): { message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[]; retiredNativeIds: string[] } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (typeof r.boot !== "string" || !/^[0-9a-f]{1,32}$/.test(r.boot) || r.boot === thisBoot) return null;
@@ -926,8 +1207,23 @@ function restoredRow(raw: unknown, instance: string, thisBoot: string): { messag
   if (r.instance !== instance || typeof r.sender !== "string" || typeof r.text !== "string" || typeof r.ts !== "string") return null;
   // The role as stored — a person's message unless it is one of the three; never upgraded to `agent`.
   const role: WebChatRole = typeof r.role === "string" && ROLES.has(r.role) ? r.role as WebChatRole : "user";
-  const message: WebChatMessage = { boot: r.boot, id: r.id, instance, role, sender: r.sender.slice(0, 256), text: r.text.slice(0, WEB_CHAT_TEXT_MAX), ts: r.ts.slice(0, 64) };
-  if (nativeHistoryMessageId(r.messageId,role)) message.messageId=r.messageId;
+  const message: WebChatMessage = { boot: r.boot, id: r.id, instance, role, sender: r.sender.slice(0, 256), text: r.retry ? r.text.slice(0, WEB_CHAT_RETRY_TEXT_MAX) : r.text.slice(0, WEB_CHAT_TEXT_MAX), ts: r.ts.slice(0, 64) };
+  if (role === "user" && typeof r.from === "string" && FROM.test(r.from)) message.from = r.from;
+  if (role === "user" && r.retry && typeof r.retry === "object") {
+    const saved = r.retry as Record<string, unknown>, retry = retryInfo(saved.info);
+    if (retry?.failedAt && typeof saved.messageId === "string" && (isWebMessageId(saved.messageId) || nativeHistoryMessageId(saved.messageId, role)) && saved.messageId.length <= 64
+      && typeof saved.delivery === "string" && ["queued", "processing", "failed", "cancelled"].includes(saved.delivery)
+      && (message.from ? retry.owner === message.from : retry.owner === "web:operator")) {
+      message.retry = retry; message.messageId = saved.messageId; message.delivery = saved.delivery as WebDeliveryState;
+    }
+  }
+  const badge = contactBadge(r.contactTicket);
+  if (badge) message.contactTicket = badge;
+  const provenance=role==="status"?requestProvenanceView(r.requestProvenance):undefined;if(provenance)message.requestProvenance=provenance;
+  if(role==="status"&&r.wrap===true)message.wrap=true;
+  const previews = role === "agent" ? replyPreviews(r.previews) : null;
+  if (previews?.length) message.previews = previews;
+  if (!message.retry && nativeHistoryMessageId(r.messageId,role)) message.messageId=r.messageId;
   // A click comes back as its label only (the link to its buttons belonged to the process that ended).
   const click = role === "user" ? webChatClick(r.click) : undefined;
   if (click) message.click = { label: click.label };
@@ -937,11 +1233,10 @@ function restoredRow(raw: unknown, instance: string, thisBoot: string): { messag
   if (cards) message.cards = cards;
   // #1920: as recorded — a row from before these were written has neither, so a guest is never shown it.
   if (r.channel === true) message.channel = true;
-  if (role === "user" && typeof r.from === "string" && FROM.test(r.from)) message.from = r.from;
   // #2085 (made the channel's late) and #1774 (recorded late): either way, where it stands in its boot's sequence.
   if (typeof r.seenSeq === "number" && Number.isSafeInteger(r.seenSeq) && r.seenSeq > r.id) message.seenSeq = r.seenSeq;
   if (typeof r.anchor === "string" && ANCHOR_ID.test(r.anchor)) message.anchor = r.anchor;
-  const replyTo = role === "user" ? webChatReplyRefOf(r.replyTo) : undefined;
+  const replyTo = role === "user" || role === "agent" ? webChatReplyRefOf(r.replyTo) : undefined;
   if (replyTo) message.replyTo = replyTo;
   if (role === "user" && isWebSteerState(r.steer)) message.steer = r.steer;
   const reactions = webReactionsOf(r.reactions);
@@ -956,7 +1251,9 @@ function restoredRow(raw: unknown, instance: string, thisBoot: string): { messag
       size: typeof f.size === "number" && Number.isSafeInteger(f.size) && f.size >= 0 ? f.size : 0, mime: typeof f.mime === "string" ? f.mime.slice(0, 128) : "",
     }];
   });
-  return { message, files, posts: webChatPosts(r.posts) };
+  const retiredNativeIds = role === "user" && Array.isArray(r.retiredNativeIds)
+    ? [...new Set(r.retiredNativeIds.filter((id): id is string => nativeHistoryMessageId(id, "user")))].slice(-10) : [];
+  return { message, files, posts: webChatPosts(r.posts), retiredNativeIds };
 }
 
 /** A photo's drawn size as the page gets it (both positive integers), or nothing. Measured from the file, never kept. */

@@ -9,14 +9,16 @@
 //   later. Concurrent conversations queue, newest first; the box shows the first one it may and "+N" for the rest.
 // - On a share link (`share`: the host's `talk`, never any text): a faceless visitor, "Received a message", "Replied".
 // - Only news: a message stamped within FRESH_MS of the server's clock (a replay on reconnect, a poll's catch-up, is not).
-// - Drawn on the Office's canvas, in the stage's CSS px, after the scene (it never pans or zooms with it), so it needs no
-//   CSS rule (a tab opened before an upgrade keeps its old app.css: the box is still right).
+// - Drawn on a separate Office canvas below the map, in CSS px; it never pans or zooms with the scene. The Office
+//   loads the dock's versioned stylesheet for a cached shell as well.
 // - Reduced motion: no slide, no typing, no fade.
 // Off unless the Office bar's Dialogue box is ticked (per browser): then nothing here runs at all.
 import { own, PORTRAIT_STATES } from "./fleet-office-pack.js";
 
 export const DLG = {
   TEXT_MAX: 120,
+  /** The whole line kept for the click-through box (talk "Dialogue box"): read page by page. */
+  FULL_MAX: 4000,
   /** A message older than this on the server's clock is not news (a replay, a catch-up). */
   FRESH_MS: 90_000,
   /** How long an answer stays before it fades. */
@@ -58,7 +60,8 @@ export function createDialogue() {
     heard(instance, person, text, t) {
       if (typeof instance !== "string" || !instance) return null;
       convs.delete(instance);
-      const c = { id: ++seq, instance, person: person || null, text: text == null ? null : clip(text), reply: null, heardAt: t, answeredAt: null, shownAt: null, replyShownAt: null };
+      const c = { id: ++seq, instance, person: person || null, text: text == null ? null : clip(text), full: text == null ? null : clip(text, DLG.FULL_MAX),
+        reply: null, replyFull: null, heardAt: t, answeredAt: null, shownAt: null, replyShownAt: null, page: 0, pageAt: null };
       convs.set(instance, c);
       while (convs.size > DLG.MAX) convs.delete(convs.keys().next().value);
       rev++;
@@ -68,7 +71,9 @@ export function createDialogue() {
       const c = convs.get(instance);
       if (!c || c.answeredAt !== null) return null;
       c.reply = text == null ? null : clip(text);
+      c.replyFull = text == null ? null : clip(text, DLG.FULL_MAX);
       c.answeredAt = t;
+      c.page = 0; c.pageAt = null; c.wholeAt = null;     // the reply reads from its first page
       rev++;
       return c;
     },
@@ -78,11 +83,12 @@ export function createDialogue() {
      * comes; an answer never shown (its agent not drawn here, or waiting in the queue): WAIT_MS after it came. A
      * conversation never answered: WAIT_MS after it was heard.
      */
-    sweep(t, still = false) {
+    sweep(t, still = false, hold = false) {
       let gone = false;
       for (const [k, c] of convs) {
+        // `hold` (the click-through box): an answer shown stays until it is clicked away (drop).
         const over = c.answeredAt === null ? t >= c.heardAt + DLG.WAIT_MS
-          : c.replyShownAt !== null ? t >= c.replyShownAt + DLG.HOLD_MS + (still ? 0 : DLG.FADE_MS) : t >= c.answeredAt + DLG.WAIT_MS;
+          : c.replyShownAt !== null ? !hold && t >= c.replyShownAt + DLG.HOLD_MS + (still ? 0 : DLG.FADE_MS) : t >= c.answeredAt + DLG.WAIT_MS;
         if (over) { convs.delete(k); gone = true; }
       }
       if (gone) rev++;
@@ -92,6 +98,10 @@ export function createDialogue() {
     size: () => convs.size,
     rev: () => rev,
     clear() { if (convs.size) { convs.clear(); rev++; } },
+    /** One conversation clicked away (the click-through box's last page). */
+    drop(instance) { if (convs.delete(instance)) rev++; },
+    /** Skip: every answered conversation goes now (those still waiting for a reply stay). */
+    skip() { let gone = false; for (const [k, c] of convs) if (c.answeredAt !== null) { convs.delete(k); gone = true; } if (gone) rev++; return gone; },
   };
 }
 
@@ -250,7 +260,7 @@ const roundRect = (ctx, x, y, w, h, r) => {
   else ctx.rect(x, y, w, h);
 };
 /** A 9-slice frame `im` over (x, y, w, h): `s` image px a side, drawn `k` CSS px an image px (unsmoothed). */
-function nineSlice(ctx, im, s, x, y, w, h, k) {
+export function nineSlice(ctx, im, s, x, y, w, h, k) {
   const iw = im.naturalWidth || im.width, ih = im.naturalHeight || im.height, d = s * k;
   if (!iw || !ih || w < 2 * d || h < 2 * d) return false;
   const sx = [0, s, iw - s, iw], sy = [0, s, ih - s, ih], dx = [x, x + d, x + w - d, x + w], dy = [y, y + d, y + h - d, y + h];

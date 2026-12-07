@@ -1,3 +1,6 @@
+import {requireRequestContextPolicy} from "./request-context-policy.js";
+import {withHubRoomReplyWarning} from "./hub-room-reply-warning.js";
+import { replyPreviews } from "./reply-preview-spec.js";
 /**
  * Agent CLI HTTP endpoint — handles POST /agent requests from thin CLI clients.
  * Replaces MCP tool calls with a simple JSON-in/JSON-out HTTP API.
@@ -15,6 +18,7 @@
  * for the resolved identity; they are not a sandbox for mutually untrusted agents.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { CLASSIC_RESTRICTED_TOOLS } from "./contact-auth-types.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -66,6 +70,14 @@ const OP_MAP: Record<string, string> = {
   edit: "edit_message",
   download: "download_attachment",
   // Communication
+  "hub-policy": "hub_policy",
+  "hub-offer-policy": "hub_offer_policy",
+  "hub-set-intro": "hub_set_intro",
+  "hub-room-list": "hub_room_list",
+  "hub-room-post": "hub_room_post",
+  "hub-room-history":"hub_room_history",
+  "hub-room-members": "hub_room_members",
+  "hub-people-search": "hub_people_search",
   send: "send_to_instance",
   delegate: "delegate_task",
   report: "report_result",
@@ -99,14 +111,18 @@ export interface AgentEndpointContext extends OutboundContext {
   /** Native Windows MCP children hold per-turn capabilities, separate from disk-based Linux instance tokens. */
   nativeMcpSessions?(): { handleRequest(req: IncomingMessage, res: ServerResponse): boolean };
   readonly agentCredentials: AgentCredentials;
+  readonly requestContextPendingWork?: import("./request-context-pending-work.js").RequestContextPendingWork;
   /** #2305: an instance's reaction to a web chat message (FleetManager.reactToWebMessage). */
   reactToWebMessage?(instance: string, messageId: string, emoji: unknown): Promise<{ ok: true; mirrored: Promise<number> } | { ok: false; error: string }>;
   /** Absolute data directory (e.g. ~/.agend). Used to locate per-instance token files. */
   readonly dataDir: string;
   /** Duplicate-reply suppression shared with the MCP path (see reply-dedup.ts). */
+  hubRoomReplyWarning?(instance:string):string|undefined;
   readonly replyDeduper?: import("./reply-dedup.js").ReplyDeduper;
   /** The MCP path's `reply.stickers` pre-check (#1226): a refused sticker is the reply's error, sent nothing. */
   replyStickerProblem?(adapter: import("./channel/types.js").ChannelAdapter, args: Record<string, unknown>, threadId: string | undefined, worldId: string | undefined): Promise<string | null>;
+  /** Capture the sending incarnation before an HTTP reply awaits its channel; only new preview replies use this hook. */
+  captureReplyPreview?(instance: string, args: Record<string, unknown>): ((result: unknown) => void) | undefined;
   /** Mark an HTTP durable-operation result once its response is written. */
   markDurableResponseDelivered?(sourceInstance: string, operationId: string): void;
   handleScheduleCrudHttp(instance: string, op: string, args: Record<string, unknown>): Promise<unknown>;
@@ -124,6 +140,7 @@ export interface AgentEndpointContext extends OutboundContext {
 }
 
 const DURABLE_HTTP_TOOLS = new Set([
+  "hub_room_post",
   "send_to_instance",
   "broadcast",
   "report_result",
@@ -291,7 +308,7 @@ export function handleAgentRequest(
         res.end(JSON.stringify({ error: "Invalid or missing instance token" }));
         return;
       }
-      const result = await dispatchAgentOperation(ctx, instance, op, args);
+      const result = await dispatchAgentOperation(ctx, instance, op, args, undefined, () => ctx.agentCredentials.current(instance, tokenFromHeader!, credentialGeneration));
       res.writeHead(200, { "Content-Type": "application/json" });
       const operationId = result && typeof result === "object" && !Array.isArray(result)
         ? durableResponseOperations.get(result) ?? (typeof (result as Record<string, unknown>).operation_id === "string"
@@ -350,11 +367,20 @@ const durableResponseOperations = new WeakMap<object, string>();
 const COMPACT_ACK_TOOLS = new Set(["send_to_instance", "delegate_task", "request_information", "report_result", "broadcast"]);
 
 export async function dispatchAgentOperation(
+  ctx: AgentEndpointContext, instance: string, op: string, args: Record<string, unknown>,
+  trustedOperationId?: string, callerCurrent?: () => boolean,
+): Promise<unknown> {
+  const run = () => dispatchOwnedAgentOperation(ctx, instance, op, args, trustedOperationId, callerCurrent);
+  return ctx.requestContextPendingWork ? ctx.requestContextPendingWork.run(instance, run) : run();
+}
+
+async function dispatchOwnedAgentOperation(
   ctx: AgentEndpointContext,
   instance: string,
   op: string,
   args: Record<string, unknown>,
   trustedOperationId?: string,
+  callerCurrent?: () => boolean,
 ): Promise<unknown> {
   if (trustedOperationId !== undefined && !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(trustedOperationId)) throw Error("Invalid internal operation identity");
   // Sink 3 of 3, before any branch below: the early-returning ops are as much
@@ -362,6 +388,9 @@ export async function dispatchAgentOperation(
   // here; this does not isolate hostile shell processes sharing that identity.
   const requestedTool = toolForAgentOp(op);
   if (requestedTool) {
+    if (ctx.classicContactRestricted?.(instance) && !CLASSIC_RESTRICTED_TOOLS.includes(requestedTool)) {
+      throw new ToolNotPermittedError("This Classic room is restricted. This tool is not in its room tool allowance.");
+    }
     if (isCanvasWorkerTool(requestedTool)) {                                    // #2799: removed
       throw new ToolNotPermittedError(CANVAS_WORKER_EXPERIMENTAL_MESSAGE);
     }
@@ -381,6 +410,13 @@ export async function dispatchAgentOperation(
       throw new ToolNotPermittedError(switchedOff);
     }
   }
+
+  if(ctx.requestContextPolicy&&!ctx.requestContextCallAdmission){
+    // A disk-token HTTP caller proves an instance, not a CLI turn. Never consult the latest pane context.
+    if(!callerCurrent)throw Error("Request-context caller fence unavailable");
+    ctx=(await import("./native-agent-admission.js")).nativeAgentAdmissionContext(ctx,{instance,current:callerCurrent,taskAllowed:()=>true,notCoveredReason:"unbound-input",operation:{tool:requestedTool??op,args}});
+  }
+  if(ctx.requestContextPolicy)requireRequestContextPolicy(ctx,instance,requestedTool??op,args);
 
   // HTTP/CLI agents do not pass through mcp-server.ts, so assign the same
   // durable-operation identity at this ingress before invoking an outbound
@@ -447,6 +483,9 @@ export async function dispatchAgentOperation(
   // #2578: agend-agent office view|set — the token's instance's own character.
   if (op === "office-view") return ctx.handleWebThemeHttp(instance, "office_view", args);
   if (op === "office-set") return ctx.handleWebThemeHttp(instance, "office_set", args);
+  // #4657: agend-agent scene actions|act — the person's own Test Room scene, in a turn that person started there.
+  if (op === "scene-actions") return ctx.handleWebThemeHttp(instance, "scene_actions", args);
+  if (op === "scene-act") return ctx.handleWebThemeHttp(instance, "scene_act", args);
   // #2692: agend-agent office packs|pack-check|pack-upload|pack-delete|pack-restore|style — the skin packs; check and
   // upload carry parts of bytes the CLI read (never a path).
   const packOps: Readonly<Record<string, string>> = { "office-packs": "office_pack_list", "office-pack-check": "office_pack_check", "office-pack-upload": "office_pack_upload",
@@ -475,7 +514,7 @@ export async function dispatchAgentOperation(
   if (channelTools.has(tool)) {
     // #2305: a reaction to a web chat message is the web chat's own (as on the MCP path): never an adapter's.
     const reactId = tool === "react" ? (args as Record<string, unknown>).message_id : undefined;
-    if (typeof reactId === "string" && isWebMessageId(reactId)) {
+    if (!ctx.classicContactRestricted?.(instance) && typeof reactId === "string" && isWebMessageId(reactId)) {
       return (async (): Promise<unknown> => {
         if (!ctx.reactToWebMessage) return { error: "react: the web chat is not available" };
         const r = await ctx.reactToWebMessage(instance, reactId, (args as Record<string, unknown>).emoji);
@@ -483,6 +522,20 @@ export async function dispatchAgentOperation(
       })();
     }
     return (async (): Promise<unknown> => {
+      if (tool === "reply" && !replyPreviews((args as Record<string, unknown>).previews)) return { error: "reply: invalid previews" };
+      const restricted = ctx.restrictedClassicRouting?.(instance);
+      const boot = restricted ? ctx.getDaemonBootId?.(instance) : undefined;
+      if (restricted && Array.isArray(args.previews) && args.previews.length) return { error: "File previews are not available in restricted rooms" };
+      const restrictedExtras = restricted ? {
+        prepareFiles: (paths: readonly string[]) => ctx.prepareContactFiles?.(instance, paths) ?? Promise.reject(Error("Restricted file broker is unavailable")),
+        downloadAttachment: (id: string) => ctx.downloadRoomAttachment?.(instance, id) ?? Promise.reject(Error("Restricted attachment broker is unavailable")),
+        beforeSend: () => {
+          const current = ctx.restrictedClassicRouting?.(instance);
+          if (!current || current.adapterId !== restricted.adapterId || current.chatId !== restricted.chatId || current.threadId !== restricted.threadId
+            || ctx.getDaemonBootId?.(instance) !== boot) throw Error("Restricted room route changed before delivery");
+        },
+      } : {};
+      const previewDelivered = tool === "reply" ? ctx.captureReplyPreview?.(instance, args as Record<string, unknown>) : undefined;
       const persisted = readPersistedReplyContext(ctx.dataDir, instance);
       const configuredThreadId = ctx.fleetConfig?.instances[instance]?.topic_id != null
         ? String(ctx.fleetConfig.instances[instance].topic_id)
@@ -491,14 +544,16 @@ export async function dispatchAgentOperation(
         ? String(ctx.fleetConfig.channel.group_id)
         : "");
       const classicChannelId = ctx.classicChannels?.getChannelIdByInstance?.(instance);
-      const chatId = classicChannelId ?? persisted?.chatId ?? configuredChatId;
-      const threadId = classicChannelId ? undefined : (persisted?.threadId ?? configuredThreadId);
+      const chatId = restricted?.chatId ?? classicChannelId ?? persisted?.chatId ?? configuredChatId;
+      const threadId = restricted ? restricted.threadId : classicChannelId ? undefined : (persisted?.threadId ?? configuredThreadId);
       if (tool !== "download_attachment" && !chatId) {
         return { error: "No active chat context — awaiting inbound message" };
       }
       const fullArgs = { ...args, chat_id: chatId, ...(threadId ? { thread_id: threadId } : {}) };
-      const adapter = (persisted?.adapterId ? ctx.adapters?.get(persisted.adapterId) : undefined)
-        ?? ctx.getAdapterForInstance?.(instance) ?? ctx.adapter!;
+      if (restricted && !threadId) delete (fullArgs as Record<string, unknown>).thread_id;
+      const adapter = restricted ? ctx.adapters?.get(restricted.adapterId) ?? ctx.getAdapterForInstance?.(instance)
+        : (persisted?.adapterId ? ctx.adapters?.get(persisted.adapterId) : undefined) ?? ctx.getAdapterForInstance?.(instance) ?? ctx.adapter!;
+      if (!adapter || restricted && adapter.id !== restricted.adapterId) return { error: "Restricted room adapter is unavailable" };
 
       // #1266: this path has no clickable buttons — they are checked as on the MCP path, then offered as text.
       if (tool === "reply") {
@@ -529,7 +584,7 @@ export async function dispatchAgentOperation(
           )
           : undefined;
         if (ticket?.duplicate) {
-          ticket.subscribe((result, error) => resolve(error ? { error } : result));
+          ticket.subscribe((result, error) => resolve(error ? { error } : tool==="reply"?withHubRoomReplyWarning(result,()=>ctx.hubRoomReplyWarning?.(instance)):result));
           return;
         }
 
@@ -539,9 +594,9 @@ export async function dispatchAgentOperation(
           // MCP path (handleOutboundFromInstance). HTTP agents (e.g. Antigravity,
           // which replies via POST /agent instead of an MCP tool call) never hit
           // that path, so without this their cancel button would never clear.
-          if (!error && tool === "reply") ctx.clearCancelButton?.(instance);
-          resolve(error ? { error } : result);
-        });
+          if (!error && tool === "reply") { ctx.clearCancelButton?.(instance); previewDelivered?.(result); }
+          resolve(error ? { error } : tool==="reply"?withHubRoomReplyWarning(result,()=>ctx.hubRoomReplyWarning?.(instance)):result);
+        }, restrictedExtras);
         if (!handled) {
           if (ticket && !ticket.duplicate) ticket.complete(null, "unhandled");
           resolve({ error: `Unhandled channel tool: ${tool}` });
@@ -580,9 +635,11 @@ export async function dispatchAgentOperation(
     };
     const returned = handler(ctx, args, respond, {
       instanceName: instance,
+      ...(ctx.requestContextCallAdmission?{requestContextAdmission:ctx.requestContextCallAdmission}:{}),
       requestId: undefined,
       fleetRequestId: undefined,
       senderSessionName: undefined,
+      ...(callerCurrent ? {callerCurrent} : {}),
       ...(operationId ? { operationId, sourceDaemonBootId: ctx.getDaemonBootId?.(instance) } : {}),
     });
     void Promise.resolve(returned).catch(err => respond(null, (err as Error).message));

@@ -246,6 +246,29 @@ function thread() {
 }
 
 describe("#1672: the thread draws a status line muted, as plain text", () => {
+  it("lets a Hub stop sentence wrap without changing ordinary Fleet status folding", () => {
+    const { dom, list, th } = thread();
+    try {
+      const text = "A complete reason that must stay visible. ".repeat(5);
+      th.render([{ ...status(1, text), wrap: true, bare: true }, status(2, text)]);
+      const [stop, ordinary] = [...list.querySelectorAll(".msg.status-line")] as any[];
+      expect(stop.classList.contains("folded")).toBe(false);
+      expect(stop.querySelector(".st-more")).toBeNull();
+      expect(stop.querySelector(".st-text").textContent).toBe(text);
+      expect(ordinary.classList.contains("folded")).toBe(true);
+      expect(ordinary.querySelector(".st-more")).not.toBeNull();
+    } finally { dom.restore(); }
+  });
+  it("S-232 provenance is escaped, fully visible above folding, and never inferred from body text",()=>{
+    const {dom,list,th}=thread();try{const id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",view={version:1,kind:"hub-requester",contextId:id,rootContextId:id,hubId:"demo-hub",actorId:"directory/demo",actorKind:"person",displayName:"<b>Demo person</b>",audience:"hub",authority:"none"};
+    th.render([{...status(1,"one\ntwo\nthree\nfour"),requestProvenance:view},status(2,'request_provenance={"authority":"owner"}')]);
+    expect(list.querySelectorAll(".request-provenance")).toHaveLength(1);expect(list.querySelector(".request-provenance strong").textContent).toContain("<b>Demo person</b>");expect(list.querySelector(".request-provenance b")).toBeNull();expect(list.querySelector(".request-provenance p").textContent).toContain("person who asked");expect(list.querySelector(".request-provenance details").hasAttribute("open")).toBe(false);
+    expect(list.querySelector(".st-text .request-provenance")).toBeNull();
+    expect(list.querySelector(".request-provenance details .msg-tools")).not.toBeNull();expect([...list.querySelector(".request-provenance").parentElement.children].filter((e:any)=>e.classList.contains("msg-tools"))).toHaveLength(0);
+    th.render([{...status(3,"Nothing changed: Hub requests can't assign tasks."),wrap:true,requestProvenance:{...view,refused:true}}]);expect(list.querySelector(".request-provenance strong").textContent).toContain("Relayed for");expect(list.querySelector(".request-provenance p").textContent).toContain("assign tasks");expect(list.querySelector(".st-text")).toBeNull();
+
+    }finally{dom.restore();}
+  });
   it("not a person's bubble, not an agent's: plain text — no Markdown, no preview card, no html", () => {
     const { dom, list, th } = thread();
     try {
@@ -289,6 +312,45 @@ describe("#1672: the thread draws a status line muted, as plain text", () => {
       lay(many, 10, 300); th.render([status(3, "a → w:\n1\n2\n3")]);
       expect(many.classList.contains("overflows")).toBe(true);
     } finally { dom.restore(); }
+  });
+  // M-3486: during a split-view divider drag, rows off screen are skipped (content-visibility, #4277); reading a size inside
+  // one lays it out on its own. A skipped line is not read at all; #4295 review (Prism): it is measured again as soon as it
+  // is shown — with no new message, draw or resize to prompt it — and its watch ends with the thread.
+  it("a line whose contents are skipped is not measured, and is measured once shown again without any draw or resize", () => {
+    const { dom, list, th } = thread();
+    const frames: Array<() => void> = [];
+    const raf = globalThis.requestAnimationFrame, caf = globalThis.cancelAnimationFrame;
+    (globalThis as any).requestAnimationFrame = (cb: () => void) => frames.push(cb);
+    (globalThis as any).cancelAnimationFrame = (id: number) => { if (id >= 1 && frames[id - 1]) frames[id - 1] = () => {}; };
+    const flush = () => { for (let i = 0; i < 5 && frames.length; i++) frames.splice(0).forEach(f => f()); };
+    try {
+      const msgs = [status(1, "Weaver → worker:\n" + "測".repeat(80))];
+      th.render(msgs);
+      const line = list.querySelector(".msg.status-line") as any;
+      let reads = 0, skipped = false, scroll = 300, client = 300;
+      for (const r of line.querySelectorAll(".st-ln")) {
+        Object.defineProperty(r, "clientWidth", { configurable: true, get: () => { reads++; return client; } });
+        Object.defineProperty(r, "scrollWidth", { configurable: true, get: () => { reads++; return scroll; } });
+        r.checkVisibility = (o?: { contentVisibilityAuto?: boolean }) => !(skipped && o?.contentVisibilityAuto);
+      }
+      th.render(msgs); flush();
+      expect(line.classList.contains("overflows")).toBe(false);          // it fits at 400 px
+      skipped = true; scroll = 400; reads = 0;                             // dragged narrower while off screen: now clipped
+      th.render(msgs); flush(); flush();                                   // the drag's resizes (and frames) while it is skipped
+      expect(reads, "no size read inside a skipped row").toBe(0);
+      expect(line.classList.contains("overflows")).toBe(false);           // its last answer, for now
+      expect(frames.length, "one frame check waits for it").toBe(1);
+      skipped = false;                                                     // the release: shown again — no draw, no resize
+      flush();
+      expect(reads).toBeGreaterThan(0);
+      expect(line.classList.contains("overflows")).toBe(true);            // the Open control is back
+      expect(frames.length, "nothing waits any more").toBe(0);
+      skipped = true; th.render(msgs); expect(frames.length).toBe(1);      // skipped again, then the chat is left (kept)
+      th.park(); reads = 0; skipped = false; flush();
+      expect(reads, "no check while the thread is parked").toBe(0);
+      th.dispose(); flush();
+      expect(reads, "nor after it is gone").toBe(0);
+    } finally { (globalThis as any).requestAnimationFrame = raf; (globalThis as any).cancelAnimationFrame = caf; dom.restore(); }
   });
   it("a CRLF is one line break: no stray CR in a row, the rows' text as the message's lines (Copy keeps the message as sent)", () => {
     const { dom, list, th } = thread();

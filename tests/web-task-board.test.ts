@@ -32,6 +32,9 @@ import { SchedulerDb } from "../src/scheduler/db.js";
 import { deriveNeedsYou } from "../src/needs-you.js";
 import { isPublicWebRoute } from "../src/public-web-gateway.js";
 import { bindGatewayRequest } from "../src/web-request-context.js";
+import "../src/ui/chat-render.js";
+// @ts-expect-error — a page module: plain JS, no declarations
+import { createTaskRefIndex } from "../src/ui/chat-task-refs.js";
 
 const LOCAL_HOST = "127.0.0.1:19280", LOCAL_ORIGIN = `http://${LOCAL_HOST}`;
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
@@ -235,9 +238,9 @@ describe("3. refusals", () => {
  * One request through the real web routes as the temporary public link's page (a gateway session) or a local page, with
  * a minimal context (schedules-1724's pattern): the board's routes only need the scheduler and the fleet's config.
  */
-function viaLink(db: SchedulerDb, method: string, path: string, body?: unknown, opts: { local?: boolean; fleetConfig?: unknown; needs?: unknown[] } = {}) {
+function viaLink(db: SchedulerDb, method: string, path: string, body?: unknown, opts: { local?: boolean; fleetConfig?: unknown; needs?: unknown[]; tier?: "admin" | "read" } = {}) {
   const sessions = new WebSessionStore(), exposureId = "a".repeat(32), pub = "https://sample.trycloudflare.com", local = "http://127.0.0.1:19280";
-  const s = sessions.create({ tier: "admin", surface: opts.local ? "local" : "gateway", exposureId: opts.local ? undefined : exposureId, label: "t", tokenEpoch: tokenEpoch(TOKEN) } as never);
+  const s = sessions.create({ tier: opts.tier ?? "admin", surface: opts.local ? "local" : "gateway", exposureId: opts.local ? undefined : exposureId, label: "t", tokenEpoch: tokenEpoch(TOKEN) } as never);
   const origin = opts.local ? local : pub;
   const headers: Record<string, string> = { host: new URL(origin).host, cookie: `${opts.local ? "" : "__Host-"}agend_session=${s.sessionId}`, origin, "sec-fetch-site": "same-origin",
     "x-agend-csrf": csrfTokenFor(s.sessionId), "content-type": "application/json" };
@@ -262,60 +265,74 @@ function scratchDb(): SchedulerDb {
 const ANN = { kind: "person" as const, name: "Ann" };
 
 describe("4. the public link reads the board and changes nothing on it", () => {
-  it("its manifest: the reads; no write route of the board's own", () => {
-    for (const [method, path] of [["GET", "/ui/tasks/board"], ["GET", "/ui/tasks/search"], ["GET", "/ui/tasks/cards/M-3"]] as const) {
+  // M-3278 (decision 7933bf90): the board's writes are on the manifest too — an admin session works the board over the link.
+  it("its manifest: the reads and (M-3278) the board's writes", () => {
+    for (const [method, path] of [["GET", "/ui/tasks/board"], ["GET", "/ui/tasks/search"], ["GET", "/ui/tasks/cards/M-3"],
+      ["POST", "/ui/tasks/cards/M-3"], ["POST", "/ui/tasks/cards/M-3/move"], ["POST", "/ui/tasks/cards/S-1/reorder"], ["POST", "/ui/tasks/projects/2"],
+      ["DELETE", "/ui/tasks/cards/M-3"],
+      ["POST", "/ui/tasks"], ["POST", "/ui/tasks/aaaaaaaa-0000-0000-0000-000000000001"],          // the old list's create and update
+    ] as const) {
       expect(isPublicWebRoute(method, path), `${method} ${path}`).toBe(true);
     }
-    for (const [method, path] of [
-      ["POST", "/ui/tasks/cards/M-3"], ["POST", "/ui/tasks/cards/M-3/move"], ["POST", "/ui/tasks/cards/S-1/reorder"], ["POST", "/ui/tasks/projects/2"],
-      ["DELETE", "/ui/tasks/cards/M-3"], ["GET", "/ui/tasks/cards/M-3/move"],
-      ["POST", "/ui/tasks"], ["POST", "/ui/tasks/aaaaaaaa-0000-0000-0000-000000000001"],          // the old list's create and update
-    ] as const) expect(isPublicWebRoute(method, path), `${method} ${path}`).toBe(false);
+    expect(isPublicWebRoute("GET", "/ui/tasks/cards/M-3/move")).toBe(false);
   });
 
-  it("the handlers refuse every board write over the link (403), the old /ui/tasks create and update too", async () => {
+  // M-3278 (decision 7933bf90): an admin session writes the board over the link as itself (the person), never `script public-link`.
+  it("M-3278: an admin session over the link writes the board as itself", async () => {
     const db = scratchDb();
     db.board.createProject(ANN, { name: "Game" });
     db.board.createCards(ANN, { project: "Game", cards: [{ title: "Ship it", assignee: "dev-a" }] });
-    const refused = { error: "task_board_not_over_public_link", code: "forbidden", key: "not_over_public_link" };
-    for (const [path, body] of [
-      ["/ui/tasks/cards", { title: "x" }], ["/ui/tasks/cards/M-1", { goal: "x" }], ["/ui/tasks/cards/M-1/move", { to: "done" }],
-      ["/ui/tasks/cards/M-1/reorder", { after: null }], ["/ui/tasks/projects", { name: "Other" }], ["/ui/tasks/projects/1", { archived: true }],
-      ["/ui/tasks", { title: "x" }], [`/ui/tasks/${db.board.getCard("M-1").uuid}`, { action: "update", title: "x" }],
-    ] as const) expect(await viaLink(db, "POST", path, body), path).toEqual({ status: 403, body: refused });
-    expect(db.board.boardCards().map((c) => c.code)).toEqual(["M-1"]);
-    expect(db.board.getCard("M-1")).toMatchObject({ status: "open", goal: "", version: 1 });
-    expect(db.board.listProjects(true).map((p) => [p.name, p.archived])).toEqual([["Game", false]]);
-    const read = await viaLink(db, "GET", "/ui/tasks/board");
-    expect([read.status, read.body.cards.map((c: any) => c.id)]).toEqual([200, ["M-1"]]);
+    expect((await viaLink(db, "POST", "/ui/tasks/cards/M-1", { goal: "from the link" })).status).toBe(200);
+    expect((await viaLink(db, "POST", "/ui/tasks/projects", { name: "Other" })).status).toBe(200);
+    expect(db.board.getCard("M-1")).toMatchObject({ goal: "from the link" });
+    expect(db.board.listProjects(true).map((p) => p.name)).toEqual(["Game", "Other"]);
+    expect(JSON.stringify(db.board.detail("M-1").history)).not.toMatch(/public-link/);
+  });
+  it("M-3278: a read-only session reads the board and changes nothing — over the link or on the local page", async () => {
+    const db = scratchDb();
+    db.board.createProject(ANN, { name: "Game" });
+    db.board.createCards(ANN, { project: "Game", cards: [{ title: "Ship it", assignee: "dev-a" }] });
+    for (const local of [false, true]) {
+      const opts = { tier: "read" as const, ...(local ? { local: true } : {}) };
+      expect((await viaLink(db, "GET", "/ui/tasks/board", undefined, opts)).status, `read board local=${local}`).toBe(200);
+      for (const [path, body] of [["/ui/tasks/cards/M-1", { goal: "no" }], ["/ui/tasks/projects", { name: "No" }], ["/ui/tasks", { title: "No" }]] as const) {
+        const r = await viaLink(db, "POST", path, body, opts);
+        expect([path, local, r.status]).toEqual([path, local, 403]);
+      }
+    }
+    expect(db.board.getCard("M-1").goal ?? "").not.toBe("no");
+    expect(db.board.listProjects(true).map((p) => p.name)).toEqual(["Game"]);
   });
 
-  it("the old /ui/tasks routes: refused over the link, the person's on the local page; a malformed id is a 400", async () => {
+  it("the old /ui/tasks routes: the person's on the local page and (M-3278) an admin's over the link; a malformed id is a 400", async () => {
     const db = scratchDb();
     const card = db.board.createCards(ANN, { cards: [{ title: "Ship it", assignee: "dev-a" }] }).cards[0]!;
     db.claimTask(card.uuid, "dev-a", { kind: "instance", name: "dev-a" });
     db.completeTask(card.uuid, "shipped", { kind: "instance", name: "dev-a" });
-    expect((await viaLink(db, "POST", `/ui/tasks/${card.uuid}`, { action: "update", status: "done" })).status).toBe(403);
+    // M-3278: an admin session over the link creates on the old route, as the person.
+    expect((await viaLink(db, "POST", "/ui/tasks", { title: "From the link" })).status).toBe(200);
     expect(db.board.getCard("M-1").status).toBe("review");
     expect((await viaLink(db, "POST", `/ui/tasks/${card.uuid}`, { action: "update", status: "done" }, { local: true })).body.status).toBe("done");
     expect((await viaLink(db, "POST", "/ui/tasks", { title: "From the page" }, { local: true })).status).toBe(200);
     expect((await viaLink(db, "POST", "/ui/tasks/%E0%A4%A", { action: "update", status: "done" }, { local: true })).status).toBe(400);
   });
 
-  it("cards of instances kept out of sight (cross_instance_visibility: hidden) are left out over the link; the local page shows them", async () => {
+  // M-3278 (decision 7933bf90): the link's hiding applies to a read-only session there; an admin session sees the board whole.
+  it("cards of instances kept out of sight (cross_instance_visibility: hidden) are left out over the link for a read-only session (M-3278: an admin's sees them); the local page shows them", async () => {
     const db = scratchDb();
     db.board.createCards(ANN, { cards: [{ title: "Open work", assignee: "dev-a" }, { title: "Secret work", assignee: "spy" },
       { title: "Handed out by the spy", assignee: "dev-a", dispatcher: { kind: "instance", name: "spy" } }] });
     const fleetConfig = { defaults: {}, instances: { "dev-a": {}, spy: { cross_instance_visibility: "hidden" } } };
-    expect((await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig })).body.cards.map((c: any) => c.id)).toEqual(["M-1"]);
-    expect((await viaLink(db, "GET", "/ui/tasks/cards/M-2", undefined, { fleetConfig })).status).toBe(404);
-    expect((await viaLink(db, "GET", "/ui/tasks/search?q=work", undefined, { fleetConfig })).body.results.map((r: any) => r.card.id)).toEqual(["M-1"]);
+    expect((await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig, tier: "read" })).body.cards.map((c: any) => c.id)).toEqual(["M-1"]);
+    expect((await viaLink(db, "GET", "/ui/tasks/cards/M-2", undefined, { fleetConfig, tier: "read" })).status).toBe(404);
+    expect((await viaLink(db, "GET", "/ui/tasks/search?q=work", undefined, { fleetConfig, tier: "read" })).body.results.map((r: any) => r.card.id)).toEqual(["M-1"]);
+    expect((await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig })).body.cards.map((c: any) => c.id), "M-3278: an admin over the link").toEqual(["M-1", "M-2", "M-3"]);
     expect((await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig, local: true })).body.cards.map((c: any) => c.id)).toEqual(["M-1", "M-2", "M-3"]);
   });
 
   // #2303 review: what a visible card shows of the cards around it follows the same rule — its children, its main
   // task, a search hit's main task title — and what an instance kept out of sight wrote on it.
-  it("over the link a visible card does not show hidden related cards (children, main task, a hit's main task) or a hidden instance's words", async () => {
+  it("over the link a visible card does not show hidden related cards (children, main task, a hit's main task) or a hidden instance's words (a read-only session; M-3278)", async () => {
     const db = scratchDb();
     const fleetConfig = { defaults: {}, instances: { "dev-a": {}, spy: { cross_instance_visibility: "hidden" } } };
     db.board.createCards(ANN, { cards: [{ title: "Open work", assignee: "dev-a" }, { title: "Secret plan", assignee: "dev-a", dispatcher: { kind: "instance", name: "spy" } }] });
@@ -330,7 +347,7 @@ describe("4. the public link reads the board and changes nothing on it", () => {
     db.board.createCards(ANN, { parent: "M-1", cards: [{ title: "Visible step, handed back", assignee: "dev-a" }] });
     db.board.updateCard(ANN, "S-4", { dispatcher: { kind: "instance", name: "spy" } });
     db.board.updateCard(ANN, "S-4", { dispatcher: null });               // hidden in its history, not on the card
-    const link = (path: string) => viaLink(db, "GET", path, undefined, { fleetConfig });
+    const link = (path: string) => viaLink(db, "GET", path, undefined, { fleetConfig, tier: "read" });
     const local = (path: string) => viaLink(db, "GET", path, undefined, { fleetConfig, local: true });
     const m1 = (await link("/ui/tasks/cards/M-1")).body;
     expect(m1.children.map((c: any) => c.id)).toEqual(["S-1", "S-4"]);
@@ -351,6 +368,8 @@ describe("4. the public link reads the board and changes nothing on it", () => {
     // The local page shows it all.
     const all = (await local("/ui/tasks/cards/M-1")).body;
     expect([all.children.map((c: any) => c.id), all.comments.map((c: any) => c.author), all.logs.map((c: any) => c.author)]).toEqual([["S-1", "S-2", "S-4"], ["spy", "Ann"], ["Ann", "spy"]]);
+    // M-3278: so does an admin session over the link.
+    expect((await viaLink(db, "GET", "/ui/tasks/cards/M-1", undefined, { fleetConfig })).body.children.map((c: any) => c.id)).toEqual(["S-1", "S-2", "S-4"]);
     expect((await local("/ui/tasks/cards/S-3")).body.parent.title).toBe("Secret plan");
     expect((await local("/ui/tasks/search?q=step")).body.results.find((r: any) => r.card.id === "S-3").parentTitle).toBe("Secret plan");
   });
@@ -359,7 +378,7 @@ describe("4. the public link reads the board and changes nothing on it", () => {
 // #2304 review (Fable): a hidden instance's words on a visible card are not found by search, and do not count in the
 // board's comment count or name its last comment — over the link; the local page is unchanged.
 describe("4a. a hidden instance's comments on a visible card, over the link", () => {
-  it("search does not find them; the board's commentCount, newCommentCount and lastComment leave them out", async () => {
+  it("search does not find them; the board's commentCount, newCommentCount and lastComment leave them out (a read-only session; M-3278)", async () => {
     const db = scratchDb();
     const fleetConfig = { defaults: {}, instances: { "dev-a": {}, spy: { cross_instance_visibility: "hidden" } } };
     db.board.createCards(ANN, { cards: [{ title: "Open work", assignee: "dev-a" }, { title: "Other work", assignee: "dev-a" }] });
@@ -367,10 +386,12 @@ describe("4a. a hidden instance's comments on a visible card, over the link", ()
     db.board.updateCard({ kind: "instance", name: "spy" }, "M-1", { comment: "the vault code is 4711" });
     db.board.updateCard({ kind: "instance", name: "spy" }, "M-2", { comment: "only the spy spoke here" });
     db.board.updateCard({ kind: "instance", name: "spy" }, "M-1", { log: "vault log line" });
-    const link = (path: string) => viaLink(db, "GET", path, undefined, { fleetConfig });
+    const link = (path: string) => viaLink(db, "GET", path, undefined, { fleetConfig, tier: "read" });
     const local = (path: string) => viaLink(db, "GET", path, undefined, { fleetConfig, local: true });
     expect((await link("/ui/tasks/search?q=vault")).body.results).toEqual([]);
     expect((await local("/ui/tasks/search?q=vault")).body.results.map((r: any) => [r.card.id, r.match.field])).toEqual([["M-1", "log"]]);
+    // M-3278: an admin session over the link finds them as the local page does.
+    expect((await viaLink(db, "GET", "/ui/tasks/search?q=vault", undefined, { fleetConfig })).body.results.map((r: any) => [r.card.id, r.match.field])).toEqual([["M-1", "log"]]);
     const works = (await link("/ui/tasks/search?q=work")).body.results;
     expect(works.map((r: any) => r.card.id).sort()).toEqual(["M-1", "M-2"]);
     expect(works.map((r: any) => [r.card.id, r.card.commentCount, r.card.lastComment?.author ?? null]).sort()).toEqual([["M-1", 1, "Ann"], ["M-2", 0, null]]);
@@ -398,7 +419,7 @@ describe("4a. a hidden instance's comments on a visible card, over the link", ()
 describe("4d. Needs you over the public link leaves out the cards the board hides there (#2306 review)", () => {
   // #2425/#2434: a card an instance handed out — blocked or in review — is that instance's own, never the person's Needs
   // you; so the hidden instance's card that waits for the person is one the person handed to it.
-  it("a card a hidden instance holds, waiting for the person: not in the link's poll (title and all), while the local page lists it; a visible one is in both", async () => {
+  it("a card a hidden instance holds, waiting for the person: not in the link's poll for a read-only session (title and all; M-3278: an admin's lists it), while the local page lists it; a visible one is in both", async () => {
     const h = rig();
     h.fm.fleetConfig = { ...h.fm.fleetConfig, instances: { ...(h.fm.fleetConfig as any).instances, "dev-a": {}, secret_lead: { cross_instance_visibility: "hidden" } } } as never;
     const fleetConfig = h.fm.fleetConfig;
@@ -414,17 +435,19 @@ describe("4d. Needs you over the public link leaves out the cards the board hide
     h.db.board.createCards(lead, { cards: [{ title: "Lead's own review", assignee: "dev-a", needsReview: true }] });   // M-4: the lead confirms it
     h.db.board.moveCard(ANN, "M-4", "claimed"); h.db.board.moveCard(ANN, "M-4", "review");
     expect((h.s.needsYouTasks() as Array<{ code: string }>).map((t) => t.code).sort()).toEqual(["M-1", "M-2"]);
-    const link = (await viaLink(h.db, "GET", "/ui/poll", undefined, { fleetConfig, needs })).body;
+    const link = (await viaLink(h.db, "GET", "/ui/poll", undefined, { fleetConfig, needs, tier: "read" })).body;
     expect(link.needs.map((i: any) => i.card?.code)).toEqual(["M-2"]);
     expect(JSON.stringify(link)).not.toMatch(/HIDDEN_CARD_TITLE|HIDDEN_BLOCKED_TITLE|PRIVATE_BLOCKED_REASON/);
     const local = (await viaLink(h.db, "GET", "/ui/poll", undefined, { fleetConfig, needs, local: true })).body;
     expect(local.needs.map((i: any) => i.card?.code).sort()).toEqual(["M-1", "M-2"]);
+    // M-3278: an admin session over the link lists it as the local page does.
+    expect((await viaLink(h.db, "GET", "/ui/poll", undefined, { fleetConfig, needs })).body.needs.map((i: any) => i.card?.code).sort()).toEqual(["M-1", "M-2"]);
     // The board says the same over the link, and the link's page has no stream for Needs you to leak through.
-    expect((await viaLink(h.db, "GET", "/ui/tasks/board", undefined, { fleetConfig })).body.cards.map((c: any) => c.id)).toEqual(["M-2"]);
+    expect((await viaLink(h.db, "GET", "/ui/tasks/board", undefined, { fleetConfig, tier: "read" })).body.cards.map((c: any) => c.id)).toEqual(["M-2"]);
     expect((await viaLink(h.db, "GET", "/ui/events", undefined, { fleetConfig })).status).toBe(404);
     // Visibility is read when asked: the lead shown again, its card is listed again.
     (fleetConfig as any).instances.secret_lead = {};
-    expect((await viaLink(h.db, "GET", "/ui/poll", undefined, { fleetConfig, needs })).body.needs.map((i: any) => i.card?.code).sort()).toEqual(["M-1", "M-2"]);
+    expect((await viaLink(h.db, "GET", "/ui/poll", undefined, { fleetConfig, needs, tier: "read" })).body.needs.map((i: any) => i.card?.code).sort()).toEqual(["M-1", "M-2"]);
   });
 });
 
@@ -454,18 +477,20 @@ describe("4c. who works on what: each instance's `task mine`, by /ui/tasks/work"
     expect(one.body.instances.map((i: any) => i.name)).toEqual(["lead"]);
   });
 
-  it("over the public link, an instance kept out of sight is not listed, nor a card that names one; the local page has both", async () => {
+  it("over the public link, an instance kept out of sight is not listed to a read-only session, nor a card that names one (M-3278: an admin's has both); the local page has both", async () => {
     const db = scratchDb();
     db.board.createCards(ANN, { cards: [{ title: "Open work", assignee: "dev-a" }, { title: "Secret work", assignee: "spy" },
       { title: "Handed out by the spy", assignee: "dev-a", dispatcher: { kind: "instance", name: "spy" } }] });
     const fleetConfig = { defaults: {}, instances: { "dev-a": {}, spy: { cross_instance_visibility: "hidden" } } };
-    const link = (await viaLink(db, "GET", "/ui/tasks/work", undefined, { fleetConfig })).body;
+    const link = (await viaLink(db, "GET", "/ui/tasks/work", undefined, { fleetConfig, tier: "read" })).body;
     expect(link.instances.map((i: any) => [i.name, i.ready.map((c: any) => c.id)])).toEqual([["dev-a", ["M-1"]]]);
-    expect((await viaLink(db, "GET", "/ui/tasks/work?instance=spy", undefined, { fleetConfig })).body.instances).toEqual([]);
+    expect((await viaLink(db, "GET", "/ui/tasks/work?instance=spy", undefined, { fleetConfig, tier: "read" })).body.instances).toEqual([]);
+    const admin = (await viaLink(db, "GET", "/ui/tasks/work", undefined, { fleetConfig })).body;
+    expect(admin.instances.map((i: any) => [i.name, i.ready.map((c: any) => c.id)]), "M-3278: an admin over the link").toEqual([["dev-a", ["M-1", "M-3"]], ["spy", ["M-2"]]]);
     const local = (await viaLink(db, "GET", "/ui/tasks/work", undefined, { fleetConfig, local: true })).body;
     expect(local.instances.map((i: any) => [i.name, i.ready.map((c: any) => c.id)])).toEqual([["dev-a", ["M-1", "M-3"]], ["spy", ["M-2"]]]);
     expect(isPublicWebRoute("GET", "/ui/tasks/work")).toBe(true);
-    expect(isPublicWebRoute("POST", "/ui/tasks/work")).toBe(false);
+    expect(isPublicWebRoute("POST", "/ui/tasks/work")).toBe(true);   // M-3278: the board's writes are routed (the handler has no POST here)
   });
 });
 
@@ -480,6 +505,351 @@ describe("4b. who handed a card out, from the dashboard", () => {
     expect((await set(null)).body.card.dispatcher).toBeNull();
     expect((await set("lead")).status).toBe(400);
     expect((await set({ kind: "person", name: "Somebody else" })).status).toBe(400);
+  });
+});
+
+describe("4f. a main task kept out of sight is not numbered by its sub tasks over the link", () => {
+  const fleetConfig = { defaults: {}, instances: { "dev-a": {}, ops: {}, spy: { cross_instance_visibility: "hidden" } } };
+  const seed = () => {
+    const db = scratchDb();
+    // The main task is held by a hidden instance; its sub task by a visible one. A second, visible main task has a sub task too.
+    const hidden = db.board.createCards(ANN, { cards: [{ title: "Hidden main", assignee: "spy" }] }).cards[0]!;
+    const sub = db.board.createCards(ANN, { cards: [{ parent: hidden.code, title: "Visible sub", assignee: "dev-a" }] }).cards[0]!;
+    const open = db.board.createCards(ANN, { cards: [{ title: "Open main", assignee: "dev-a" }] }).cards[0]!;
+    const openSub = db.board.createCards(ANN, { cards: [{ parent: open.code, title: "Open sub", assignee: "dev-a" }] }).cards[0]!;
+    return { db, hidden, sub, open, openSub };
+  };
+  const get = (db: SchedulerDb, path: string, opts: { tier?: "admin" | "read"; local?: boolean }) => viaLink(db, "GET", path, undefined, { fleetConfig, ...opts });
+  const created = (body: any) => body.history.find((e: any) => e.type === "created");
+
+  it("over the link a sub task's `card.parentId` and its \"created\" event's `parent` read as none, and the main task's number is nowhere in the read; a visible main task is still named", async () => {
+    const { db, hidden, sub, open, openSub } = seed();
+    const link = (await get(db, `/ui/tasks/cards/${sub.code}`, { tier: "read" })).body;
+    expect(link.card.id).toBe(sub.code);
+    expect(link.card.parentId, "the card's own read").toBeNull();
+    expect(created(link).data.parent, "its created event").toBeNull();
+    expect(link.parent).toBeNull();
+    expect(JSON.stringify(link), "the hidden main task's number is not in the read at all").not.toContain(`"${hidden.code}"`);
+    // …nor in the board's, the work drawer's or the search's.
+    const board = (await get(db, "/ui/tasks/board", { tier: "read" })).body;
+    expect(board.cards.find((c: any) => c.id === sub.code).parentId).toBeNull();
+    expect(JSON.stringify(board)).not.toContain(`"${hidden.code}"`);
+    const work = (await get(db, "/ui/tasks/work", { tier: "read" })).body;
+    const mine = work.instances.flatMap((i: any) => [...i.doing, ...i.blocked, ...i.review, ...i.ready, ...i.waiting, ...i.mains]).filter((c: any) => c.id === sub.code);
+    expect(mine.length).toBeGreaterThan(0);
+    for (const c of mine) expect(c.parentId, "the work drawer").toBeNull();
+    const found = (await get(db, "/ui/tasks/search?q=Visible", { tier: "read" })).body;
+    expect(found.results.map((r: any) => r.card.id)).toEqual([sub.code]);
+    expect(found.results[0].card.parentId, "the search").toBeNull();
+    // A main task in plain sight is named, over the link and on the card.
+    const shown = (await get(db, `/ui/tasks/cards/${openSub.code}`, { tier: "read" })).body;
+    expect(shown.card.parentId).toBe(open.code);
+    expect(created(shown).data.parent).toBe(open.code);
+    expect(shown.parent?.id).toBe(open.code);
+    expect((await get(db, "/ui/tasks/board", { tier: "read" })).body.cards.find((c: any) => c.id === openSub.code).parentId).toBe(open.code);
+  });
+
+  it("the local page and an admin session over the link still see the main task's number", async () => {
+    const { db, hidden, sub } = seed();
+    for (const opts of [{ local: true }, {}] as const) {
+      const full = (await get(db, `/ui/tasks/cards/${sub.code}`, opts)).body;
+      expect(full.card.parentId, JSON.stringify(opts)).toBe(hidden.code);
+      expect(created(full).data.parent, JSON.stringify(opts)).toBe(hidden.code);
+      expect((await get(db, "/ui/tasks/board", opts)).body.cards.find((c: any) => c.id === sub.code).parentId, JSON.stringify(opts)).toBe(hidden.code);
+    }
+  });
+});
+
+describe("4g. no other card number of a card kept out of sight over the link — its \"updated\" events, dependencies and cascades", () => {
+  const fleetConfig = { defaults: {}, instances: { "dev-a": {}, ops: {}, spy: { cross_instance_visibility: "hidden" } } };
+  const seed = () => {
+    const db = scratchDb();
+    db.board.setCommentRouting({ instances: () => ["dev-a", "ops", "spy"], enabled: () => true });
+    // `hidden` is held by a hidden instance, `plain` by a visible one; `work` (visible) depends on both, `only` (visible) on the hidden one alone.
+    const hidden = db.board.createCards(ANN, { cards: [{ title: "Hidden dependency", assignee: "spy" }] }).cards[0]!;
+    const plain = db.board.createCards(ANN, { cards: [{ title: "Plain dependency", assignee: "ops" }] }).cards[0]!;
+    const work = db.board.createCards(ANN, { cards: [{ title: "Visible work", assignee: "dev-a" }] }).cards[0]!;
+    const only = db.board.createCards(ANN, { cards: [{ title: "Hidden only", assignee: "dev-a" }] }).cards[0]!;
+    // work: [] → [hidden, plain] → [plain] → [plain, hidden], and a title change that carries a dependency change with it.
+    db.board.updateCard(ANN, work.code, { dependsOn: [hidden.code, plain.code] });
+    db.board.updateCard(ANN, work.code, { dependsOn: [plain.code] });
+    db.board.updateCard(ANN, work.code, { dependsOn: [plain.code, hidden.code], title: "Visible work (retitled)" });
+    // only: [] → [hidden] → []: a change that is only about the hidden card.
+    db.board.updateCard(ANN, only.code, { dependsOn: [hidden.code] });
+    db.board.updateCard(ANN, only.code, { dependsOn: [] });
+    // A sub task of a visible main task that depends on the hidden card too: its `unmetDeps` follow its main task's.
+    const main = db.board.createCards(ANN, { cards: [{ title: "Visible main", assignee: "dev-a", dependsOn: [hidden.code] }] }).cards[0]!;
+    const sub = db.board.createCards(ANN, { cards: [{ parent: main.code, title: "Visible sub", assignee: "dev-a" }] }).cards[0]!;
+    return { db, hidden, plain, work, only, main, sub };
+  };
+  const get = (db: SchedulerDb, path: string, opts: { tier?: "admin" | "read"; local?: boolean }) => viaLink(db, "GET", path, undefined, { fleetConfig, ...opts });
+  const updates = (body: any) => body.history.filter((e: any) => e.type === "updated");
+
+  it("over the link an \"updated\" event's `changes.dependsOn` does not number the hidden card — taken out of both lists; a change only about it is not shown; a visible card's number stays", async () => {
+    const { db, hidden, plain, work, only } = seed();
+    const link = (await get(db, `/ui/tasks/cards/${work.code}`, { tier: "read" })).body;
+    expect(link.card.id).toBe(work.code);
+    // [] → [hidden, plain] shows as [] → [plain]; [hidden, plain] → [plain] changed nothing the link sees (no event);
+    // [plain] → [plain, hidden] with the title shows the title alone, the dependency change dropped (nothing visible changed).
+    expect(updates(link).map((e: any) => e.data.changes)).toEqual([
+      { dependsOn: { from: [], to: [plain.code] } },
+      { title: { from: "Visible work", to: "Visible work (retitled)" } },
+    ]);
+    expect(JSON.stringify(link), "the hidden card's number is nowhere in the read").not.toContain(`"${hidden.code}"`);
+    // A card whose only dependency change was about the hidden card has no \"updated\" event to show at all.
+    const alone = (await get(db, `/ui/tasks/cards/${only.code}`, { tier: "read" })).body;
+    expect(updates(alone)).toEqual([]);
+    expect(JSON.stringify(alone)).not.toContain(`"${hidden.code}"`);
+  });
+
+  it("a card's `dependsOn` and `unmetDeps` read without the hidden card's number — on the card, its sub tasks, the board, the work drawer and the search; a visible dependency stays", async () => {
+    const { db, hidden, plain, work, only, main, sub } = seed();
+    const link = (await get(db, `/ui/tasks/cards/${work.code}`, { tier: "read" })).body;
+    expect([link.card.dependsOn, link.card.unmetDeps], "the card's own read").toEqual([[plain.code], [plain.code]]);
+    // …a main task's sub tasks are read with it, and carry their main task's unmet dependencies.
+    const mainLink = (await get(db, `/ui/tasks/cards/${main.code}`, { tier: "read" })).body;
+    expect([mainLink.card.dependsOn, mainLink.card.unmetDeps]).toEqual([[], []]);
+    expect(mainLink.children.map((c: any) => [c.id, c.dependsOn, c.unmetDeps])).toEqual([[sub.code, [], []]]);
+    expect(JSON.stringify(mainLink)).not.toContain(`"${hidden.code}"`);
+    const board = (await get(db, "/ui/tasks/board", { tier: "read" })).body;
+    const row = (code: string) => board.cards.find((c: any) => c.id === code);
+    expect([row(work.code).dependsOn, row(work.code).unmetDeps]).toEqual([[plain.code], [plain.code]]);
+    expect([row(only.code).dependsOn, row(only.code).unmetDeps]).toEqual([[], []]);
+    expect([row(sub.code).dependsOn, row(sub.code).unmetDeps]).toEqual([[], []]);
+    expect(JSON.stringify(board), "the board").not.toContain(`"${hidden.code}"`);
+    const workRead = (await get(db, "/ui/tasks/work", { tier: "read" })).body;
+    const mine = workRead.instances.flatMap((i: any) => [...i.doing, ...i.blocked, ...i.review, ...i.ready, ...i.waiting, ...i.mains]).filter((c: any) => c.id === work.code);
+    expect(mine.length).toBeGreaterThan(0);
+    for (const c of mine) expect([c.dependsOn, c.unmetDeps], "the work drawer").toEqual([[plain.code], [plain.code]]);
+    expect(JSON.stringify(workRead), "the work drawer").not.toContain(`"${hidden.code}"`);
+    const found = (await get(db, "/ui/tasks/search?q=Visible", { tier: "read" })).body;
+    expect(found.results.map((r: any) => r.card.id).sort()).toEqual([main.code, sub.code, work.code].sort());
+    expect(found.results.find((r: any) => r.card.id === work.code).card.dependsOn, "the search").toEqual([plain.code]);
+    expect(JSON.stringify(found), "the search").not.toContain(`"${hidden.code}"`);
+  });
+
+  it("over the link `hiddenUnmet` counts the unfinished dependencies left out (how many, never which) — on the card, its sub tasks, the board, the work drawer and the search; a finished hidden dependency is not counted", async () => {
+    const { db, hidden, plain, work, only, main, sub } = seed();
+    // `done` is a second hidden card that is finished: its number is left out of `dependsOn` too, and it holds nothing.
+    const done = db.board.createCards(ANN, { cards: [{ title: "Hidden and done", assignee: "spy", needsReview: false }] }).cards[0]!;
+    db.board.moveCard(ANN, done.code, "claimed");
+    db.board.moveCard(ANN, done.code, "done", { result: "finished" });
+    // `lone` waits for the hidden card alone; `follower` for the hidden one and the finished one.
+    const lone = db.board.createCards(ANN, { cards: [{ title: "Visible lone", assignee: "dev-a", dependsOn: [hidden.code] }] }).cards[0]!;
+    const follower = db.board.createCards(ANN, { cards: [{ title: "Visible follower", assignee: "dev-a", dependsOn: [hidden.code, done.code] }] }).cards[0]!;
+    const hiddenOf = (c: any) => c.hiddenUnmet;
+    const link = (await get(db, `/ui/tasks/cards/${work.code}`, { tier: "read" })).body;
+    expect([hiddenOf(link.card), link.card.unmetDeps]).toEqual([1, [plain.code]]);
+    const loneRead = (await get(db, `/ui/tasks/cards/${lone.code}`, { tier: "read" })).body.card;
+    expect([loneRead.dependsOn, loneRead.unmetDeps, hiddenOf(loneRead)], "only the hidden card is waited for: nothing numbered, one not said").toEqual([[], [], 1]);
+    const mainLink = (await get(db, `/ui/tasks/cards/${main.code}`, { tier: "read" })).body;
+    expect([hiddenOf(mainLink.card), mainLink.children.map(hiddenOf)], "a sub task waits for what its main task waits for").toEqual([1, [1]]);
+    const board = (await get(db, "/ui/tasks/board", { tier: "read" })).body;
+    const row = (code: string) => board.cards.find((c: any) => c.id === code);
+    expect([work, lone, sub, plain].map((c) => hiddenOf(row(c.code))), "the board").toEqual([1, 1, 1, 0]);
+    expect(hiddenOf(row(follower.code)), "a finished hidden dependency is not counted").toBe(1);
+    const workRead = (await get(db, "/ui/tasks/work", { tier: "read" })).body;
+    const mine = workRead.instances.flatMap((i: any) => [...i.doing, ...i.blocked, ...i.review, ...i.ready, ...i.waiting, ...i.mains]).filter((c: any) => c.id === work.code);
+    expect(mine.length).toBeGreaterThan(0);
+    for (const c of mine) expect(hiddenOf(c), "the work drawer").toBe(1);
+    const found = (await get(db, "/ui/tasks/search?q=Visible", { tier: "read" })).body;
+    expect(hiddenOf(found.results.find((r: any) => r.card.id === work.code).card), "the search").toBe(1);
+  });
+
+  it("the local page and an admin session over the link read no `hiddenUnmet`: they see the numbers themselves", async () => {
+    const { db, hidden, work, main } = seed();
+    for (const opts of [{ local: true }, {}] as const) {
+      const full = (await get(db, `/ui/tasks/cards/${main.code}`, opts)).body;
+      expect(full.card.unmetDeps, JSON.stringify(opts)).toEqual([hidden.code]);
+      expect("hiddenUnmet" in full.card, JSON.stringify(opts)).toBe(false);
+      const row = (await get(db, "/ui/tasks/board", opts)).body.cards.find((c: any) => c.id === work.code);
+      expect("hiddenUnmet" in row, JSON.stringify(opts)).toBe(false);
+    }
+  });
+
+  it("a sub task taken down with a main task kept out of sight (and brought back) does not carry that main task's number in its \"moved\" events; a visible main task's is kept", async () => {
+    const db = scratchDb();
+    db.board.setCommentRouting({ instances: () => ["dev-a", "ops", "spy"], enabled: () => true });
+    const hiddenMain = db.board.createCards(ANN, { cards: [{ title: "Hidden main", assignee: "spy" }] }).cards[0]!;
+    const sub = db.board.createCards(ANN, { cards: [{ parent: hiddenMain.code, title: "Visible sub", assignee: "dev-a" }] }).cards[0]!;
+    const openMain = db.board.createCards(ANN, { cards: [{ title: "Open main", assignee: "dev-a" }] }).cards[0]!;
+    const openSub = db.board.createCards(ANN, { cards: [{ parent: openMain.code, title: "Open sub", assignee: "dev-a" }] }).cards[0]!;
+    for (const main of [hiddenMain, openMain]) {
+      db.board.moveCard(ANN, main.code, "cancelled", { reason: "no longer needed" });
+      db.board.moveCard(ANN, main.code, "open");
+    }
+    const moves = (body: any) => body.history.filter((e: any) => e.type === "moved").map((e: any) => e.data);
+    const link = (await get(db, `/ui/tasks/cards/${sub.code}`, { tier: "read" })).body;
+    expect(moves(link).map((d: any) => [d.from, d.to, d.auto])).toEqual([["open", "cancelled", true], ["cancelled", "open", true]]);
+    expect(moves(link).some((d: any) => "cascade" in d || "restored" in d), "no `cascade` / `restored` of the hidden main task").toBe(false);
+    expect(JSON.stringify(link)).not.toContain(`"${hiddenMain.code}"`);
+    const shown = (await get(db, `/ui/tasks/cards/${openSub.code}`, { tier: "read" })).body;
+    expect(moves(shown).map((d: any) => [d.cascade, d.restored])).toEqual([[openMain.code, undefined], [undefined, openMain.code]]);
+  });
+
+  it("the local page and an admin session over the link still see every number: the dependencies, the \"updated\" events and the cascades", async () => {
+    const { db, hidden, plain, work, only } = seed();
+    for (const opts of [{ local: true }, {}] as const) {
+      const full = (await get(db, `/ui/tasks/cards/${work.code}`, opts)).body;
+      expect(full.card.dependsOn, JSON.stringify(opts)).toEqual([plain.code, hidden.code]);
+      expect(full.card.unmetDeps, JSON.stringify(opts)).toEqual([plain.code, hidden.code]);
+      expect(updates(full).map((e: any) => e.data.changes.dependsOn), JSON.stringify(opts)).toEqual([
+        { from: [], to: [hidden.code, plain.code] }, { from: [hidden.code, plain.code], to: [plain.code] }, { from: [plain.code], to: [plain.code, hidden.code] },
+      ]);
+      expect(updates((await get(db, `/ui/tasks/cards/${only.code}`, opts)).body).map((e: any) => e.data.changes.dependsOn), JSON.stringify(opts))
+        .toEqual([{ from: [], to: [hidden.code] }, { from: [hidden.code], to: [] }]);
+      expect((await get(db, "/ui/tasks/board", opts)).body.cards.find((c: any) => c.id === work.code).dependsOn, JSON.stringify(opts)).toEqual([plain.code, hidden.code]);
+    }
+  });
+});
+
+describe("4h. who follows a card, from the dashboard", () => {
+  const fleetConfig = { defaults: {}, instances: { "dev-a": {}, ops: {}, spy: { cross_instance_visibility: "hidden" } } };
+  const named = () => {
+    const db = scratchDb();
+    db.board.setCommentRouting({ instances: () => ["dev-a", "ops", "spy"], enabled: () => true });
+    db.board.createCards(ANN, { cards: [{ title: "Work", assignee: "dev-a" }] });
+    return db;
+  };
+
+  it("a signed-in person adds and removes watchers; the card's read lists them; a name that is no instance, or a field it does not take, is a 400", async () => {
+    const db = named();
+    const set = (body: unknown, opts: { tier?: "admin" | "read" } = {}) => viaLink(db, "POST", "/ui/tasks/cards/M-1/watchers", body, { local: true, fleetConfig, ...opts });
+    const added = await set({ add: ["ops", "dev-a"] });
+    expect(added.status).toBe(200);
+    expect(added.body.watchers).toEqual(["ops", "dev-a"]);
+    expect(added.body.card).toMatchObject({ id: "M-1", version: 1 });                 // watching does not bump the card's version
+    expect((await viaLink(db, "GET", "/ui/tasks/cards/M-1", undefined, { local: true, fleetConfig })).body.watchers).toEqual(["ops", "dev-a"]);
+    expect((await set({ remove: ["dev-a"] })).body.watchers).toEqual(["ops"]);
+    const ghost = await set({ add: ["ghost"] });
+    expect([ghost.status, ghost.body.code, ghost.body.key]).toEqual([400, "invalid", "watcher_unknown"]);
+    expect((await set({ add: ["ops"], nothing: 1 })).status).toBe(400);
+    expect((await set({ add: ["ops"] }, { tier: "read" })).status).toBe(403);
+    expect((await viaLink(db, "POST", "/ui/tasks/cards/M-9/watchers", { add: ["ops"] }, { local: true, fleetConfig })).status).toBe(404);
+  });
+
+  it("over the link a read-only session does not see a hidden instance among a card's watchers — not in the card's read as a whole, its history, its logs, a search for it or the board (an admin session and the local page do)", async () => {
+    const db = named();
+    db.board.setWatchers(ANN, "M-1", { add: ["ops", "spy"] });
+    db.board.setWatchers(ANN, "M-1", { remove: ["spy"] });
+    db.board.setWatchers(ANN, "M-1", { add: ["spy"] });
+    const get = (path: string, opts: { tier?: "admin" | "read"; local?: boolean }) => viaLink(db, "GET", path, undefined, { fleetConfig, ...opts });
+    const card = await get("/ui/tasks/cards/M-1", { tier: "read" });
+    expect(card.body.watchers).toEqual(["ops"]);
+    expect(JSON.stringify(card.body), "the whole read").not.toContain("spy");
+    for (const path of ["/ui/tasks/search?q=spy", "/ui/tasks/search?q=watchers", "/ui/tasks/search?q=%2Bspy", "/ui/tasks/board"]) {
+      const body = (await get(path, { tier: "read" })).body;
+      expect(JSON.stringify(body), `${path} for a read-only session`).not.toContain("spy");
+    }
+    expect((await get("/ui/tasks/search?q=spy", { tier: "read" })).body.results).toEqual([]);
+    // An event that names a hidden instance goes whole (the first one here added ops and spy together); what the person
+    // did about visible instances only stays in the history the link shows.
+    db.board.setWatchers(ANN, "M-1", { add: ["dev-a"] });
+    const after = (await get("/ui/tasks/cards/M-1", { tier: "read" })).body;
+    expect(after.history.filter((e: any) => e.type === "logged").map((e: any) => e.data.text)).toEqual(["watchers: +dev-a"]);
+    // The admin session over the link and the local page see all of it.
+    for (const opts of [{}, { local: true }] as const) {
+      const full = (await get("/ui/tasks/cards/M-1", opts)).body;
+      expect(full.watchers).toEqual(["ops", "spy", "dev-a"]);
+      expect(full.history.filter((e: any) => e.type === "logged").map((e: any) => e.data.text)).toContain("watchers: +ops, +spy");
+    }
+  });
+
+  it("the card's read names its leader and a sub task's inherited watchers; over the link a hidden instance is named in neither (the leader reads as none), and the local page sees all", async () => {
+    const db = named();
+    const project = db.board.createProject(ANN, { name: "Game" });
+    db.board.updateProject(ANN, project.id, { leadInstance: "spy" });
+    db.board.setProgressRouting({ enabled: () => true, leader: () => "ops" });
+    const main = db.board.createCards(ANN, { project: "Game", cards: [{ title: "Main", assignee: "dev-a" }] }).cards[0]!;
+    db.board.setWatchers(ANN, main.code, { add: ["ops", "spy"] });
+    const sub = db.board.createCards(ANN, { cards: [{ parent: main.code, title: "Sub" }] }).cards[0]!;
+    const get = (code: string, opts: { tier?: "admin" | "read"; local?: boolean }) => viaLink(db, "GET", `/ui/tasks/cards/${code}`, undefined, { fleetConfig, ...opts });
+
+    const local = (await get(sub.code, { local: true })).body;
+    expect(local.leader).toEqual({ name: "spy", via: "project" });
+    expect(local.inheritedWatchers).toEqual(["ops", "spy"]);
+    expect(local.followsProgress).toBe(true);
+    const link = (await get(sub.code, { tier: "read" })).body;
+    expect(link.leader, "a hidden lead reads as none").toBeNull();
+    expect(link.inheritedWatchers).toEqual(["ops"]);
+    expect(JSON.stringify(link)).not.toContain("spy");
+    // A visible leader is named over the link too, and the project's lead (here none) falls back to the board's default.
+    db.board.updateProject(ANN, project.id, { leadInstance: null });
+    expect((await get(main.code, { tier: "read" })).body.leader).toEqual({ name: "ops", via: "board" });
+  });
+
+  it("a sub task whose main task is kept out of sight reads no inherited watchers over the link (its `parent` reads as none): not even the visible instances among them; the local page still sees them", async () => {
+    const db = named();
+    // The main task is held by a hidden instance; a visible instance watches it. Its sub task is held by a visible one.
+    const main = db.board.createCards(ANN, { cards: [{ title: "Hidden main", assignee: "spy" }] }).cards.find((c) => c.title === "Hidden main")!;
+    db.board.setWatchers(ANN, main.code, { add: ["ops", "dev-a"] });
+    const sub = db.board.createCards(ANN, { cards: [{ parent: main.code, title: "Visible sub", assignee: "dev-a" }] }).cards[0]!;
+    const get = (code: string, opts: { tier?: "admin" | "read"; local?: boolean }) => viaLink(db, "GET", `/ui/tasks/cards/${code}`, undefined, { fleetConfig, ...opts });
+
+    const link = (await get(sub.code, { tier: "read" })).body;
+    expect(link.card.id).toBe(sub.code);
+    expect(link.parent, "the hidden main task is not named").toBeNull();
+    expect(link.inheritedWatchers, "…nor are the visible instances that watch it").toEqual([]);
+    // The local page and an admin session over the link see the main task, and what follows the sub task from it.
+    for (const opts of [{ local: true }, {}] as const) {
+      const full = (await get(sub.code, opts)).body;
+      expect(full.parent?.id, JSON.stringify(opts)).toBe(main.code);
+      expect(full.inheritedWatchers, JSON.stringify(opts)).toEqual(["ops", "dev-a"]);
+    }
+  });
+});
+
+describe("4i. a card as a chat shows it (`/ui/tasks/refs`), over the link", () => {
+  const fleetConfig = { defaults: {}, instances: { "dev-a": {}, ops: {}, spy: { cross_instance_visibility: "hidden" } } };
+  const seed = () => {
+    const db = scratchDb();
+    const hidden = db.board.createCards(ANN, { cards: [{ title: "Hidden main for the link", assignee: "spy" }] }).cards[0]!;
+    const sub = db.board.createCards(ANN, { cards: [{ parent: hidden.code, title: "Visible sub of it", assignee: "dev-a" }] }).cards[0]!;
+    const open = db.board.createCards(ANN, { cards: [{ title: "Open main for the link", assignee: "ops" }] }).cards[0]!;
+    return { db, hidden, sub, open };
+  };
+  const ask = (db: SchedulerDb, query: string, opts: { tier?: "admin" | "read"; local?: boolean }) => viaLink(db, "GET", `/ui/tasks/refs${query}`, undefined, { fleetConfig, ...opts });
+  const codes = (body: any) => (body.refs as Array<{ code: string }>).map((r) => r.code);
+
+  it("a card kept out of sight is neither answered by its number nor offered by its words, and nothing in the answer names it; the dashboard reads every card", async () => {
+    const { db, hidden, sub, open } = seed();
+    const byNumber = `?codes=${[hidden.code, sub.code, open.code].join(",")}`;
+    const link = (await ask(db, byNumber, { tier: "read" })).body;
+    expect(codes(link)).toEqual([sub.code, open.code]);
+    expect(JSON.stringify(link), "the hidden card's number and title are nowhere in the answer").not.toContain(hidden.code);
+    expect(JSON.stringify(link)).not.toContain("Hidden main");
+    const offered = (await ask(db, "?q=", { tier: "read" })).body;
+    expect(codes(offered).sort()).toEqual([sub.code, open.code].sort());
+    expect(codes((await ask(db, "?q=Hidden", { tier: "read" })).body), "searched by its title").toEqual([]);
+    expect(codes((await ask(db, `?q=${hidden.code}`, { tier: "read" })).body), "searched by its number").toEqual([]);
+    // An admin session over the link, and the dashboard itself, read as they did before.
+    expect(codes((await ask(db, byNumber, { tier: "admin" })).body)).toEqual([hidden.code, sub.code, open.code]);
+    expect(codes((await ask(db, byNumber, { local: true })).body)).toEqual([hidden.code, sub.code, open.code]);
+  });
+
+  // An agent's reply names cards with `#M-n` as a person's message does, and the page draws a chip from the same answer
+  // (src/ui/chat-task-refs.js, shared/chat-render.js). The writer changes nothing about what the viewer may be shown.
+  it("an agent's reply that names a hidden card gets no chip over the link — the number stays text, and no title, status or owner of it is drawn; the dashboard and an admin session draw it", async () => {
+    const { db, hidden, sub, open } = seed();
+    const reply = `Done: #${hidden.code}, its step #${sub.code} and #${open.code}, and \`#${open.code}\` in code.`;
+    const drawn = async (opts: { tier?: "admin" | "read"; local?: boolean }) => {
+      const index = createTaskRefIndex(async (url: string) => { const r = await ask(db, url.slice("/ui/tasks/refs".length), opts); return { ok: r.status === 200, json: async () => r.body }; });
+      index.ensure([{ role: "agent", text: reply }]);
+      for (let i = 0; i < 100 && index.pending(); i++) await Promise.resolve();   // microtasks only: this file runs on fake timers
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      const info = (code: string) => { const v = index.get(code); return v ? { title: v.title, status: v.status, statusLabel: v.status, tip: `${v.code} · ${v.title}${v.assignee ? ` · @${v.assignee}` : ""}` } : null; };
+      return (globalThis as any).AgendChatRender.renderMarkdown(reply, { htmlCards: true, taskRefs: info }) as string;
+    };
+    const chipsOf = (html: string) => [...html.matchAll(/data-task-ref="([MS]-\d+)"/g)].map((m) => m[1]);
+    const link = await drawn({ tier: "read" });
+    expect(chipsOf(link), "the visible cards are chips, in text order; the hidden one and the code are not").toEqual([sub.code, open.code]);
+    expect(link, "the hidden card's number is the text the agent wrote").toContain(`#${hidden.code},`);
+    for (const word of ["Hidden main", "spy"]) expect(link, `nothing of the hidden card (${word}) is drawn`).not.toContain(word);
+    expect(link).toContain("Open main for the link");
+    expect(chipsOf(await drawn({ tier: "admin" })), "an admin session over the link reads every card").toEqual([hidden.code, sub.code, open.code]);
+    const local = await drawn({ local: true });
+    expect(chipsOf(local), "the dashboard itself too").toEqual([hidden.code, sub.code, open.code]);
+    expect(local).toContain("Hidden main for the link");
   });
 });
 
@@ -511,7 +881,9 @@ describe("5. revisions, refusals and notes the page can say in its language", ()
     const db = scratchDb();
     const first = await viaLink(db, "GET", "/ui/tasks/board", undefined, { local: true });
     expect(first.body.rev).toBe(0);
-    expect((await viaLink(db, "GET", "/ui/tasks/board?rev=0", undefined, { local: true })).body).toEqual({ rev: 0, unchanged: true });
+    // #4428 review: with the epoch it read (where time had left the board's lines); without one, the board again.
+    expect((await viaLink(db, "GET", `/ui/tasks/board?rev=0&epoch=${encodeURIComponent(first.body.epoch)}`, undefined, { local: true })).body).toEqual({ rev: 0, epoch: first.body.epoch, unchanged: true });
+    expect((await viaLink(db, "GET", "/ui/tasks/board?rev=0", undefined, { local: true })).body.unchanged).toBeUndefined();
     db.board.createCards(ANN, { cards: [{ title: "New" }] });
     const after = await viaLink(db, "GET", "/ui/tasks/board?rev=0", undefined, { local: true });
     expect([after.body.rev, after.body.cards.map((c: any) => c.id)]).toEqual([1, ["M-1"]]);
@@ -538,15 +910,15 @@ describe("5. revisions, refusals and notes the page can say in its language", ()
     expect(views, "the next minute (the 14-day window moves)").toHaveBeenCalledTimes(4);
   });
 
-  it("over the public link the board is built for each read — it is filtered per request (instances kept out of sight)", async () => {
+  it("over the public link the board is built for each read — it is filtered per request (instances kept out of sight; a read-only session, M-3278)", async () => {
     const db = scratchDb();
     const fleetConfig = { defaults: {}, instances: { quiet: { cross_instance_visibility: "hidden" } } };
     db.board.createCards(ANN, { cards: [{ title: "Seen" }, { title: "Quiet's", assignee: "quiet" }] });
     const local = await viaLink(db, "GET", "/ui/tasks/board", undefined, { local: true, fleetConfig });
     expect(local.body.cards.map((c: any) => c.title).sort()).toEqual(["Quiet's", "Seen"]);
     const views = vi.spyOn(db.board, "views");
-    const l1 = await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig });
-    const l2 = await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig });
+    const l1 = await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig, tier: "read" });
+    const l2 = await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig, tier: "read" });
     expect(views).toHaveBeenCalledTimes(2);
     for (const r of [l1, l2]) expect(r.body.cards.map((c: any) => c.title)).toEqual(["Seen"]);
     const again = await viaLink(db, "GET", "/ui/tasks/board", undefined, { local: true, fleetConfig });
@@ -581,7 +953,7 @@ describe("6. the agent learns why its work came back", () => {
     expect(await tool({ action: "claim", id: "M-1" })).toMatchObject({ status: "claimed" });
     expect(await tool({ action: "done", id: "M-1", result: "shipped" })).toMatchObject({ status: "review" });
     await web(h, "/ui/tasks/cards/M-1/move", "POST", me, { to: "claimed", reason: "the changelog entry is missing", version: h.db.board.getCard("M-1").version });
-    expect(await tool({ action: "get", detail:true, id: "M-1" })).toMatch(/comments \(1 new\):\n admin .* \(sent back\) \[new\]: the changelog entry is missing/);
+    expect(await tool({ action: "get", detail:true, id: "M-1" })).toMatch(/comments \(1 new\):\n c\d+ admin .* \(sent back\) \[new\]: the changelog entry is missing/);
     expect(await tool({ action: "mine" })).toContain("sent back to you:\n M-1 Ship it — admin: the changelog entry is missing");
     // Its next write on the card hands the reason over with the answer, and then it has seen it.
     const next = await tool({ action: "update", id: card.uuid, result: "added the changelog entry" }) as { status: string; notes?: string[] };
@@ -717,13 +1089,14 @@ describe("#2352 a project's lead instance, and where a waiting card's buttons go
     try { expect(again.board.getProject("Old").leadInstance).toBe("lead"); } finally { again.close(); }
   });
 
-  it("over the public link a hidden lead is not named", async () => {
+  it("over the public link a hidden lead is not named to a read-only session (M-3278: an admin's sees it)", async () => {
     const db = scratchDb();
     db.board.createProject(ANN, { name: "Secret", leadInstance: "spy" });
     db.board.createProject(ANN, { name: "Open", leadInstance: "dev-a" });
     const fleetConfig = { defaults: {}, instances: { "dev-a": {}, spy: { cross_instance_visibility: "hidden" } } };
-    const link = (await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig })).body;
+    const link = (await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig, tier: "read" })).body;
     expect(link.projects.map((p: any) => [p.name, p.leadInstance])).toEqual([["Secret", null], ["Open", "dev-a"]]);
+    expect((await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig })).body.projects.map((p: any) => p.leadInstance), "M-3278: an admin over the link").toEqual(["spy", "dev-a"]);
     expect(JSON.stringify(link)).not.toMatch(/spy/);
     const local = (await viaLink(db, "GET", "/ui/tasks/board", undefined, { fleetConfig, local: true })).body;
     expect(local.projects.map((p: any) => p.leadInstance)).toEqual(["spy", "dev-a"]);

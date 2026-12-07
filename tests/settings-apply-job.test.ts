@@ -14,8 +14,10 @@ import { FleetManager } from "../src/fleet-manager.js";
 import type { ApplyJob } from "../src/apply-job.js";
 import { handleSettingsRequest, type SettingsApiContext } from "../src/settings-api.js";
 import { h, page, settle, type AppPage } from "./helpers/app-harness.js";
+import { removeScratchDirSync } from "./helpers/fleet-scratch-dir.js";
 
 const dirs: string[] = [];
+const fleets: FleetManager[] = [];
 const DEAD_PID = 999_999;
 
 /** Re-stamp a job as the work of a process that is no longer here, which is
@@ -30,8 +32,11 @@ function tempDir(): string {
   return dir;
 }
 
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  for (const fm of fleets.splice(0)) {
+    await (fm as unknown as { parkedNoticesStore: { dispose(): Promise<void> } | null }).parkedNoticesStore?.dispose();
+  }
+  for (const dir of dirs.splice(0)) removeScratchDirSync(dir);   // M-4102: finishStartup leaves a write in flight
   vi.restoreAllMocks();
 });
 
@@ -257,6 +262,36 @@ function apiContext(dir: string) {
 }
 
 describe("POST /api/settings/apply", () => {
+  it("validates and carries the explicit shared-default choice, defaulting to no restart", async () => {
+    const { ctx } = apiContext(tempDir());
+    const start = vi.spyOn(ctx, "startSettingsApply");
+    expect((await request("/api/settings/apply", ctx, "POST", {
+      body: { idempotency_key: "choice-default-key" },
+    })).status).toBe(202);
+    expect(start).toHaveBeenLastCalledWith("choice-default-key", "next-start", [], undefined);
+    expect((await request("/api/settings/apply", ctx, "POST", {
+      body: { idempotency_key: "choice-restart-key", shared_defaults: "restart", shared_defaults_targets: ["one"], shared_defaults_consent: "00000000-0000-4000-8000-000000000001" },
+    })).status).toBe(202);
+    expect(start).toHaveBeenLastCalledWith("choice-restart-key", "restart", ["one"], "00000000-0000-4000-8000-000000000001");
+    expect((await request("/api/settings/apply", ctx, "POST", {
+      body: { idempotency_key: "choice-invalid-key", shared_defaults: "anything" },
+    })).status).toBe(400);
+    expect((await request("/api/settings/apply", ctx, "POST", {
+      body: { idempotency_key: "choice-missing-targets", shared_defaults: "restart" },
+    })).status).toBe(400);
+    expect((await request("/api/settings/apply", ctx, "POST", {
+      body: { idempotency_key: "choice-no-write-receipt", shared_defaults: "restart", shared_defaults_targets: ["one"] },
+    })).status).toBe(400);
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+  it("clears a previous backend's model on a backend-only default edit", async () => {
+    const { ctx } = apiContext(tempDir());
+    ctx.fleetConfig!.defaults = { backend: "claude-code", model: "haiku" };
+    const res = await request("/api/settings/fleet/defaults", ctx, "PUT", { body: { backend: "codex" } });
+    expect(res.status).toBe(200);
+    expect(ctx.fleetConfig!.defaults).toEqual({ backend: "codex" });
+  });
+
   it("answers with a job", async () => {
     const { ctx } = apiContext(tempDir());
 
@@ -419,6 +454,14 @@ describe("the settings page tells the truth about a restart it cannot perform", 
     expect(p.root.querySelector(".s-op")).not.toBeNull();
   });
 
+  it("renders pending shared adoption without offering an AgEnD restart", async () => {
+    const card = await applyAndMount({ status: 202,
+      body: job([{ target: "one", kind: "restart", status: "next-start" }]),
+    });
+    expect(card.querySelector(".s-step.next-start .note").textContent).toBe(tn("defaultIdentityPending"));
+    expect(card.querySelector(".save-row button")).toBeNull();
+  });
+
   it("names the rows the reconcile found nothing to do", async () => {
     const card = await applyAndMount({
       status: 202, body: job([{ target: "one", kind: "hot", status: "done", settled_by: "no-change" }]),
@@ -441,6 +484,7 @@ function fleetWithInstance(dir: string, body: string[]): { fm: FleetManager; con
   const configPath = join(dir, "fleet.yaml");
   writeFileSync(configPath, body.join("\n"));
   const fm = new FleetManager(dir);
+  fleets.push(fm);
   fm.loadConfig(configPath);
   (fm as unknown as { startupComplete: boolean }).startupComplete = true;
   return { fm, configPath };
@@ -701,6 +745,64 @@ describe("a Settings apply drives the real reconcile", () => {
     expect(stop.mock.calls.map(call => call[0]).sort()).toEqual(["one", "two"]);
   });
 
+  it("does not list unchanged instances after a web public-link save, including ones with no live daemon (M-3165)", async () => {
+    // planConfigApply used to treat "no daemon" as restart, so a public-link-only
+    // fleet.yaml edit listed every parked / other-team agent as "restart this agent".
+    const dir = tempDir();
+    const { fm, configPath } = fleetWithInstance(dir, [
+      "instances:",
+      "  live:", "    working_directory: /tmp/live",
+      "  parked:", "    working_directory: /tmp/parked", "",
+    ]);
+    const liveRuntime = structuredClone(fm.fleetConfig!.instances.live!);
+    fm.lifecycle.daemons.set("live", {
+      getConfigSnapshot: () => liveRuntime,
+      applyConfigUpdate: vi.fn(),
+    } as never);
+    const start = vi.spyOn(fm as unknown as {
+      startInstanceUnattended(...args: unknown[]): Promise<boolean>;
+    }, "startInstanceUnattended").mockResolvedValue(false);
+
+    writeFileSync(configPath, [
+      "web:",
+      "  public_link:",
+      "    hostname: hanagend.example.org",
+      "    ttl_minutes: 60",
+      "    tunnel_token_env: AGEND_CLOUDFLARE_TUNNEL_TOKEN",
+      "    auto_open: true",
+      "instances:",
+      "  live:", "    working_directory: /tmp/live",
+      "  parked:", "    working_directory: /tmp/parked", "",
+    ].join("\n"));
+    fm.fleetConfig!.web = {
+      public_link: {
+        hostname: "hanagend.example.org", ttl_minutes: 60,
+        tunnel_token_env: "AGEND_CLOUDFLARE_TUNNEL_TOKEN", auto_open: true,
+      },
+    };
+
+    expect(fm.planConfigApply()).toEqual([]);
+    const { job } = fm.startSettingsApply("key-public-link-only") as { job: ApplyJob };
+    await vi.waitFor(() => expect(fm.applyJobs.get(job.id)!.status).toBe("done"));
+    expect(fm.applyJobs.get(job.id)!.targets.map(row => row.target)).toEqual([]);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("still lists a genuine instance change when that agent has no live daemon (M-3165)", () => {
+    const dir = tempDir();
+    const { fm, configPath } = fleetWithInstance(dir, [
+      "instances:",
+      "  parked:", "    working_directory: /tmp/parked",
+      "    backend: claude-code", "",
+    ]);
+    writeFileSync(configPath, [
+      "instances:",
+      "  parked:", "    working_directory: /tmp/parked",
+      "    backend: codex", "",
+    ].join("\n"));
+    expect(fm.planConfigApply()).toEqual([{ target: "parked", kind: "restart" }]);
+  });
+
   it("forecasts from the file even when the in-memory copy was not touched", async () => {
     // The other half of reading the config the reconcile will load: an edit
     // that reached disk but not memory (a hand edit, a failed in-memory patch)
@@ -836,5 +938,30 @@ describe("#3390 review N1: a running restart never ages out by the Save it uses"
     at.now += APPLY_JOB_RETENTION_MS;
     store.create("key-other-n1b", [{ target: "alpha", kind: "hot" }]);
     expect(store.get(save.id)).toBeNull();
+  });
+});
+
+describe("R2 shared-default write receipt", () => {
+  it.each([false, true])("HTTP write-to-Apply gap: later save=%s", async laterSave => {
+    const dir = tempDir(), path = join(dir, "fleet.yaml");
+    writeFileSync(path, "defaults: {backend: claude-code, model: old}\ninstances:\n  one: {working_directory: /tmp/one}\n");
+    const fm = new FleetManager(dir); fm.loadConfig(path);
+    fleets.push(fm);
+    const runtime = structuredClone(fm.fleetConfig!.instances.one);
+    fm.lifecycle.daemons.set("one", { getConfigSnapshot: () => runtime } as never);
+    const stop = vi.spyOn(fm, "stopInstance").mockResolvedValue({ backgroundWorkEnded: false });
+    const start = vi.spyOn(fm as any, "startInstanceUnattended").mockResolvedValue(undefined);
+    const ctx = fm as unknown as SettingsApiContext;
+    const write = await request("/api/settings/fleet/defaults", ctx, "PUT", { body: { model: "new" } });
+    expect(write.status).toBe(200);
+    expect(write.body.shared_defaults_consent).toMatch(/^[0-9a-f-]{36}$/);
+    if (laterSave) expect((await request("/api/settings/fleet/defaults", ctx, "PUT", { body: { backend: "codex", model: "later" } })).status).toBe(200);
+    const applied = await request("/api/settings/apply", ctx, "POST", { body: {
+      idempotency_key: `receipt-gap-${laterSave}`, shared_defaults: "restart", shared_defaults_targets: ["one"], shared_defaults_consent: write.body.shared_defaults_consent,
+    } });
+    expect(applied.status).toBe(202);
+    await vi.waitFor(() => expect(fm.applyJobs.get(applied.body.id as string)?.status).toBe("done"));
+    if (laterSave) { expect(stop).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled(); }
+    else { expect(stop).toHaveBeenCalledExactlyOnceWith("one"); expect(start).toHaveBeenCalledTimes(1); }
   });
 });

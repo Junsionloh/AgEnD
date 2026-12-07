@@ -1,5 +1,7 @@
 /** Actual SQL/audit, session contexts and shared directory admission; synthetic directory and resource effects only. */
 import Database from "better-sqlite3";
+import {mergeRoleAllowedList,projectRoleAllowedList} from "../src/hub/roles/allowed-list.js";
+import {personKeyString} from "../src/hub/identity.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +15,9 @@ import { HubTransportStore, HUB_TRANSPORT_MIGRATION } from "../src/hub/store.js"
 import { createHubGroupPolicyStore, groupPolicyMigration } from "../src/hub/group-policy/store.js";
 import { builtinRoles, BUILTIN_ROLE_IDS, type HubRolePolicy, type HubRoleAssignment } from "../src/hub/roles/model.js";
 import { createHubRoleWriter, HUB_ROLE_WRITER_MIGRATION, type RoleWriteEffects } from "../src/hub/roles/writer.js";
+import type { GroupImpact } from "../src/hub/group-policy/admin-dto.js";
+import { createHubRoleResourceEffects } from "../src/hub/roles/resource-effects.js";
+import { HUB_GROUP_RESOURCES_MIGRATION } from "../src/hub/group-policy/resources.js";
 import type { HubDirectory } from "../src/hub/directory/types.js";
 import type { PolicyGroupFacts } from "../src/hub/directory/groups.js";
 import type { HubRequestContext, PersonKey } from "../src/hub/types.js";
@@ -280,4 +285,200 @@ describe("inactive SQL role writer", () => {
     expect(await w.writer.preview(w.proposal(),w.browser.ctx)).toMatchObject({ok:false,code:"unknown"});expect(w.saved().revision).toBe(1);
   });
 
+});
+
+it("audits assignment metadata in the owning policy transaction",async()=>{
+ const w=await fixture(),next=w.proposal();expect(await w.apply(next)).toMatchObject({ok:true});
+ const rows=w.db.prepare("SELECT e.body FROM hub_role_events e JOIN hub_audit a ON a.id=e.id WHERE a.action='role.assigned'").all() as {body:string}[];
+ expect(rows).toHaveLength(1);expect(JSON.parse(rows[0]!.body)).toMatchObject({before:null,after:{id:"member1",roleId:BUILTIN_ROLE_IDS.member,subject:{kind:"person",person:w.target}}});
+ expect(w.audit.verifyChain().ok).toBe(true);
+});
+it("rolls back policy and metadata together when a detailed role event cannot append",async()=>{
+ const w=await fixture(),before=w.saved();w.append.mockImplementation((event,db)=>{if(event.action==="role.assigned")throw Error("audit unavailable");return w.audit.appendInTransaction(event,db);});
+ expect(await w.apply()).toMatchObject({ok:false});expect(w.saved()).toEqual(before);expect(w.db.prepare("SELECT id FROM hub_audit WHERE action='role.assigned'").all()).toEqual([]);
+});
+
+it("seals carried-person edits only through the internal allowed-list operation",async()=>{
+ const w=await fixture(),next=w.saved();next.people=[{person:w.target,name:"Target",allow:["ask_agents"],maxFleets:0}];
+ expect(await w.writer.preview(next,w.browser.ctx)).toMatchObject({ok:false,code:"invalid"});
+ const checked=await w.writer.previewAllowedList(next,w.browser.ctx);if(!checked.ok)throw Error(checked.code);
+ expect(await w.writer.apply(next,checked.previewDigest,w.browser.ctx)).toMatchObject({ok:false,code:"stale-preview"});
+ const fresh=await w.writer.previewAllowedList(next,w.browser.ctx);if(!fresh.ok)throw Error(fresh.code);
+ expect(await w.writer.applyAllowedList(next,fresh.previewDigest,w.browser.ctx)).toMatchObject({ok:true});expect(w.saved().people).toEqual(next.people);
+});
+it("the allowed-list operation cannot add the caller's own person permission",async()=>{
+ const w=await fixture(),next=w.saved();next.people=[{person:w.actor,name:"Self",allow:["ask_agents"],maxFleets:0}];
+ expect(await w.writer.previewAllowedList(next,w.browser.ctx)).toMatchObject({ok:false,code:"self-target"});expect(w.saved().people).toBeUndefined();
+});
+it("the allowed-list operation cannot widen a team containing its own caller or use a missing team",async()=>{
+ const w=await fixture(),{HUB_TEAMS_MIGRATION,HUB_TEAM_MANAGEMENT_MIGRATION}=await import("../src/hub/teams/store.js");HUB_TEAMS_MIGRATION.up(w.db);HUB_TEAM_MANAGEMENT_MIGRATION.up(w.db);
+ const id=randomUUID(),member=personKeyString(w.actor);w.db.prepare("INSERT INTO hub_teams VALUES(?,1,'Fixture','corp','','',?,0,0,0)").run(id,member);w.db.prepare("INSERT INTO hub_team_members VALUES(?,?,'Actor','actor','')").run(id,member);
+ const next=w.saved();next.teams=[{teamId:id,name:"Fixture",allow:["ask_agents"],maxFleets:0}];expect(await w.writer.previewAllowedList(next,w.browser.ctx)).toMatchObject({ok:false,code:"self-target"});
+ next.teams[0]!.teamId=randomUUID();expect(await w.writer.previewAllowedList(next,w.browser.ctx)).toMatchObject({ok:false,code:"invalid"});
+});
+it("a role assigner without hub.admin cannot use the internal allowed-list operation",async()=>{
+ const w=await fixture(),before=w.saved();before.roles.push({id:"assigner",name:"Assigner",kind:"custom",permissions:["roles.assign"],defaultMaxFleets:0});before.assignments=[{id:"assigner",roleId:"assigner",subject:{kind:"person",person:w.actor},scope:{kind:"hub"},maxFleets:null,startsAt:0,expiresAt:null,assignedBy:w.root,assignedAt:0}];w.db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(before));
+ const next=copy(before);next.people=[{person:w.target,name:"Target",allow:["ask_agents"],maxFleets:0}];expect(await w.writer.previewAllowedList(next,w.browser.ctx)).toMatchObject({ok:false,code:"denied"});expect(w.saved().people).toBeUndefined();
+});
+
+it("a checked role description cannot be changed at apply and is retained in historical audit metadata",async()=>{
+ const w=await fixture(),next=w.saved();next.roles[1]!.description="Help colleagues connect";
+ const preview=await w.writer.preview(next,w.browser.ctx);if(!preview.ok)throw Error(preview.code);
+ const altered=copy(next);altered.roles[1]!.description="Different unchecked purpose";
+ expect(await w.writer.apply(altered,preview.previewDigest,w.browser.ctx)).toEqual({ok:false,code:"stale-preview"});expect(w.saved().roles[1]!.description).toBeUndefined();
+ const fresh=await w.writer.preview(next,w.browser.ctx);if(!fresh.ok)throw Error(fresh.code);
+ expect(await w.writer.apply(next,fresh.previewDigest,w.browser.ctx)).toMatchObject({ok:true});expect(w.saved().roles[1]!.description).toBe("Help colleagues connect");
+ const events=w.db.prepare("SELECT body FROM hub_role_events e JOIN hub_audit a ON a.id=e.id WHERE a.action='role.changed'").all() as {body:string}[];
+ expect(events.map(e=>JSON.parse(e.body).details.after.description)).toContain("Help colleagues connect");expect(w.audit.verifyChain()).toMatchObject({ok:true});
+});
+
+it.each(["ineligible","unknown"] as const)("cannot turn roles off when the configured root is %s and the acting admin would be the last",async kind=>{
+ const w=await fixture();w.read.mockImplementation(async who=>who.objectId===w.root.objectId?(kind==="unknown"?{kind:"unknown"}:{kind:"ineligible",person:copy(who),reason:"disabled",observedAt:100}):{kind:"complete",person:copy(who),groups:[],observedAt:100});
+ const next=w.saved();next.rolesActive=false;
+ expect(await w.writer.preview(next,w.browser.ctx)).toEqual({ok:false,code:"last-administrator"});expect(w.saved().rolesActive).toBe(true);expect(w.commit).not.toHaveBeenCalled();
+});
+it("rechecks last-administrator continuity after preview before committing a turn-off",async()=>{
+ const w=await fixture(),next=w.saved();next.rolesActive=false;
+ const preview=await w.writer.preview(next,w.browser.ctx);if(!preview.ok)throw Error(preview.code);
+ w.read.mockImplementation(async who=>who.objectId===w.root.objectId?{kind:"ineligible",person:copy(who),reason:"disabled",observedAt:100}:{kind:"complete",person:copy(who),groups:[],observedAt:100});
+ expect(await w.writer.apply(next,preview.previewDigest,w.browser.ctx)).toEqual({ok:false,code:"last-administrator"});expect(w.saved().rolesActive).toBe(true);expect(w.commit).not.toHaveBeenCalled();
+});
+
+it("does not turn a root directory blip into a last-admin refusal for an unrelated delegated Member assignment",async()=>{
+ const w=await fixture(),before=w.saved();before.roles.push({id:"delegate",name:"Delegated assigner",kind:"custom",permissions:["roles.assign","ask_agents","publish_agents","pair_fleet"],defaultMaxFleets:8});before.assignments[0]!.roleId="delegate";w.db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(before));
+ w.read.mockImplementation(async who=>who.objectId===w.root.objectId?{kind:"unknown"}:{kind:"complete",person:copy(who),groups:[],observedAt:100});
+ const next=w.proposal(),preview=await w.writer.preview(next,w.browser.ctx);if(!preview.ok)throw Error(preview.code);
+ expect(await w.writer.apply(next,preview.previewDigest,w.browser.ctx)).toMatchObject({ok:true});expect(w.saved().assignments.some(a=>a.id==="member1")).toBe(true);
+});
+
+// M-3259: only the configured root's carried Group permissions operation keeps beta.8 behaviour.
+it.each(["root","auxiliary"] as const)("M3259 %s own-group raise is scoped to the allowed-list operation",async who=>{
+ const w=await fixture(),actor=who==="root"?w.root:w.actor,ctx=(await w.context(actor)).ctx;
+ w.memberships.set(actor.objectId,[w.group.objectId]);
+ const shortcut=projectRoleAllowedList(w.saved());shortcut.groups=[{group:w.group,dn:"CN=Members",allow:["pair_fleet"],maxFleets:2}];
+ const next=mergeRoleAllowedList(w.saved(),shortcut,w.root),preview=await w.writer.previewAllowedList(next,ctx);
+ if(who==="root"){
+  expect(preview).toMatchObject({ok:true});if(!preview.ok)throw Error(preview.code);
+  expect(await w.writer.applyAllowedList(next,preview.previewDigest,ctx)).toMatchObject({ok:true});
+  expect(projectRoleAllowedList(w.saved()).groups[0]).toMatchObject({allow:["pair_fleet"],maxFleets:2});
+ }else expect(preview).toMatchObject({ok:false,code:"self-target"});
+});
+it.each(["root","auxiliary"] as const)("M3259 %s own-team raise is scoped to the allowed-list operation",async who=>{
+ const w=await fixture(),actor=who==="root"?w.root:w.actor,ctx=(await w.context(actor)).ctx;
+ const {HUB_TEAMS_MIGRATION,HUB_TEAM_MANAGEMENT_MIGRATION}=await import("../src/hub/teams/store.js");HUB_TEAMS_MIGRATION.up(w.db);HUB_TEAM_MANAGEMENT_MIGRATION.up(w.db);
+ const id=randomUUID(),member=personKeyString(actor);w.db.prepare("INSERT INTO hub_teams VALUES(?,1,'Fixture','corp','','',?,0,0,0)").run(id,member);w.db.prepare("INSERT INTO hub_team_members VALUES(?,?,'Actor','actor','')").run(id,member);
+ const shortcut=projectRoleAllowedList(w.saved());shortcut.teams=[{teamId:id,name:"Fixture",allow:["pair_fleet"],maxFleets:2}];
+ const next=mergeRoleAllowedList(w.saved(),shortcut,w.root),preview=await w.writer.previewAllowedList(next,ctx);
+ if(who==="root"){
+  expect(preview).toMatchObject({ok:true});if(!preview.ok)throw Error(preview.code);
+  expect(await w.writer.applyAllowedList(next,preview.previewDigest,ctx)).toMatchObject({ok:true});
+  expect(w.saved().teams?.[0]).toMatchObject({allow:["pair_fleet"],maxFleets:2});
+ }else expect(preview).toMatchObject({ok:false,code:"self-target"});
+});
+it.each(["root","auxiliary"] as const)("M3259 %s cannot raise their own group through the roles editor",async who=>{
+ const w=await fixture(),actor=who==="root"?w.root:w.actor,ctx=(await w.context(actor)).ctx;w.memberships.set(actor.objectId,[w.group.objectId]);
+ const next=w.saved();next.assignments.push({id:"strict-group",roleId:BUILTIN_ROLE_IDS.member,subject:{kind:"group",group:w.group,dn:"CN=Members"},scope:{kind:"hub"},maxFleets:2,startsAt:0,expiresAt:null,assignedBy:actor,assignedAt:0});
+ expect(await w.writer.preview(next,ctx)).toMatchObject({ok:false,code:"self-target"});
+});
+it("M3259 configured root can raise an upgraded own-group Fleet limit from1to2",async()=>{
+ const w=await fixture(),ctx=(await w.context(w.root)).ctx;w.memberships.set(w.root.objectId,[w.group.objectId]);
+ const before=projectRoleAllowedList(w.saved());before.groups=[{group:w.group,dn:"CN=Members",allow:["pair_fleet"],maxFleets:1}];
+ w.db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(mergeRoleAllowedList(w.saved(),before,w.root)));
+ const shortcut=projectRoleAllowedList(w.saved());shortcut.groups[0]!.maxFleets=2;
+ const next=mergeRoleAllowedList(w.saved(),shortcut,w.root),preview=await w.writer.previewAllowedList(next,ctx);expect(preview).toMatchObject({ok:true});if(!preview.ok)throw Error(preview.code);
+ expect(await w.writer.applyAllowedList(next,preview.previewDigest,ctx)).toMatchObject({ok:true});expect(projectRoleAllowedList(w.saved()).groups[0]!.maxFleets).toBe(2);
+});
+
+it("M4080 seals nested membership separately from direct groups and refuses a delegated self-increase", async () => {
+  const w = await fixture(), shortcut = projectRoleAllowedList(w.saved());
+  shortcut.groups = [{group:w.group,dn:"CN=Members",allow:["ask_agents"],maxFleets:1,includeNested:true}];
+  const next = mergeRoleAllowedList(w.saved(),shortcut,w.root);
+  const nested = new Set([w.actor.objectId]);
+  w.read.mockImplementation(async who => ({kind:"complete", person:who, groups:[],
+    nestedGroups:nested.has(who.objectId) ? [w.group.objectId] : [], observedAt:100}));
+  expect(await w.writer.previewAllowedList(next,w.browser.ctx)).toMatchObject({ok:false,code:"self-target"});
+
+  const {ctx} = await w.context(w.root);
+  const preview = await w.writer.previewAllowedList(next,ctx);
+  expect(preview.ok).toBe(true);
+  if (!preview.ok) throw Error(preview.code);
+  expect(w.read).toHaveBeenCalledWith(w.actor,[w.group.objectId]);
+  nested.add(w.target.objectId);
+  expect(await w.writer.applyAllowedList(next,preview.previewDigest,ctx)).toMatchObject({ok:false,code:"stale-preview"});
+  expect(projectRoleAllowedList(w.saved()).groups).toEqual([]);
+  expect(w.commit).not.toHaveBeenCalled();
+});
+
+it.each(["person", "group"] as const)("only the configured admin can widen Member permissions through an existing own %s assignment", async subjectKind => {
+  const w = await fixture();
+  const assignMember = (id: string, who: PersonKey): HubRoleAssignment => ({
+    ...a(id, who),
+    subject: subjectKind === "group" ? { kind: "group", group: w.group, dn: "CN=Members" } : { kind: "person", person: who },
+  });
+  const before = w.saved();
+  before.assignments.push(assignMember("root-member", w.root));
+  if (subjectKind === "person") before.assignments.push(assignMember("delegated-member", w.actor));
+  else for (const who of [w.root, w.actor]) w.memberships.set(who.objectId, [w.group.objectId]);
+  w.db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(before));
+  const next = w.saved();
+  next.roles.find(role => role.id === BUILTIN_ROLE_IDS.member)!.permissions.push("rooms.create");
+
+  expect(await w.writer.preview(next, w.browser.ctx)).toEqual({ ok: false, code: "self-target" });
+  expect(w.saved()).toEqual(before);
+  const { ctx } = await w.context(w.root);
+  expect(await w.apply(next, ctx)).toMatchObject({ ok: true, revision: 2 });
+  expect(w.saved().roles.find(role => role.id === BUILTIN_ROLE_IDS.member)!.permissions).toContain("rooms.create");
+  expect(w.saved().assignments).toEqual(expect.arrayContaining(before.assignments));
+});
+
+it("refuses a configured administrator's role edit bundled with a widening of their own group assignment", async () => {
+  const w = await fixture();
+  w.memberships.set(w.root.objectId, [w.group.objectId]);
+  const before = w.saved();
+  before.assignments.push({
+    ...a("root-group", w.root),
+    subject: { kind: "group", group: w.group, dn: "CN=Members" },
+    maxFleets: 1,
+  });
+  w.db.prepare("UPDATE hub_group_policy SET body=?").run(JSON.stringify(before));
+  const next = w.saved();
+  next.roles.find(role => role.id === BUILTIN_ROLE_IDS.member)!.permissions.push("rooms.create");
+  next.assignments.find(assignment => assignment.id === "root-group")!.maxFleets = 2;
+
+  const { ctx } = await w.context(w.root);
+  expect(await w.writer.preview(next, ctx)).toEqual({ ok: false, code: "self-target" });
+  expect(w.saved()).toEqual(before);
+});
+
+it("M4080 re-observes the acting admin for a nested group used only by an owner grant", async () => {
+  const w = await fixture();
+  HUB_GROUP_RESOURCES_MIGRATION.up(w.db);
+  const fleetId = randomUUID(), exposureId = randomUUID(), owner = personKeyString(w.other);
+  w.store.mutate({ at: 100, requestId: randomUUID(), actor: { kind: "local-host" }, action: "fixture", result: "completed" }, state => {
+    state.fleets.push({ id: fleetId, owner: w.other, generation: 1, status: "active", credentialHash: "a".repeat(64) });
+  });
+  w.db.prepare(`INSERT INTO hub_exposures(id,fleet_id,owner,display_name,revision,state,data_view_id,allowed_tools,policy_digest,updated_at)
+    VALUES(?,?,?,'Helper',1,'published','agent','[]',?,100)`).run(exposureId, fleetId, owner, "b".repeat(64));
+  w.db.prepare(`INSERT INTO hub_grants(id,revision,owner,exposure_id,exposure_revision,approved_by,approved_at,subject,permissions,starts_at,expires_at,state,subject_kind,subject_label,include_nested)
+    VALUES(?,1,?,?,1,?,100,?,'["ask"]',100,200,'active','group','Members',1)`).run(randomUUID(), owner, exposureId, owner, personKeyString(w.group));
+  const subjectId = personKeyString(w.actor);
+  w.read.mockImplementation(async (who: PersonKey, requested?: readonly string[]) => ({
+    kind: "complete", person: who, groups: [], observedAt: 100,
+    ...(requested?.includes(w.group.objectId) ? { nestedGroups: personKeyString(who) === subjectId ? [w.group.objectId] : [] } : {}),
+  }));
+
+  const policy = createHubGroupPolicyStore({ ...w.options, roles: { root: w.root, assertAuthorizationTime() {} } });
+  const effects = createHubRoleResourceEffects({ ...w.options, transport: w.store, policy });
+  const writer = createHubRoleWriter({ ...w.options, effects });
+  try {
+    const preview = await writer.preview(w.proposal(), w.browser.ctx);
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) throw Error(preview.code);
+    const impact = preview.impact as GroupImpact;
+    expect(impact.held.find(row => row.personId === subjectId)).toBeUndefined();
+    expect(impact.losingActions.find(row => row.personId === subjectId)).toBeUndefined();
+    expect(w.read.mock.calls.filter(([who]) => personKeyString(who) === subjectId)).toEqual([[w.actor], [w.actor, [w.group.objectId]]]);
+  } finally {
+    writer.close();
+  }
 });

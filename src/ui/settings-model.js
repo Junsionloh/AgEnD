@@ -41,14 +41,14 @@ export function changedFields(next, baseline) {
 
 /**
  * The dashboard features an agent may use (dashboard-permissions.ts): each "inherit" (the fleet default: `defaults.dashboard`,
- * else allowed — off for OFF_UNLESS_ON, `office` and `office_packs`), "on" or "off". The patch names only the features that changed: null
+ * else allowed — off for OFF_UNLESS_ON, `appearance`, `office` and `office_packs`), "on" or "off". The patch names only the features that changed: null
  * follows the default again.
  */
-export const DASHBOARD_FEATURES = ["appearance", "task_board", "web_settings", "office", "office_packs"];
-/** #2578, #2692: the features a person switches on — unset is off (dashboard-permissions.ts OFF_UNLESS_ON). */
-export const OFF_UNLESS_ON = ["office", "office_packs"];
+export const DASHBOARD_FEATURES = ["appearance", "task_board", "web_settings", "office", "office_packs", "scene"];
+/** #2578, #2692, M-2133: the features a person switches on — unset is off (dashboard-permissions.ts OFF_UNLESS_ON). */
+export const OFF_UNLESS_ON = ["appearance", "office", "office_packs", "scene"];
 /** #2601, #2692: the features kept beside `dashboard` under their own key (dashboard-permissions.ts SEPARATE_FEATURE_KEYS). */
-export const SEPARATE_FEATURE_KEYS = { office: "office_access", office_packs: "office_pack_access" };
+export const SEPARATE_FEATURE_KEYS = { office: "office_access", office_packs: "office_pack_access", scene: "scene_access" };
 export const DASHBOARD_CHOICES = ["inherit", "on", "off"];
 const dashboardOf = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 /** What a feature is for an agent with no setting of its own: the default's, else allowed (off for OFF_UNLESS_ON). */
@@ -148,7 +148,8 @@ export const groupOf = (inst) => (inst && inst.tags && inst.tags[0]) || "Other";
 export function effectiveSummary(live, config, fleetDefaults, classicDefaults) {
   const defaults = classicDefaults || fleetDefaults || {};
   const backend = live.backend || config.backend || defaults.backend || (fleetDefaults && fleetDefaults.backend) || "claude-code";
-  const model = live.model_display || config.model || defaults.model || (fleetDefaults && fleetDefaults.model) || "default";
+  const scoped = (d, fallbackBackend) => backend === (d?.backend || fallbackBackend || "claude-code") ? d?.model : undefined;
+  const model = live.model_display || config.model || scoped(defaults, fleetDefaults?.backend) || scoped(fleetDefaults) || "default";
   const effortSupported = live.effort_supported ?? EFFORT_BACKENDS.has(backend);
   const effort = effortSupported ? (live.effort || config.effort || (fleetDefaults && fleetDefaults.effort) || "auto") : "—";
   return { backend, model, effort };
@@ -191,6 +192,8 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     backend: form.backend, model: form.model.trim() || null,
     working_directory: form.working_directory, channel_id: form.channel_id || undefined,
     description: form.description || undefined, systemPrompt: form.systemPrompt || undefined,
+    // M-3522: null clears it (settings-instance-patch.ts removes the key); undefined would be dropped from the JSON body.
+    operations: form.operations.trim() || null,
     tags: form.tags.length ? form.tags : undefined, general_topic: form.general_topic,
     auto_pause_after: form.inherit.auto_pause_after ? null : Number(form.auto_pause_after),
     hang_detector: { timeout_minutes: form.inherit.hang ? null : Number(form.hang) },
@@ -207,6 +210,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     dashboard: dashboardPatchValue(form.dashboard),
     office_access: separateChoice(form.dashboard.office),
     office_pack_access: separateChoice(form.dashboard.office_packs),
+    scene_access: separateChoice(form.dashboard.scene),
     // the three keys the page never showed. Written only when changed from what is in effect (the server
     // accepts a value, not null, so a field left alone is never put into fleet.yaml).
     board_cards_at_once: form.board_cards_at_once === undefined ? boardCardsOf(inst) : Number(form.board_cards_at_once),
@@ -220,6 +224,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     channel_id: inst.channel_id || undefined,
     description: inst.description || undefined,
     systemPrompt: inst.systemPrompt || undefined,
+    operations: (typeof inst.operations === "string" && inst.operations.trim()) || null,
     tags: inst.tags && inst.tags.length ? inst.tags : undefined,
     general_topic: !!inst.general_topic,
     auto_pause_after: hasOwn(inst, "auto_pause_after") ? inst.auto_pause_after : null,
@@ -237,6 +242,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     dashboard: dashboardPatchValue(dashboardForm(inst)),
     office_access: separateChoice(dashboardForm(inst).office),
     office_pack_access: separateChoice(dashboardForm(inst).office_packs),
+    scene_access: separateChoice(dashboardForm(inst).scene),
     board_cards_at_once: boardCardsOf(inst),
     resume_interrupted_work: resumeWorkOf(inst, defaults),
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
@@ -273,7 +279,7 @@ export function agentForm(inst, defaults, name = "") {
     backend: inst.backend || defaults.backend || "claude-code",
     model: inst.model || "", working_directory: inst.working_directory || "", channel_id: inst.channel_id || "",
     cli_adapter: inst.cli_adapter === "acp" ? "acp" : "tmux", skipPermissions: skipsPermissions(inst, defaults),
-    description: inst.description || "", systemPrompt: inst.systemPrompt || "", tags: [...(inst.tags || [])],
+    description: inst.description || "", systemPrompt: inst.systemPrompt || "", operations: inst.operations || "", tags: [...(inst.tags || [])],
     general_topic: !!inst.general_topic,
     auto_pause_after: String(inst.auto_pause_after ?? defaults.auto_pause_after ?? 0),
     hang: String(hang.timeout_minutes ?? (defaults.hang_detector && defaults.hang_detector.timeout_minutes) ?? HANG_TIMEOUT_DEFAULT_MINUTES),

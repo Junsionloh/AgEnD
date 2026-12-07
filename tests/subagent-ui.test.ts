@@ -29,14 +29,14 @@ describe("cached child component visibility defence",()=>{
  it.each(["guest","publicLink","unoffered","admin"])("respects %s even with an already loaded component",kind=>{
   const dataset={subagents:kind==="unoffered"?"0":"1",guest:kind==="guest"?"1":"",publicLink:kind==="publicLink"?"1":""};
   const scope:any={document:{body:{dataset}},useState:()=>[()=>null,()=>{}],useEffect:()=>{},html:()=>({rendered:true}),guestPage:()=>!!dataset.guest,publicLinkPage:()=>!!dataset.publicLink};
-  runInNewContext(wrapper+"\nglobalThis.result=SubagentProgress({name:'dev'})",scope);expect(scope.result).toEqual(kind==="admin"?{rendered:true}:null);
+  runInNewContext(wrapper+"\nglobalThis.result=SubagentProgress({name:'dev'})",scope);expect(scope.result).toEqual(kind==="admin"||kind==="publicLink"?{rendered:true}:null);   // M-3278: the public link's admin too
  });
 });
 
 describe("progress retirement uses evidence deadlines, including old-server and error states",()=>{
  function render(runs:any[],at:number,error=false) {
   class Clock extends Date { static now() { return at; } }
-  const scope:any={register:()=>{},t:(s:string)=>s,Date:Clock,Map,Number,Array,Object,useRef:()=>({current:null}),useEffect:()=>{},useState:(initial:any)=>typeof initial==="object"?[{owner:"same-owner",runs,error},()=>{}]:[at,()=>{}],html:()=>({shown:true})};
+  const scope:any={register:()=>{},dateTimeText:(v:any)=>new Date(v).toLocaleString(),t:(s:string)=>s,Date:Clock,Map,Number,Array,Object,useRef:()=>({current:null}),useEffect:()=>{},useState:(initial:any)=>typeof initial==="object"?[{owner:"same-owner",runs,error},()=>{}]:[at,()=>{}],html:()=>({shown:true})};
   runInNewContext(raw.replace(/^import .*;$/gm,"").replace(/export /g,"")+"\nglobalThis.result=SubagentRow({name:'dev'})",scope);return scope.result;
  }
  it.each(["completed","unknown","running"])("%s hides on the deadline even before another HTTP poll",state=>{

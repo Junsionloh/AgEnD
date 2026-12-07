@@ -34,7 +34,7 @@ function cached(url, force = false) {
 export function forgetCatalogs() { cache.clear(); }
 
 /**
- * AGEND-276: the server says a backend's model list changed (`models`: a sign-in ended, a discovery finished). Calls `onChange`
+ * The server says a backend's model list changed (`models`: a sign-in ended, a discovery finished). Calls `onChange`
  * for the backend asked about (or for any, when the event names none), with the shared answers dropped so the read is fresh.
  * Nothing is listened to without a stream (a poll page, a test); the page then shows the list at its next read, as before.
  */

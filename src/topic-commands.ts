@@ -7,6 +7,7 @@ import { LOOPBACK_HOST_NAMES } from "./web-host-guard.js";
 import { closeSync, readFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { exec, spawn } from "./child-process.js";
+import { UPDATE_CHAT_LAUNCH_ENV } from "./update-selection-preflight.js";
 import { promisify } from "node:util";
 import { join, basename } from "node:path";
 import { homedir, release } from "node:os";
@@ -15,6 +16,7 @@ import { createRequire } from "node:module";
 const execAsync = promisify(exec);
 import type { FleetContext } from "./fleet-context.js";
 import type { ChannelAdapter, InboundMessage, SendOpts } from "./channel/types.js";
+import { ReplyTargetGoneError, StrictReplyRefusedError } from "./channel/message-edit-errors.js";
 import { DEFAULT_INSTANCE_CONFIG, newInstanceKiroUi } from "./config.js";
 import { discordGeneralChannelId } from "./discord-general.js";
 import { formatCents } from "./cost-guard.js";
@@ -22,7 +24,7 @@ import { truncateDisplay, MODEL_DISPLAY_WIDTH_MAX } from "./ls-rows.js";
 import { detectPlatform } from "./service-installer.js";
 import { getTmuxSessionName } from "./paths.js";
 import { tmuxArgs as tmuxArgsFor, tmuxBinary, tmuxEnvOption } from "./tmux-binary.js";
-import { t, getLocale } from "./locale.js";
+import { t, getLocale, tForLocale, type Locale } from "./locale.js";
 import { commandSpec, decideCommand, telegramMenu, type TelegramMenu } from "./command-table.js";
 import { runVisibilityCommand } from "./cross-instance-notice.js";
 import type { ChannelConfig } from "./types.js";
@@ -38,7 +40,7 @@ import { compareSemver } from "./update-check.js";
 import { SYSINFO_BACKEND_IDS, type BackendCliVersionSnapshot, type SysInfoBackendId } from "./backend/types.js";
 import { recordInternalRequest, withOrigin } from "./fleet-control-audit.js";
 import { resolveInstalledAgend } from "./update-dispatch.js";
-import { resolveUpdateLaunch, openUpdateLog, updateLogPath, watchUpdateLaunch } from "./update-launch.js";
+import { joinSentences, resolveUpdateLaunch, openUpdateLog, updateLogPath, watchUpdateLaunch } from "./update-launch.js";
 import { selfCommand } from "./cli-entry.js";
 import { GENERAL_POINTING_REFUSALS, placeSuffix } from "./topic-link.js";
 
@@ -316,17 +318,12 @@ const SYSINFO_BACKEND_LABEL_KEYS: Record<SysInfoBackendId, string> = {
   muse: "sysinfo.backend_cli_muse",
 };
 
-function backendCliLines(versions?: BackendCliVersionSnapshot): string[] {
-  return [
-    `**${t("sysinfo.backend_clis")}**`,
-    ...SYSINFO_BACKEND_IDS.map(id => {
-      const label = t(SYSINFO_BACKEND_LABEL_KEYS[id]);
-      const info = versions?.[id];
-      const version = info?.version
-        ?? (info?.probing ? t("sysinfo.cli_version_probing") : t("sysinfo.cli_version_unknown"));
-      return `- ${label}: ${version}`;
-    }),
-  ];
+function backendCliRows(versions?: BackendCliVersionSnapshot, translate: typeof t = t): string[][] {
+  return SYSINFO_BACKEND_IDS.map(id => {
+    const info = versions?.[id];
+    return [translate(SYSINFO_BACKEND_LABEL_KEYS[id]), info?.version
+      ?? (info?.probing ? translate("sysinfo.cli_version_probing") : translate("sysinfo.cli_version_unknown"))];
+  });
 }
 
 /**
@@ -540,6 +537,8 @@ const PROFILE_RE = /^\/profile(?:@\w+)?(?:\s+([\s\S]*))?$/;
 const RESTART_RE = /^\/restart(?:@[A-Za-z0-9_]*)?(?:\s+(.*))?$/i;
 const LEGACY_INSTALL_RE = /^\/install[-_]cli(?:@\S+)?(?:\s+([\s\S]*))?$/;
 const VISIBILITY_RE = /^\/visibility(?:@\S+)?(?:\s+([\s\S]*))?$/i;
+/** `/update`, `/update@bot`, and the same with a trailing `now`. `/update nowhere` is the agent's text. */
+const UPDATE_RE = /^\/update(?:@\S+)?(?:\s+now)?$/i;
 /** `/name` or `/name@bot`. */
 const bare = (name: string) => (text: string) => text === `/${name}` || text.startsWith(`/${name}@`);
 /** `/name`, `/name@bot`, or `/name <args>`. */
@@ -561,7 +560,7 @@ const GENERAL_FORMS: TypedForms = [
   ["tips", withArgs("tips")],
   ["login", withArgs("login")],
   ["install-cli", text => LEGACY_INSTALL_RE.test(text)],
-  ["update", bare("update")],
+  ["update", text => UPDATE_RE.test(text.trim())],
   // #1569: /web is the same command — recognized here as /dashboard, so the gate, refusals and handler are one path.
   ["dashboard", text => withArgs("dashboard")(text) || withArgs("web")(text)],
   ["visibility", text => VISIBILITY_RE.test(text)],
@@ -1549,8 +1548,7 @@ export class TopicCommands {
   private async handleStatusCommand(msg: InboundMessage): Promise<void> {
     const adapter = this.getReplyAdapter(msg);
     if (!adapter || !this.ctx.fleetConfig) return;
-    // Admin-gated: with the /sysinfo instance table folded in, /status now shows
-    // the whole fleet's per-instance costs and IPC health in one message.
+    // Admin-gated: /status shows the whole fleet's instance table.
     if (!this.ctx.isFleetAdmin(msg.userId, msg.adapterId)) {
       await adapter.sendText(msg.chatId, t("cmd.admin_required", "/status"), { threadId: msg.threadId });
       return;
@@ -1575,11 +1573,11 @@ export class TopicCommands {
     })));
   }
 
-  /** Get fleet status as markdown text (shared by TG + DC) */
-  async getStatusText(): Promise<string> {
-    if (!this.ctx.fleetConfig) return t("status.no_config");
+  /** Collect once for the platform text and the web report. */
+  private collectStatus(translate: typeof t = t): { rows: string[][]; notes: string[]; empty?: string } {
+    if (!this.ctx.fleetConfig) return { rows: [], notes: [], empty: translate("status.no_config") };
 
-    const rows: string[] = [];
+    const rows: string[][] = [];
     let pausedCount = 0;
     const fleetNames = new Set(Object.keys(this.ctx.fleetConfig.instances));
     const instances = [
@@ -1608,21 +1606,19 @@ export class TopicCommands {
         : resolveInstanceContext(this.ctx.dataDir, name, backend, { source: this.ctx.getPaneContextSource?.(name), reported: this.ctx.reportedContext?.(name) });
       const contextStr = context == null ? "-" : `${Math.round(context)}%`;
 
-      const costCents = this.ctx.costGuard?.getDailyCostCents(name) ?? 0;
-
       // Merged State (#1052): lifecycle + execution state in one column. The
       // old Status icon column duplicated it (⏸/⏸, 🟢/🟢); IPC duplicated it
       // too (✗ exactly when State is stopped/crashed/—) and stays queryable
       // via /api/fleet's per-instance `ipc` flag.
-      const stateLabel = status === "paused" || costPaused || executionState === "paused" ? `⏸ ${t("state.paused")}`
-        : status === "stopped" ? `✗ ${t("state.stopped")}`
-          : status === "crashed" ? `🔴 ${t("state.crashed")}`
-            : executionState === "idle" ? `🟢 ${t("state.idle")}`
-              : executionState === "working" ? `🔵 ${t("state.working")}`
-                : executionState === "stuck" ? `🔴 ${t("state.stuck")}`
+      const stateLabel = status === "paused" || costPaused || executionState === "paused" ? `⏸ ${translate("state.paused")}`
+        : status === "stopped" ? `✗ ${translate("state.stopped")}`
+          : status === "crashed" ? `🔴 ${translate("state.crashed")}`
+            : executionState === "idle" ? `🟢 ${translate("state.idle")}`
+              : executionState === "working" ? `🔵 ${translate("state.working")}`
+                : executionState === "stuck" ? `🔴 ${translate("state.stuck")}`
                   // Running but no execution snapshot yet: the old Status
                   // column showed 🟢 here — say running, never idle or "—".
-                  : `🟢 ${t("state.running")}`;
+                  : `🟢 ${translate("state.running")}`;
       const displayName = labels.get(name) ?? name;
       // Model: same source as /ctx — live statusline for claude-code, the
       // effective resolver otherwise — capped so one long name cannot blow
@@ -1634,25 +1630,17 @@ export class TopicCommands {
       // "-" distinguishes "backend has no effort setting" from an unset one:
       // an empty cell would read as missing data rather than not-applicable.
       const effort = this.ctx.resolveInstanceEffort?.(name).effort ?? "-";
-      rows.push(`| ${displayName} | ${backend} | ${model} | ${contextStr} | ${effort} | ${formatCents(costCents)} | ${stateLabel} |`);
+      // M-3943: the account it signs in with — "default" for the shared login, "-" where the backend has no profiles.
+      const profile = backend === "-" ? "-" : this.ctx.credentialProfileLabel?.(name, backend) ?? "-";
+      rows.push([displayName, backend, profile, model, contextStr, effort, stateLabel]);
     }
 
-    if (rows.length === 0) return t("status.no_instances");
-
-    const lines = [
-      `## ${t("status.title")}`,
-      "",
-      t("status.table_header"),
-      "|----------|---------|-------|-----|--------|------|-------|",
-      ...rows,
-      "",
-      t("status.paused_count", pausedCount),
-    ];
-
+    if (rows.length === 0) return { rows: [], notes: [], empty: translate("status.no_instances") };
+    const lines = [translate("status.paused_count", pausedCount)];
     const limitCents = this.ctx.costGuard?.getLimitCents() ?? 0;
     const totalCents = this.ctx.costGuard?.getFleetTotalCents() ?? 0;
     if (limitCents > 0) {
-      lines.push("", t("status.daily_cost", formatCents(totalCents), formatCents(limitCents)));
+      lines.push("", translate("status.daily_cost", formatCents(totalCents), formatCents(limitCents)));
     }
 
     // Adapter states (only show if any are not connected)
@@ -1660,7 +1648,7 @@ export class TopicCommands {
     if (adapterStates && adapterStates.size > 0) {
       const issues = [...adapterStates.entries()].filter(([, s]) => s.status !== "connected");
       if (issues.length > 0) {
-        lines.push("", `**${t("status.adapters")}**`);
+        lines.push("", `**${translate("status.adapters")}**`);
         for (const [id, s] of adapterStates) {
           const icon = s.status === "connected" ? "✅" : s.status === "retrying" ? "🔄" : "❌";
           lines.push(`  ${icon} ${id}: ${s.status}${s.lastError ? ` (${s.lastError.slice(0, 60)})` : ""}`);
@@ -1668,7 +1656,47 @@ export class TopicCommands {
       }
     }
 
-    return lines.join("\n");
+    return { rows, notes: lines };
+  }
+
+  /** Platform text keeps its existing columns and formatting. */
+  async getStatusText(): Promise<string> {
+    const data = this.collectStatus();
+    if (data.empty) return data.empty;
+    return [
+      `## ${t("status.title")}`, "", t("status.table_header"),
+      "|----------|---------|---------|-------|-----|--------|-------|",
+      ...data.rows.map(row => `| ${row.join(" | ")} |`), "", ...data.notes,
+    ].join("\n");
+  }
+
+  /** No Markdown parsing and no cost column in the web payload, including its text fallback. */
+  async getWebReport(command: "status" | "sysinfo", locale: Locale = getLocale()): Promise<import("./command-report.js").CommandReportAnswer> {
+    const say: typeof t = (key, ...args) => tForLocale(locale, key, ...args);
+    let report: import("./command-report.js").CommandReport;
+    if (command === "status") {
+      const data = this.collectStatus(say);
+      const headers = say("status.table_header").split("|").map(x => x.trim()).filter(Boolean);
+      report = {
+        title: say("status.title"),
+        columns: headers,
+        rows: data.rows.map(row => [...row.slice(0, -1), row[row.length - 1].replace(/^[⏸✗🔴🟢🔵]\s*/u, "")]),
+        notes: data.empty ? [data.empty] : data.notes.map(line => line.replace(/\*\*/g, "")),
+      };
+    } else {
+      const data = this.collectSysInfo(this.ctx.getBackendCliVersionSnapshot?.(), locale);
+      report = {
+        title: say("sysinfo.title"),
+        columns: [say("sysinfo.metric"), say("sysinfo.value")],
+        rows: [...data.metrics, ...data.backends],
+        notes: [...data.summary, ...data.resources.map(([label, url]) => `${label}: ${url}`)],
+      };
+    }
+    return { report, text: [
+      report.title, report.columns.join(" · "),
+      ...report.rows.map(row => row.join(" · ")), ...report.notes,
+    ].join("\n") };
+
   }
 
   private async handleSysInfoCommand(msg: InboundMessage): Promise<void> {
@@ -1706,68 +1734,53 @@ export class TopicCommands {
     return this.getSysInfoText({ ...opts, backendCliVersions });
   }
 
-  getSysInfoText(opts?: { platform?: "telegram" | "discord"; backendCliVersions?: BackendCliVersionSnapshot }): string {
+  private collectSysInfo(versions?: BackendCliVersionSnapshot, locale: Locale = getLocale()) {
+    const say: typeof t = (key, ...args) => tForLocale(locale, key, ...args);
     const info = this.ctx.getSysInfo();
+    const host=this.ctx.hostHealthSnapshot?.();
+    const hostMetrics=host?[host.cpu,host.memory,host.disks]:[],fresh=hostMetrics.filter(m=>m.status==='ok').length;
+    const sampleTimes=hostMetrics.map(m=>m.sampledAt).filter((at):at is number=>at!==null),sampleAge=sampleTimes.length?Math.max(0,Math.round((Date.now()-Math.min(...sampleTimes))/1000)):null;
     const upHours = Math.floor(info.uptime_seconds / 3600);
     const upMins = Math.floor((info.uptime_seconds % 3600) / 60);
     const require = createRequire(import.meta.url);
     const agendVersion = require("../package.json").version ?? "unknown";
-    const tipsLang = getLocale() === "zh-TW" ? "zh" : "en";
+    const tipsLang = locale === "zh-TW" ? "zh" : "en";
+    return {
+      metrics: [
+        ["AgEnD", `v${agendVersion}`],
+        ["OS", `${process.platform} ${osRelease()} (${process.arch})`],
+        ["Node", process.version],
+        ["tmux", tmuxVersion()],
+        [say("sysinfo.uptime"), `${upHours}h ${upMins}m`],
+        [say("sysinfo.memory"), `${info.memory_mb.rss} MB RSS`],
+        [say("sysinfo.heap"), `${info.memory_mb.heapUsed} / ${info.memory_mb.heapTotal} MB`],
+      ],
+      backends: backendCliRows(versions, say),
+      summary: [
+        ...(host?.enabled?[locale==='zh-TW'?`主機監測：${host.alerts?.active.length??0} 個問題；${host.alerts?.state==='failed'?'警示無法使用':'快取資料'}；${fresh}/3 項有效；${sampleAge===null?'尚無取樣':sampleAge+' 秒前'}`:`Host monitoring: ${host.alerts?.active.length??0} issues; ${host.alerts?.state==='failed'?'alerts unavailable':'cached readings'}; ${fresh}/3 fresh; ${sampleAge===null?'no samples':sampleAge+' s old'}`]:[]),
+        `${say("sysinfo.instances")}: ${info.running_count} ${say("sysinfo.running")}, ${info.paused_count} ${say("sysinfo.paused")}`,
+        ...(info.fleet_mem_mb !== null ? [`${say("sysinfo.fleet_mem")}: ${(info.fleet_mem_mb / 1024).toFixed(1)} GB`] : []),
+        `${say("sysinfo.system_mem")}: ${info.system_mem_gb.used} / ${info.system_mem_gb.total} GB`,
+      ],
+      resources: [
+        [say("sysinfo.docs"), "https://songsid.github.io/AgEnD"],
+        [say("sysinfo.tips"), `https://songsid.github.io/AgEnD/tips-${tipsLang}.html`],
+        [say("sysinfo.github"), "https://github.com/songsid/AgEnD"],
+      ],
+    };
+  }
 
-    // Fleet summary lines (multi-line for mobile readability)
-    const summaryLines = [
-      `${t("sysinfo.instances")}: ${info.running_count} ${t("sysinfo.running")}, ${info.paused_count} ${t("sysinfo.paused")}`,
-      ...(info.fleet_mem_mb !== null ? [`${t("sysinfo.fleet_mem")}: ${(info.fleet_mem_mb / 1024).toFixed(1)} GB`] : []),
-      `${t("sysinfo.system_mem")}: ${info.system_mem_gb.used} / ${info.system_mem_gb.total} GB`,
-    ];
-    const backendVersions = backendCliLines(opts?.backendCliVersions);
-
-    const resources = [
-      `📚 **${t("sysinfo.resources")}**`,
-      `- ${t("sysinfo.docs")}: https://songsid.github.io/AgEnD`,
-      `- ${t("sysinfo.tips")}: https://songsid.github.io/AgEnD/tips-${tipsLang}.html`,
-      `- ${t("sysinfo.github")}: https://github.com/songsid/AgEnD`,
-    ];
-
-    // Discord: plain key-value lines (Discord doesn't render markdown tables)
-    if (opts?.platform === "discord") {
-      return [
-        `## ${t("sysinfo.title")}`,
-        `AgEnD: v${agendVersion}`,
-        `OS: ${process.platform} ${osRelease()} (${process.arch})`,
-        `Node: ${process.version}`,
-        `tmux: ${tmuxVersion()}`,
-        `${t("sysinfo.uptime")}: ${upHours}h ${upMins}m`,
-        `${t("sysinfo.memory")}: ${info.memory_mb.rss} MB RSS`,
-        `${t("sysinfo.heap")}: ${info.memory_mb.heapUsed} / ${info.memory_mb.heapTotal} MB`,
-        "",
-        ...backendVersions,
-        "",
-        ...summaryLines,
-        "",
-        ...resources,
-      ].join("\n");
-    }
-
-    // Telegram (default): markdown table
+  getSysInfoText(opts?: { platform?: "telegram" | "discord"; backendCliVersions?: BackendCliVersionSnapshot }): string {
+    const data = this.collectSysInfo(opts?.backendCliVersions);
+    const metrics = opts?.platform === "discord"
+      ? data.metrics.map(([key, value]) => `${key}: ${value}`)
+      : ["", `| ${t("sysinfo.metric")} | ${t("sysinfo.value")} |`, "|--------|-------|",
+        ...data.metrics.map(row => `| ${row.join(" | ")} |`)];
     return [
-      `## ${t("sysinfo.title")}`,
-      "",
-      `| ${t("sysinfo.metric")} | ${t("sysinfo.value")} |`,
-      "|--------|-------|",
-      `| AgEnD | v${agendVersion} |`,
-      `| OS | ${process.platform} ${osRelease()} (${process.arch}) |`,
-      `| Node | ${process.version} |`,
-      `| tmux | ${tmuxVersion()} |`,
-      `| ${t("sysinfo.uptime")} | ${upHours}h ${upMins}m |`,
-      `| ${t("sysinfo.memory")} | ${info.memory_mb.rss} MB RSS |`,
-      `| ${t("sysinfo.heap")} | ${info.memory_mb.heapUsed} / ${info.memory_mb.heapTotal} MB |`,
-      "",
-      ...backendVersions,
-      "",
-      ...summaryLines,
-      "",
-      ...resources,
+      `## ${t("sysinfo.title")}`, ...metrics, "",
+      `**${t("sysinfo.backend_clis")}**`, ...data.backends.map(([key, value]) => `- ${key}: ${value}`),
+      "", ...data.summary, "", `📚 **${t("sysinfo.resources")}**`,
+      ...data.resources.map(([key, url]) => `- ${key}: ${url}`),
     ].join("\n");
   }
 
@@ -1787,14 +1800,58 @@ export class TopicCommands {
       return;
     }
 
+    // Bare `/update` posts the card. `/update now` keeps today's immediate path.
+    const immediate = /^\/update(?:@\S+)?\s+now\b/i.test((msg.text ?? "").trim());
+    if (!immediate) {
+      // M-3967: the card itself, with its buttons, where it was typed (the fresh check first).
+      if (this.ctx.showUpdateCard) {
+        const here = { adapter, adapterId: msg.adapterId ?? adapter.id, chatId, ...(threadId ? { threadId } : {}) };
+        let words = await this.ctx.showUpdateCard(here);
+        // M-4120: the card is already here and current: no second card; a reply to it points there. Prism #4769 (1): the
+        // reply is strict, so a card deleted on the platform is learned (nothing is sent) and the card is posted again.
+        if (words !== null && typeof words === "object" && words.kept) {
+          try { await adapter.sendText(chatId, t("update.chatcard.here"), { threadId, replyTo: words.kept, replyStrict: true }); return; }
+          catch (err) {
+            // Prism #4769 r2: refused for another reason (the card is not known gone): said in words that claim no reply.
+            if (!(err instanceof ReplyTargetGoneError)) {
+              if (!(err instanceof StrictReplyRefusedError)) throw err;
+              await adapter.sendText(chatId, t("update.chatcard.here_unquoted"), { threadId });
+              return;
+            }
+          }
+          // The proof names that card: under the sync's lock it replaces only that card, never a newer one (r2).
+          words = await this.ctx.showUpdateCard({ ...here, replaceGone: words.kept });
+          // A newer card is already here (another /update replaced it first): a reply to that one.
+          if (words !== null && typeof words === "object") {
+            await adapter.sendText(chatId, t("update.chatcard.here"), { threadId, ...(words.kept ? { replyTo: words.kept } : {}) });
+            return;
+          }
+        }
+        if (words !== null && typeof words === "object") await adapter.sendText(chatId, t("update.chatcard.here"), { threadId });
+        else if (words !== null) await adapter.sendText(chatId, words, { threadId });
+        return;
+      }
+      const words = this.ctx.describeFreshUpdateOffer ? await this.ctx.describeFreshUpdateOffer() : this.ctx.describeUpdateOffer?.();
+      await adapter.sendText(chatId, words ?? t("update.offer.none", "AgEnD"), { threadId });
+      return;
+    }
+    const refused = this.ctx.refuseImmediateUpdate?.();
+    if (refused) {
+      await adapter.sendText(chatId, refused, { threadId });
+      return;
+    }
+
     const sent = await adapter.sendText(chatId, t("update.progress.preparing", 0), { threadId });
     this.ctx.beginUpdateProgress?.(adapter, chatId, threadId, sent.messageId);
 
     // The CLI picks the channel from the installed version it replaces; see UPDATE_COMMAND. #1450 C5: the INSTALLED
     // agend, verified by identity, by absolute path — or a refusal, never whatever `agend` is first on PATH.
+    // M-3770 (#4480 §4): the machine's pre-flight, proven again now, before the installed agend is resolved or run.
+    const preflightRefusal = await this.ctx.updatePreflightGate?.("press");
+    if (preflightRefusal) { this.ctx.failUpdateProgress?.(preflightRefusal); return; }
     const installed = await resolveInstalledAgend();
     if (!installed.ok) {
-      this.ctx.failUpdateProgress?.(`${t("update.failure.shell")} ${t("update.failure.installed", installed.reason)}`);
+      this.ctx.failUpdateProgress?.(joinSentences(t("update.failure.shell"), t("update.failure.installed", installed.reason)));
       return;
     }
     const { spawn } = await import("./child-process.js");
@@ -1802,18 +1859,22 @@ export class TopicCommands {
     recordInternalRequest(this.ctx.dataDir, "update", origin);
     const launch = await resolveUpdateLaunch(installed.agend, undefined, installed.npmDir);
     if (!launch.ok) {
-      this.ctx.failUpdateProgress?.(`${t("update.failure.shell")} ${t("update.failure.independent", launch.reason)}`);
+      this.ctx.failUpdateProgress?.(joinSentences(t("update.failure.shell"), t("update.failure.independent", launch.reason)));
       return;
     }
+    await this.ctx.refreshUpdateOffer?.({ forRun: true });   // M-3964: the run's label is what it installs; M-4041: no card under it
     if (!this.ctx.hasFleetAdmins(msg.adapterId) || !this.ctx.isFleetAdmin(msg.userId, msg.adapterId) || this.ctx.isFleetStopping()) {
       this.ctx.failUpdateProgress?.(t("not_authorized"));
       return;
     }
+    this.ctx.beginUpdateRun?.();
     const logPath = updateLogPath(this.ctx.dataDir);
     const ts = new Date().toISOString();
     const logFd = openUpdateLog(logPath, `--- /update ${ts} ---`);
+    // S-252 (Prism #4854 r2/r3): typed /update launches with no claim and no launch key, marked as a chat launch: it keeps
+    // today's updater (Phase 1), deliberately, until S-315 — with or without its progress marker.
     const child = spawn(launch.command, launch.args, {
-      detached: true, stdio: ["ignore", logFd ? logFd.fd : "ignore", logFd ? logFd.fd : "ignore"], env: withOrigin(origin),
+      detached: true, stdio: ["ignore", logFd ? logFd.fd : "ignore", logFd ? logFd.fd : "ignore"], env: { ...withOrigin(origin), [UPDATE_CHAT_LAUNCH_ENV]: "1" },
     });
     if (logFd) closeSync(logFd.fd);
     watchUpdateLaunch(child, message => this.ctx.failUpdateProgress?.(message), logFd ? logPath : undefined, logFd?.offset, installed.agend);

@@ -12,7 +12,7 @@ import type { HubGroupAuthorization, HubGroupPermit } from "../group-policy/auth
 import { HubCodeScopeRefusal, HubGroupAuthorizationError } from "../group-policy/authorization.js";
 import { HubGroupEnrollmentRefusal } from "../group-policy/resources.js";
 import { HubGroupPolicyError, HubGroupReadOverload } from "../group-policy/store.js";
-import { HUB_SESSION_IDLE } from "../sessions.js";
+import { hubSessionLimits, withinHubSessionLimits } from "../session-limits.js";
 import { readHubSessionEpoch } from "../session-epoch.js";
 import { automaticFleetSlots, enrollmentThrottled, spendEnrollmentBudget } from "../enrollment-budget.js";
 import { CompanyJoinRecords, companyInvitationRecord as invitationRecord, type JoinRecord } from "./store.js";
@@ -84,7 +84,18 @@ export class HubCompanyJoin {
   }
   /** Display facts from this composed Hub's own provenance/audit; retention never becomes an invented date. */
   fleetDisplay(id: string) {
-    this.check(); validated(uuid, id);
+    this.check();
+    return this.fleetDisplayRow(id);
+  }
+  /** One synchronous display batch; no credential or joining authority is returned. */
+  fleetDisplays(ids: readonly string[]) {
+    this.check();
+    const out = new Map(ids.map(id => [id, this.fleetDisplayRow(id)]));
+    this.check();
+    return out;
+  }
+  private fleetDisplayRow(id: string) {
+    validated(uuid, id);
     const row = this.options.db.prepare("SELECT source FROM hub_group_resources WHERE resource_key=?").get(JSON.stringify(["fleet", id, 1])) as
       { source: "group" | "manual" | "code" } | undefined;
     const issued = this.options.db.prepare("SELECT at FROM hub_audit WHERE fleet_id=? AND action IN('pairing.claimed','company-join.group-approved','company-join.admin-approved','company-join.code-approved') AND result='allowed' ORDER BY sequence LIMIT 1")
@@ -229,7 +240,7 @@ export class HubCompanyJoin {
   private source(r: JoinRecord) { return r.enrolmentCodeId ? "code" as const : r.invitationId ? "manual" as const : "group" as const; }
   private enabled(): void { if (!this.control().enabled) throw new HubProtocolError("denied"); }
   /** Called only inside the group-policy update's owning transaction; never reads the directory. */
-  policyUpdated(policy: import("../group-policy/model.js").HubGroupPolicy): void {
+  policyUpdated(policy: import("../group-policy/store.js").HubOperationalPolicy): void {
     if (!this.options.db.inTransaction) throw new HubProtocolError("uncertain");
     const denied = new Set(policy.denies.filter(d => d.deny.includes("pair_fleet")).map(d => personKeyString(d.person)));
     const rows = this.options.db.prepare("SELECT id FROM hub_company_join_requests WHERE stage IN('identity-approved','issued')").all() as { id: string }[];
@@ -335,11 +346,15 @@ export class HubCompanyJoin {
   }
   private session(r: JoinRecord): boolean {
     if (!r.owner || !r.sessionId) return false;
-    const row = this.options.db.prepare("SELECT s.person,s.state,s.expires_at,s.seen_at,s.directory_epoch,p.status FROM hub_sessions s JOIN hub_people p ON p.person=s.person WHERE s.id=?")
-      .get(r.sessionId) as { person: string; state: string; expires_at: number; seen_at: number; directory_epoch: number; status: string } | undefined;
+    const row = this.options.db.prepare("SELECT s.person,s.state,s.created_at,s.expires_at,s.seen_at,s.directory_epoch,p.status FROM hub_sessions s JOIN hub_people p ON p.person=s.person WHERE s.id=?")
+      .get(r.sessionId) as { person: string; state: string; created_at: number; expires_at: number; seen_at: number; directory_epoch: number; status: string } | undefined;
     return !!row && row.directory_epoch === this.directoryEpoch && readHubSessionEpoch(this.options.db) === this.directoryEpoch
       && row.person === personKeyString(r.owner) && row.state === "active" && row.expires_at > this.now()
-      && this.now() - row.seen_at <= HUB_SESSION_IDLE && row.status === "active";
+      && this.sessionWithinLimits(row) && row.status === "active";
+  }
+  /** M-3592: the administrator's sign-in limits, as HubSessions applies them (a lower absolute limit counts from sign-in). */
+  private sessionWithinLimits(row: { created_at: number; seen_at: number }): boolean {
+    return withinHubSessionLimits(row, hubSessionLimits(this.options.db), this.now());
   }
   private live(r: JoinRecord): boolean {
     return this.options.current() && this.control().enabled && this.records.current(r) && this.session(r) && this.now() < r.outerDeadline;
@@ -513,7 +528,8 @@ export class HubCompanyJoin {
   private async resourcePermit(r: JoinRecord, current: () => boolean = () => this.live(r)): Promise<HubGroupPermit> {
     if (!this.live(r)) throw new HubProtocolError("revoked");
     let permit;
-    try { permit = await this.options.groups.check(this.resource(r), { requestId: r.binding.requestId, current }); }
+    // M-4150 B: a join delivers a credential; the owner's AD facts are read now, not the kept ones.
+    try { permit = await this.options.groups.check(this.resource(r), { requestId: r.binding.requestId, current, fresh: true }); }
     catch (error) {
       if (error instanceof HubGroupAuthorizationError && ["denied", "resume-required"].includes(error.reason)) {
         this.atomic(() => {

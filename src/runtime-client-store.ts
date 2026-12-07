@@ -1,3 +1,4 @@
+import {validateNativeExecInputProof} from "./native-exec-input.js";
 /** Private, bounded state for a standalone runtime. Input prompts and provider login credentials have no journal fields. */
 import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -6,6 +7,7 @@ import type { WindowsCliTask } from "./windows-cli.js";
 import { atomicWriteFileSync } from "./atomic-write.js";
 import { protectRuntimeProfileDirectorySync } from "./runtime-pane-private.js";
 import { assertCredentialProfileName, validCredentialProfileName } from "./runtime-credential-profiles.js";
+import { validWindowsDirectory } from "./windows-cli-worker.js";
 
 const MAX_JOBS = 128;
 /**
@@ -71,6 +73,11 @@ export function validateRuntimeServer(value: string): URL {
 export class RuntimeClientStore {
   private readonly file: string;
   private data: Ledger;
+  /** An existing process may outlive a change to the Runtime directory's Windows ACL. */
+  recheckPrivacy(): void {
+    if (!lstatSync(this.directory).isDirectory()) throw Error("Runtime profile privacy requires a real directory");
+    privateDirectory(this.directory);
+  }
   constructor(readonly directory: string, private readonly now: () => number = Date.now) {
     privateDirectory(directory); this.file = join(directory, "jobs.json");
     this.data = existsSync(this.file) ? this.validate(readPrivate(this.file)) : { version: 1, jobs: {}, used: {} };
@@ -122,6 +129,7 @@ export class RuntimeClientStore {
       if (!ID.test(id) || !object(value) || !Number.isSafeInteger(value.seq) || (value.seq as number) < 1
         || typeof value.uncertain !== "boolean" || !object(value.task) || value.task.id !== id || value.digest !== raw.used[id]
         || typeof value.task.output !== "string" || value.task.output.length > 65_536) throw new Error("Invalid runtime job snapshot");
+      if(value.task.execInputProof!==undefined&&validateNativeExecInputProof(value.task.execInputProof).requestId!==id)throw Error("Native exec input proof belongs to another run");
     }
     return raw as unknown as Ledger;
   }
@@ -195,8 +203,10 @@ export class RuntimeClientStore {
     const old = this.data.jobs[task.id]; if (!old) throw new Error("Runtime execution was not durably accepted");
     if (old.task.cli !== task.cli || old.task.cwd !== task.cwd || old.task.sandbox !== task.sandbox || old.task.model !== task.model)
       throw new Error("Runtime execution identity changed");
+    const proof=task.execInputProof===undefined?undefined:validateNativeExecInputProof(task.execInputProof);
+    if(proof&&proof.requestId!==task.id||old.task.execInputProof&&proof&&JSON.stringify(old.task.execInputProof)!==JSON.stringify(proof))throw Error("Native exec input proof changed");
     const before = structuredClone(old);
-    old.task = { ...task, output: task.output.slice(-65_536), ...(task.error ? { error: task.error.slice(0, 8192) } : {}) };
+    old.task = { ...task, ...(proof||old.task.execInputProof?{execInputProof:proof??old.task.execInputProof}:{}), output: task.output.slice(-65_536), ...(task.error ? { error: task.error.slice(0, 8192) } : {}) };
     old.uncertain = task.outcomeConfirmed === false;
     old.seq++;
     try { this.save(); } catch (error) { this.data.jobs[task.id] = before; throw error; }
@@ -241,10 +251,29 @@ export class RuntimeClientStore {
     if (name === undefined) { if (existsSync(file)) unlinkSync(file); return; }
     atomic(file, { version: 1, profile: assertCredentialProfileName(name) });
   }
+  /** Local installation choice only. Malformed state must never fall back to an ordinary Runtime. */
+  personalAgent(): { folder: string } | undefined {
+    const file = join(this.directory, "personal-agent.json"); if (!existsSync(file)) return undefined;
+    const raw = readPrivate(file);
+    if (!object(raw) || raw.version !== 1 || Object.keys(raw).some(key => key !== "version" && key !== "folder") || !validWindowsDirectory(raw.folder)) throw Error("Invalid local personal-agent binding; reconnect this personal profile");
+    return { folder: raw.folder };
+  }
+  setPersonalAgent(folder: string | undefined): void {
+    const file = join(this.directory, "personal-agent.json");
+    if (folder === undefined) {
+      if (this.credentials()) throw Error("Disconnect the personal Runtime before removing its binding");
+      if (existsSync(file)) unlinkSync(file); return;
+    }
+    if (!validWindowsDirectory(folder)) throw Error("Choose an absolute Windows folder for the personal agent");
+    const old = this.personalAgent();
+    if (this.credentialDefault() || this.credentials() && (!old || old.folder.toLowerCase() !== folder.toLowerCase())) throw Error("Use a separate personal Runtime profile; disconnect before changing its folder");
+    atomic(file, { version: 1, folder });
+  }
   /** Forgets the pairing and, with it, this pairing's default credential profile name (the profile folders and their sign-ins stay). */
   forgetCredentials(): void {
     const file = join(this.directory, "connection.json"); if (existsSync(file)) unlinkSync(file);
     this.setCredentialDefault(undefined);
+    this.setPersonalAgent(undefined);
   }
   /** PID recorded in the profile lock, if any; the lock is neither created nor removed. */
   lockHolder(): number | undefined { return this.lockInfo()?.pid; }

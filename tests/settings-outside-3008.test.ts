@@ -407,7 +407,7 @@ describe("#3008 ② the card on a phone: tap targets (CSS, read as text like the
   it("a phone media query gives .s-outside buttons, fields and label.check min-height: var(--tap)", () => {
     // every top-level `@media (max-width: …) { … }` block (the phone ones), brace-balanced
     const phone: string[] = [];
-    for (const m of css.matchAll(/@media\s*\(max-width:\s*(\d+)px\)\s*\{/g)) {
+    for (const m of css.matchAll(/@media\s*\(max-width:\s*(\d+)px\)(?:, \(pointer: coarse\) and \(max-height: 500px\) and \(max-width: 1023px\))?\s*\{/g)) {   // M-3254: and a phone held sideways
       if (Number(m[1]) < 600) continue;                                                            // a phone is a width below the 900px desktop split
       let depth = 1, i = m.index! + m[0].length;
       for (; i < css.length && depth > 0; i++) { if (css[i] === "{") depth++; else if (css[i] === "}") depth--; }
@@ -511,7 +511,7 @@ describe("Owner verification and Web authorization: the reference page's words",
       authWebOnly = true;
       const w = await open();
       expect([text(w.$(".s-authority-brief")), text(w.$("#vaEnabled").parentNode), text(w.$(".s-authority-rule"))]).toEqual([
-        "這個 fleet 未連接聊天平台。主機 owner 可直接驗證；遠端工作階段需透過驗證器確認擁有者身分。",
+        "這個 fleet 未連接聊天平台。主機擁有者可直接驗證；遠端工作階段需透過驗證器確認擁有者身分。",
         "允許已驗證擁有者的網頁授權",
         "裝置登入與擁有者授權分開判斷。關閉後，已驗證的網頁工作階段也不能核准需授權的操作。"]);
     } finally { i18n.setLang("en"); }

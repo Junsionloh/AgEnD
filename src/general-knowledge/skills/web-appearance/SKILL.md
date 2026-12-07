@@ -4,6 +4,28 @@ description: How you look on the AgEnD web dashboard — check it, change your o
 roles: [general, worker, classic]
 ---
 
+## Calling these tools
+
+Your look tools are one tool, **`web_appearance`**, and it is there only when a person switched your look on (Settings →
+Agents → your look, `dashboard.appearance: true`); without it, tell the person you need it. Call it with an `action` and
+that action's fields in `args`, for example `web_appearance({ action: "set_theme", args: { set: { accent: "#7c3aed" } } })`.
+The names this skill uses are those actions:
+
+| Named here | `action` |
+|---|---|
+| `get_web_appearance` | `get` |
+| `get_web_theme` | `get_theme` |
+| `preview_web_appearance` | `preview` |
+| `set_web_theme` | `set_theme` |
+| `set_web_theme_asset` | `set_theme_asset` |
+| `reset_web_theme` | `reset_theme` |
+| `set_web_widget` | `set_widget` |
+| `remove_web_widget` | `remove_widget` |
+| `set_web_ambient` | `set_ambient` |
+| `clear_web_ambient` | `clear_ambient` |
+
+`set_persona_emoji` is an action of `emoji_sticker` (see the `persona-emoji` skill).
+
 ## What it is
 
 People see you on the web dashboard: in the sidebar, at the top of your chat, on your Details page and in View. You
@@ -85,8 +107,9 @@ of this skill).
   Don't rely on your theme to say something important.
 - The fleet can turn agent changes off entirely (`web.themes.agent_edit: false`): every change is refused with
   `theme_editing_off`; what you stored stays.
-- A person can switch these tools off for you (`dashboard.appearance: false`; the person's web settings tools with
-  `dashboard.web_settings: false`): a call is refused saying so. Do not retry; tell them if you need it.
+- Your look is off until a person switches it on (`dashboard.appearance: true`), and they can switch it off again; the
+  person's web settings tools go off with `dashboard.web_settings: false`. A refused call says so. Do not retry; tell them
+  if you need it.
 
 ## Change your theme
 
@@ -280,6 +303,12 @@ are not in your list), you can direct your own character for a moment:
   office_view lists it), `waypoint` (an id) or `person` (a member of the same office); `say` a line of 1..40 characters
   (a speech bubble); `pose` one of idle, working, needs, paused; `seconds` 5..120 (default 30). `clear: true`, alone,
   ends your act. `office` is needed only when you are in more than one.
+- `office_set { ride }`: work on board one of the office's vehicles (`office_view`'s `vehicles`, a train going round a
+  loop of track): you walk to its platform, wait until it stops there, take a free seat and go round with it, working.
+  A ride lasts its `seconds` (60..28800, default 3600); new work does not end it — `clear: true` or a new office_set
+  does, and you get off at the next stop it makes. Not with `go`. A full train: you wait on the platform for the next.
+  A pack may make a seat an agent's workplace (`worker`): that agent rides there by itself while working, nobody else
+  takes the seat, and a ride on a vehicle whose seats are all other agents' workplaces is refused.
 - Each call replaces your act. It ends when its seconds are up or you begin new work (the turn you set it in, and being
   idle after, keep it; working again after that, or after setting it while idle, ends it); it is not shown while you
   need a person (needs, crashed, stuck), are paused or stopped, or are asleep at bedtime — real work always shows. At most **6 calls a minute** and **60 an hour**: a refusal says `cooldown_ms`.
@@ -317,7 +346,10 @@ tools are not in your list), you can publish them yourself instead of asking a p
 - `office_pack_check` has its own allowance: at most **60 checks and 1 GiB (as sent) an hour**. Every check counts,
   passed or refused, so fix what a refusal names before checking again. `office_pack_list` shows `check_left`.
 
-The skin-pack manifest format — every key, its ranges, a minimal example — and the limits are in the Office guide:
+The skin-pack manifest format — every key, its ranges, multi-sheet (`src: [...]`, up to 32 sheets / 600 frames) and
+frame-list (`frames: [{ src, ms? }]`) long animations with `durations`, `once` and `loopFrom`, optional custom `snacks`
+(1–12 items) and `characters.<set>.eat` strips (#4255), a minimal example — and
+the limits (220 files, 42 MiB, a 64 Mpx decoded-pixel cap), `row`/`col` sheet cells, a pack's own `canvas: [w, h]` size (640×360 to 5120×2880; default 1280×720), the `pat`, `stand` and `walkLeft` strips, the card's `gap` and `motion`, standing desks (a seat's `standFacing`) and a vehicle seat's `worker` and a stop's `queue` (#4503) are in the Office guide:
 [docs/office.md → Make a skin pack](https://github.com/songsid/AgEnD/blob/main/docs/office.md#make-a-skin-pack). Point people there too when they ask how the Office works.
 
 ## Limits

@@ -100,11 +100,29 @@ type RunnerMembers = Pick<Daemon,
   | "nativePaneCliVersion" | "nativeDeliveryHold" | "reconcileNativeDeliveries"
   | "getInstanceStateSnapshot" | "generalHostOwner" | "quotaPaused" | "modelObservation"
   | "noteHumanReceiptSettlement"
+  // Request context (upstream, after 3bd802fd8). An ACP runner answers each of these the fail-closed way (acp-runner.ts): it is never an
+  // owned request-context launch, so the first activation refuses while one runs, and a start with request context installed is refused.
+  | "captureRequestContextIdle" | "captureRequestContextRetirement" | "getRequestContextLaunchSpec" | "setRequestContextAdmission"
+  | "requestContextCall" | "requestContextLaunchObservation" | "requestContextTurnSnapshot" | "requestContextTurnCurrent"
+  | "requestContextHelperReadiness" | "captureRequestContextOwner"
+  // Hub rooms and questions: an ACP runner takes no Hub question (the fleet refuses it first; `registerHubContactAdmission` throws as the backstop).
+  | "roomConversationGeneration" | "registerHubContactAdmission"
+  // A Claude credential retirement (claude-code only): an ACP runner has none to quiesce.
+  | "quiesceClaudeCredential" | "claudeCredentialRetired"
 >;
 
+/**
+ * Members only the tmux runner has; every caller reaches them with `?.` (or checks first). An ACP runner implements the ones whose
+ * answer matters for it (`requestContextCallsRequired`, `adoptFleetDeliveryEpoch`, `launchedModel`, `currentRemoteCardIdentity`).
+ */
+type OptionalRunnerMembers = Partial<Pick<Daemon,
+  | "registerHumanReceiptPreparation" | "hostFootprintRoot" | "setHostFootprintEnabled" | "requestContextCallsRequired"
+  | "registerHubReplyInput" | "captureHubReplyCompletion" | "adoptFleetDeliveryEpoch" | "launchedModel" | "dismissMcpMissing"
+  | "claudeSessionIssue" | "currentRemoteCardIdentity" | "staleAuthIssue" | "codexModelIssue" | "mcpMissing"
+>>;
+
 /** What the fleet holds per running instance. Events are the existing daemon events (`on`/`once`/`off`). */
-/** `registerHumanReceiptPreparation` is the tmux runner's alone: the one caller checks for it. */
-export interface InstanceRunner extends RunnerMembers, Partial<Pick<Daemon, "registerHumanReceiptPreparation">>, EventEmitter {}
+export interface InstanceRunner extends RunnerMembers, OptionalRunnerMembers, EventEmitter {}
 
 /**
  * What `InstanceLifecycle.start` calls on a runner between building it and publishing it. The tmux `Daemon` has all of

@@ -20,6 +20,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { openDisplay } from "./helpers/office-display.js";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
 import { fire } from "./helpers/mini-dom.js";
 
@@ -208,7 +209,7 @@ describe("the Office view with packs", () => {
   it("the style picker lists the host's packs; the whole fleet in a pack's style", async () => {
     withPack();
     await office();
-    const style = p.root.querySelectorAll(".oo-bar select")[1];
+    await openDisplay(p.root); const style = p.root.querySelector(".oo-style");
     expect(style.querySelectorAll("option").map((o: any) => o.textContent.trim())).toEqual(["Desks", "Studio", "Cozy", "Guild", "School", "Clinic"]);
     style.value = "clinic-sample"; fire(style, "change"); await settle(8);
     expect(localStorage.getItem("agend_org_office_skin")).toBe("clinic-sample");
@@ -230,14 +231,16 @@ describe("the Office view with packs", () => {
     await office();
     expect(p.root.querySelector(".oo-note")?.textContent).toBe("Its style “clinic-sample” is not available here: drawn as Desks.");
   });
-  it("Edit layout: an admin only, a stored office on a zones style; hidden for a read-only session, a guest page and the public link", async () => {
+  it("Edit layout: an admin only, a stored office on a zones style; hidden for a read-only session and a guest page — offered to an admin over the public link (M-3278)", async () => {
     withPack();
     offices = { rev: 3, offices: [{ id: "clinic", name: "Clinic", skin: "clinic-sample", members: [] }, { id: "desk", name: "Desk", skin: "pixel", members: [] }] };
     localStorage.setItem("agend_org_office", "clinic");
     const btn = () => p.root.querySelector(".oo-layout");
     auth(false); await office(); expect(btn()).toBeNull();
     await p.unmount(); auth(true); document.body.dataset.tier = "guest"; await office(); expect(btn()).toBeNull();
-    await p.unmount(); delete document.body.dataset.tier; document.body.dataset.publicLink = "1"; await office(); expect(btn()).toBeNull();
+    await p.unmount(); delete document.body.dataset.tier; document.body.dataset.publicLink = "1"; await office(); expect(btn()?.textContent.trim()).toBe("Edit layout");   // M-3278
+    await p.unmount(); auth(false); await office(); expect(btn()).toBeNull();                 // M-3278: a read-only session over the link: none
+    auth(true);
     await p.unmount(); delete document.body.dataset.publicLink; await office();
     expect(btn()?.textContent.trim()).toBe("Edit layout");
     const sw = p.root.querySelector(".oo-bar select");
@@ -296,7 +299,7 @@ describe("the Office view with packs", () => {
   it("Hide paused and stopped: off by default, kept per browser; the sleepers leave the office", async () => {
     await office();
     expect(desks()).toEqual(["atlas", "quill", "sage", "nova"]);
-    const box = p.root.querySelector(".oo-hide-asleep input");
+    await openDisplay(p.root); const box = p.root.querySelector(".oo-hide-asleep input");
     expect(box.checked).toBe(false);
     fire(box, "change"); await settle(4);
     expect(desks()).toEqual(["atlas", "quill"]);
@@ -522,10 +525,11 @@ describe("format v1: a strip's displayed size, and walking four ways", () => {
       .toEqual([["w", false], ["w", false], ["i", false], ["w", false], ["w", false]]);
     expect([pick({ idle: S("i"), walkDown: S("d") }, { dx: 9, dy: 1 }), pick(full, { dx: 0, dy: 9 }, "working"), pick(full, null, "constructor"), PK.poseStrip(null, "idle")])
       .toEqual([["i", false], ["i", false], ["i", false], null]);
-    // As the host checks them: the three are poses; any other name is not.
+    // As the host checks them: the walking poses (walkLeft too, for a set drawn its own way left); any other name is not.
     const m = MANIFEST(), idle = m.characters.default.idle;
     expect(PK.checkSkinPack({ ...m, characters: { default: { idle, walkDown: idle, walkUp: idle, walkSide: idle } } }).ok).toBe(true);
-    expect(PK.checkSkinPack({ ...m, characters: { default: { idle, walkLeft: idle } } })).toEqual({ ok: false, error: 'characters.default: unknown key "walkLeft"' });
+    expect(PK.checkSkinPack({ ...m, characters: { default: { idle, walkLeft: idle } } }).ok).toBe(true);
+    expect(PK.checkSkinPack({ ...m, characters: { default: { idle, walkRight: idle } } })).toEqual({ ok: false, error: 'characters.default: unknown key "walkRight"' });
   });
   it("the walker's heading is its current step; the side strip is drawn mirrored about its anchor moving left, and hit there", () => {
     expect([Z.headingAt([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 30 }], 0.1), Z.headingAt([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 30 }], 0.9), Z.headingAt([{ x: 1, y: 1 }], 0.5)])

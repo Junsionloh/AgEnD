@@ -9,10 +9,13 @@
 // navigation — it counts as use, as the old click did). Coming back to it reads nothing; the stream keeps it current.
 import "/assets/chat-render.js";
 import { createLiveAgentReplies } from "./chat-live-replies.js";
+import { usageCreditsActions } from "./usage-credits-card.js";
 /** A message's identity on this page (ids restart with each fleet process; the boot makes them unique). */
 const msgKeyOf = (m) => `${m.boot}-${m.id}`;
 
 const R = () => globalThis.AgendChatRender;
+/** M-3272: a page of older (or newer) messages, and the most a chat holds on screen. */
+const PAGE_SIZE = 100, SCREEN_MAX = 1000;
 
 // #1823: this device's own votes on polls (set id → options), so a reload still marks them. A convenience only: the
 // server holds the ballot; storage may be missing or throw (private window), and then marks last for the page.
@@ -44,7 +47,7 @@ const COMPACT_PAGE_LIMIT_MS = 11 * 60_000;
 /** Build a store. `deps` (fetch, toast, announce, t, now) are injected so tests can drive every path. */
 export function createChatStore(deps) {
   const s = {
-    msgs: {}, drafts: {}, replies: {}, pendingFiles: {}, sending: {}, outgoing: {}, instanceStatus: {}, waking: {},
+    resendOwner: null, resendBusy: new Set(), msgs: {}, drafts: {}, replies: {}, pendingFiles: {}, sending: {}, outgoing: {}, instanceStatus: {}, waking: {},
     prompts: {}, workingSince: {}, stopping: {}, cancelling: {}, scrollMemo: {}, historyRead: new Set(), gapped: new Set(), allHidden: new Set(), rbBusy: new Set(), sendingNow: new Set(),
     pollMine: readPollMine(),
     // #1823 (#1828 review): the server's clock minus this device's. A poll's deadline is the server's; a page whose clock
@@ -52,10 +55,15 @@ export function createChatStore(deps) {
     // view's rev is when it was made, and a polled or replayed view can be minutes old.
     clockSkew: 0,
     exec: {}, awaiting: {}, current: null,
+    // M-3272: scroll-back per instance — { olderMore?, detached?, busy?, held? } (see loadOlder).
+    paging: {},
     // #1269: the last chat command per instance — { command, busy, text?, error?, choices? } — shown above the composer.
     commands: {},
   };
   const subs = new Set();
+  const commandLeases = new Map();        // instance → the `alive` the card on screen was run under (its pane / page lease)
+  const instanceBackends = new Map();     // instance → the backend its status frame named
+  const modelRereads = new Map();         // instance → whether another `models` event came while its open /model menu was being read again
   const historyRequests = new Map();
   const visible = new Map();              // mount token → agent; cleanup never clears a successor's focus
   let focused = null;
@@ -111,6 +119,7 @@ export function createChatStore(deps) {
     if (!d || !Array.isArray(d.instances)) return;
     for (const i of d.instances) {
       s.instanceStatus[i.name] = i.status;
+      if (typeof i.backend === "string") instanceBackends.set(i.name, i.backend);
       noteExec(i.name, (i.execution_state !== undefined ? i.execution_state : i.state) ?? null);
       const waits = i.state === "awaiting_input" ? (typeof i.interaction_summary === "string" ? i.interaction_summary : "") : null;
       if (i.name === s.current && waits != null && s.awaiting[i.name] == null) deps.announce(tf("chat.awaiting", i.name));
@@ -133,8 +142,13 @@ export function createChatStore(deps) {
   function ingest(m, extra) {
     if (!m || typeof m.instance !== "string") return;
     liveReplies.message(m, extra);
+    // M-3272: scrolled back past what was unloaded at the newest end — the live message waits (the next page down, or
+    // Jump to latest, brings it) and nothing is drawn below the reader meanwhile.
+    const paging = s.paging[m.instance];
+    if (paging?.detached) { (paging.held ??= []).push(m); if (paging.held.length > PAGE_SIZE * 2) paging.held.shift(); return; }
     const before = s.msgs[m.instance];
-    s.msgs[m.instance] = R().mergeMessages(before, [m], 500);
+    s.msgs[m.instance] = R().mergeMessages(before, [m], capOf(m.instance));
+    if (paging && (before || []).length >= capOf(m.instance)) paging.olderMore = true;          // the oldest went: older ones exist
     // The live copy of a message this page sent carries its clientId: its pending bubble goes in this same redraw.
     if (settleOutgoing(m.instance, m.role === "user" ? m.clientId : undefined) && s.msgs[m.instance] === before) changed(m.instance, "msgs");
     if (m.instance === s.current && s.msgs[m.instance] !== before && m.role !== "status" && !isUser(m, m.instance) && (s.msgs[m.instance] || []).length > (before || []).length) deps.announce(tf("chat.a11yReplied", m.sender));
@@ -146,7 +160,7 @@ export function createChatStore(deps) {
     for (const d of list) {
       if (!d || typeof d.instance !== "string") continue;
       const before = s.msgs[d.instance];
-      s.msgs[d.instance] = R().applyDelivery(before, d.messageId, d.delivery, { sentAt: d.sentAt, steer: d.steer });
+      s.msgs[d.instance] = R().applyDelivery(before, d.messageId, d.delivery, d);
       if (s.msgs[d.instance] !== before) touched.add(d.instance);
     }
     for (const i of touched) changed(i, "msgs");
@@ -215,6 +229,7 @@ export function createChatStore(deps) {
       if (!current()) return false;
       if (signal?.aborted) { s.historyRead.delete(name); return false; }
       if (!r || !Array.isArray(r.messages)) { s.historyRead.delete(name); return true; }
+      if (typeof r.resendOwner === "string") s.resendOwner = r.resendOwner;
       // Kept even when the person has moved on: the store is page-lived, and the answer belongs to `name`.
       // #2848: a guest's chat whose every message is hidden from it (between agents): its empty chat says so.
       if (r.allHidden === true) s.allHidden.add(name); else s.allHidden.delete(name);
@@ -239,7 +254,7 @@ export function createChatStore(deps) {
     // A prompt already held (being answered, or claimed from Needs you) keeps its busy/answered state: a repeat of it
     // only refreshes its text and buttons (#1463 review).
     if (!had) s.prompts[p.nonce] = { ...p, resolved: false, busy: false };
-    else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, expiresAt: p.expiresAt });
+    else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, view: p.view, expiresAt: p.expiresAt });
     if (shown().has(p.instance)) changed(p.instance);
     else if (fresh) deps.toast(tf("chat.promptFor", p.instance, p.text), false);
   }
@@ -251,7 +266,7 @@ export function createChatStore(deps) {
     for (const p of list) {
       const had = s.prompts[p.nonce];
       if (!had) s.prompts[p.nonce] = { ...p, resolved: false, busy: false };
-      else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, expiresAt: p.expiresAt });
+      else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, view: p.view, expiresAt: p.expiresAt });
     }
     for (const n of Object.keys(s.prompts)) if (!s.prompts[n].resolved && !open.has(n)) s.prompts[n].resolved = true;
     changed(null);
@@ -267,7 +282,16 @@ export function createChatStore(deps) {
   /** `text`: #2675 — the typed answer, for an action the prompt shows a text box for. */
   async function answerPrompt(p, action, text) {
     if (p.busy || p.resolved) return;
-    p.busy = true; changed(p.instance);
+    const confirmation = (p.view && p.view.kind === "usage-credits" ? usageCreditsActions(p.view, p.actions) : p.actions)?.find(a => a.id === action)?.confirmation;
+    p.busy = true; p.confirming = !!confirmation; p.answerAction = action; changed(p.instance);
+    if (confirmation) {
+      const yes = deps.confirm ? await deps.confirm({ ...confirmation, danger: true }) : false;
+      p.confirming = false;
+      if (!yes || p.resolved || s.prompts[p.nonce] !== p) {
+        p.busy = false; changed(p.instance); return;
+      }
+    }
+    changed(p.instance);
     let r;
     try { r = await api("POST", "/ui/prompt", { instance: p.instance, nonce: p.nonce, action, ...(text !== undefined ? { text } : {}) }); }
     catch (err) { r = { error: err && err.message ? err.message : t("chat.disconnected") }; }
@@ -285,20 +309,20 @@ export function createChatStore(deps) {
   function answerByNonce(item, action) {
     if (!item || typeof item.nonce !== "string") return Promise.resolve();
     let p = s.prompts[item.nonce];
-    if (!p) p = s.prompts[item.nonce] = { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], resolved: false, busy: false };
+    if (!p) p = s.prompts[item.nonce] = { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], ...(item.view ? { view: item.view } : {}), resolved: false, busy: false };
     return answerPrompt(p, action);
   }
   /** A claim taken elsewhere before this store existed (Needs you, before Chat booted): held here from now on. */
-  function holdPrompt(item) {
+  function holdPrompt(item, confirming = false, answerAction) {
     if (!item || typeof item.nonce !== "string") return;
     let p = s.prompts[item.nonce];
     if (!p) p = s.prompts[item.nonce] = { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], resolved: false, busy: false };
-    if (!p.resolved) { p.busy = true; changed(p.instance); }
+    if (!p.resolved) { p.busy = true; p.confirming = confirming; p.answerAction = answerAction; changed(p.instance); }
   }
   /** That claim's answer was refused: the prompt can be answered again (unless it was settled meanwhile). */
   function releasePrompt(nonce) {
     const p = s.prompts[nonce];
-    if (p && !p.resolved) { p.busy = false; changed(p.instance); }
+    if (p && !p.resolved) { p.busy = false; p.confirming = false; changed(p.instance); }
   }
   const promptsFor = (instance) => Object.values(s.prompts).filter(p => p.instance === instance);
 
@@ -329,7 +353,8 @@ export function createChatStore(deps) {
   /** The thread as drawn: the server's messages, then this page's pending ones. */
   function threadRows(name) {
     const out = s.outgoing[name];
-    return out && out.length ? (s.msgs[name] || []).concat(out) : (s.msgs[name] || []);
+    const rows = out && out.length ? (s.msgs[name] || []).concat(out) : (s.msgs[name] || []);
+    return s.resendBusy.size ? rows.map(m => s.resendBusy.has(msgKeyOf(m)) ? { ...m, resending: true } : m) : rows;
   }
   /** Upload one file, its progress told as it goes (XHR: fetch cannot report an upload's progress). */
   async function uploadFile(target, file, onProgress) {
@@ -454,6 +479,21 @@ export function createChatStore(deps) {
     e.outgoing = { state: "failed", error: localized && localized !== key ? localized : (r && r.error ? r.error : t("chat.disconnected")) };
     changed(target, "msgs"); changed(target);
     deps.toast(e.outgoing.error, false);
+  }
+  function canResend(target, message) {
+    return message?.instance === target && message.role === "user" && message.delivery === "failed"
+      && !!s.resendOwner && message.retry?.owner === s.resendOwner;
+  }
+  async function resendMessage(target, key) {
+    const message = (s.msgs[target] || []).find(m => msgKeyOf(m) === key);
+    if (!message || !canResend(target, message) || s.resendBusy.has(key)) return;
+    s.resendBusy.add(key); changed(target, "msgs");
+    try {
+      const r = await api("POST", "/ui/resend", { instance: target, boot: message.boot, id: message.id, attempt: message.retry.attempt });
+      if (r?.message) applyDeliveries([r.message]);
+      if (!r?.sent) deps.toast(t(r?.reason === "attachment_gone" ? "chat.resendAttachmentGone" : r?.reason === "reply_gone" ? "chat.resendReplyGone" : "chat.resendFailed"), false);
+    } catch { deps.toast(t("chat.resendFailed"), false); }
+    finally { s.resendBusy.delete(key); changed(target, "msgs"); }
   }
   /** A failed send, sent again (the same bubble; files already uploaded are not uploaded again). */
   function retryOutgoing(target, clientId) {
@@ -585,11 +625,98 @@ export function createChatStore(deps) {
     const has = () => (s.msgs[name] || []).some(m => `${m.boot}-${m.id}` === key);
     if (has()) return true;
     try {
-      const r = await api("GET", `/ui/history?instance=${encodeURIComponent(name)}&limit=500`);
-      if (r && Array.isArray(r.messages)) { s.msgs[name] = R().mergeMessages(s.msgs[name], r.messages, 500); settleOutgoing(name); changed(name, "msgs"); }
+      if (!s.paging[name]?.detached) {
+        const r = await api("GET", `/ui/history?instance=${encodeURIComponent(name)}&limit=500`);
+        if (r && Array.isArray(r.messages)) { s.msgs[name] = R().mergeMessages(s.msgs[name], r.messages, capOf(name)); settleOutgoing(name); changed(name, "msgs"); }
+      }
+      // M-3272: past the newest 500 — the archive's page around it (a search or pin jump to an older message).
+      if (!has()) await loadAround(name, key);
     } catch { /* the jump says it is not there */ }
     return has();
   }
+
+  // ── M-3272: scroll-back. Older pages come only when the reader reaches the very top (loadOlder, no prefetch); at most
+  // SCREEN_MAX messages are held — past it the far end is unloaded (the newest: `detached`, live messages wait in `held`;
+  // the oldest: `olderMore`), and read again as the reader scrolls back to it (loadNewer / loadOlder). A jump to a message
+  // no longer held loads the page around it (loadAround). The host serves them from its archive past the 500-message
+  // window (GET /ui/history/older | newer | around: an admin's; a guest gets none — it is refused, so nothing more).
+  function pagingOf(name) { return (s.paging[name] ??= {}); }
+  /**
+   * #4103 review F1: each chat's paging generation. A jump (loadAround), Jump to latest (backToLatest) and a stream gap
+   * replace what is held; a page still in flight then belongs to a list that is gone — merged into the new one it left a
+   * silent hole (the around page plus an old page, everything between never shown). Bumped by each of those; a page
+   * whose generation moved (or whose paging state was replaced) is dropped.
+   */
+  const pageGen = new Map();
+  const genOf = (name) => pageGen.get(name) ?? 0;
+  const bumpGen = (name) => { pageGen.set(name, genOf(name) + 1); return genOf(name); };
+  const stale = (name, gen, p) => genOf(name) !== gen || s.paging[name] !== p;
+  /** How many messages a chat holds: the live 500, or SCREEN_MAX once the reader has paged back. */
+  function capOf(name) { return s.paging[name]?.olderMore !== undefined || s.paging[name]?.detached ? SCREEN_MAX : 500; }
+  const keyOfRow = (m) => `${m.boot}-${m.id}`;
+  /** The reader is at the very top: the PAGE_SIZE messages before the oldest held. False: none (more), or busy. */
+  async function loadOlder(name) {
+    const p = pagingOf(name), rows = s.msgs[name] || [], gen = genOf(name);
+    if (p.busy || p.olderMore === false || !rows.length) return false;
+    p.busy = true;
+    try {
+      const r = await api("GET", `/ui/history/older?instance=${encodeURIComponent(name)}&before=${keyOfRow(rows[0])}&limit=${PAGE_SIZE}`);
+      if (stale(name, gen, p)) return false;                            // what it was for was replaced meanwhile
+      if (!r || !Array.isArray(r.messages)) { p.olderMore = false; return false; }
+      p.olderMore = r.more === true;
+      if (!r.messages.length) return false;
+      let next = R().mergeMessages(r.messages, s.msgs[name] || [], Infinity);
+      if (next.length > SCREEN_MAX) { next = next.slice(0, SCREEN_MAX); p.detached = true; }     // the newest end unloaded
+      s.msgs[name] = next;
+      changed(name, "page");
+      return true;
+    } catch { return false; } finally { p.busy = false; }
+  }
+  /** Scrolled back down to what is held, the newest unloaded: the next PAGE_SIZE; the live end reached: attached again. */
+  async function loadNewer(name) {
+    const p = pagingOf(name), rows = s.msgs[name] || [], gen = genOf(name);
+    if (p.busy || !p.detached || !rows.length) return false;
+    p.busy = true;
+    try {
+      const r = await api("GET", `/ui/history/newer?instance=${encodeURIComponent(name)}&after=${keyOfRow(rows[rows.length - 1])}&limit=${PAGE_SIZE}`);
+      if (stale(name, gen, p)) return false;
+      if (!r || !Array.isArray(r.messages)) return false;
+      let next = R().mergeMessages(s.msgs[name] || [], r.messages, Infinity);
+      if (r.more !== true) { next = R().mergeMessages(next, p.held || [], Infinity); p.detached = false; p.held = []; }
+      if (next.length > SCREEN_MAX) { next = next.slice(next.length - SCREEN_MAX); p.olderMore = true; }   // the oldest unloaded
+      s.msgs[name] = next;
+      if (!p.detached) settleOutgoing(name);
+      changed(name, "page");
+      return true;
+    } catch { return false; } finally { p.busy = false; }
+  }
+  /** The page around one message (a jump): what is held is replaced by it. False: it is in neither window nor archive. */
+  async function loadAround(name, key) {
+    const gen = bumpGen(name);                                         // a page in flight now belongs to a list going away
+    const r = await api("GET", `/ui/history/around?instance=${encodeURIComponent(name)}&key=${encodeURIComponent(key)}&limit=${PAGE_SIZE}`);
+    if (genOf(name) !== gen) return false;                             // another jump (or Jump to latest) came after it
+    if (!r || !Array.isArray(r.messages) || !r.messages.length) return false;
+    const p = pagingOf(name);
+    s.msgs[name] = R().mergeMessages([], r.messages, Infinity);
+    p.olderMore = r.olderMore === true; p.detached = r.newerMore === true; p.held = [];
+    changed(name, "msgs");
+    return true;
+  }
+  /** Jump to latest while scrolled back past an unloaded newest end: the live chat again, as a first visit reads it. */
+  async function backToLatest(name) {
+    const p = s.paging[name];
+    if (!p?.detached) return false;
+    const held = p.held || [];
+    bumpGen(name);
+    delete s.paging[name];
+    s.historyRead.delete(name);
+    s.msgs[name] = R().mergeMessages([], held, 500);
+    changed(name, "msgs");
+    await openHistory(name);
+    return true;
+  }
+  /** What the thread needs to know: whether older or newer pages remain to be read. */
+  function pagingState(name) { const p = s.paging[name] || {}; return { olderMore: p.olderMore !== false, detached: !!p.detached }; }
 
   // ── Stop the reply under way (the composer's Stop, or Esc). Set before the request goes, so a held Esc or a second
   // click sends nothing more (#1317); "Stopping…" until the agent goes idle, or a minute passes.
@@ -620,8 +747,10 @@ export function createChatStore(deps) {
     const alive = opts.alive || (() => true);
     if (!alive()) return;
     const previous = s.commands[target];
-    const pending = { command, busy: true, ...(opts.action && previous?.command === command ? { choices: previous.choices } : {}) };
+    // What it was run with (#4003 review): a list asked for ("/model") is a menu while it loads; a pick ("/model <id>") is not.
+    const pending = { command, busy: true, ...(args ? { args } : {}), ...(opts.action && previous?.command === command ? { choices: previous.choices } : {}) };
     s.commands[target] = pending;
+    commandLeases.set(target, alive);
     changed(target);
     const post = async (extra) => {
       try { return await api("POST", "/ui/command", { instance: target, command, ...(args ? { args } : {}), ...(opts.action ? { action: opts.action } : {}), ...extra }); }
@@ -638,7 +767,7 @@ export function createChatStore(deps) {
     const follow = r && r.follow && r.follow.kind === "compact" ? r.follow : null;
     showCommand(target, r && r.choices ? { command, busy: false, choices: r.choices }
       : r && r.error ? { command, busy: false, error: r.error, ...(opts.action ? { choices: pending.choices } : {}) }
-      : { command, busy: false, text: (r && r.text) || "", ...(r && r.sent === true ? { sent: true } : {}), ...(follow ? { compact: follow.id ? "running" : "unknown", watch: follow.id } : {}) });
+      : { command, busy: false, text: (r && r.text) || "", ...(r && r.report ? { report: r.report } : {}), ...(r && r.sent === true ? { sent: true } : {}), ...(follow ? { compact: follow.id ? "running" : "unknown", watch: follow.id } : {}) });
     changed(target);
   }
   // Board 003648ac: an answer the server marks `sent` leaves by itself; a sent /compact says "compacting…" until the
@@ -661,7 +790,38 @@ export function createChatStore(deps) {
     showCommand(name, { ...c, compact: view.state });
     changed(name);
   }
-  function dismissCommand(target) { delete s.commands[target]; changed(target); }
+  function dismissCommand(target) { delete s.commands[target]; commandLeases.delete(target); changed(target); }
+  /**
+   * The `models` stream event (a sign-in ended, or a discovery that outlasted the menu's wait finished): a /model menu still
+   * open on this card reads its list again, in place. It is the same plain `/model` read the menu opened with — it applies
+   * no model — and it lands only while the card is still the one on screen and the lease it was run under is alive: a pick,
+   * Refresh, another command, a dismissal or a page that moved on in the meantime all retire it. The "more" view (its own
+   * action) and /backend's steps are not re-read.
+   */
+  async function reloadModelMenu(event) {
+    const only = event && typeof event.backend === "string" ? event.backend : null;
+    for (const target of Object.keys(s.commands)) {
+      const card = s.commands[target], alive = commandLeases.get(target);
+      if (!card || card.command !== "model" || card.busy || card.error || !card.choices || card.choices.step === "backend") continue;
+      if ((card.choices.actions || []).includes("refreshAll") || !alive || !alive()) continue;
+      const backend = instanceBackends.get(target);
+      if (only && backend && backend !== only) continue;
+      if (modelRereads.has(target)) { modelRereads.set(target, true); continue; }   // read once more when this one is back
+      modelRereads.set(target, false);
+      try {
+        let shownCard = card;
+        do {
+          modelRereads.set(target, false);
+          let r;
+          try { r = await api("POST", "/ui/command", { instance: target, command: "model" }); } catch { break; }
+          if (!alive() || s.commands[target] !== shownCard || !r || r.error || !r.choices || r.choices.step === "backend") break;
+          shownCard = { command: "model", busy: false, choices: r.choices };
+          showCommand(target, shownCard);
+          changed(target);
+        } while (modelRereads.get(target));
+      } finally { modelRereads.delete(target); }
+    }
+  }
   /** Whether a command can start for `target` now (none is out): checked before a typed command line is consumed. */
   const commandFree = (target) => !(s.commands[target] && s.commands[target].busy);
 
@@ -671,6 +831,8 @@ export function createChatStore(deps) {
    */
   function onGap() {
     for (const name of new Set([...Object.keys(s.msgs), ...s.historyRead])) { s.historyRead.delete(name); s.gapped.add(name); }
+    s.paging = {};                         // M-3272: read again as a first visit — scroll-back starts over from the newest
+    for (const name of pageGen.keys()) bumpGen(name);   // #4103 review F1: a page in flight belongs to the list a gap replaces
     for (const name of shown()) void openHistory(name);
   }
   /** Wire the store to the app's stream, for the life of the page. */
@@ -688,6 +850,7 @@ export function createChatStore(deps) {
     stream.on("reply_buttons", applyReplyButtons);
     stream.on("reactions", applyReactions);                              // #2305
     stream.on("clock", noteServerClock);                                  // #1823
+    stream.on("models", reloadModelMenu);
   }
 
   return {
@@ -699,9 +862,9 @@ export function createChatStore(deps) {
     attach, applyStatus, applyActivity, ingest, applyDeliveries, openHistory, onGap,
     onPrompt, applyPrompts, resolvePrompt, answerPrompt, answerByNonce, holdPrompt, releasePrompt, promptsFor,
     applyReplyButtons, clickReplyButton,
-    uploadFile, send, sendNow, retryOutgoing, deleteOutgoing, putBackOutgoing, threadRows, addFiles, removeFile, attachPastedText, fileBackAsText, isPasted, setDraft,
-    startReply, clearReply, findQuoted, addToDraft, captureDraft, draftCurrent, clearCapturedDraft, acceptDraft,
-    cancelReply, isUser, runCommand, dismissCommand, commandFree,
+    uploadFile, send, sendNow, retryOutgoing, resendMessage, canResend, deleteOutgoing, putBackOutgoing, threadRows, addFiles, removeFile, attachPastedText, fileBackAsText, isPasted, setDraft,
+    startReply, clearReply, findQuoted, loadOlder, loadNewer, loadAround, backToLatest, pagingState, addToDraft, captureDraft, draftCurrent, clearCapturedDraft, acceptDraft,
+    cancelReply, isUser, runCommand, dismissCommand, commandFree, reloadModelMenu,
     allHidden: (name) => s.allHidden.has(name),
   };
 }

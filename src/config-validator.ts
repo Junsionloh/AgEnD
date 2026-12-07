@@ -1,3 +1,4 @@
+import { monitoringProblem } from "./host-monitoring-config.js";
 import { t } from "./locale.js";
 import { quotaNoticeProblem } from "./quota-notice-config.js";
 import { publicLinkModeProblem, publicLinkNamedHostname, publicLinkPatchShape } from "./public-web-link.js";
@@ -16,12 +17,14 @@ import { effectiveAppearanceLimits } from "./web-appearance-limits.js";
 import { VERIFIED_SESSION_HOURS } from "./authority/web-authority.js";
 import { existsSync } from "node:fs";
 import { isUnsupportedHomeRef, resolveFileRefPath, systemPromptParts } from "./prompt-file-ref.js";
+import { OPERATIONS_MAX_CHARS } from "./instructions.js";
 import { isRemovedBackend, removedBackendMessage } from "./backend/removed.js";
 import { CROSS_INSTANCE_VISIBILITY_MODES, isCrossInstanceVisibility } from "./cross-instance-notice.js";
 import { dashboardAccessProblem } from "./dashboard-permissions.js";
 import { validWindowsAgentId, validWindowsDirectory } from "./windows-cli-worker.js";
 import { isNativeProviderId, nativeProvider } from "./windows-cli-providers.js";
 import { ADAPTER_BACKENDS, cliAdapterProblem, windowsAdapterProblem } from "./adapters/config.js";
+import { updatesProblems } from "./update-settings.js";
 
 /**
  * Shared config validation for fleet.yaml and classicBot.yaml.
@@ -38,7 +41,7 @@ export interface ValidationIssue {
 
 /** Every key `web:` takes (WebConfig, checked both ways at compile time): anything else is a typo or a guess, ignored. */
 const WEB_KEYS = ["experimental", "public_link", "echo_to_channel", "usage_panel", "usage_report_on_public_link", "log_tab", "log_thinking", "provider_secrets", "allowed_hosts", "view_access",
-  "notify_login", "notice_delivery", "session", "preview", "preview_port", "preview_origin", "preview_on_public_link", "preview_cdn", "themes", "appearance", "upload_max_file_mb", "upload_max_total_mb", "guests", "verified_authority", "search", "office_share", "page_share", "office_levels", "login_qr"] as const satisfies ReadonlyArray<keyof WebConfig>;
+  "notify_login", "notice_delivery", "session", "preview", "preview_port", "preview_origin", "preview_on_public_link", "preview_cdn", "themes", "appearance", "upload_max_file_mb", "upload_max_total_mb", "guests", "verified_authority", "search", "chat_archive", "office_share", "page_share", "office_levels", "login_qr"] as const satisfies ReadonlyArray<keyof WebConfig>;
 const WEB_KEYS_COMPLETE: Exclude<keyof WebConfig, typeof WEB_KEYS[number]> extends never ? true : never = true;
 void WEB_KEYS_COMPLETE;
 
@@ -170,6 +173,9 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     if (value.log_level !== undefined && !["trace", "debug", "info", "warn", "error"].includes(String(value.log_level))) err(`${path}.log_level`, "must be trace, debug, info, warn, or error");
     if (value.lightweight !== undefined && typeof value.lightweight !== "boolean") err(`${path}.lightweight`, "must be a boolean");
     if (value.display_name !== undefined && typeof value.display_name !== "string") err(`${path}.display_name`, "must be a string");
+    // M-3522: the "Owner and routine operations" text — context for the model, so only its shape is checked.
+    if (value.operations !== undefined && typeof value.operations !== "string") err(`${path}.operations`, "must be a string");
+    else if (typeof value.operations === "string" && value.operations.length > OPERATIONS_MAX_CHARS) err(`${path}.operations`, `must be at most ${OPERATIONS_MAX_CHARS} characters`);
     if (value.model_failover !== undefined && (!Array.isArray(value.model_failover) || !value.model_failover.every(v => typeof v === "string" && v.length > 0))) err(`${path}.model_failover`, "must be a list of non-empty model names");
     if (value.backend_options !== undefined) {
       if (!isObj(value.backend_options)) {
@@ -250,6 +256,7 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     }
     if (value.office_access !== undefined && value.office_access !== null && typeof value.office_access !== "boolean") err(`${path}.office_access`, "must be a boolean");
     if (value.office_pack_access !== undefined && value.office_pack_access !== null && typeof value.office_pack_access !== "boolean") err(`${path}.office_pack_access`, "must be a boolean");
+    if (value.scene_access !== undefined && value.scene_access !== null && typeof value.scene_access !== "boolean") err(`${path}.scene_access`, "must be a boolean");
     const dashboardProblem = dashboardAccessProblem(value.dashboard);
     if (dashboardProblem) err(`${path}.dashboard`, dashboardProblem);
 
@@ -412,6 +419,11 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
       else if (typeof value !== "boolean") err(`runtimes.${key}`, "must be a boolean");
     }
   }
+  if (config.monitoring !== undefined) {
+    const problem = monitoringProblem(config.monitoring);
+    if (problem) err("monitoring", problem);
+  }
+  for (const problem of updatesProblems((config as { updates?: unknown }).updates)) err(problem.path, problem.message);
   if (config.needs_you !== undefined && !isObj(config.needs_you)) {
     err("needs_you", "must be a mapping");
   } else if (isObj(config.needs_you)) {
@@ -448,11 +460,17 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     // #1629 r4.1 Q3 (b): never an error — a value out of its bound is clamped, a wrong one falls back to its default.
     if (config.web.appearance !== undefined) for (const w of effectiveAppearanceLimits(config.web.appearance).warnings) warn(w.path, w.message);
     if (config.web.public_link !== undefined) {
-      if (!publicLinkPatchShape(config.web.public_link)) err("web.public_link", "expected allow_public boolean, ttl_minutes integer 1..480 (with a hostname: 0..10080, 0 = no expiry), protocol http2/quic/auto, optional named hostname/token reference/origin port, auto_open boolean");
+      if (!publicLinkPatchShape(config.web.public_link)) err("web.public_link", "expected allow_public boolean, ttl_minutes integer 1..480 (with a hostname: 0..10080, 0 = no expiry), protocol http2/quic/auto, optional named hostname/token reference/origin port/preview hostname, auto_open boolean");
       else {
         // #named-link-ttl: the longer lifetime, no expiry and auto_open belong to a fixed hostname (named tunnel) only.
         const problem = publicLinkModeProblem(config.web.public_link);
         if (problem) err(`web.public_link.${problem.key}`, problem.message);
+        // M-3814: the fixed preview address is a separate site too — never a name the dashboard answers to.
+        const preview = config.web.public_link.preview_hostname;
+        if (!problem && typeof preview === "string" && preview !== "") {
+          const clash = previewOriginProblem(`https://${preview.trim()}`, config);
+          if (clash) err("web.public_link.preview_hostname", clash);
+        }
       }
     }
     if (config.web.echo_to_channel !== undefined && typeof config.web.echo_to_channel !== "boolean") {
@@ -485,6 +503,18 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
         if (config.web.search.public_link !== undefined && typeof config.web.search.public_link !== "boolean") err("web.search.public_link", "must be a boolean");
         const days = config.web.search.retention_days;
         if (days !== undefined && (typeof days !== "number" || !Number.isInteger(days) || days < 0 || days > 3650)) err("web.search.retention_days", "must be a whole number of days (0-3650; 0 = no age limit)");
+      }
+    }
+    // M-3272: the web chat's archive past the 500-message window.
+    if (config.web.chat_archive !== undefined) {
+      if (!isObj(config.web.chat_archive)) err("web.chat_archive", "must be a mapping");
+      else {
+        for (const k of Object.keys(config.web.chat_archive)) if (k !== "retention_days" && k !== "files_max_gb") warn(`web.chat_archive.${k}`, "unknown key (known: retention_days, files_max_gb) — ignored");
+        const days = config.web.chat_archive.retention_days;
+        if (days !== undefined && (typeof days !== "number" || !Number.isInteger(days) || days < 0 || days > 3650)) err("web.chat_archive.retention_days", "must be a whole number of days (0-3650; 0 = keep everything)");
+        // M-3281: the archived messages' kept files, every agent's together.
+        const gb = config.web.chat_archive.files_max_gb;
+        if (gb !== undefined && (typeof gb !== "number" || !Number.isFinite(gb) || gb < 0 || gb > 100_000)) err("web.chat_archive.files_max_gb", "must be a number of GB (0-100000; default 5; 0 = keep no files)");
       }
     }
     // #2636: Office share links.
@@ -618,7 +648,7 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     }
     if (config.defaults.tips === "dm") warn("defaults.tips", '"dm" is no longer offered: daily tips post in the General topic (read as true)');
     if (config.defaults.task_board !== undefined) {
-      // #2804: its only key, summary_at, is accepted and ignored (the daily summary is gone).
+      // #2804: summary_at is accepted and ignored (the daily summary is gone).
       if (!isObj(config.defaults.task_board)) err("defaults.task_board", "must be a mapping");
       else if (config.defaults.task_board.liveness !== undefined) {
         // #3647: the dispatcher-liveness thresholds.
@@ -630,6 +660,32 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
             if (typeof v !== "number" || !Number.isFinite(v) || v < 1 || v > 1440) err(`defaults.task_board.liveness.${k}`, "must be a number of minutes from 1 to 1440");
           } else err(`defaults.task_board.liveness.${k}`, "unknown key (enabled, quiet_minutes, prompt_minutes, crash_grace_minutes)");
         }
+      }
+      // Comments and @mentions wake (docs/design/task-board.md): on unless false.
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.comment_wakes !== undefined && typeof config.defaults.task_board.comment_wakes !== "boolean") {
+        err("defaults.task_board.comment_wakes", "must be true or false");
+      }
+      // Following a card (docs/design/task-board.md, "Following a card"): on unless false; the board's leader is an instance.
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.progress_wakes !== undefined && typeof config.defaults.task_board.progress_wakes !== "boolean") {
+        err("defaults.task_board.progress_wakes", "must be true or false");
+      }
+      // The person is told of a main task that finished by itself or waits for them: on unless false.
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.person_news !== undefined && typeof config.defaults.task_board.person_news !== "boolean") {
+        err("defaults.task_board.person_news", "must be true or false");
+      }
+      // Main tasks an agent opens wait for the person's confirmation: off unless true.
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.person_confirms_main !== undefined && typeof config.defaults.task_board.person_confirms_main !== "boolean") {
+        err("defaults.task_board.person_confirms_main", "must be true or false");
+      }
+      // M-3668: the dashboard's archive age.
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.archive_after_days !== undefined) {
+        const days = config.defaults.task_board.archive_after_days;
+        if (typeof days !== "number" || !Number.isInteger(days) || days < 0 || days > 3650) err("defaults.task_board.archive_after_days", "must be a whole number of days (0-3650; 0 = never archive)");
+      }
+      if (isObj(config.defaults.task_board) && config.defaults.task_board.leader !== undefined) {
+        const leader = config.defaults.task_board.leader;
+        if (typeof leader !== "string" || !leader.trim()) err("defaults.task_board.leader", "must be the name of an instance");
+        else if (isObj(config.instances) && !Object.hasOwn(config.instances, leader.trim())) warn("defaults.task_board.leader", `"${leader.trim()}" is not one of the fleet's instances — nobody is told until it is`);
       }
     }
     if (config.defaults.startup !== undefined) {
@@ -779,6 +835,9 @@ export function validateClassicBotConfig(config: unknown): ValidationResult {
       if (!isObj(channel)) { err(`channels.${key}`, "must be a mapping"); continue; }
       const backendIssue = backendProblem(channel.backend, typeof channel.instanceName === "string" ? channel.instanceName : typeof channel.name === "string" ? channel.name : key, true);
       if (backendIssue) err(`channels.${key}.backend`, backendIssue);
+      if (channel.effort !== undefined && (typeof channel.effort !== "string" || !/^(low|medium|high|xhigh|max)$/.test(channel.effort))) {
+        err(`channels.${key}.effort`, "must be one of: low, medium, high, xhigh, max");
+      }
       validateAutoPause(channel.auto_pause_after, `channels.${key}.auto_pause_after`);
       if (channel.quota_notice !== undefined) { const problem = quotaNoticeProblem(channel.quota_notice); if (problem) err(`channels.${key}.quota_notice`, problem); }
       if (channel.tool_progress !== undefined && !["off", "standard", "verbose"].includes(String(channel.tool_progress))) {
@@ -792,6 +851,9 @@ export function validateClassicBotConfig(config: unknown): ValidationResult {
       }
       if (channel.web_echo !== undefined && typeof channel.web_echo !== "boolean") {
         err(`channels.${key}.web_echo`, "must be a boolean");
+      }
+      if (channel.restricted_mode !== undefined && typeof channel.restricted_mode !== "boolean") {
+        err(`channels.${key}.restricted_mode`, "must be a boolean");
       }
     }
   }

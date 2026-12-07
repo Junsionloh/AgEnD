@@ -2,7 +2,8 @@
 //
 // The mode comes from the server (<body data-mode / data-web-transport>):
 // - local, signed in: ONE EventSource on /ui/events; while it is silent or down, /ui/poll every 5 s until it speaks.
-// - the public link (data-web-transport="poll"): NO EventSource (its manifest has no /ui/events); /ui/poll from the start.
+// - the public link (data-web-transport="poll"): NO EventSource; /ui/poll from the start. M-3278: the fixed (named) link's
+//   admin page has no poll mark and streams as locally (a quick tunnel buffers a stream; guests and read sessions poll).
 // - View-only (step 2): neither.
 // A proxy that buffers a stream looks exactly like a server that never sends, so a stream that says nothing is treated
 // as no stream. Every read here is on the #1374 passive list: no timer here ever counts as the person's activity.
@@ -36,15 +37,20 @@
 // #1918: traffic — a message between instances moved; delegation — a task opened, or its report closed it (SSE only: the
 // org canvas reads /ui/traffic when it has no stream).
 // #2233: backend_login — a dashboard sign-in started, moved or ended (no details: the page reads its own view).
-// AGEND-276: models — a backend's model list changed (a sign-in ended, a discovery finished): `{ backend }`, SSE only; an open
+// models — a backend's model list changed (a sign-in ended, a discovery finished): `{ backend }`, SSE only; an open
 // /model menu or Settings model field reads its list again.
 // alpha.2 (M-2300): agent_proposals — an agent's Windows request came or was decided (no details: a web-only fleet's
 // owner reads GET /ui/agent-proposals).
 // tasks — the task board changed: the card numbers a write touched (SSE only: the board reads again when it is shown).
+// task_wakes — where a comment of a card stands changed (a notice was handed to delivery, delivered, read, failed): `{ ids }`, the card
+// numbers and nothing else (SSE only: an open card reads itself again, and the unread is read again).
 // offices — the stored offices changed ({ rev }; SSE only: the Office view reads /ui/offices again).
 // office_skins — a skin pack was uploaded or deleted ({ rev }; SSE only: the Office view reads /ui/office-skins again).
 // office_acts — the agents' live acts in the Office view changed ({ acts }, #2578; a poll page reads /ui/office-acts).
-const EVENTS = ["status", "message", "agent_reply_live", "delivery", "deliveries", "prompt", "prompts", "prompt_resolved", "activity", "needs", "reply_buttons", "reactions", "steps_tick", "clock", "traffic", "delegation", "backend_login", "models", "tasks", "offices", "office_skins", "office_acts", "office_pack_changes", "agent_proposals", "notice"];
+// pins — an agent's pinned messages changed ({ instance, rev }, M-3271; SSE only: its open chat reads /ui/pins again).
+// contact-auth — an agent's contact permissions or one of its contact requests changed ({ instance, ticketId?, revision },
+// M-3339; SSE only: an open Permissions tab or Authorizations page reads its own scoped route again).
+const EVENTS = ["status", "message", "agent_reply_live", "delivery", "deliveries", "prompt", "prompts", "prompt_resolved", "activity", "needs", "reply_buttons", "reactions", "steps_tick", "clock", "traffic", "delegation", "backend_login", "models", "tasks", "task_wakes", "offices", "office_skins", "office_acts", "office_pack_changes", "agent_proposals", "pins", "contact-auth", "request-context-control", "notice"];
 const MAX_HELD = 1000;                    // live events held during one catch-up read; more → read again afterwards
 const RETRY_DELAYS = [1000, 2000, 4000];  // after the first failed catch-up read; then it waits for Retry
 const POLL_LIMIT_MS = 10000;              // a poll that has not answered by then counts as failed
@@ -160,6 +166,8 @@ export function createStream(opts) {
         if (Array.isArray(d.reply_buttons)) for (const u of d.reply_buttons) emit("reply_buttons", u);   // #1266
         if (Array.isArray(d.reactions)) for (const u of d.reactions) emit("reactions", u);               // #2305
         if (Array.isArray(d.needs)) emit("needs", { items: d.needs });
+        if (Object.hasOwn(d, "requestContextCutover")) emit("request-context-control", d.requestContextCutover);
+        emit("poll-applied", {});
         return true;
       } catch { return false; /* the next tick, or the catch-up's retry, tries again */ }
     })();

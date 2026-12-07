@@ -95,7 +95,7 @@ describe("#1712 memory protection without chat broadcasts", () => {
     expect(second).toHaveBeenCalledOnce();
   });
 
-  it.each(["en", "zh-TW"] as const)("%s: real Classic start action replies once while the real gate holds, then continues", async language => {
+  it.each(["en", "zh-TW"] as const)("%s: real Classic start discloses coverage, reports the hold once, then continues", async language => {
     setLocale(language); const { fm, f, set, notify } = make("linux", "critical");
     vi.spyOn(f, "validateClassicStart").mockReturnValue(undefined);
     vi.spyOn(f, "getMissingBackendWarning").mockReturnValue(undefined);
@@ -103,12 +103,25 @@ describe("#1712 memory protection without chat broadcasts", () => {
     // The spawning handler is inert; the real command handler, gate and sampler run.
     vi.spyOn(fm, "handleClassicStart").mockImplementation(() => fm.spawnGate.run({ instanceName: "requested", workingDirectory: "/fixture/requested", reason: "startup" }, operation));
     const respond = vi.fn().mockResolvedValue(undefined);
-    const result = f.handleClassicStartSlash({ channelId: "requested-room", channelName: "fixture", userId: "admin", options: { backend: "codex" }, respond }, "dc");
+    const respondButtons = vi.fn().mockResolvedValue("menu");
+    const slash = f.handleClassicStartSlash({ channelId: "requested-room", channelName: "fixture", userId: "admin", options: { backend: "codex" }, respond, respondButtons }, "dc");
+    await vi.advanceTimersByTimeAsync(0);
+    await slash;
+    const phrase = language === "en" ? "only contact approval applies" : "只有聯絡申請需要核准";
+    const held = t("memory.action_held");
+    expect(operation).not.toHaveBeenCalled();
+    expect(respondButtons.mock.calls[0][0]).toContain(phrase);
+    expect(respond).not.toHaveBeenCalled();
+    const choice = respondButtons.mock.calls[0][1][0];
+    const click = f.handleClassicModeSelection({ callbackData: choice.id, chatId: "requested-room", messageId: "menu", userId: "admin" });
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(operation).not.toHaveBeenCalled(); expect(respond).toHaveBeenCalledExactlyOnceWith(t("memory.action_held"));
+    expect(operation).not.toHaveBeenCalled();
+    expect(respond.mock.calls).toEqual([[held]]);
     expect(notify).not.toHaveBeenCalled();
-    set("normal"); await vi.advanceTimersByTimeAsync(120_000); await result;
-    expect(operation).toHaveBeenCalledOnce(); expect(respond).toHaveBeenCalledTimes(2); expect(respond.mock.calls[1]).toEqual(["started"]);
+    set("normal"); await vi.advanceTimersByTimeAsync(120_000); await click;
+    expect(operation).toHaveBeenCalledOnce();
+    expect(respond.mock.calls).toEqual([[held], ["started"]]);
+    expect(respond.mock.calls.filter(([text]) => text === held)).toHaveLength(1);
   });
 
   it("concurrent action owners retain their own reply through retries; background work broadcasts nothing", async () => {

@@ -8,17 +8,17 @@ import { html, useEffect, useState } from "/assets/app-html.js";
 import { register, t } from "/assets/app-i18n.js";
 import { Skeleton } from "/assets/ui-states.js";
 import { toast } from "/assets/ui-toast.js";
-import { hubClient, compareGroups } from "./hub-client.js";
+import { hubClient, compareGroups, HUB_NAME_MAX } from "./hub-client.js";
 
 register("hubThisHub", {
   en: {
-    directoryOpen: "Edit AD connection", title: "This Hub", lead: "Its name is shown on the sign-in page and when you point at AgEnD Hub in the sidebar. The rest identifies this Hub and can't be changed here.",
+    directoryOpen: "Edit AD connection", title: "This Hub", lead: "Its name is shown on the sign-in page and under AgEnD Hub in the sidebar. The rest identifies this Hub and can't be changed here.",
     name: "Hub name", noName: "No name", namePlaceholder: "No name: shown as AgEnD Hub", nameHint: "Up to 64 characters.",
     save: "Save name", removeName: "Remove name", saving: "Saving…",
     saved: "Saved. The Hub is reloading with its new name.", removed: "Name removed. The Hub is reloading.",
-    hubId: "Hub ID", memberKey: "Member key fingerprint", memberKeyHint: "People compare this when they connect a fleet with a pairing code.",
+    hubId: "Hub ID", memberKey: "Member key fingerprint", memberKeyHint: "People compare this when they connect a Fleet with a pairing code.",
     issuerKey: "Issuer key", version: "AgEnD version", unknown: "Unknown",
-    install: "Installed as", install_dedicated: "Dedicated: this computer runs only the Hub", "install_same-user-pilot": "Beside a fleet, under the same user",
+    install: "Installed as", install_dedicated: "Dedicated: this computer runs only the Hub", "install_same-user-pilot": "Beside a Fleet, under the same user",
     installHint: "Chosen when the Hub was set up.",
     err_invalid: "Use 1 to 64 characters, without line breaks or control characters.",
     err_unchanged: "That is already this Hub's name.",
@@ -31,7 +31,7 @@ register("hubThisHub", {
     err_failed: "The name wasn't saved. Try again.",
   },
   "zh-TW": {
-    directoryOpen: "編輯 AD 連線", title: "這個 Hub", lead: "名稱會顯示在登入頁，滑鼠移到側邊欄的 AgEnD Hub 上也會看到。其餘資料用來識別這個 Hub，不能在這裡變更。",
+    directoryOpen: "編輯 AD 連線", title: "這個 Hub", lead: "名稱會顯示在登入頁，以及側邊欄的 AgEnD Hub 下方。其餘資料用來識別這個 Hub，不能在這裡變更。",
     name: "Hub 名稱", noName: "沒有名稱", namePlaceholder: "沒有名稱：顯示為 AgEnD Hub", nameHint: "最多 64 個字元。",
     save: "儲存名稱", removeName: "移除名稱", saving: "儲存中…",
     saved: "已儲存。Hub 正在以新名稱重新載入。", removed: "已移除名稱。Hub 正在重新載入。",
@@ -93,7 +93,7 @@ export function ThisHubCard({ directory = false } = {}) {
   // The Hub's name shows here in plain sight (the sidebar's brand carries it only as its tooltip — the leader on Argon #18).
   return html`<section class="card hub-this-hub" data-section="this-hub"><div class="hub-card-head"><h3>${ht("title")}</h3><span class="s-scope" data-hub-name=${current ? "set" : "none"}>${current || ht("noName")}</span></div><p class="note">${ht("lead")}</p>
     ${info.rename ? html`<form class="hub-this-form" onSubmit=${(e) => { e.preventDefault(); if (typed && typed !== current) save(typed); }}>
-      <label class="field"><span>${ht("name")}</span><input id="hubThisName" maxlength="64" autocomplete="off" placeholder=${ht("namePlaceholder")} value=${draft} disabled=${busy}
+      <label class="field"><span>${ht("name")}</span><input id="hubThisName" maxlength=${HUB_NAME_MAX} autocomplete="off" placeholder=${ht("namePlaceholder")} value=${draft} disabled=${busy}
         onInput=${(e) => { setDraft(e.target.value); setError(""); }} /><small class="note">${ht("nameHint")}</small></label>
       <div class="hub-this-actions">
         <button type="submit" class="btn btn-primary" disabled=${busy || !typed || typed === current}>${busy ? ht("saving") : ht("save")}</button>

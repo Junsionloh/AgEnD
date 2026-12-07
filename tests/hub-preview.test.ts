@@ -91,10 +91,13 @@ describe.skipIf(process.platform === "win32")("real Hub HTTPS preview lifecycle"
   });
   it("cleans a partial start when the preview port cannot bind", async () => {
     const r = await hubPreviewRig({ start: false }); cleanup.push(r.close);
+    await r.releasePort(r.previewPort);
     const occupied = createServer(); await new Promise<void>(done => occupied.listen(r.previewPort, "127.0.0.1", done));
     cleanup.push(() => new Promise<void>(done => occupied.close(() => done())));
     const service = await r.factory(r.config, () => true); cleanup.push(() => service.close());
     await expect(service.start()).rejects.toThrow(); await service.close();
+    // Web never started: release its fixture reservation. The member probe still checks production teardown.
+    await r.releasePort(r.webPort);
     for (const port of [r.memberPort, r.webPort]) {
       const probe = createServer(); await new Promise<void>((done, fail) => { probe.once("error", fail); probe.listen(port, "127.0.0.1", done); });
       await new Promise<void>(done => probe.close(() => done()));
@@ -106,6 +109,9 @@ describe.skipIf(process.platform === "win32")("real Hub HTTPS preview lifecycle"
     expect(shell.text).not.toContain("data-preview-origin="); expect(shell.text).toContain('data-preview-reason-code="notOffered"');
     expect(shell.headers["content-security-policy"]).not.toContain(r.previewOrigin);
     expect((r.service as any).previewAddress()).toBeNull();
+    const probe = createServer();
+    try { await new Promise<void>((done, fail) => { probe.once("error", fail); probe.listen(r.previewPort, "127.0.0.1", done); }); }
+    finally { if (probe.listening) await new Promise<void>(done => probe.close(() => done())); }
   });
   it("reloads the local opt-in without changing existing sealed initialization", async () => {
     const r = await hubPreviewRig({ preview: false, start: false }); cleanup.push(r.close);
@@ -125,14 +131,20 @@ describe.skipIf(process.platform === "win32")("real Hub HTTPS preview lifecycle"
     expect((await r.call(w.other, "GET", w.file.url)).status).toBe(404);
     expect((await r.call(null, "GET", w.file.url)).status).toBe(401);
     r.people.get("owner")!.eligible = false;
+    // M-4150: the owner's answer is kept for the group-policy check too; the Hub's re-check is what sees "disabled".
+    await r.refreshPerson("owner");
     expect((await r.call(w.asker, "GET", w.file.url)).status).toBe(403);
+    expect((await r.call(w.owner, "GET", "/hub/v1/session")).json.signedIn).not.toBe(true);
     r.people.get("owner")!.eligible = true;
     w.owner = await r.signIn("owner"); // Eligibility failure also revokes the owner's old session.
+    // M-4143 (a deliberate change to the #3298 rule): the disabled owner was denied, not suspended; re-enabled and signed
+    // in, their shared agent works again with no administrator resume.
+    expect((await r.call(w.asker, "GET", w.file.url)).status).toBe(200);
     expect((await r.call(w.asker, "GET", w.file.url.replace(w.file.id, "00000000-0000-4000-8000-000000000000"))).status).toBe(404);
     const second = await r.htmlWorld("<!doctype html><h1>Another granted room</h1>");
     expect((await r.call(second.asker, "GET", second.file.url)).status).toBe(200);
     expect((await r.call(second.asker, "GET", w.file.url.replace(w.room.id, second.room.id))).status).toBe(404);
-    expect((await r.call(w.owner, "DELETE", `/hub/v1/grants/${w.grant.id}?revision=${w.grant.revision}`)).status).toBe(200);
+    expect(await w.revokeGrant()).toMatchObject({ ok: true });
     expect((await r.call(w.asker, "GET", w.file.url)).status).toBe(403);
     const frame = await r.call(null, "GET", "/frame", undefined, {}, "preview");
     expect(frame.text).not.toContain("Only the asker sees this"); expect(frame.text).not.toContain(w.file.id);

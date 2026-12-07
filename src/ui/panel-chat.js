@@ -1,4 +1,7 @@
+import { focusComposerStrip } from "/assets/composer-focus.js";
+import { previewReplyFile, replyPreviewLabel } from "./reply-file-preview.js";
 import { NativePaneRecovery } from "./native-pane-recovery.js";
+import { applyColumns, ClearColumns, ColumnMenu, columnsActive, columnsLabel, loadColumns, NO_COLUMNS, saveColumns } from "./report-columns.js";
 import { GeneralLocation } from "./general-location.js";
 // #1408 step 1: the chat panel. Behind the session gate (/ui/js/), loaded by the app with a dynamic import in "full"
 // mode only. boot() runs once per page (the chat store must hear the stream from the first frame); <ChatPanel> mounts
@@ -9,17 +12,20 @@ import { GeneralLocation } from "./general-location.js";
 // The instance's own actions (details, start, stop, restart, delete) are in the header's ⋯ menu, and only the ones
 // that apply to its state are offered (#1408 rough edges 4 and 7).
 import { html, Fragment, useEffect, useLayoutEffect, useRef, useState } from "/assets/app-html.js";
+import { JUMP_IDLE_MS, useJumpIdle } from "/assets/jump-idle.js";
 import { lang, register, t } from "/assets/app-i18n.js";
+import { AgentSheetButton, AgentSheet } from "/assets/agent-sheet.js";
 import { appStore, createStore, guestPage, guestTrusted, useStore } from "/assets/app-store.js";
-import { ComposerAuth } from "/assets/web-authorize.js";
+import { ComposerAuth, useWebAuthorization } from "/assets/web-authorize.js";
 import { useLease } from "/assets/app-ctx.js";
 import * as paneContext from "/assets/app-ctx.js";
-import { backendLabel, modelText, namesOf, namesStore, navStore as instanceNavStore, supportsInstanceFeature } from "/assets/instance-nav.js";
+import { backendLabel, dotLabel, dotState, modelText, namesOf, namesStore, navStore as instanceNavStore, supportsInstanceFeature } from "/assets/instance-nav.js";
 import { machineName } from "/assets/machine-name.js";
-import { PanelHeader, onPanelKey, setTitle, statusClass, statusLabel, openDrawer, requestNewInstance } from "/assets/app-shell.js";
-import { detailsPath, textLinkSegments, sectionPath } from "/assets/app-route.js";
+import { PanelHeader, onPanelKey, setTitle, statusClass, statusLabel, openDrawer, requestNewInstance, needsCount, openSearch } from "/assets/app-shell.js";
+import { chatPath, detailsPath, textLinkSegments, sectionPath, NEEDS_PATH, fleetEntryPath, settingsPath, viewPath, logPath } from "/assets/app-route.js";
 import { InstanceSwitch } from "/assets/instance-switch.js";
-import { HeaderTools } from "/assets/header-tools.js";
+import { HeaderTools, setTextSize, textSizeStore, usageOffered, TEXT_SIZES } from "/assets/header-tools.js";
+import { UsageDialog } from "/assets/usage-dialog.js";
 import { navigate, navStore } from "/assets/app-nav.js";
 import { Menu } from "/assets/ui-menu.js";
 import { Dialog } from "/assets/ui-dialog.js";
@@ -27,7 +33,7 @@ import { Empty, Skeleton } from "/assets/ui-states.js";
 import { Icon } from "/assets/ui-icons.js";
 import { recordEdit } from "/assets/text-undo.js";
 import { toast } from "/assets/ui-toast.js";
-import { openUpdateDialog } from "/assets/app-update.js";
+import { openUpdateCard } from "/assets/app-update.js";
 // cc3ce4fe: registered here, not in the shared chat strings, so a newer panel never shows a bare key on an older page.
 register("nativecli", {
   en: { unverified:"Not yet verified", unverifiedHint:"{0} {1}: AgEnD has not tested this version in Windows panes yet. It still runs; any screen AgEnD does not recognise stops and waits for you in Needs you." },
@@ -48,6 +54,7 @@ function nativeCliTag(inst) {
   return html`<span class="tag native-cli-unverified" title=${t("nativecli.unverifiedHint", cli, inst.native_cli_version || "")}>${t("nativecli.unverified")}</span>`;
 }
 import { confirmDialog } from "/assets/ui-confirm.js";
+import { isPinned, pinOffered, PinCopyDialog, PinsButton, PinsDialog, setPin, usePins } from "./chat-pins.js";
 import { modelLabel, modelPickerStyles, mw } from "./model-picker.js";
 /** An effort level as a word: low → Low, xhigh → XHigh (the CLIs' own names). Local: a tab on an older model-picker.js still has it. */
 const effortWord = (level) => ({ xhigh: "XHigh" }[level] || String(level).charAt(0).toUpperCase() + String(level).slice(1));
@@ -56,6 +63,7 @@ import { applyTheme, clearAmbient, resolvedMode, themeFor, themeImageUrl, themeM
 import { colorMenuItem } from "/assets/identity-color.js";
 import { brokenPictures, cardFoldable, IdentityCard, useCard } from "/assets/identity-card.js";
 import { AgentWidget, instanceBinds, widgetFor } from "/assets/agent-widget.js";
+import { assetUrl } from "/assets/asset-url.js";
 // #1629 r4 §1: the identity card under the chat's header — hidden by default; shown or not is this device's choice.
 // #2217 (the user, 2026-10-19): no row of its own; its picture and bio can be folded away (the banner stays) — this
 // device's choice too, kept the same way. The user (2026-10-20): no control on the card — one card button in the header
@@ -94,20 +102,128 @@ function CardMenu({ card, ownerKey }) {
   ];
   return html`<${Menu} items=${items} label=${t("card.menu")} icon="idcard" cls="chat-card-menu" active=${prefs.open} ownerKey=${ownerKey} />`;
 }
+
+// M-3115 (phone v2): kept beside its caller — a retained chat dictionary has no such words.
+register("chatPhone", {
+  en: { goTo: "Go to", thisChat: "This chat", verifiedUntil: "Verified · speaks as you until {0}", needsToast: "{0} needs you", ctxHide: "Hide this for now" },
+  "zh-TW": { goTo: "前往", thisChat: "這個對話", verifiedUntil: "已驗證 · 以你的身分發言到 {0}", needsToast: "{0} 正在等你回應", ctxHide: "這次先不提醒" },
+});
+const untilClock = (ms) => { try { return timeText(ms, { hour: "2-digit", minute: "2-digit" }, []); } catch { return ""; } };
+/** A Needs-you item's identity: its nonce, else its id, else what it says. */
+const needKey = (item) => String(item?.nonce || item?.id || JSON.stringify(item || null));
+/**
+ * The chat's ⋯ (M-3115): on a phone, where an agent's pages have no bottom tabs, it starts with 「前往」 — Needs you (its
+ * count), Fleet, Settings — then this chat's items, and ends with 「✓ 已驗證」 (the line under the composer no longer
+ * says it). A Needs-you item that arrives meanwhile, for another agent, is a short toast. A desk's ⋯ is unchanged.
+ */
+/** One target-bound action list for the header and sidebar; the server remains the authority. */
+export function chatAgentMenuItems({ name, inst, wide, pinCount = 0, onPins, onDelete,
+  onDetails = () => navigate(detailsPath(name)), onSplit = () => appStore.get().chatWorkspace?.open(name) }) {
+  if (guestPage()) return [];
+  const running = inst.status === "running";
+  const action = async (verb) => {
+    let r;
+    try { const res = await fetch(`/ui/${verb}/${encodeURIComponent(name)}`, { method: "POST", headers: { "Content-Type": "application/json" } }); r = await res.json(); }
+    catch (err) { r = { error: err && err.message ? err.message : t("chat.disconnected") }; }
+    if (r && r.error) toast(r.error, false);
+    else if (r && r.held) toast(r.message);
+    else toast(t(verb === "start" ? "chat.started" : verb === "stop" ? "chat.stoppedInst" : "chat.restarted", name));
+  };
+  return [
+    // #1523 N2: Details is a page now (the Fleet side of this instance), not a dialog.
+    supportsInstanceFeature(inst,"details") ? { key: "details", label: t("chat.details"), icon: "info", onSelect: () => onDetails() } : null,
+    appStore.get().chatWorkspace ? { key: "splitChat", label: t("chatWorkspace.split"), icon: "sidebar", onSelect: () => onSplit() } : null,
+    inst.runtime === "windows" ? {key:"settings",label:t("app.settings"),icon:"settings",onSelect:() => navigate(sectionPath("agents"))} : null,
+    running || !supportsInstanceFeature(inst,"lifecycle") ? null : { key: "start", label: t("chat.start"), icon: "play", onSelect: () => action("start") },
+    running && supportsInstanceFeature(inst,"lifecycle") ? { key: "restart", label: t("chat.restart"), icon: "restart", onSelect: () => action("restart") } : null,
+    running && supportsInstanceFeature(inst,"lifecycle") ? { key: "stop", label: t("chat.stopInstance"), icon: "stop", onSelect: () => action("stop") } : null,
+    // #1958: its identity colour and where it shows (the public link too, as profile edits).
+    // #3153 P1: the folder it works in, read-only — an admin only (M-3278: over the public link too), and not an
+    // agent on another machine (the server also refuses General and coordinators: their folder is the fleet's own).
+    inst.runtime === "windows" || inst.machine_id || inst.general_topic === true ? null
+      : { key: "workspace", label: t("chat.wsOpen"), icon: "file", onSelect: () => openWorkspace({ key: `ws:${name}`, instance: name }) },
+    // M-3271: the pinned list — here too, for a phone (its header shows ← title ⋯ only) and a narrow pane.
+    pinCount ? { key: "pins", label: `${t("chat.pinsTitle")} · ${pinCount}`, icon: "pin", onSelect: onPins } : null,
+    colorMenuItem(name, inst),
+    // #1629: a person's control over this agent's theme — not over the public link (it only views themes).
+    ...themeMenuItems(name),
+    // #2117: its ambient — why it is not showing here (with the way to change that), and a person's Clear.
+    ...ambientMenuItems(name, { publicLink: false, clear: clearAmbient }),   // M-3278
+    // AGEND-181: the activity timeline above each reply (this browser's choice), when the Log is on.
+    ...(activityOffered() && activityInfo(name)?.level !== "off" ? [
+      { key: "activity", checkbox: true, checked: activityPrefs.get().on, label: t("act.menuActivity"), onSelect: () => setActivityOn(!activityPrefs.get().on) },
+      ...(activityInfo(name)?.thinking ? [{ key: "thinking", checkbox: true, checked: activityPrefs.get().thinking, disabled: !activityPrefs.get().on, label: t("act.menuThinking"), onSelect: () => setActivityThinking(!activityPrefs.get().thinking) }] : []),
+    ] : []),
+    narrowScreen() ? null : { key: "fullWidth", checkbox: true, checked: wide, label: t("chat.fullWidth"), onSelect: () => setChatWide(!wide) },
+    { key: "delete", label: t("chat.delete"), icon: "trash", danger: true, onSelect: onDelete },
+  ];
+}
+
+function ChatMoreMenu({ items, name, inst = null, card = null, navKey, lease = null }) {
+  const app = useStore(appStore);
+  const auth = useWebAuthorization();
+  const seen = useRef(null);
+  useEffect(() => {
+    // What Needs you held when last heard, and whether it had loaded then: the first load (or a reconnect's) is not news.
+    const snap = (a) => ({ keys: new Set([...(a.needs || [])].map(needKey)), loaded: a.needsLoaded === true });
+    seen.current = snap(appStore.get());
+    return appStore.subscribe((a) => {
+      const before = seen.current;
+      seen.current = snap(a);
+      if (!before?.loaded || !seen.current.loaded || !narrowScreen()) return;
+      const fresh = (a.needs || []).find((it) => !before.keys.has(needKey(it)) && it.instance && it.instance !== name);
+      if (fresh) toast(t("chatPhone.needsToast", fresh.instance));
+    });
+  }, [name]);
+  if (!narrowScreen()) return html`<${Menu} items=${items} label=${t("app.more")} />`;
+  // M-3166 (Argon 3, the user's OK of round 2): a phone's ⋯ is a sheet (below); its Go to went to the drawer.
+  if (inst) {
+    // The header's chips, here: the same commands, bound to this page's lease (a reply after the page moved on is dropped).
+    const run = (command) => store.runCommand(name, command, "", lease ? { alive: () => lease.current() } : {});
+    const commands = supportsInstanceFeature(inst, "commands");
+    const chat = { card: !!card, onCard: () => setChatCardOpen(!chatCardPrefs.get().open),
+      ...(commands ? {
+        onModel: () => run("model"),
+        modelText: `${shortModelName(modelLabel(inst.model || modelText(inst)))}${supportsInstanceFeature(inst, "effort") && effortChip(inst) ? ` · ${effortChip(inst)}` : ""}`,
+        onBackend: () => (inst.runtime === "windows" ? navigate(sectionPath("agents")) : run("backend")), backendText: backendLabel(inst.backend),
+      } : {}) };
+    return html`<${AgentSheetButton} items=${items} name=${name} inst=${inst} current="chat" navKey=${navKey} chat=${chat}
+      verifiedUntil=${auth.st?.state === "verified" ? auth.st.until : null} />`;
+  }
+  const waiting = needsCount(app);
+  const route = navStore.get().route;
+  const verified = auth.st?.state === "verified";
+  const all = [
+    { key: "goHead", heading: true, label: t("chatPhone.goTo") },
+    { key: "goNeeds", label: waiting ? `${t("app.needsTab")} · ${waiting}` : t("app.needsTab"), icon: "inbox", onSelect: () => navigate(NEEDS_PATH) },
+    { key: "goFleet", label: t("app.fleet"), icon: "fleet", onSelect: () => navigate(fleetEntryPath(route)) },
+    { key: "goSettings", label: t("app.settings"), icon: "settings", onSelect: () => navigate(settingsPath()) },
+    { key: "chatHead", heading: true, label: t("chatPhone.thisChat") },
+    ...items,
+    ...(verified ? [{ key: "verified", label: `✓ ${t("webauth.verifiedShort")}`, title: t("chatPhone.verifiedUntil", untilClock(auth.st.until)), icon: "check", disabled: true, onSelect: () => {} }] : []),
+  ];
+  return html`<${Menu} items=${all} label=${t("app.more")} />`;
+}
 import "/assets/chat-strings.js";
 import { confirmedWrite, selfConfirmed } from "./settings-confirm.js";
 import { createChatStore } from "./chat-store.js";
 import { ModeBadge } from "./adapter-mode.js";
 import { createThread, msgKey } from "/assets/chat-thread.js";
 import { ComposerInput, WorkBarView, touchScreen } from "/assets/chat-composer.js";
-import { installMessageActions } from "./chat-msg-actions.js";
+import { installMessageActions } from "/assets/chat-msg-actions.js";
 import { composerCaret, insertQuote, installQuoteSelection, showCaret } from "./chat-quote.js";
+import { installTableSelection } from "/assets/chat-table-select.js";
+import { contactBadgeHtml, installBadgeRefresh } from "./contact-ticket-badge.js";
 import { createEmojiIndex } from "./chat-emojis.js";
 import { pollPublicPreview } from "./preview-status.js";
 import { createMentionIndex } from "./chat-mentions.js";
+import "./chat-task-ref-strings.js";
+import "./chat-mention-strings.js";
+import { createTaskRefIndex, insertTaskRef, taskRefAt } from "./chat-task-refs.js";
 import { setPanelFeedback } from "./preview-panel-actions.js";
 import { PreviewPanel, claimPanel, openMarkdown, openPanel, openWorkspace, panelClaims, panelStore, panelVersion, shownKey } from "./preview-panel.js";
 import { isUpdateLine, needsArgument, paletteFor, parseCommandLine, UPDATE_COMMAND } from "./chat-commands.js";
+import { chatMentionAt, createPeopleIndex, insertChatMention, keepMentionInView, mentionDotClass, mentionListHasMore, mentionMenuHeight, mentionMenuShowsRow, mentionRows } from "./chat-mention-menu.js";
 import { installTour, refreshTourSpot } from "./chat-tour.js";
 import { LightboxHost, openLightbox } from "./image-lightbox.js";
 import { AmbientMotionNote, ChatAmbient, ambientMenuItems } from "./chat-ambient.js";
@@ -125,14 +241,16 @@ export function linkWorkBarCss(doc = typeof document !== "undefined" ? document 
   try {
     if (!doc || !doc.head || doc.querySelector('link[data-chat-work-bar-css="1"]')) return;
     const link = doc.createElement("link");
-    link.setAttribute("rel", "stylesheet"); link.setAttribute("href", "/assets/chat-work-bar.css"); link.setAttribute("data-chat-work-bar-css", "1");
+    link.setAttribute("rel", "stylesheet"); link.setAttribute("href", assetUrl("/assets/chat-work-bar.css")); link.setAttribute("data-chat-work-bar-css", "1");
     doc.head.appendChild(link);
   } catch { /* Stop still works without it */ }
 }
 linkWorkBarCss();
 
-import { activityInfo, activityInfoStore, activityOffered, activityPrefs, composeActivity, mountActivity, observeActivity, setActivityOn, setActivityThinking } from "./chat-activity.js";
+import { activityDrawCtx, activityInfo, activityInfoStore, activityOffered, activityPrefs, composeActivity, mountActivity, observeActivity, setActivityOn, setActivityThinking } from "./chat-activity.js";
 import { splitQueued } from "./chat-activity-groups.js";
+import { timeText } from "/assets/clock-text.js";
+import { usageCreditsActions, usageCreditsTitle, usageCreditsDetail, kindClass, showRawLabel } from "./usage-credits-card.js";
 /** The composer's textarea (#2342: text put back into it is a step Ctrl+Z goes back from). */
 const composers = new Map(); // agent → current mounted refs, never a retained thread's stale closure
 const composerField = (name) => composers.get(name)?.input.current || null;
@@ -260,10 +378,7 @@ const rowsOf = (name) => {
   return (activityShown() ? composeActivity(name, main, Date.now(), { busy: agentBusy(name), since: agentSince(name) }) : main).concat(tail);
 };
 /** What a chat's activity blocks need to draw: its paths to shorten, and whether thinking is shown (`instance`: where a permission card posts its answer). */
-const activityCtx = (name) => () => {
-  const info = activityInfo(name);
-  return { instance: name, paths: info ? { cwd: info.cwd, home: info.home } : null, thinking: activityPrefs.get().thinking && !!info && info.thinking === true };
-};
+const activityCtx = (name) => () => activityDrawCtx(name);
 
 // ── Announcements: one polite, visually hidden line for the coarse events only (a reply arrived, the agent started,
 // finished, or waits on you). Messages themselves are not read out as they arrive; the list is a log to browse.
@@ -271,6 +386,16 @@ let announceTimer = null;
 /** #1630: which Discord server emoji this page may draw (created with the store, in boot). */
 let emojiIndex = null;
 let mentionIndex = null;   // #1682: the names of the mentions shown
+let taskRefIndex = null;   // The task cards the person's messages name (chips) and the ones offered while `#` is typed
+let peopleIndex = null;    // M-4159: the people seen in this fleet's chats, offered while `@` is typed (never on a guest page)
+/** What a chip draws for a card the page knows — its words, its status in the page's language, and a tip with who has it. */
+function taskChipInfo(code) {
+  const v = taskRefIndex ? taskRefIndex.get(code) : null;
+  if (!v) return null;
+  const status = t(`taskref.s.${v.status}`);
+  const tip = [`${v.code} · ${v.title}`, status, v.assignee ? `@${v.assignee}` : null].filter(Boolean).join(" · ");
+  return { title: v.title, status: v.status, statusLabel: status, tip };
+}
 function announce(text) {
   let el = document.getElementById("announcer");
   if (!el) { el = document.createElement("div"); el.id = "announcer"; el.className = "sr-only"; el.setAttribute("role", "status"); el.setAttribute("aria-live", "polite"); el.setAttribute("aria-atomic", "true"); document.body.appendChild(el); }
@@ -302,7 +427,11 @@ export function boot({ stream, boot: bootData, deps = {} }) {
     ...deps,
   });
   emojiIndex = createEmojiIndex((url) => (deps.fetch || fetch)(url, { credentials: "same-origin" }));
-  mentionIndex = createMentionIndex((url) => (deps.fetch || fetch)(url, { credentials: "same-origin" }));
+  mentionIndex = createMentionIndex((url) => guestPage() ? null : (deps.fetch || fetch)(url, { credentials: "same-origin" }));
+  // A guest has no task board (the server refuses it too); everyone else reads the cards a message names.
+  taskRefIndex = guestPage() ? null : createTaskRefIndex((url) => (deps.fetch || fetch)(url, { credentials: "same-origin" }));
+  // M-4159: a guest's @ menu is its granted agents only — the page never asks for people (and the server refuses it).
+  peopleIndex = guestPage() ? null : createPeopleIndex((url, opts) => (deps.fetch || fetch)(url, opts));
   store.attach(stream);
   // #1306: what the server said about previews for this load. The page-wide message and storage listeners this adds
   // belong to the app, once (they are never per mount).
@@ -325,10 +454,11 @@ export function boot({ stream, boot: bootData, deps = {} }) {
     clearReply: (instance) => store.clearReply(instance),
     addToDraft: (instance, line) => { feedbackInstance = instance; recordEdit(composerField(instance)); store.addToDraft(instance, line); },
     focus: (instance = feedbackInstance) => {
+      import("./preview-popout.js").then(m => m.leavePreviewWindow()).catch(() => {});
       const el = composerField(instance); if (!el) return;
       el.focus();
       // After the render that shows the line: the caret at its end.
-      setTimeout(() => { if (composerField(instance) !== el) return; try { const n = el.value.length; el.setSelectionRange(n, n); } catch { /* not a text field */ } }, 0);
+      setTimeout(() => { if (composerField(instance) !== el) return; el.focus(); try { const n = el.value.length; el.setSelectionRange(n, n); } catch { /* not a text field */ } }, 0);
     },
   });
   // #1604: the preview opt-in and Tour live in Settings → This device now (and on each preview card's menu).
@@ -386,6 +516,7 @@ export function ChatPanel({ route, navKey }) {
   const app = useStore(appStore);
   const name = route.instance;
   const inst = name ? app.instances.find(i => i.name === name) : null;
+
   useEffect(() => {
     if (store.show) {
       if (!name || !inst) return;
@@ -441,6 +572,16 @@ function useResolvedMode(lease) {
 }
 
 function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
+  const [previewPopout, setPreviewPopout] = useState(null);
+  useEffect(() => {
+    let alive = true, owner = null; setPreviewPopout(null);
+    if (!name || !inst) return;
+    import("./preview-popout.js").then(m => m.createPreviewPopout(name)).then(value => {
+      if (!alive) { value?.close(); return; } owner = value;
+      if (owner) setPreviewPopout(() => spec => owner.open(spec));
+    }).catch(() => {});
+    return () => { alive = false; owner?.close(); };
+  }, [name, !!inst]);
   const pane = paneContext.usePane?.(), paneNow = useRef(pane); paneNow.current = pane;
   const bindings = useRef({ input: { current: null }, box: { current: null }, composing: false }).current;
   const ids = pane ? Object.fromEntries(["msgIn", "attachBtn", "stopBtn", "sendBtn", "cmdPalette"].map(key => [key, `pane-${pane.id}-${key}`])) : {};
@@ -481,6 +622,11 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
   const wide = useStore(chatWide).on;
   useStore(activityPrefs); useStore(activityInfoStore);          // AGEND-181: the ⋯ menu's Show activity / Show thinking
   const view = useRef(null), split = useRef(null), thread = useRef(null), bg = useRef(null), effectSurface = useRef(null);
+  // M-3271: this agent's pinned messages — the header's 📌 opens the list; a pin no longer in the chat opens its copy.
+  const [pinsOpen, setPinsOpen] = useState(false), [pinCopy, setPinCopy] = useState(null);
+  const pinCount = usePins(guestPage() ? "" : name).pins?.length || 0;
+  const openPins = () => setPinsOpen(true);
+  const jumpPin = (p) => { setPinsOpen(false); void thread.current?.jumpTo(p.key, { onGone: () => setPinCopy(p) }); };
   useLayoutEffect(() => { applyTheme(view.current, theme, mode); }, [themeKey, mode]);
   useLayoutEffect(() => {
     const img = bg.current;
@@ -519,41 +665,8 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
     e.preventDefault();
     store.cancelReply(name);
   })), [lease]);
-  const running = inst.status === "running";
-  const action = async (verb) => {
-    let r;
-    try { const res = await fetch(`/ui/${verb}/${encodeURIComponent(name)}`, { method: "POST", headers: { "Content-Type": "application/json" } }); r = await res.json(); }
-    catch (err) { r = { error: err && err.message ? err.message : t("chat.disconnected") }; }
-    if (r && r.error) toast(r.error, false);
-    else if (r && r.held) toast(r.message);
-    else toast(t(verb === "start" ? "chat.started" : verb === "stop" ? "chat.stoppedInst" : "chat.restarted", name));
-  };
-  const items = [
-    // #1523 N2: Details is a page now (the Fleet side of this instance), not a dialog.
-    supportsInstanceFeature(inst,"details") ? { key: "details", label: t("chat.details"), icon: "info", onSelect: () => (paneNow.current?.navigate || navigate)(detailsPath(name)) } : null,
-    appStore.get().chatWorkspace ? { key: "splitChat", label: t("chatWorkspace.split"), icon: "sidebar", onSelect: () => appStore.get().chatWorkspace.pick() } : null,
-    inst.runtime === "windows" ? {key:"settings",label:t("app.settings"),icon:"settings",onSelect:() => navigate(sectionPath("agents"))} : null,
-    running || !supportsInstanceFeature(inst,"lifecycle") ? null : { key: "start", label: t("chat.start"), icon: "play", onSelect: () => action("start") },
-    running && supportsInstanceFeature(inst,"lifecycle") ? { key: "restart", label: t("chat.restart"), icon: "restart", onSelect: () => action("restart") } : null,
-    running && supportsInstanceFeature(inst,"lifecycle") ? { key: "stop", label: t("chat.stopInstance"), icon: "stop", onSelect: () => action("stop") } : null,
-    // #1958: its identity colour and where it shows (the public link too, as profile edits).
-    // #3153 P1: the folder it works in, read-only — this computer's admin only (never over the public link), and not an
-    // agent on another machine (the server also refuses General and coordinators: their folder is the fleet's own).
-    document.body.dataset.publicLink === "1" || inst.runtime === "windows" || inst.machine_id || inst.general_topic === true ? null
-      : { key: "workspace", label: t("chat.wsOpen"), icon: "file", onSelect: () => openWorkspace({ key: `ws:${name}`, instance: name }) },
-    colorMenuItem(name, inst),
-    // #1629: a person's control over this agent's theme — not over the public link (it only views themes).
-    ...themeMenuItems(name),
-    // #2117: its ambient — why it is not showing here (with the way to change that), and a person's Clear.
-    ...ambientMenuItems(name, { publicLink: document.body.dataset.publicLink === "1", clear: clearAmbient }),
-    // AGEND-181: the activity timeline above each reply (this browser's choice), when the Log is on.
-    ...(activityOffered() && activityInfo(name)?.level !== "off" ? [
-      { key: "activity", checkbox: true, checked: activityPrefs.get().on, label: t("act.menuActivity"), onSelect: () => setActivityOn(!activityPrefs.get().on) },
-      ...(activityInfo(name)?.thinking ? [{ key: "thinking", checkbox: true, checked: activityPrefs.get().thinking, disabled: !activityPrefs.get().on, label: t("act.menuThinking"), onSelect: () => setActivityThinking(!activityPrefs.get().thinking) }] : []),
-    ] : []),
-    narrowScreen() ? null : { key: "fullWidth", checkbox: true, checked: wide, label: t("chat.fullWidth"), onSelect: () => setChatWide(!wide) },
-    { key: "delete", label: t("chat.delete"), icon: "trash", danger: true, onSelect: () => setDialog("delete") },
-  ];
+  const items = chatAgentMenuItems({ name, inst, wide, pinCount, onPins: openPins, onDelete: () => setDialog("delete"),
+    onDetails: () => (paneNow.current?.navigate || navigate)(detailsPath(name)), onSplit: () => appStore.get().chatWorkspace.pick() });
   const cls = statusClass(inst, exec, awaiting);
   // #1920 phase 3: a guest has this chat only — no Details, View or Log to switch to, no lifecycle, colour, theme,
   // effect management or delete (a guest's status frame carries no model or effort either, so those chips do not show).
@@ -566,15 +679,17 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
     ${inst.runtime === "windows" ? html`<span class="tag">Windows</span>` : null}
     ${nativeCliTag(inst)}${inst.machine_id ? html`<span class="tag runtime-machine-tag" title=${t("chat.machineName",machineName(inst.machine_id,inst.machine_name))}>${machineName(inst.machine_id,inst.machine_name)}</span>${inst.machine_status !== "online" ? html`<span class="tag runtime-machine-offline">${t(inst.machine_status === "revoked" ? "chat.machineRevoked" : "chat.machineOffline")}</span>` : null}` : null}
     ${!guest && supportsInstanceFeature(inst,"commands") ? html`<button type="button" class="hd-chip chat-model-entry" title=${mw("backend")} aria-label=${mw("backend")} onClick=${() => inst.runtime === "windows" ? navigate(sectionPath("agents")) : pick("backend")}>${backendLabel(inst.backend)} ▾</button>
-      <button type="button" class="hd-chip chat-model-entry" title=${t("chat.chipModel", modelText(inst))} aria-label=${t("chat.chipModel", modelText(inst))} onClick=${() => pick("model")}>${modelLabel(inst.model || modelText(inst))} ▾</button>` : null}
+      <button type="button" class="hd-chip chat-model-entry" title=${t("chat.chipModel", modelText(inst))} aria-label=${t("chat.chipModel", modelText(inst))} onClick=${(e) => { noteModelMenuAnchor(e.currentTarget); pick("model"); }}>${modelLabel(inst.model || modelText(inst))} ▾</button>` : null}
     ${effortChip(inst) && supportsInstanceFeature(inst,"effort") ? html`<button type="button" class="hd-chip" title=${t("chat.chipEffort", effortChip(inst))} aria-label=${t("chat.chipEffort", effortChip(inst))} onClick=${() => pick("effort")}>${effortChip(inst)}</button>` : null}`;
 
   return html`<div class=${`panel p-chat${wrap ? " wrap-code" : ""}`} data-width=${wide ? "full" : undefined} ref=${view}>
     <${PanelHeader} title=${inst.runtime === "windows" ? inst.display_name || name : headerName(namesOf(inst || { name }, names.primary))} sub=${sub}
-      pageControls=${{ CardMenu, card, navKey, usage: supportsInstanceFeature(inst,"usage") }} pageActions=${[
+      pageControls=${{ CardMenu, card, navKey, usage: supportsInstanceFeature(inst,"usage"), ...(guest ? {} : { Pins: PinsButton, pins: { name, onOpen: openPins } }) }} pageActions=${[
         ...items]}
-      nav=${guest ? (guestTrusted() ? html`<${InstanceSwitch} name=${name} instance=${inst} current="chat" guest=${true} />` : null) : html`<${InstanceSwitch} name=${name} instance=${inst} current="chat" />`}><${CardMenu} card=${card} /><${HeaderTools} navKey=${navKey} usage=${supportsInstanceFeature(inst,"usage")} />${guest ? null : html`<${Menu} items=${items} label=${t("app.more")} />`}</${PanelHeader}>
+      nav=${guest ? (guestTrusted() ? html`<${InstanceSwitch} name=${name} instance=${inst} current="chat" guest=${true} />` : null) : html`<${InstanceSwitch} name=${name} instance=${inst} current="chat" />`}>${guest ? null : html`<${PinsButton} name=${name} onOpen=${openPins} />`}<${CardMenu} card=${card} /><${HeaderTools} navKey=${navKey} usage=${supportsInstanceFeature(inst,"usage")} />${guest ? null : html`<${ChatMoreMenu} items=${items} name=${name} inst=${inst} card=${card} navKey=${navKey} lease=${lease} />`}</${PanelHeader}>
     <${ChatCard} key=${name} name=${name} card=${card} />
+    ${pinsOpen ? html`<${PinsDialog} name=${name} onClose=${() => setPinsOpen(false)} onJump=${jumpPin} />` : null}
+    ${pinCopy ? html`<${PinCopyDialog} pin=${pinCopy} onClose=${() => setPinCopy(null)} />` : null}
     <${AgentWidget} slot="chat_header" widget=${widgetFor(name, "chat_header")} binds=${instanceBinds(inst, exec, awaiting)} />
     <div class="chat-split" ref=${split}>
       <div ref=${effectSurface} class=${`chat-main${theme && theme.background ? " has-th-bg" : ""}`}>
@@ -589,7 +704,7 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
         <${ChatAmbient} name=${name} surface=${effectSurface} part="front" />
       </div>
       <${PreviewPanel} name=${name} split=${split} msgs=${() => store.state.msgs[name] || []} subscribe=${(fn) => store.subscribe(fn)}
-        keyOf=${msgKey} reveal=${(k) => thread.current && thread.current.reveal(k)} download=${downloadHtml} allow=${(commit) => setPreviewOptIn(true, commit)} />
+        popout=${previewPopout} keyOf=${msgKey} reveal=${(k) => { const owner = thread.current; import("./preview-popout.js").then(m => m.leavePreviewWindow(), () => {}).then(() => { if (lease.current() && thread.current === owner) owner?.reveal(k); }); }} download=${downloadHtml} allow=${(commit) => setPreviewOptIn(true, commit)} />
     </div>
     <${LightboxHost} owner=${view} />
     ${attachmentsSupported ? html`<div data-trust="drop" class="drop-overlay" aria-hidden="true"><div class="drop-card"><${Icon} name="attach" size=${32} /><span>${t("chat.dropHere")}</span></div></div>` : null}
@@ -635,7 +750,34 @@ export function threadsToLetGo(kept, current, { keep, maxNodes, favorites, prote
   }
   return out;
 }
-const narrowScreen = () => typeof matchMedia === "function" && matchMedia("(max-width: 899px)").matches;
+const narrowScreen = () => typeof matchMedia === "function" && matchMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)").matches;
+/**
+ * M-3167: the composer's own model picker and context ring, below this width. The header's chips give way to them
+ * there (chat-work-bar.css, the same width), so the model is always in one place and never under the agent's tabs.
+ */
+const COMPOSER_TOOLS_Q = "(max-width: 1439px)";
+/** M-3167: whether a media query matches, kept current as the window is resized (read once, it went stale: #3166). */
+function useMedia(query) {
+  const read = () => typeof matchMedia === "function" && matchMedia(query).matches;
+  const [on, setOn] = useState(read);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return undefined;
+    const mq = matchMedia(query), changed = () => setOn(mq.matches);
+    changed();
+    mq.addEventListener?.("change", changed);
+    return () => mq.removeEventListener?.("change", changed);
+  }, [query]);
+  return on;
+}
+/** M-3167: the model's short name for the composer's chip on a desk ("Opus 5.5 (claude-opus-5-5)" → "Opus 5.5"). */
+export function shortModelName(label) {
+  const s = String(label || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+  // M-3304: a version is one or two digits each (`5`, `5-5`); a dated id's date is not a minor version —
+  // "claude-sonnet-6-20270101" is "Sonnet 6" (was "Sonnet 6.20270101"), "claude-opus-5-5-20261201" "Opus 5.5".
+  const family = /^claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:-(\d{1,2}))?(?![\d.])/i.exec(s);
+  if (family) return `${family[1][0].toUpperCase()}${family[1].slice(1).toLowerCase()} ${family[2]}${family[3] ? `.${family[3]}` : ""}`;
+  return s;
+}
 /** Let go what the budget does not hold (after `current` was shown, or drew more). */
 function trimKept(current) {
   const kept = [...keptThreads].map(([n, e]) => [n, e.thread.nodes.size]);
@@ -665,12 +807,19 @@ function threadEntry(name, doc) {
     onEmpty: (v) => e.sink?.setEmpty(v && store.allHidden(name) ? "hidden" : v),
     setPreviewOptIn, copyText, download: downloadHtml, toggleWrap,
     clickReplyButton: (id, index) => store.clickReplyButton(name, id, index),      // #1266
+    contactBadge: (x) => { installBadgeRefresh(); return contactBadgeHtml(x); },   // M-3339: 聯絡申請 #R… / 已准轉交 #R… (kept current)
+    canResend: (message) => store.canResend(name, message),
+    resendMessage: (key) => store.resendMessage(name, key),
     retryOutgoing: (clientId) => store.retryOutgoing(name, clientId),              // a failed send's Retry and Delete
     deleteOutgoing: (clientId) => store.deleteOutgoing(name, clientId),
     putBackOutgoing: (clientId) => { recordEdit(composerField(name)); store.putBackOutgoing(name, clientId); },   // undoable, as typing
     // #2272: reply to a message (the bar above the composer), and show the one a reply quotes.
     startReply: (x) => { store.startReply(name, x); composerField(name)?.focus(); },
     findQuoted: (key) => store.findQuoted(name, key),
+    // M-3272: scroll-back — older at the very top, the unloaded newest end again at the bottom (chat-store.js loadOlder).
+    onTop: () => { if (!guestPage()) void store.loadOlder(name); },   // #4103 review N1: a guest is refused; never asked
+    onBottom: () => { void store.loadNewer(name); },
+    detached: () => store.pagingState(name).detached,
     notice: (text) => toast(text, false),
     replyButtonBusy: (id) => store.state.rbBusy.has(id),
     // AGEND-279: "Send now" on a message that waits for the running turn — only while the agent works, for an agent whose queue lets one message leave it, never for a guest.
@@ -681,9 +830,12 @@ function threadEntry(name, doc) {
     serverNow: () => Date.now() + store.state.clockSkew,                   // #1823: the deadline is the server's
     panel: { shown: shownKey, open: (spec, o) => openPanel(spec, o), version: panelVersion, claim: claimPanel, claims: panelClaims,   // #1481, #1704
       openMarkdown: (spec) => openMarkdown(spec) },   // M-2448: a Markdown file in the side panel
+    previewFile: !guestPage() ? (spec, opener, msgKey) => previewReplyFile(name, spec, opener, msgKey) : undefined,
+    previewFileLabel: replyPreviewLabel,
     openImage: (links, img) => openLightbox(links, img, annotateFor(name, img)),   // an image, full size, in the page (#3727: with 標註)
     emojis: (id) => !!emojiIndex && emojiIndex.known(id),                  // #1630: the fleet's server emoji
     mentions: (kind, id) => (mentionIndex ? mentionIndex.name(kind, id) : null),   // #1682: mention names
+    taskRefs: taskRefIndex ? taskChipInfo : undefined,                          // A person's and an agent's task numbers as chips
     activity: { mount: (node, group) => mountActivity(node, group, activityCtx(name)) },   // AGEND-181: the timeline's blocks
   });
   e.thread = thread;
@@ -693,10 +845,25 @@ function threadEntry(name, doc) {
 function follow(name, thread) {
   // #1630: the server-emoji list is read once a message shows a tag; when it arrives, those messages are drawn again.
   // #1682: the same for mention names — asked for the ids the messages carry; when names arrive, drawn again.
-  const wantEmojis = (msgs) => { if (emojiIndex && emojiIndex.wants(msgs)) emojiIndex.ensure(); if (mentionIndex) mentionIndex.ensure(msgs); };
+  const wantEmojis = (msgs) => { if (emojiIndex && emojiIndex.wants(msgs)) emojiIndex.ensure(); if (mentionIndex) mentionIndex.ensure(msgs); if (taskRefIndex) taskRefIndex.ensure(msgs); };
   const offs = [];
   if (emojiIndex) offs.push(emojiIndex.subscribe(() => thread.render(rowsOf(name))));
   if (mentionIndex) offs.push(mentionIndex.subscribe(() => thread.render(rowsOf(name))));
+  // The cards the messages name — drawn again when their answer arrives, and read again when the board changed.
+  if (taskRefIndex) {
+    offs.push(taskRefIndex.subscribe(() => thread.render(rowsOf(name))));
+    const sub = appStore.get().streamOn;
+    if (typeof sub === "function") {
+      let timer = null;
+      const offPoll = sub("poll-applied", () => {
+        if (taskRefIndex.refreshMessages) taskRefIndex.refreshMessages(store.state.msgs[name]);
+        else taskRefIndex.refresh(); // A retained release index only has the board-wide refresh.
+      });
+      if (typeof offPoll === "function") offs.push(offPoll);
+      const off = sub("tasks", () => { if (timer) clearTimeout(timer); timer = setTimeout(() => { timer = null; taskRefIndex.refresh(); }, 400); });
+      offs.push(() => { if (timer) clearTimeout(timer); if (typeof off === "function") off(); });
+    }
+  }
   wantEmojis(store.state.msgs[name]);
   // AGEND-181/197: the activity feed — this instance's steps while the chat is shown (the Log's own read, live by steps_tick,
   // or by a poll when the stream has fallen back to polling); switched by this browser's Show activity / Show thinking.
@@ -730,8 +897,11 @@ function follow(name, thread) {
     }
     if (instance !== name) return;
     if (kind === "msgs") { thread.render(rowsOf(name)); wantEmojis(store.state.msgs[name]); if (feed) feed.nudge(); }   // a message came or went: read the steps now
+    // M-3272: a page of scroll-back (older at the top, newer at the bottom): drawn with the reader kept where they were.
+    else if (kind === "page") { thread.render(rowsOf(name), { keep: true }); wantEmojis(store.state.msgs[name]); }
     else if (kind === "progress") thread.progress();                       // an upload moved: its bar, in place
-    else if (kind === "sent") thread.jumpLatest();
+    // Sent while scrolled back past an unloaded newest end: the live chat again, then its end (M-3272).
+    else if (kind === "sent") { if (store.pagingState(name).detached) void store.backToLatest(name).then(() => thread.jumpLatest()); else thread.jumpLatest(); }
   }));
   offs.push(P() ? P().onChange(() => thread.refreshCards()) : () => {});
   offs.push(panelStore.subscribe(() => thread.refreshCards()));   // a card shows whether the panel has its block
@@ -739,11 +909,14 @@ function follow(name, thread) {
 }
 
 /** The thread's view: Preact owns the scroller and the jump pill; the kept list (chat-thread.js) is put inside it. */
+export { JUMP_IDLE_MS };
 function Thread({ name, label = name, th, bindings }) {
   const pane = paneContext.usePane?.(), paneNow = useRef(pane); paneNow.current = pane;
   const scroller = useRef(null), host = useRef(null);
   const [jump, setJump] = useState({ show: false, unseen: 0 });
   const [empty, setEmpty] = useState(false);
+  // M-3492/M-3493: 最新 fades out JUMP_IDLE_MS after the last scroll (shared with the Hub's threads: jump-idle.js).
+  const jumpIdle = useJumpIdle(scroller, jump.show, name);
   useLayoutEffect(() => { keptThreads.get(name)?.list.setAttribute("aria-label",t("chat.conversationWith",label)); },[name,label]);
   useLayoutEffect(() => {
     const doc = host.current.ownerDocument;
@@ -776,7 +949,13 @@ function Thread({ name, label = name, th, bindings }) {
       t, messageOf: thread.messageOf, rove: thread.rove, reply: (x) => { store.startReply(name, x); bindings.input.current?.focus(); },
       copyText, notice: (text, ok = true) => toast(text, ok),
       linkOf: (x) => `${location.origin}/ui/chat/${encodeURIComponent(name)}#m=${msgKey(x)}`,
+      // M-3271: Pin / Unpin — an admin's (the host answers who may: pinOffered), on a stored agent or person message.
+      pin: (x) => { const key = msgKey(x); void setPin(name, key, !isPinned(name, key)); },
+      pinned: (x) => isPinned(name, msgKey(x)),
+      canPin: (x) => !guestPage() && pinOffered(name) && (x.role === "agent" || x.role === "user") && /^[0-9a-f]{1,32}-\d{1,15}$/.test(msgKey(x)),
     });
+    // M-3326: a table's cells selected as a spreadsheet's (a desk: drag down a column or across a block; Ctrl/Cmd+C as TSV).
+    const offCells = installTableSelection(ls, { phone: () => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches });
     // M-2789: select a passage in a message → 「引用」 → it goes into the composer as a quote at the caret, repeatable.
     const offQuote = installQuoteSelection(ls, {
       field: () => bindings.input.current,
@@ -823,7 +1002,7 @@ function Thread({ name, label = name, th, bindings }) {
     return () => {
       window.removeEventListener("hashchange", onHash);
       unfollow();
-      offActions(); offQuote();
+      offActions(); offQuote(); offCells();
       sc.removeEventListener("scroll", onScroll);
       ls.removeEventListener("click", thread.onClick);
       if (mountedThreads.get(name) === owner) mountedThreads.delete(name);
@@ -844,15 +1023,18 @@ function Thread({ name, label = name, th, bindings }) {
     <div class="thread-host" ref=${host}></div>
     ${empty === "hidden" ? html`<${Empty} icon="chat" title=${t("chat.guestAllHidden")} hint=${t("chat.guestAllHiddenHint")} />`
       : empty ? html`<${Empty} icon="chat" title=${t("chat.noMessages")} />` : null}
-    </div><div class="jump-dock">${jump.show ? html`<button data-trust="thread-control" type="button" class="jump-latest" onClick=${() => th.current && th.current.jumpLatest()}>
-      <${Icon} name="down" size=${16} />${jump.unseen > 0 ? t("chat.newBelow", jump.unseen) : t("chat.jumpLatest")}</button>` : null}</div>
+    </div><div class="jump-dock">${jump.show ? html`<button data-trust="thread-control" type="button" ref=${jumpIdle.ref} class=${`jump-latest${jumpIdle.idle ? " is-idle" : ""}`} onClick=${() => { const t2 = th.current; if (!t2) return; if (store.pagingState(name).detached) void store.backToLatest(name).then(() => t2.jumpLatest()); else t2.jumpLatest(); }}
+        onFocus=${jumpIdle.onFocus} onBlur=${jumpIdle.onBlur}
+        aria-label=${jump.unseen > 0 ? t("chat.newBelow", jump.unseen) : t("chat.jumpLatest")}>
+      <${Icon} name="down" size=${16} /><span class="jump-text">${jump.unseen > 0 ? t("chat.newBelow", jump.unseen) : t("chat.jumpLatest")}</span>${
+        /* The user (before 2.4.0-beta.3): no unread counts for now — a phone's round button has no badge. */ ""}</button>` : null}</div>
   </${Fragment}>`;
 }
 
 // Missing optional chunks on an older server never prevent chat from loading. No shared export added.
 function SubagentProgress({ name }) {
   const [Component, setComponent] = useState(null);
-  const offered = typeof document !== "undefined" && document.body?.dataset.subagents === "1" && !guestPage() && !publicLinkPage();
+  const offered = typeof document !== "undefined" && document.body?.dataset.subagents === "1" && !guestPage();   // M-3278: the public link's admin too
   useEffect(() => {
     if (!offered) return;
     let live = true;
@@ -874,27 +1056,197 @@ function composerHint(inst, busy) {
 function Dock({ name, inst, lease, exec, awaiting, workingLabel, bindings, ids, focused }) {
   useChatTick(name, ["state"]);
   const s = store.state;
+  // M-3166 (Argon 0): a phone's one line above the box — model · effort · context, or what the agent is doing — instead of
+  // the working bar; the line under the box goes with it (its Not verified is this line's right end).
+  const metaLine = useMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)") && !guestPage();
   return html`<div data-trust="composer" class="dock"><div class="dock-col">
     <${Prompts} name=${name} />
     <${SubagentProgress} name=${name} />
-    <${WorkBar} ids=${ids} name=${name} lease=${lease} exec=${exec} awaiting=${awaiting} workingLabel=${workingLabel} />
+    <div class="composer-hit" data-composer-focus onPointerDown=${focusComposerStrip} onClick=${focusComposerStrip}>
+    ${metaLine ? html`<${ChatMetaLine} ids=${ids} name=${name} inst=${inst} lease=${lease} exec=${exec} awaiting=${awaiting} />`
+      : html`<${WorkBar} ids=${ids} name=${name} lease=${lease} exec=${exec} awaiting=${awaiting} workingLabel=${workingLabel} />`}
     <${CommandCard} name=${name} lease=${lease} />
     <${QuickActions} name=${name} inst=${inst} lease=${lease} />
     ${s.waking[name] ? html`<p class="send-waking" role="status">${t("chat.waking", name)}</p>` : null}
     <${Composer} name=${name} inst=${inst} bindings=${bindings} ids=${ids} focused=${focused} label=${composerLabel(inst, name)} lease=${lease} busy=${R().isBusy(exec)} />
-    <div class="composer-row">${guestPage() ? html`<span class="guest-note" title=${t("chat.guestNote")}>${t("chat.guestNote")}</span>` : html`<${ComposerAuth} />`}<span
-      class="hint" title=${t(guestPage() || !supportsInstanceFeature(inst,"commands") ? "chat.guestMore" : "chat.composerMore")}>${composerHint(inst, R().isBusy(exec))}</span></div>
-  </div></div>`;
+    ${metaLine ? null : html`<div class="composer-row" data-composer-focus>${guestPage() ? html`<span class="guest-note" data-composer-focus title=${t("chat.guestNote")}>${t("chat.guestNote")}</span>` : html`<${ComposerAuth} />`}<span
+      class="hint" data-composer-focus title=${t(guestPage() || !supportsInstanceFeature(inst,"commands") ? "chat.guestMore" : "chat.composerMore")}>${composerHint(inst, R().isBusy(exec))}</span></div>`}
+  </div></div></div>`;
 }
 
-/** #2233: the public link's page — the dashboard's Sign in is refused there, so it is never offered (#2262 review). */
-const publicLinkPage = () => typeof document !== "undefined" && !!document.body && document.body.dataset.publicLink === "1";
 /** #2233: a backend's "not signed in" choice offers Sign in (the module behind the session gate, loaded when asked). */
 function openBackendSignIn(backend) {
   import("./backend-signin.js").then((m) => m.openSignIn({ backend }), () => toast(t("app.loadFailed"), false));
 }
 
+/** Reports contain plain strings; HTM escapes every title, header, cell and note. */
+function CommandReport({ report, command }) {
+  const [filter, setFilter] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const trigger = useRef(null);
+  const wasExpanded = useRef(false);
+  // The inline trigger is recreated when the modal closes; restore focus after its ref is mounted.
+  useLayoutEffect(() => {
+    if (wasExpanded.current && !expanded) trigger.current?.focus({ preventScroll: true });
+    wasExpanded.current = expanded;
+  }, [expanded]);
+  const query = filter.trim().toLocaleLowerCase();
+  // M-3943: the status report's columns sort and filter like a spreadsheet's (report-columns.js), kept per browser.
+  const status = command === "status";
+  const [columns, setColumnsState] = useState(() => status ? loadColumns(command, report.columns.length) : NO_COLUMNS);
+  const setColumns = (next) => { setColumnsState(next); saveColumns(command, report.columns.length, next); };
+  const arranged = status && columnsActive(report.rows, columns);
+  const matched = status && query
+    ? report.rows.filter(row => row.some(value => value.toLocaleLowerCase().includes(query))) : report.rows;
+  const rows = status ? applyColumns(matched, columns) : matched;
+  const narrowed = !!query || rows.length !== report.rows.length;
+  const colMenu = (label, i, triggerClass) => html`<${ColumnMenu} label=${label} col=${i} rows=${report.rows} state=${columns} onChange=${setColumns} triggerClass=${triggerClass} />`;
+  const ariaSort = (i) => columns.sort?.col === i ? (columns.sort.dir === "asc" ? "ascending" : "descending") : undefined;
+  const view = html`<section class=${`cmd-report cmd-report-${command}${expanded ? " cmd-report-expanded" : ""}`} aria-label=${report.title}>
+    ${expanded ? null : html`<h3>${report.title}</h3>`}
+    <div class="cmd-report-tools">
+      ${status ? html`<label class="field"><span class="sr-only">${t("chat.cmdReportFilter")}</span>
+        <input type="search" aria-label=${t("chat.cmdReportFilter")} placeholder=${t("chat.cmdReportFilter")}
+          value=${filter} onInput=${e => setFilter(e.target.value)} /></label>` : null}
+      ${arranged ? html`<${ClearColumns} onClear=${() => setColumns(NO_COLUMNS)} />` : null}
+      ${expanded ? null : html`<button type="button" class="btn btn-sm btn-ghost" ref=${trigger} data-report-expand onClick=${() => setExpanded(true)}>${t("chat.cmdReportOpen")}</button>`}
+    </div>
+    ${status ? html`<div class="report-col-bar" role="group" aria-label=${columnsLabel()}>${report.columns.map((label, i) => colMenu(label, i, "btn btn-sm btn-ghost report-col-chip"))}</div>` : null}
+    ${status ? html`<p class="note cmd-report-count">${narrowed ? t("chat.cmdReportMatches", rows.length, report.rows.length) : t("chat.cmdReportCount", report.rows.length)}${report.notes[0] ? " · " + report.notes[0] : ""}</p>` : null}
+    <div class="cmd-report-body" tabIndex="0" aria-label=${report.title}>
+      ${rows.length ? html`<table class=${status ? "us-table" : "cmd-metrics"}><thead><tr>${report.columns.map((label, i) => status
+          ? html`<th scope="col" aria-sort=${ariaSort(i)}>${colMenu(label, i)}</th>` : html`<th scope="col">${label}</th>`)}</tr></thead>
+        <tbody>${rows.map(row => html`<tr>${row.map((value, i) => html`<td data-label=${report.columns[i]}>${value}</td>`)}</tr>`)}</tbody></table>` : narrowed ? html`<p class="note">${t("chat.cmdReportEmpty")}</p>` : null}
+      ${(command === "status" ? report.notes.slice(1) : report.notes).map(note => html`<p class="note">${note}</p>`)}
+    </div>
+  </section>`;
+  return expanded ? html`<div class="cmd-report-modal"><${Dialog} title=${report.title} wide onClose=${() => setExpanded(false)}>${view}</${Dialog}></div>` : view;
+}
+
 /** #1269: what the last chat command answered — its text, why it was refused, or a list to choose from. */
+// M-3166 PR 3: the model menu's words (kept beside their caller: a retained chat dictionary has no such words).
+register("modelMenu", {
+  en: { title: "Model", effort: "Reasoning effort", loading: "Loading models…", opus: "Most capable, for complex and long work",
+    sonnet: "Fast and capable, for everyday work", haiku: "Fastest, for simple and high-volume work", close: "Close" },
+  "zh-TW": { title: "模型", effort: "推理強度", loading: "正在讀取模型…", opus: "最強，適合複雜、長時間的工作",
+    sonnet: "速度與品質兼顧，適合日常工作", haiku: "最快，適合簡單、大量的工作", close: "關閉" },
+});
+const mm = (key, ...args) => t(`modelMenu.${key}`, ...args);
+/** Where the model control that opened the menu is (a desk anchors the menu under it); null: under the box's left end. */
+let modelMenuAnchor = null, modelMenuOpener = null;
+/** The control that opens the menu: where it sits (the menu goes by it) and itself (focus goes back to it on close, M-3192). */
+export function noteModelMenuAnchor(el) {
+  try { modelMenuAnchor = el ? el.getBoundingClientRect() : null; } catch { modelMenuAnchor = null; }
+  modelMenuOpener = el || null;
+}
+/** A model's one line: its family's (Opus / Sonnet / Haiku), else its own id when the name doesn't say it. */
+function modelDescription(o, name) {
+  const s = `${o.id} ${o.label}`;
+  const family = /\bopus\b|claude-opus/i.test(s) ? "opus" : /\bsonnet\b|claude-sonnet/i.test(s) ? "sonnet" : /\bhaiku\b|claude-haiku/i.test(s) ? "haiku" : "";
+  if (o.disabled) return String(o.disabled);
+  if (family) return mm(family);
+  return o.id && o.id !== name ? o.id : "";
+}
+/**
+ * M-3166 PR 3 (the user's OK of round 2): /model as a menu. One row per model — its name and one line, ✓ on the current
+ * one; "More models" in place; the current model's reasoning effort as one segmented row; Refresh in the head. Picking a
+ * model or an effort runs the same commands the card ran (its result then shows as the card does). A failed Refresh says
+ * so in the menu and keeps the list (M-2731); a refused switch (no list with it) is the card's.
+ */
+function ModelMenu({ name, c, lease }) {
+  const narrow = useMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)");
+  const close = () => store.dismissCommand(name);
+  const alive = () => lease.current();
+  const run = (args, action) => store.runCommand(name, "model", args, { alive, ...(action ? { action } : {}) });
+  // The control that opened it is this opening's only: gone with the menu, a later typed /model is placed by the box.
+  // M-3192: on a desk, focus goes back where it came from when the menu closes — that control, else the box (a typed /model).
+  useEffect(() => () => {
+    const back = modelMenuOpener;
+    modelMenuAnchor = null; modelMenuOpener = null;
+    if (narrow || typeof document === "undefined") return;
+    const inMenu = !document.activeElement || document.activeElement === document.body || !!document.activeElement.closest?.(".model-menu-pop");
+    if (!inMenu) return;                                   // the person moved on (clicked elsewhere): leave their focus be
+    const to = back && back.isConnected !== false ? back : document.getElementById("msgIn");
+    try { to?.focus?.(); } catch { /* gone */ }
+  }, []);
+  const pop = useRef(null);
+  // M-3192: a desk's menu takes the keyboard — focus on the model in use (else the first), ↑ ↓ Home End move between its
+  // buttons (rows, More, the effort row), Enter picks (they are buttons), Escape closes, Tab goes on as anywhere.
+  const items = () => [...(pop.current?.querySelectorAll(".model-menu button:not([disabled])") || [])];
+  useEffect(() => {
+    if (narrow || !pop.current || pop.current.contains(document.activeElement)) return;
+    const first = pop.current.querySelector(".model-menu-row.on:not([disabled])") || items()[0];
+    try { first?.focus?.(); } catch { /* none */ }
+  }, [narrow, c.choices?.options?.length || 0, !!c.busy]);
+  const onKeys = (e) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const list = items(); if (!list.length) return;
+    e.preventDefault();
+    const at = list.indexOf(document.activeElement);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? list.length - 1
+      : e.key === "ArrowDown" ? (at + 1) % list.length : (at <= 0 ? list.length - 1 : at - 1);
+    try { list[next].focus(); } catch { /* gone */ }
+  };
+  const options = c.choices?.options || [], current = c.choices?.current ?? null, actions = c.choices?.actions || [];
+  const refresh = actions.find((a) => a === "refresh" || a === "refreshAll");
+  const cur = options.find((o) => o.id === current && o.effort);
+  useEffect(() => {
+    if (narrow) return undefined;
+    const esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+    document.addEventListener("keydown", esc, true);
+    return () => document.removeEventListener("keydown", esc, true);
+  }, [narrow]);
+  const rows = options.filter((o) => !o.signIn).map((o) => {
+    const label = String(o.label || o.id).replace(/^✓\s*/, ""), short = shortModelName(modelLabel(label)), on = o.id === current;
+    const desc = modelDescription(o, short);
+    return html`<button key=${o.id} type="button" role="menuitemradio" aria-checked=${on ? "true" : "false"} class=${`model-menu-row${on ? " on" : ""}`}
+      disabled=${c.busy || !!o.disabled} title=${label} onClick=${() => (on ? close() : run(o.id))}>
+      <span class="model-menu-text"><b>${short}</b>${desc ? html`<small>${desc}</small>` : null}</span>${on ? html`<${Icon} name="check" size=${18} />` : null}</button>`;
+  });
+  const body = html`<div class="model-menu" role="menu" aria-label=${mm("title")}>
+    ${narrow ? null : html`<div class="model-menu-head"><span>${mm("title")}</span>${refresh ? html`<button type="button" class="icon-btn" data-model-action=${refresh} title=${mw("refresh")}
+      aria-label=${mw("refresh")} disabled=${c.busy} onClick=${() => run(c.choices.args || "", refresh)}><${Icon} name="restart" size=${16} /></button>` : null}</div>`}
+    ${c.error ? html`<p class="err model-menu-error" role="alert">${c.error}</p>` : null}
+    ${c.busy && !options.length ? html`<p class="note model-menu-loading" role="status">${mm("loading")}</p>` : rows}
+    ${actions.includes("more") ? html`<button type="button" class="model-menu-more" data-model-action="more" disabled=${c.busy} onClick=${() => run("", "more")}>${mw("more")}</button>` : null}
+    ${cur ? html`<div class="model-menu-label">${mm("effort")}</div>
+      <div class="model-menu-seg" role="group" aria-label=${mm("effort")}>${cur.effort.levels.map((level) => html`<button key=${level} type="button"
+        class=${level === cur.effort.current ? "on" : ""} aria-pressed=${level === cur.effort.current ? "true" : "false"} disabled=${c.busy}
+        onClick=${() => store.runCommand(name, "effort", level, { alive })}>${effortWord(level)}</button>`)}</div>` : null}
+    ${options.some((o) => o.signIn) ? html`<div class="model-menu-signin">${options.filter((o) => o.signIn).map((o) => html`<button
+      key=${`signin:${o.signIn}`} type="button" class="btn btn-sm btn-primary" onClick=${() => openBackendSignIn(o.signIn)}>${t("chat.cmdSignInTo", o.signIn)}</button>`)}</div>` : null}
+  </div>`;
+  if (narrow) return html`<${Dialog} title=${mm("title")} onClose=${close} cls="model-menu-sheet"
+    tools=${refresh ? html`<button type="button" class="icon-btn" data-model-action=${refresh} title=${mw("refresh")} aria-label=${mw("refresh")} disabled=${c.busy}
+      onClick=${() => run(c.choices.args || "", refresh)}><${Icon} name="restart" size=${16} /></button>` : null}>${body}</${Dialog}>`;
+  // A desk: under the control that opened it (else above the box's left end); a click outside closes it.
+  const place = (el) => {
+    if (!el) return;
+    const at = modelMenuAnchor, w = el.offsetWidth || 320;
+    const vw = globalThis.innerWidth || 1280, vh = globalThis.innerHeight || 800;   // (a test DOM has no viewport)
+    let left, top;
+    // M-3304 (the user, beta.11): under the control — or above it when it sits in the lower half (the composer's chip) — and
+    // never over it: a list longer than the room there scrolls within the menu (its height capped to that room), instead
+    // of the menu moving up over the control and the header. Its left at the control's (kept in the viewport).
+    if (at) {
+      const up = at.top > vh / 2, room = Math.max(160, Math.floor(up ? at.top - 6 - 8 : vh - at.bottom - 6 - 8));
+      el.style.setProperty("max-height", `${room}px`);
+      const h = Math.min(el.offsetHeight || 0, room);
+      left = Math.min(Math.max(8, at.left), vw - w - 8);
+      top = up ? Math.max(8, at.top - 6 - h) : at.bottom + 6;
+    } else {
+      const box = el.closest(".p-chat")?.querySelector(".composer-box")?.getBoundingClientRect();
+      el.style.setProperty("max-height", `${Math.max(160, Math.floor((box ? box.top : vh) - 16))}px`);
+      const h = el.offsetHeight || 0;
+      left = box ? box.left : 16; top = box ? Math.max(8, box.top - h - 8) : 72;
+    }
+    el.style.setProperty("left", `${Math.round(left)}px`); el.style.setProperty("top", `${Math.round(top)}px`);
+  };
+  return html`<div class="model-menu-scrim" onClick=${close}></div><div class="model-menu-pop" ref=${(el) => { pop.current = el; place(el); }} onKeyDown=${onKeys}>${body}</div>`;
+}
+
+const usesModelMenu = c => c?.command === "model" && (c.choices ? c.choices.step !== "backend" : c.busy && !c.error && !c.args);
+
 function CommandCard({ name, lease }) {
   const c = store.state.commands[name];
   if (!c) return null;
@@ -903,6 +1255,11 @@ function CommandCard({ name, lease }) {
   const refresh = actions.find(a => a === "refresh" || a === "refreshAll");
   // The phone's second level: a /model option with an `effort` (its levels and the one set) opens its own list, with a way back.
   const [sub, setSub] = useState(null);
+  // M-3166 PR 3 (the user's OK of round 2): /model's pick list is a menu — anchored under the model control on a desk, a
+  // bottom sheet on a phone — not a card above the box. A failure, its result text and /backend stay the card.
+  // The menu is /model's list: shown with its choices, or while that list loads. A model being switched to (a pick from the
+  // menu, a typed "/model <id>") is the card's, as before (#4003 review).
+  if (usesModelMenu(c)) return html`<${ModelMenu} name=${name} c=${c} lease=${lease} />`;
   const open = sub && sub.for === c.choices ? c.choices.options.find((o) => o.id === sub.id && o.effort) : null;
   const pickEffort = async (model, level) => {
     setSub(null);
@@ -916,7 +1273,7 @@ function CommandCard({ name, lease }) {
       ${c.busy ? html`<span class="wait">${t("chat.cmdRunning", c.command)}</span>` : html`<button type="button" class="icon-btn" title=${t("chat.cmdDismiss")}
         aria-label=${t("chat.cmdDismiss")} onClick=${() => store.dismissCommand(name)}><${Icon} name="close" size=${14} /></button>`}</div></div>
     ${c.error ? html`<p class="cmd-text">${c.error}</p>` : null}
-    ${c.text ? html`<pre class="cmd-text">${c.text}</pre>` : null}
+    ${c.report ? html`<${CommandReport} report=${c.report} command=${c.command} />` : c.text ? html`<pre class="cmd-text">${c.text}</pre>` : null}
     ${c.compact ? html`<p class="cmd-text cmd-phase">${c.compact === "running" ? t("chat.compactRunning")
       : c.compact === "done" ? t("chat.compactDone") : c.compact === "timeout" ? t("chat.compactTimeout", "10")
       : c.compact === "lost" ? t("chat.compactLost") : c.compact === "not_compacted" ? t("chat.compactNotCompacted") : t("chat.compactUnknown")}</p>` : null}
@@ -936,32 +1293,54 @@ function CommandCard({ name, lease }) {
     })}</div>` : null}
     ${c.command === "model" && c.choices ? html`<p class="note">${mw("selectionHint")}</p>` : null}
     ${actions.includes("more") ? html`<div class="cmd-model-more"><button type="button" class="btn btn-sm btn-ghost" data-model-action="more" disabled=${c.busy} onClick=${() => run("", "more")}>${mw("more")}</button></div>` : null}
-    ${c.choices && c.choices.options.some((o) => o.signIn) && !publicLinkPage() ? html`<div class="cmd-choices" role="group" aria-label=${t("chat.cmdSignIn")}>${c.choices.options.filter((o) => o.signIn).map((o) => html`<button
+    ${c.choices && c.choices.options.some((o) => o.signIn) ? html`<div class="cmd-choices" role="group" aria-label=${t("chat.cmdSignIn")}>${c.choices.options.filter((o) => o.signIn).map((o) => html`<button
       key=${`signin:${o.signIn}`} type="button" class="btn btn-sm btn-primary" onClick=${() => openBackendSignIn(o.signIn)}>${t("chat.cmdSignInTo", o.signIn)}</button>`)}</div>` : null}
   </div>`;
 }
 
 /** #1269 quick actions: Compact and Clear… once the instance's context is 70% used (from the status it already has). */
+/** M-3115 (phone v2): a phone's context hint put away (✕) for this agent, for this tab's session. */
+const CTX_HINT_KEY = (name) => `agend_ctx_hint_hidden:${name}`;
+const ctxHintHidden = (name) => { try { return sessionStorage.getItem(CTX_HINT_KEY(name)) === "1"; } catch { return false; } };
 function QuickActions({ name, inst, lease }) {
+  const [, rerender] = useState(0);
   const pct = inst && typeof inst.context_pct === "number" ? Math.round(inst.context_pct) : null;
   if (pct == null || pct < 70) return null;
+  // M-3115: on a phone, one thin line in the status line's place (while the agent is idle) — the words, 壓縮 / 清空… as
+  // text, and ✕ that puts it away for this session (the ring by the box still shows the %). A desk is unchanged.
+  const line = narrowScreen() && !guestPage();
+  if (line && ctxHintHidden(name)) return null;
   const busy = !!(store.state.commands[name] && store.state.commands[name].busy);
   const run = (command) => store.runCommand(name, command, "", { alive: () => lease.current() });
-  return html`<div class="quick-actions" role="group" aria-label=${t("chat.chipContext", pct)}>
+  const hide = () => { try { sessionStorage.setItem(CTX_HINT_KEY(name), "1"); } catch { /* this render only */ } rerender((n) => n + 1); };
+  return html`<div class=${`quick-actions${line ? " qa-line" : ""}`} role="group" aria-label=${t("chat.chipContext", pct)}>
     <span class="qa-ctx">${t("chat.chipContext", pct)}</span>
     <button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => run("compact")}>${t("chat.chipCompact")}</button>
     <button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => run("clear")}>${t("chat.chipClear")}</button>
+    ${line ? html`<button type="button" class="btn btn-sm qa-dismiss" title=${t("chatPhone.ctxHide")} aria-label=${t("chatPhone.ctxHide")} onClick=${hide}><${Icon} name="close" size=${12} /></button>` : null}
   </div>`;
 }
 
 function Prompts({ name }) {
   const list = store.promptsFor(name);
   if (!list.length) return null;
-  return html`<div data-trust="permission" class="prompts" aria-live="polite">${list.map(p => html`<div key=${p.nonce} class=${`prompt${p.resolved ? " done" : ""}`} role="group" aria-label=${p.text}>
+  return html`<div data-trust="permission" class="prompts" aria-live="polite">${list.map(p => p.view && p.view.kind === "usage-credits" && !p.resolved ? html`<${UsageCreditsPrompt} key=${p.nonce} p=${p} />` : html`<div key=${p.nonce} class=${`prompt${p.resolved ? " done" : ""}`} role="group" aria-label=${p.text}>
     <div class="txt">${p.resolved ? (p.outcome || t("chat.promptGone")) : textLinkSegments(p.text, p.links).map(sg => sg.href ? html`<a data-trust="link" class="st-link" href=${sg.href}>${sg.text}</a>` : sg.text)}</div>
-    ${p.resolved ? null : html`<div class="acts">${p.actions.filter(a => !a.input).map(a => html`<button key=${a.id} type="button" class="btn" disabled=${!!p.busy} onClick=${() => store.answerPrompt(p, a.id)}>${a.label}</button>`)}
-      ${p.busy ? html`<span class="wait">${t("chat.promptAnswering")}</span>` : null}</div>`}
+    ${p.resolved ? null : html`<div class="acts">${p.actions.filter(a => !a.input).map(a => html`<button key=${a.id} type="button" class="btn" disabled=${!!p.busy} onClick=${() => store.answerPrompt(p, a.id)}>${a.label}${a.hint ? html`<span class="btn-hint">${a.hint}</span>` : null}</button>`)}
+      ${p.busy && !p.confirming ? html`<span class="wait">${t("chat.promptAnswering")}</span>` : null}</div>`}
     ${p.resolved ? null : p.actions.filter(a => a.input).map(a => html`<${PromptText} key=${a.id} p=${p} action=${a} />`)}</div>`)}</div>`;
+}
+
+/** M-3757: Claude's usage-credits prompt, as in Needs you: the question naming the agent, one sentence on the bill, Claude's own words folded, its choices. */
+function UsageCreditsPrompt({ p }) {
+  const title = usageCreditsTitle(p.view);
+  return html`<div class="prompt prompt-usage-credits" role="group" aria-label=${title}>
+    <div class="txt"><strong>${title}</strong></div>
+    <div class="txt prompt-detail">${usageCreditsDetail(p.view)}</div>
+    <details class="n-raw"><summary>${showRawLabel()}</summary><pre class="n-raw-text">${p.view.raw || p.text}</pre></details>
+    <div class="acts">${usageCreditsActions(p.view, p.actions).filter(a => !a.input).map(a => html`<button key=${a.id} type="button" class=${`btn btn-sm${kindClass(a.kind)}`} disabled=${!!p.busy} onClick=${() => store.answerPrompt(p, a.id)}>${a.label}</button>`)}
+      ${p.busy && !p.confirming ? html`<span class="wait">${t("chat.promptAnswering")}</span>` : null}</div>
+  </div>`;
 }
 
 /** #2675: a prompt's typed answer (a kiro question card's "answer in words"): a box and its send button. */
@@ -980,6 +1359,40 @@ function PromptText({ p, action }) {
  * #3724: the strip is always there — idle it keeps its height and shows nothing (no button), so a state change only changes
  * what is inside it and never moves the thread or the composer (chat-work-bar.css fixes the height; long text stays one line).
  */
+/**
+ * M-3166 (Argon 0, the user's OK of round 2): a phone's meta line above the box, 26 px, 12 px text. Left: the model, its
+ * effort and the context ("Opus 5.5 · high · 56%", which opens the model's pick list) — or, while the agent is busy, what it
+ * is doing and for how long ("處理中 0:12 · 56%"). Right: Not verified · Authorize (and its other states) only while this
+ * browser is not verified; while the agent works with something typed, Stop (Send sends again). Hit targets ≥ 32 px.
+ */
+function ChatMetaLine({ name, inst, lease, exec, awaiting, ids = {} }) {
+  const s = store.state, busy = R().isBusy(exec) ? exec : "";
+  const kind = awaiting != null ? "awaiting" : s.stopping[name] && busy ? "stopping" : busy;
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!kind || kind === "awaiting") return undefined;
+    const h = lease.interval(() => tick((n) => n + 1), 1000);
+    return () => lease.clear(h);
+  }, [kind, lease]);
+  const pct = inst?.context_pct == null ? null : Math.round(inst.context_pct);
+  const since = s.workingSince[name];
+  const tail = pct != null ? ` · ${pct}%` : "";
+  const commands = supportsInstanceFeature(inst, "commands");
+  const model = shortModelName(modelLabel(inst?.model || modelText(inst || {})));
+  const effort = supportsInstanceFeature(inst, "effort") ? effortChip(inst || {}) : "";
+  const doing = kind ? `${t(kind === "stuck" ? "chat.metaStuck" : kind === "stopping" ? "chat.metaStopping" : kind === "awaiting" ? "chat.metaAwaiting" : "chat.metaWorking")}${
+    kind !== "awaiting" && since != null ? ` ${R().formatElapsed(performance.now() - since)}` : ""}` : "";
+  const run = (command) => store.runCommand(name, command, "", { alive: () => lease.current() });
+  const label = `${model}${effort ? ` · ${effort}` : ""}`;
+  return html`<div class=${`chat-meta${kind ? ` busy ${kind}` : ""}`} data-trust="status" role="status" data-composer-focus>
+    ${kind ? html`<span class="chat-meta-left" data-composer-focus><span class="chat-meta-dot" data-composer-focus aria-hidden="true"></span><span data-composer-focus>${doing}${tail}</span></span>`
+      : commands ? html`<button type="button" class="chat-meta-left chat-meta-model" title=${t("chat.chipModel", label)} aria-label=${t("chat.chipModel", label)}
+          onClick=${() => (inst?.runtime === "windows" ? navigate(sectionPath("agents")) : run("model"))}><span>${label}${tail}</span><span class="chev" aria-hidden="true">⌄</span></button>`
+      : html`<span class="chat-meta-left" data-composer-focus><span data-composer-focus>${label}${tail}</span></span>`}
+    <span class="chat-meta-right" data-composer-focus>${busy ? html`<button type="button" id=${ids.stopBtn || "stopBtn"} class="chat-meta-stop btn-stop" disabled=${!!s.cancelling[name]} title=${t("chat.stopReplyTitle")}
+      onClick=${() => store.cancelReply(name)}>${t("chat.stopReply")}</button>` : null}<${ComposerAuth} /></span>
+  </div>`;
+}
 function WorkBar({ name, lease, exec, awaiting, workingLabel, ids }) {
   const s = store.state;
   const busy = R().isBusy(exec) ? exec : "";
@@ -990,7 +1403,7 @@ function WorkBar({ name, lease, exec, awaiting, workingLabel, ids }) {
     const h = lease.interval(() => tick(n => n + 1), 1000);      // ticks only while it shows, cleared with the lease
     return () => lease.clear(h);
   }, [kind, lease]);
-  if (!kind) return html`<div class="work-bar idle" aria-hidden="true"></div>`;
+  if (!kind) return html`<div class="work-bar idle" data-composer-focus aria-hidden="true"></div>`;
   // #1629: the agent's own working label (its theme), shown as text — only for "working", never for the other states.
   const label = kind === "working" && workingLabel ? workingLabel
     : t(kind === "stuck" ? "chat.stuck" : kind === "stopping" ? "chat.stopping" : kind === "awaiting" ? "chat.awaiting" : "chat.working", name);
@@ -1018,6 +1431,13 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
   const files = s.pendingFiles[name] || [];
   const reply = s.replies[name];                       // #2272: the message this one will reply to
   const content = !!value.trim() || files.length > 0;
+  // M-3115 (phone v2): one row — the box, the context ring and the model picker beside it — and, while the agent works
+  // with nothing typed, Send is Stop (typed: Send again, and Stop is the status line's).
+  // M-3167: both read live, so a window resized across them redraws (read once, a phone's ring and picker stayed on a
+  // desk, unstyled). Between the phone's width and a wide desk the composer has the ring and a short model chip too.
+  const narrow = useMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)"), toolsHere = useMedia(COMPOSER_TOOLS_Q);
+  const phone = narrow && !guestPage();
+  const stopNow = phone && busy && !content;
   // A file waiting: what goes is a message with its file, never a command (no palette, no command line). #2855: a guest's
   // palette offers only what it may run on this agent — the table's "anyone" commands (its status frame's `commands`).
   const guest = guestPage();
@@ -1027,12 +1447,139 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
   const machineUnavailable = !!inst?.machine_id && inst.machine_status !== "online";
   const sendingBlocked = machineUnavailable || inst?.native_blocked || inst?.native_busy || (busy && !supportsInstanceFeature(inst,"send_while_busy"));
   const palette0 = !commandsSupported || files.length || closedFor === value || (guest && !guestAllowed.length) ? null : paletteFor(value, guestAllowed || undefined);
-  // M-2738 (D3): /update is the fleet's, not the agent's: offered (never to a guest) and it opens the app's Update dialog.
+  // M-2738 (D3): /update is the fleet's, not the agent's: offered (never to a guest). M-3967: it opens the update card.
   const palette = palette0 && !guest && UPDATE_COMMAND.name.startsWith(value.slice(1)) ? [...palette0, UPDATE_COMMAND] : palette0;
   const pick = palette && palette.length ? palette[Math.min(sel, palette.length - 1)] : null;
   useEffect(() => { if (focused && input.current) input.current.focus(); }, [name]);
   useEffect(() => { refreshTourSpot(); });
   const setValue = (v) => { store.setDraft(name, v); setSel(0); tick(n => n + 1); };
+  // A `#` at the caret offers the task cards (what the board has: its number, title, status); Enter or Tab put the
+  // number in, Esc closes the list, the arrow keys choose. The caret is read from the box as the page draws (a key that only
+  // moves it redraws: the box's keyup and click, below). Not for a guest (no board), a command line, or an IME still composing.
+  const [refSel, setRefSel] = useState(0);
+  const [refResult, setRefResult] = useState(null);
+  const [refClosed, setRefClosed] = useState(null);    // the draft the list was closed on (Esc); it opens again on change
+  const refCaret = useRef(null);                       // where the caret goes once a chosen number is in the box
+  const box = input.current;
+  // While a chosen number is on its way into the box the caret is where it will be (the box still has the old text's caret until the page has drawn it).
+  const caret = refCaret.current !== null ? refCaret.current : box && typeof box.selectionStart === "number" ? box.selectionStart : value.length;
+  const refAt = taskRefIndex && !guest && !bindings.composing ? taskRefAt(value, caret) : null;
+  const refKey = refAt ? `${refAt.start}:${refAt.query}` : "";
+  const refItems = refResult?.key === refKey ? refResult.items : [];
+  const refOpen = !!refAt && refClosed !== value && refItems.length > 0;
+  const refPick = Math.min(refSel, Math.max(refItems.length - 1, 0));
+  // M-4159: an `@` at the caret offers the agents — the sidebar's own roster (a guest's is only its granted agents: the
+  // server filters its status) — then, never on a guest page, the people seen in this fleet's chats (GET /ui/people, an
+  // admin's only). Not on a command line, and nothing while an IME is still composing.
+  const [menSel, setMenSel] = useState(0);
+  const [menClosed, setMenClosed] = useState(null);    // the draft the menu was closed on (Esc); it opens again on change
+  const [people, setPeople] = useState(() => (peopleIndex ? peopleIndex.current() : []));
+  const menAt = !bindings.composing && !/^\s*\//.test(value) ? chatMentionAt(value, caret) : null;
+  const menRows = menAt ? mentionRows({ instances: app.instances, people: guest ? [] : people, query: menAt.query }) : [];
+  const menOpen = !!menAt && !refOpen && menClosed !== value && menRows.length > 0;
+  const menPick = Math.min(menSel, Math.max(menRows.length - 1, 0));
+  useEffect(() => {
+    if (!menAt || guest || !peopleIndex) return undefined;
+    let live = true;
+    peopleIndex.load().then((names) => { if (live) setPeople(names); });
+    return () => { live = false; };
+  }, [!!menAt]);
+  useEffect(() => { setMenSel(0); }, [menAt ? `${menAt.start}:${menAt.query}` : ""]);
+  // The list scrolls when it is taller than the room above the box: the row the arrows reach is kept in view, and the bottom
+  // fades while more rows are below (a row cut by a few px read as the end of the list).
+  const menList = useRef(null);
+  const [menMore, setMenMore] = useState(false);
+  const [menRoomless, setMenRoomless] = useState(false);
+  const menLive = menOpen && !menRoomless;             // the menu the box drives (shown, with room for a row)
+  useEffect(() => { if (!menOpen) setMenRoomless(false); }, [menOpen]);
+  const syncMenMore = () => { const el = menList.current; const more = !!el && mentionListHasMore(el); setMenMore((was) => (was === more ? was : more)); };
+  // The list's height: never more than the room between the top of what is visible (the panel's header, or the visible
+  // view's top) and the menu's bottom edge, which sits over the composer however tall the draft, a reply bar or the files make
+  // it (Prism #4810: a fixed allowance let the first rows go above the view); and when more rows remain, snapped so its
+  // bottom cuts the last row it shows through its text.
+  const snapMenu = () => {
+    const el = menList.current;
+    if (!el || typeof getComputedStyle !== "function") return;
+    el.style.removeProperty("--men-snap");               // CSSOM: the page's CSP allows no style attribute; app.css keeps the view's cap too
+    const cs = getComputedStyle(el), inset = parseFloat(cs.borderTopWidth) || 0, bottom = parseFloat(cs.borderBottomWidth) || 0;
+    const head = el.closest(".p-chat, .pane, .shell")?.querySelector(".panel-head")?.getBoundingClientRect();
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const rows = [...el.querySelectorAll("li[role=option]")].map((li) => ({ top: li.offsetTop, height: li.offsetHeight }));
+    const h = mentionMenuHeight({ cssCap: el.offsetHeight, menuBottom: el.getBoundingClientRect().bottom,
+      viewTop: Math.max(vv ? vv.offsetTop || 0 : 0, head ? head.bottom : 0), rows, inset, full: el.scrollHeight + inset + bottom });
+    if (h != null) el.style.setProperty("--men-snap", `${h}px`);
+    // Prism #4810: no room for even one row's text — the menu steps aside (laid out but hidden, so it can be measured again)
+    // and the box is a plain box: not a combobox, and Enter/Tab/the arrows are its own. It comes back when the room does.
+    const roomless = !mentionMenuShowsRow({ height: h, cssCap: el.offsetHeight, rows, inset });
+    setMenRoomless((was) => (was === roomless ? was : roomless));
+  };
+  useLayoutEffect(() => {
+    snapMenu();
+    const el = menList.current;
+    if (el) { const opt = el.querySelector('[aria-selected="true"]'); if (opt) keepMentionInView(el, opt); }
+    syncMenMore();
+  }, [menOpen, menPick, menRows.length, menRows.map((r) => r.key).join("\n"), value]);
+  useEffect(() => {
+    // The room changes without a render of this menu: the keyboard rising or the view panned (the visible view), a turn, the
+    // composer box growing or shrinking (its draft's lines, a reply bar, files). Judged again a frame later — the shell sets
+    // --view-h (app-shell.js) on the same resize. The menu is out of the box's flow, so its own snap never resizes the box.
+    const el = menList.current;
+    if (!menOpen || !el) return undefined;
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    let frame = 0;
+    const raf = window.requestAnimationFrame?.bind(window) || ((f) => setTimeout(f, 16)), caf = window.cancelAnimationFrame?.bind(window) || clearTimeout;
+    const again = () => { caf(frame); frame = raf(() => { snapMenu(); syncMenMore(); }); };
+    window.addEventListener?.("resize", again);
+    vv?.addEventListener?.("resize", again);
+    vv?.addEventListener?.("scroll", again);
+    const ro = typeof ResizeObserver === "function" && bindings.box.current ? new ResizeObserver(again) : null;
+    ro?.observe(bindings.box.current);
+    return () => { caf(frame); ro?.disconnect(); window.removeEventListener?.("resize", again); vv?.removeEventListener?.("resize", again); vv?.removeEventListener?.("scroll", again); };
+  }, [menOpen]);
+  useEffect(() => {
+    const el = menList.current;
+    if (!menOpen || !el || typeof ResizeObserver !== "function") return undefined;
+    const ro = new ResizeObserver(() => syncMenMore());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [menOpen]);
+  useEffect(() => {
+    if (!refAt) { setRefResult(null); return undefined; }
+    let live = true;
+    const timer = setTimeout(() => { taskRefIndex.suggest(refAt.query).then((items) => { if (live) { setRefResult({ key: refKey, items }); setRefSel(0); } }); }, refAt.query ? 120 : 0);
+    return () => { live = false; clearTimeout(timer); };
+  }, [refKey]);
+  useEffect(() => {
+    const el = input.current;
+    if (!el || typeof el.addEventListener !== "function") return undefined;   // the `#` list and the `@` menu (M-4159) follow the caret
+    const moved = (e) => { if (e.type === "click" || /^(Arrow(Left|Right)|Home|End)$/.test(String(e.key || ""))) tick((n) => n + 1); };
+    el.addEventListener("keyup", moved); el.addEventListener("click", moved);
+    return () => { el.removeEventListener("keyup", moved); el.removeEventListener("click", moved); };
+  }, [input.current]);
+  useEffect(() => {    // after a chosen number is in the box, the caret goes behind it
+    const c = refCaret.current;
+    if (c === null) return;
+    refCaret.current = null;
+    const el = input.current;
+    if (el) try { el.focus(); el.setSelectionRange(c, c); } catch { /* no selection API */ }
+  });
+  // Task rows keep their own interaction; only exact marked background surfaces opt into strip focus.
+  const chooseRef = (v) => {
+    if (!v || !refAt) return;
+    recordEdit(input.current);                         // #2342: a step Ctrl+Z goes back from
+    const r = insertTaskRef(value, refAt, caret, v.code);
+    refCaret.current = r.caret;
+    setValue(r.text);
+  };
+  const chooseMention = (row) => {
+    // Never mid-composition, whatever picked it (a key, a tap, a click): the draft and caret this render has are from before
+    // the IME started, and its text would be lost (Prism #4810). compositionstart does not render, so this is the only gate.
+    if (!row || !menAt || bindings.composing || !menLive) return;
+    recordEdit(input.current);                         // #2342: a step Ctrl+Z goes back from
+    const r = insertChatMention(value, menAt, caret, row, menRows.map((x) => x.insert));
+    refCaret.current = r.caret;
+    setValue(r.text);
+  };
   // #1269: a command line runs the command (POST /ui/command); anything else — "/" included — is sent as before.
   // The draft is consumed only by a command that starts: one still out keeps the new line in the composer (#1476 review).
   const runLine = (cmd) => {
@@ -1045,7 +1592,7 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
   // `o.steer` (AGEND-279): Ctrl+Enter or the Interject button while the agent works — the message goes into the running turn.
   const submit = (o = {}) => {
     // M-2738 (D3): AgEnD's own Update, whatever the agent's runtime can take (it never reaches the agent).
-    if (!guest && !files.length && isUpdateLine(value)) { setValue(""); openUpdateDialog(); return; }
+    if (!guest && !files.length && isUpdateLine(value)) { setValue(""); void openUpdateCard(); return; }
     if (sendingBlocked) return;
     if (!attachmentsSupported && files.length) { toast(t("chat.runtimeNoAttachments"),false); return; }
     if (!commandsSupported && parseCommandLine(value)) { toast(t("chat.runtimeNoCommands"),false); return; }
@@ -1067,6 +1614,20 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
     store.send(name, o.steer ? { steer: true } : undefined);
   };
   const onKeyDown = (e) => {
+    // M-4159: while an IME composes (Chinese, Japanese…) its keys are its own — the arrows move its candidates and Enter
+    // commits one; some engines report that Enter as keyCode 229 with isComposing already false (the Hub menu's M-4037 rule).
+    if (menLive && !(e.isComposing || e.keyCode === 229 || bindings.composing)) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setMenSel((n) => (Math.min(n, menRows.length - 1) + (e.key === "ArrowDown" ? 1 : menRows.length - 1)) % menRows.length); return; }
+      // On a touch screen Enter is a new line (the row is tapped); anywhere else it, and Tab, put the highlighted row in.
+      if (((e.key === "Enter" && !touchScreen()) || e.key === "Tab") && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); chooseMention(menRows[menPick]); return; }
+      if (e.key === "Escape") { e.preventDefault(); setMenClosed(value); return; }
+    }
+    if (refOpen) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setRefSel((n) => (Math.min(n, refItems.length - 1) + (e.key === "ArrowDown" ? 1 : refItems.length - 1)) % refItems.length); return; }
+      // On a touch screen Enter is a new line (the list is tapped); anywhere else it, and Tab, put the highlighted card in.
+      if (((e.key === "Enter" && !touchScreen()) || e.key === "Tab") && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.isComposing) { e.preventDefault(); chooseRef(refItems[refPick]); return; }
+      if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); setRefClosed(value); return; }
+    }
     if (palette && palette.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       e.preventDefault();
       setSel((n) => (Math.min(n, palette.length - 1) + (e.key === "ArrowDown" ? 1 : palette.length - 1)) % palette.length);
@@ -1089,17 +1650,33 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
   };
   const paletteId = ids.cmdPalette || "cmdPalette";
   const optId = (c) => ids.cmdPalette ? `${ids.cmdPalette}-${c.name}` : `cmd-${c.name}`;
-  return html`<div class="composer-box" ref=${bindings.box}>
+  const refListId = `${paletteId}-tasks`, refOptId = (v) => `${refListId}-${v.code}`;
+  const menListId = `${paletteId}-mentions`, menOptId = (row) => `${menListId}-${menRows.indexOf(row)}`;
+  return html`<div class="composer-box" data-composer-focus ref=${bindings.box}>
     ${machineUnavailable ? html`<p class="note runtime-machine-unavailable" role="status">${t(inst.machine_status === "revoked" ? "chat.machineRevokedHint" : "chat.machineUnavailable",machineName(inst.machine_id,inst.machine_name))}</p>` : null}
     ${inst?.native_busy && !busy && !inst?.native_blocked ? html`<p class="note" role="status">${t("chat.nativeBusy")}</p>` : null}
-    ${!guestPage() && supportsInstanceFeature(inst,"commands") ? html`<div class="model-entry-row" role="group" aria-label=${mw("model")}>
-      <button type="button" class="btn btn-sm" onClick=${() => inst?.runtime === "windows" ? navigate(sectionPath("agents")) : store.runCommand(name, "backend", "", { alive: () => lease.current() })}>${backendLabel(inst?.backend)} ▾</button>
-      <button type="button" class="btn btn-sm" onClick=${() => store.runCommand(name, "model", "", { alive: () => lease.current() })}>${modelLabel(inst?.model || modelText(inst || {}))} ▾</button></div>` : null}
     ${palette ? html`<ul data-trust="palette" class="cmd-palette" id=${paletteId} role="listbox" aria-label=${t("chat.cmdCommands")}>
       ${palette.length ? palette.map((c) => html`<li key=${c.name} id=${optId(c)} role="option" aria-selected=${c === pick ? "true" : "false"}
           class=${c === pick ? "on" : ""} onMouseDown=${(e) => { e.preventDefault(); complete(c); }}>
           <span class="cmd-name mono">/${c.name}${c.arg ? html` <span class="cmd-arg">${c.arg}</span>` : null}</span><span class="cmd-desc">${t(`chat.cmd_${c.name}`)}</span></li>`)
         : html`<li class="cmd-none" role="option" aria-selected="false">${t(guest ? "chat.cmdNotGuests" : "chat.cmdNotCommand")}</li>`}
+    </ul>` : null}
+    ${refOpen ? html`<ul data-trust="palette" class="cmd-palette task-ref-list" id=${refListId} role="listbox" aria-label=${t("taskref.pickHint")}>
+      ${refItems.map((v, i) => html`<li key=${v.code} id=${refOptId(v)} role="option" tabindex="-1" aria-selected=${i === refPick ? "true" : "false"}
+          class=${i === refPick ? "on" : ""} onMouseDown=${(e) => { e.preventDefault(); chooseRef(v); }}>
+          <span class="cmd-name mono">${v.code}</span><span class="cmd-desc">${v.title}</span>
+          <span class=${`tb-pill st-${v.status}`}>${t(`taskref.s.${v.status}`)}</span></li>`)}
+    </ul>` : null}
+    ${menOpen ? html`<ul data-trust="palette" ref=${menList} class=${`cmd-palette mention-menu${menMore ? " men-more" : ""}${menRoomless ? " men-roomless" : ""}`} aria-hidden=${menRoomless ? "true" : undefined} id=${menListId} role="listbox"
+      aria-label=${t("mention.list")} onScroll=${syncMenMore}>
+      ${menRows.map((row, i) => html`${i === 0 || menRows[i - 1].kind !== row.kind
+          ? html`<li key=${`h:${row.kind}`} class="men-head" role="presentation" aria-hidden="true">${t(row.kind === "agent" ? "mention.agents" : "mention.people")}</li>` : null}
+        <li key=${row.key} id=${menOptId(row)} role="option" tabindex="-1" aria-selected=${i === menPick ? "true" : "false"}
+          class=${`${row.kind === "person" ? "men-person" : "men-agent"}${i === menPick ? " on" : ""}`} onMouseDown=${(e) => { e.preventDefault(); chooseMention(row); }}>
+          ${row.kind === "agent"
+            ? html`<span class="cmd-name"><span class=${`dot ${mentionDotClass(dotState(row.inst, s.exec[row.insert], null))}`} aria-hidden="true"></span><span class="men-label">${row.label}</span></span>
+              <span class="cmd-desc"><span class="mono">@${row.insert}</span><span class="sr-only"> · ${t("mention.agent")} · ${dotLabel(dotState(row.inst, s.exec[row.insert], null))}</span></span>`
+            : html`<span class="cmd-name"><span class="dot men-nodot" aria-hidden="true"></span><span class="men-label">${row.label}</span><span class="sr-only"> · ${t("mention.person")}</span></span>`}</li>`)}
     </ul>` : null}
     ${reply ? html`<div class="reply-bar" data-trust="composer" role="status">
       <span class="reply-mark" aria-hidden="true"><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></span><span class="reply-label">${t("chat.replyingTo", reply.sender)}</span>
@@ -1108,11 +1685,35 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
     </div>` : null}
     ${files.length ? html`<div class="pending-files">${files.map((f, i) => html`<${FileChip} bindings=${bindings} key=${`${f.name}-${i}`} f=${f} i=${i} name=${name} />`)}</div>` : null}
     <${ComposerInput} inputRef=${input} ids=${ids} value=${value} placeholder=${t("chat.composerPlaceholder", label)} onValue=${setValue}
-      onKeyDown=${onKeyDown} onPaste=${onPaste} controls=${palette ? paletteId : undefined} expanded=${!!palette} activeDescendant=${pick ? optId(pick) : undefined}
+      onKeyDown=${onKeyDown} onPaste=${onPaste} controls=${palette ? paletteId : refOpen ? refListId : menLive ? menListId : undefined} expanded=${!!palette || refOpen || menLive}
+      activeDescendant=${pick ? optId(pick) : refOpen ? refOptId(refItems[refPick]) : menLive ? menOptId(menRows[menPick]) : undefined}
       attach=${attachmentsSupported ? { title: t("chat.attachTitle"), onFiles: (list) => store.addFiles(name, list) } : null}
       stop=${HIDDEN_STOP}
-      send=${{ hidden: false, disabled: !content || sendingBlocked, label: t("chat.send"), onClick: () => submit() }} />
+      tools=${toolsHere && !narrow && !guestPage() ? html`<${ComposerTools} name=${name} inst=${inst} lease=${lease} short=${true} />` : null}
+      send=${stopNow ? { hidden: false, stop: true, disabled: !!s.cancelling[name], label: t("chat.stopReply"), title: t("chat.stopReplyTitle"), onClick: () => store.cancelReply(name) }
+        : { hidden: false, disabled: !content || sendingBlocked, label: t("chat.send"), onClick: () => submit() }} />
     </div>`;
+}
+
+/**
+ * M-3115 (phone v2): beside the box — the context's ring (from 50%; amber from 70%: /ctx, its use, model and effort) and
+ * one picker for the model and its effort (/model: a phone's list opens each model's efforts) that shows the model (its
+ * name says the effort too; the row leaves the box its room). The backend stays in
+ * Details. The ring's fill is painted through the CSSOM (no inline style attribute under the page's CSP).
+ */
+function ComposerTools({ name, inst, lease, short = false }) {
+  const run = (command) => store.runCommand(name, command, "", { alive: () => lease.current() });
+  const pct = inst?.context_pct == null ? null : Math.round(inst.context_pct);
+  const effort = supportsInstanceFeature(inst, "effort") && effortChip(inst) ? effortWord(effortChip(inst)) : null;
+  const full = modelLabel(inst?.model || modelText(inst || {}));
+  const model = short ? shortModelName(full) : full;
+  const pickLabel = effort ? `${full} · ${effort}` : full;   // the whole name is its title and accessible name
+  return html`<span class="composer-tools">
+    ${pct != null && pct >= 50 ? html`<button type="button" class=${`ctx-ring${pct >= 70 ? " warn" : ""}`} ref=${(el) => el?.style?.setProperty("--pct", String(pct))}
+      title=${t("chat.chipContext", pct)} aria-label=${t("chat.chipContext", pct)} onClick=${() => run("ctx")}><span class="ctx-dial" aria-hidden="true"><span class="ctx-pct">${pct}</span></span></button>` : null}
+    ${supportsInstanceFeature(inst, "commands") ? html`<button type="button" class="composer-pick" title=${t("chat.chipModel", pickLabel)} aria-label=${t("chat.chipModel", pickLabel)}
+      onClick=${(e) => { if (inst?.runtime === "windows") navigate(sectionPath("agents")); else { noteModelMenuAnchor(e.currentTarget); run("model"); } }}><b>${model}</b><span class="chev" aria-hidden="true">⌄</span></button>` : null}
+  </span>`;
 }
 
 function FileChip({ f, i, name, bindings }) {
@@ -1133,7 +1734,7 @@ function FileChip({ f, i, name, bindings }) {
 
 // ── Dialogs ──
 
-function DeleteDialog({ name, inst, onClose }) {
+function DeleteDialog({ name, inst, onClose, onDeleted = () => navigate("/ui") }) {
   // The dialog's own lease: it ends when the dialog goes (closed, or the chat left for another page). The delete
   // may still finish on the server, and says so, but a dialog that is gone never closes or navigates the page the
   // person is on now (#1425 review).
@@ -1160,7 +1761,7 @@ function DeleteDialog({ name, inst, onClose }) {
     if (handedOver || !lease.current()) return;
     setBusy(false);
     onClose();
-    navigate("/ui");
+    onDeleted();
   }
   return html`<${Dialog} title=${t("chat.deleteTitle", name)} onClose=${onClose} busy=${busy}
     actions=${html`<button type="button" class="btn" onClick=${onClose} disabled=${busy}>${t("chat.cancel")}</button>
@@ -1172,3 +1773,44 @@ function DeleteDialog({ name, inst, onClose }) {
   </${Dialog}>`;
 }
 ChatPanel.workspaceVersion = 1;
+
+/** Session-only injection: public InstanceNav never imports this module. */
+export function SidebarChatMenu({ inst, context, onClose, favorite = null }) {
+  const name = inst.name || inst.instance_name, lease = useLease(`sidebar-menu:${name}`);
+  const [phase, setPhase] = useState("menu");
+  const [, redraw] = useState(0);
+  const wide = useStore(chatWide).on;
+  useStore(themesStore); useStore(activityInfoStore); useStore(activityPrefs);
+  const auth = useWebAuthorization(), card = useCard(name, inst.card_v);
+  const pinCount = usePins(name).pins?.length || 0;
+  useEffect(() => store?.subscribe(target => { if (target === name) redraw(n => n + 1); }), [name]);
+  useEffect(() => {
+    if (phase !== "menu" || !activityShown() || activityInfo(name)?.level !== undefined) return;
+    const feed = observeActivity(name, { changed: () => feed.stop(), wantThinking: () => activityPrefs.get().thinking });
+    feed.start(); return () => feed.stop();
+  }, [name, phase, activityPrefs.get().on]);
+  const command = store?.state.commands[name];
+  useEffect(() => { if ((phase === "command" && !command) || (phase === "card" && !card)) setPhase(null); }, [phase, command, card]);
+  useEffect(() => { if (!phase) onClose(); }, [phase]);
+  const items = chatAgentMenuItems({ name, inst, wide, pinCount, onPins: () => setPhase("pins"), onDelete: () => setPhase("delete") });
+  const run = command => { setPhase("command"); void store.runCommand(name, command, "", { alive: () => lease.current() && !guestPage() }); };
+  const dismiss = () => setPhase(null);
+  const chat = { card: !!card, onCard: () => setPhase("card"),
+    ...(supportsInstanceFeature(inst, "commands") ? { onModel: () => run("model"),
+      modelText: `${shortModelName(modelLabel(inst.model || modelText(inst)))}${supportsInstanceFeature(inst, "effort") && effortChip(inst) ? ` · ${effortChip(inst)}` : ""}`,
+      onBackend: () => inst.runtime === "windows" ? navigate(sectionPath("agents")) : run("backend"), backendText: backendLabel(inst.backend) } : {}) };
+  return html`${phase === "menu" ? narrowScreen()
+    ? html`<${AgentSheet} name=${name} inst=${inst} current="chat" items=${items} extra=${[favorite, items.find(item => item?.key === "splitChat")].filter(Boolean)} chat=${chat} targetLabel=${inst.display_name || name}
+        verifiedUntil=${auth.st?.state === "verified" ? auth.st.until : null} onUsage=${() => setPhase("usage")} onClose=${dismiss} />`
+    : html`<${Menu} cls="agent-menu" fit=${true} topLayer=${true} ownerKey=${name} context=${{...context, onClose: dismiss}} items=${[favorite, ...items]} label=${t("agentRow.actions", inst.display_name || name)} />` : null}
+    ${phase === "delete" ? html`<${DeleteDialog} name=${name} inst=${inst} onClose=${dismiss}
+      onDeleted=${() => { if (navStore.get().route?.instance === name) navigate("/ui"); }} />` : null}
+    ${phase === "pins" ? html`<${PinsDialog} name=${name} onClose=${dismiss} onJump=${pin => { dismiss(); navigate(`${chatPath(name)}#m=${encodeURIComponent(pin.key)}`); }} />` : null}
+    ${phase === "usage" ? html`<${UsageDialog} owner=${`chat:${name}`} onClose=${dismiss} />` : null}
+    ${phase === "card" && card ? html`<${Dialog} title=${t("card.label", inst.display_name || name)} onClose=${dismiss}><${IdentityCard} name=${name} card=${card} compact=${true} /></${Dialog}>` : null}
+    ${phase === "command" && command ? usesModelMenu(command)
+      ? html`<${CommandCard} name=${name} lease=${lease} />`
+      : html`<${Dialog} title=${inst.display_name || name} onClose=${() => { store.dismissCommand(name); dismiss(); }}><${CommandCard} name=${name} lease=${lease} /></${Dialog}>` : null}`;
+}
+
+SidebarChatMenu.contextVersion = Menu.contextVersion === 1 && AgentSheet.sidebarTargetVersion === 1 ? 1 : 0;

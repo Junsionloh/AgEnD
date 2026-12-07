@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { CodexBackend } from "../src/backend/codex.js";
+import { createNativePaneBackend } from "../src/backend/native-pane.js";
 
 /**
  * Regression for the silent message loss reported on a codex instance
- * (doupo-server-codex, 2026-09-14): after a wake, two messages sat UNSUBMITTED
+ * (games-server-codex, 2026-09-14): after a wake, two messages sat UNSUBMITTED
  * in the codex input row while the daemon reported idle and the channel showed
  * ✅ — a single manual Enter flushed both and the instance went straight to
  * work. There was no WARN or ERROR anywhere in the stranded window, which is
@@ -39,8 +40,8 @@ const STRANDED_SINGLELINE = pane("codex-stranded-singleline");
 
 const BODY = "減法設計驗證用的投遞測試訊息，請忽略不要回覆。";
 const MESSAGE_MULTILINE =
-  `[from:agend-dev-claude-t1519896892392083558] ${BODY}\n(message_id: m-1 | correlation_id: cid-1789356482291-pjykib)`;
-const MESSAGE_SINGLELINE = `[from:agend-dev-claude-t1519896892392083558] ${BODY}`;
+  `[from:core-dev] ${BODY}\n(message_id: m-1 | correlation_id: cid-1789356482291-pjykib)`;
+const MESSAGE_SINGLELINE = `[from:core-dev] ${BODY}`;
 
 /**
  * Codex while it is working, with our message accepted into its OWN queue —
@@ -52,7 +53,7 @@ const MESSAGE_SINGLELINE = `[from:agend-dev-claude-t1519896892392083558] ${BODY}
 const NATIVE_QUEUE_ACCEPTED = [
   "• Working (15s • esc to interrupt)",
   "• Messages to be submitted after next tool call (press esc to interrupt and send immediately)",
-  "  ↳ [from:agend-dev-claude-t1519896892392083558] 減法設計驗證用的投遞…",
+  "  ↳ [from:core-dev] 減法設計驗證用的投遞…",
   "› Ask Codex to do anything",
   "  Context 63% left",
 ].join("\n");
@@ -60,7 +61,7 @@ const NATIVE_QUEUE_ACCEPTED = [
 /** Codex after it submitted our message: transcript echo above, input row free. */
 const SUBMITTED = [
   "• You have 1 usage limit reset available. Run /usage to use one.",
-  `› [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+  `› [from:core-dev] ${BODY}`,
   "  (message_id: m-1 | correlation_id: cid-1789356482291-pjykib)",
   "• Working (1s • esc to interrupt)",
   "› Ask Codex to do anything",
@@ -78,7 +79,7 @@ const RESUMING_WITH_MESSAGE = [
   "╰─────────────────────────────────────────────╯",
   "  Resuming session…",
   "",
-  `› [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+  `› [from:core-dev] ${BODY}`,
   "  (message_id: m-1 | correlation_id: cid-1789438369044-j7krk0)",
   "",
   "  ? for shortcuts",
@@ -133,7 +134,7 @@ interface Harness {
   dir: string;
 }
 
-function makeHarness(): Harness {
+function makeHarness(mode: "codex" | "native" = "codex"): Harness {
   const dir = mkdtempSync(join(tmpdir(), "agend-codex-strand-"));
   writeFileSync(join(dir, "window-id"), "@19");
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -144,7 +145,8 @@ function makeHarness(): Harness {
     context_guardian: { grace_period_ms: 600_000, max_age_hours: 0 },
     hang_detector: { enabled: false, timeout_minutes: 10, idle_debounce_ms: 10 },
     log_level: "silent",
-  } as any, dir, false, new CodexBackend(dir) as any, undefined, { child: () => logger } as any) as any;
+  } as any, dir, false, (mode === "native" ? createNativePaneBackend("codex", () => ({ sessionId: null, contextPercentage: null, statusLineItems: ["context-remaining"], resumes: false })) : new CodexBackend(dir)) as any, undefined, { child: () => logger } as any) as any;
+  if (mode === "native") daemon.nativePaneLifecycle = { current: () => true, mcpProof: () => "alive" };
 
   const state: Harness["state"] = { pane: BUSY_BEFORE_PASTE, idle: false, outputSince: true };
   // A redelivery that actually lands paints the message; the first paste in
@@ -221,7 +223,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.idle = true;
     h.state.pane = READY_WITH_CHROME;
     h.state.afterPaste = [
-      "› [from:agend-dev-claude-t1519896892392083558] " + BODY,
+      "› [from:core-dev] " + BODY,
       "  (message_id: m-1 | correlation_id: cid-1789356482291-pjykib)",
       "• Working (1s • esc to interrupt)",
       READY_WITH_CHROME,
@@ -489,8 +491,8 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     expect(h.events).toContain("message_confirmed");
   });
 
-  it("submits a positively identified old Codex strand before pasting the next message", async () => {
-    const h = makeHarness(); dirs.push(h.dir);
+  it.each(["codex", "native"] as const)("submits a positively identified old Codex strand before pasting the next message (%s)", async mode => {
+    const h = makeHarness(mode); dirs.push(h.dir);
     h.state.idle = true;
     h.state.pane = STRANDED_MULTILINE.replaceAll("m-1", "old-1");
     h.state.afterPaste = STRANDED_MULTILINE;
@@ -500,6 +502,8 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
       h.state.pane = enters === 1 ? READY_EMPTY : SUBMITTED;
       return true;
     });
+    const beforePastes: string[] = [];
+    h.paste.mockImplementation(async () => { beforePastes.push(h.state.pane); h.state.pane = STRANDED_MULTILINE; return true; });
 
     const ok = await settle(h.daemon.deliverMessage(MESSAGE_MULTILINE, STATUS, { submissionId: "m-1" }));
 
@@ -507,6 +511,41 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     expect(h.paste).toHaveBeenCalledTimes(1);
     expect(h.enter).toHaveBeenCalledTimes(2);
     expect(h.enter.mock.invocationCallOrder[0]).toBeLessThan(h.paste.mock.invocationCallOrder[0]);
+    expect(beforePastes).toEqual([READY_EMPTY]);
+  });
+
+  it.each(["codex", "native"] as const)("#4019: a retained old strand blocks every new paste if its recovery Enter is swallowed (%s)", async mode => {
+    const h = makeHarness(mode); dirs.push(h.dir); h.state.idle = true;
+    h.state.pane = STRANDED_MULTILINE.replaceAll("m-1", "old-1"); h.enter.mockResolvedValue(true);
+    expect(await settle(h.daemon.deliverMessage(MESSAGE_MULTILINE, STATUS, { submissionId: "m-1" }))).toBe(false);
+    expect(h.paste).not.toHaveBeenCalled(); expect(h.state.pane).toContain("old-1");
+  });
+
+  it.each(["codex", "native"] as const)("#4019: a next delivery neither submits nor appends to the restored human draft (%s)", async mode => {
+    const h = makeHarness(mode); dirs.push(h.dir); h.state.idle = true;
+    const restored = readFileSync(join(FIXTURES, "codex-readiness-4019/restored-draft.txt"), "utf8"); h.state.pane = restored;
+    expect(await settle(h.daemon.deliverMessage(MESSAGE_MULTILINE, STATUS, { submissionId: "m-1" }))).toBe(false);
+    expect(h.paste).not.toHaveBeenCalled(); expect(h.enter).not.toHaveBeenCalled(); expect(h.state.pane).toBe(restored);
+  });
+
+  it.each(["codex", "native"] as const)("#4019: a strand restored at the final baseline is not pasted over or submitted (%s)", async mode => {
+    const h = makeHarness(mode); dirs.push(h.dir); h.state.idle = true; h.state.pane = READY_EMPTY;
+    const baseline = h.daemon.capturePaneEvidence.bind(h.daemon);
+    vi.spyOn(h.daemon, "capturePaneEvidence").mockImplementation(async (signature: unknown) => {
+      h.state.pane = STRANDED_MULTILINE.replaceAll("m-1", "old-1"); return baseline(signature);
+    });
+    expect(await settle(h.daemon.deliverMessage(MESSAGE_MULTILINE, STATUS, { submissionId: "m-1" }))).toBe(false);
+    expect(h.paste).not.toHaveBeenCalled(); expect(h.enter).not.toHaveBeenCalled(); expect(h.state.pane).toContain("old-1");
+  });
+
+  it("#4019: native's last expected-screen read refuses a strand restored after the baseline", async () => {
+    const h = makeHarness("native"); dirs.push(h.dir); h.state.idle = true; h.state.pane = READY_EMPTY;
+    const baseline = h.daemon.capturePaneEvidence.bind(h.daemon);
+    vi.spyOn(h.daemon, "capturePaneEvidence").mockImplementation(async (signature: unknown) => {
+      const picture = await baseline(signature); h.state.pane = STRANDED_MULTILINE.replaceAll("m-1", "old-1"); return picture;
+    });
+    expect(await settle(h.daemon.deliverMessage(MESSAGE_MULTILINE, STATUS, { submissionId: "m-1" }))).toBe(false);
+    expect(h.paste).not.toHaveBeenCalled(); expect(h.enter).not.toHaveBeenCalled(); expect(h.state.pane).toContain("old-1");
   });
 
   // THE GATE. Reverting the success criterion to "the pasted text is visible in
@@ -559,7 +598,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.afterPaste = [
       "• You have 1 usage limit reset available. Run /usage to use one.",
       "› [system] an earlier notice whose Enter was dropped",
-      `  [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+      `  [from:core-dev] ${BODY}`,
       "  (message_id: m-1 | correlation_id: cid-1789356482291-pjykib)",
       "  Context 63% left",
     ].join("\n");
@@ -619,7 +658,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.idle = false;
     h.state.pane = [
       "• Working (9s • esc to interrupt)",
-      `› [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+      `› [from:core-dev] ${BODY}`,
       "  (message_id: m-0 | correlation_id: cid-older-delivery)",
       "› Ask Codex to do anything",
       "  Context 63% left",
@@ -643,7 +682,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.idle = false;
     const olderStranded = [
       "• Working (9s • esc to interrupt)",
-      `› [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+      `› [from:core-dev] ${BODY}`,
       "  (message_id: m-0 | correlation_id: cid-older-delivery)",
       "  Context 63% left",
     ].join("\n");
@@ -654,10 +693,10 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.afterSecondPaste = SUBMITTED; // the recovery paste lands
     const ok = await settle(h.daemon.deliverMessage(MESSAGE_MULTILINE, STATUS, { submissionId: "m-1" }));
 
-    // The older strand cannot confirm ours, but it also cannot prove our
-    // unique message was not accepted off-screen. No blind second paste.
-    expect(h.paste).toHaveBeenCalledTimes(1);
-    expect(h.events).not.toContain("message_failed");
+    // The observed old strand is occupied before any new bytes: reject this
+    // delivery there, rather than appending and then trying to attribute it.
+    expect(h.paste).not.toHaveBeenCalled();
+    expect(h.events).toContain("message_failed");
     expect(ok).toBe(false);
   });
 
@@ -687,7 +726,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.idle = false;
     const identicalOlderStrand = [
       "• Working (9s • esc to interrupt)",
-      `› [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+      `› [from:core-dev] ${BODY}`,
       "  Context 63% left",
     ].join("\n");
     h.state.pane = identicalOlderStrand;
@@ -699,8 +738,8 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.afterSecondPaste = [identicalOlderStrand, SUBMITTED].join("\n");
     const ok = await settle(h.daemon.deliverMessage(MESSAGE_SINGLELINE, STATUS, {}));
 
-    expect(h.paste, "the older strand is not ours to claim as delivered").toHaveBeenCalledTimes(1);
-    expect(h.events).not.toContain("message_failed");
+    expect(h.paste, "the older strand must not receive this delivery's bytes").not.toHaveBeenCalled();
+    expect(h.events).toContain("message_failed");
     expect(ok).toBe(false);
   });
 
@@ -716,7 +755,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     const bodyMentioningAnId = "inspect message_id: mentioned-by-user and report back";
     const older = [
       "• Working (9s • esc to interrupt)",
-      `› [from:agend-dev-claude-t1519896892392083558] ${bodyMentioningAnId}`,
+      `› [from:core-dev] ${bodyMentioningAnId}`,
       "  (message_id: m-0 | correlation_id: cid-older-delivery)",
       "› Ask Codex to do anything",
       "  Context 63% left",
@@ -726,7 +765,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
 
     h.state.afterSecondPaste = SUBMITTED; // the recovery paste lands
     const ok = await settle(h.daemon.deliverMessage(
-      `[from:agend-dev-claude-t1519896892392083558] ${bodyMentioningAnId}\n(message_id: m-1 | correlation_id: cid-now)`,
+      `[from:core-dev] ${bodyMentioningAnId}\n(message_id: m-1 | correlation_id: cid-now)`,
       STATUS,
       { submissionId: "m-1" },
     ));
@@ -747,7 +786,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     const repeated = "carry on with the migration and report back when it is done";
     h.state.pane = [
       "• Working (9s • esc to interrupt)",
-      `› [user:hanhanv via discord] ${repeated}`,
+      `› [user:example via discord] ${repeated}`,
       "  (message_id: old-1 | correlation_id: cid-older)",
       "› Ask Codex to do anything",
       "  Context 63% left",
@@ -755,7 +794,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     // Ours is submitted and echoed; the older copy has scrolled out of view.
     h.state.afterPaste = [
       "• You have 1 usage limit reset available. Run /usage to use one.",
-      `› [user:hanhanv via discord] ${repeated}`,
+      `› [user:example via discord] ${repeated}`,
       "  (message_id: new-1 | correlation_id: cid-now)",
       "• Working (1s • esc to interrupt)",
       "› Ask Codex to do anything",
@@ -763,7 +802,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     ].join("\n");
 
     h.daemon.pushChannelMessage(repeated, {
-      user: "hanhanv", source: "discord", chat_id: "c",
+      user: "example", source: "discord", chat_id: "c",
       message_id: "new-1", correlation_id: "cid-now",
     });
     await settle(Promise.resolve().then(async () => {
@@ -861,7 +900,7 @@ describe("codex native-queue handoff: text left in the input row is NOT a delive
     h.state.idle = false;
     h.state.pane = [
       "• Working (9s • esc to interrupt)",
-      `› [from:agend-dev-claude-t1519896892392083558] ${BODY}`,
+      `› [from:core-dev] ${BODY}`,
       "  (message_id: m-0 | correlation_id: cid-older-delivery)",
       "› Ask Codex to do anything",
       "  Context 63% left",

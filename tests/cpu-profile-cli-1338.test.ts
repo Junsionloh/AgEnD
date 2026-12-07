@@ -25,6 +25,7 @@ function harness() {
   const manager = {
     startCpuProfileControl: vi.fn(async () => {}),
     startSettingsConfirmationControl: vi.fn(async () => {}),
+    startOwnerAppControl: vi.fn(async () => {}),
     startEnvironmentCpuProfile: startProfile,
     startAll: vi.fn(async () => { order.push("fleet.start"); }),
     startInstance: vi.fn(async () => { order.push("instance.start"); }),
@@ -44,6 +45,7 @@ function harness() {
     loadFleetManager: async () => ({ FleetManager: class { constructor() { return manager; } } }),
     loadConfigModule: async () => ({ loadFleetConfig: () => ({ health_port: 1 }) }),
     fetch: vi.fn(async () => { throw new Error("No network (cold startup fixture)"); }), describeSignalSource: () => "test signal", Promise,
+    commitResumeAtStart: null,                                                                       // cli.ts module state (M-3770 2.5): no update resume
   });
   runInContext(script, context);
   const action = runInContext("action", context) as (instance?: string) => Promise<void>;

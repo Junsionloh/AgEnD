@@ -9,7 +9,11 @@
 import Database from "better-sqlite3";
 import { createHubAudit, HUB_AUDIT_MIGRATION } from "../../src/hub/audit/index.js";
 import { createHubUnitOfWork, hubTxDatabase } from "../../src/hub/db.js";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { HubCore } from "../../src/hub/http/core.js";
+import { HubSessions } from "../../src/hub/sessions.js";
+import { HubCatalogService } from "../../src/hub/catalog.js";
+import { validated, uuid } from "../../src/hub/validation.js";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { HubTransportStore, migrateHubTransportStore } from "../../src/hub/store.js";
 import { HubPairingService } from "../../src/hub/pairing.js";
@@ -23,12 +27,25 @@ export const WEB_ORIGIN = "https://hub.example.test";
 export const person = (): PersonKey => ({ realm: "corp", objectId: randomUUID() });
 
 export async function s3bRig(opts: { directory?: HubDirectory; now?: () => number; webOrigin?: string; administrator?: PersonKey; attachments?: boolean; realAudit?: boolean;
+  /** M-3951: the Hub's diagnostics log (with AGEND_HUB_SEND_TIMING=1, its send-phase timings). */
+  log?: (level: "info" | "warn", message: string, meta?: Record<string, unknown>) => void;
+  versionRegistry?: import("../../src/hub/published-version.js").PublishedVersionLookup;
   /** #3226 E: what the Hub shell says about previews (hubPreviewView); the smoke serves the /frame listener itself. */
   preview?: Readonly<import("../../src/hub/preview.js").HubPreviewView>;
   /** #3298 S-89: the group routes' control and welcome (absent: the routes 404 and the session has no mark). */
   groupHttp?: import("../../src/hub/group-policy/admin-api.js").GroupHttpDeps;
+  /** M-3533 R1: offer the room office (absent: its field and route are refused). */
+  roomOffice?: boolean;
   /** M-2682: Administration → This Hub (absent: its routes 404). */
-  hubSettings?: import("../../src/hub/http/deps.js").HubHttpDeps["hubSettings"] } = {}) {
+  hubSettings?: import("../../src/hub/http/deps.js").HubHttpDeps["hubSettings"];
+  /** M-3887: AgEnD on this Hub (absent: its routes 404 and the session lacks hub-self-update-v1). */
+  selfUpdate?: import("../../src/hub/http/deps.js").HubHttpDeps["selfUpdate"];
+  /** M-3887: a role authority (a delegated hub.admin); absent: the configured administrator only. */
+  management?: import("../../src/hub/http/deps.js").HubHttpDeps["management"];
+  /** M-3887: Roles mounted (with `management`, sessions' requireAdmin becomes management.require(…, "hub.admin")). */
+  roleAdmin?: import("../../src/hub/http/deps.js").HubHttpDeps["roleAdmin"];
+  /** M-3975: the people-search index (absent: its routes 404 and the session lacks people-index-v1). */
+  peopleIndex?: import("../../src/hub/directory/people-index.js").HubPeopleIndex } = {}) {
   const webOrigin = opts.webOrigin ?? WEB_ORIGIN;
   const db = new Database(":memory:");
   migrateHubTransportStore(db);
@@ -68,6 +85,8 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
   const content = {
     put(tx: HubTx, payload: { question?: string; answer?: string }) { if (realAudit) return realAudit.content.put(tx, payload); sql(tx); const ref = randomBytes(16).toString("hex"); contents.set(ref, { ...payload }); return ref; },
     get(ref: string) { if (realAudit) return realAudit.content.get(ref); const v = contents.get(ref); return v ? { ...v } : undefined; },
+    bindMessage(tx: HubTx, ref: string, messageId: string) { realAudit?.content.bindMessage(tx,ref,messageId); },
+    ...(realAudit ? { removeMessage: realAudit.content.removeMessage.bind(realAudit.content), removeContent: realAudit.content.removeContent.bind(realAudit.content), redactRoomContext: realAudit.content.redactRoomContext.bind(realAudit.content) } : {}),
   };
   let floor = 0;
   const store = new HubTransportStore(db, { floor: { read: () => floor, raise: (n) => { floor = n; } },
@@ -107,9 +126,9 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
     identity: { hubId, memberOrigin: "https://127.0.0.1:9", webOrigin, spkiSha256: "a".repeat(64), issuerPublicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString() },
     fenceFleet: () => {}, now: opts.now });
   const config = Object.freeze({ hubId, name: "Team Hub", memberOrigin: "https://127.0.0.1:9", webOrigin, administrator: admin });
-  const httpDeps: Parameters<typeof createHubHttp>[0] = { uow, audit, directory, pairing, store, config, issuer, content, ...(attachments ? { attachments } : {}), ...(opts.preview ? { preview: opts.preview } : {}), ...(opts.groupHttp ? { groupHttp: opts.groupHttp } : {}), ...(opts.hubSettings ? { hubSettings: opts.hubSettings } : {}),
+  const httpDeps: Parameters<typeof createHubHttp>[0] = { versionRegistry: opts.versionRegistry, uow, audit, directory, pairing, store, config, issuer, content, ...(attachments ? { attachments } : {}), ...(opts.preview ? { preview: opts.preview } : {}), ...(opts.groupHttp ? { groupHttp: opts.groupHttp } : {}), ...(opts.hubSettings ? { hubSettings: opts.hubSettings } : {}), ...(opts.selfUpdate ? { selfUpdate: opts.selfUpdate } : {}), ...(opts.management ? { management: opts.management } : {}), ...(opts.roleAdmin ? { roleAdmin: opts.roleAdmin } : {}), ...(opts.roomOffice ? { roomOffice: true } : {}), ...(opts.peopleIndex ? { peopleIndex: opts.peopleIndex } : {}),
     transport: () => (transportOn && enabled ? transport : null), refreshAuthorization: () => {},
-    current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), now: opts.now };
+    current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), now: opts.now, ...(opts.log ? { log: opts.log } : {}) };
   let http = createHubHttp(httpDeps, sql);
 
   const server: Server = createServer((req, res) => { if (!http.handle(req, res)) { res.writeHead(404); res.end("fleet-404"); } });
@@ -132,6 +151,20 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
     let json: any = null; try { json = JSON.parse(text); } catch { /* not json */ }
     return { status: r.status, json, text, headers: r.headers };
   };
+  // Seed chat fixtures through the grant service. The removed owner HTTP endpoints are never intercepted by call().
+  const setupCore = new HubCore(httpDeps, sql);
+  const setupSessions = new HubSessions(setupCore);
+  const setupCatalog = new HubCatalogService(setupCore);
+  const ownerContext = (b: Browser) => setupSessions.context({ headers: { cookie: b.cookie } } as IncomingMessage);
+  const fixtureGrant = async (b: Browser, input: Parameters<HubCatalogService["grant"]>[1]) => {
+    const grant = await setupCatalog.grant(ownerContext(b), input);
+    return { status: 200, json: { grant } };
+  };
+  const fixtureRevokeGrant = async (b: Browser, grantId: string, revision: number) => {
+    await setupCatalog.revokeGrant(ownerContext(b), validated(uuid, grantId), revision);
+    return { status: 200, json: { ok: true } };
+  };
+  const fixtureFreeze = (b: Browser, exposure: string, revision: number) => setupCatalog.freeze(ownerContext(b), exposure, revision, false);
   /** An authenticated member link as S1 would hand it over. */
   const fleets = new Map<string, HubLinkContext & { alive: boolean }>();
   /** `features`: the link's enabled optional features (none by default, as for an older member). */
@@ -142,10 +175,14 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
   const frame = <T extends string, P>(type: T, payload: P, l: HubLinkContext) => ({ v: 1 as const, type, requestId: randomUUID(), linkEpoch: l.linkEpoch, payload });
 
   return {
-    db, httpDeps, sql, get http() { return http; }, base, hubId, admin, addPerson, people, directory, issuer, keys, store, pairing, audits, contents, sent, signIn, call, link, frame, config,
+    db, httpDeps, sql, get http() { return http; }, auditStore: realAudit, base, server, hubId, admin, addPerson, people, directory, issuer, keys, store, pairing, audits, contents, sent, signIn, call, fixtureGrant, fixtureRevokeGrant, fixtureFreeze, link, frame, config,
     restartHttp: async () => { await http.close(); http = createHubHttp(httpDeps, sql); },
     get directoryCalls() { return directoryCalls; },
     setEligible: (login: string, v: boolean) => { people.get(login)!.eligible = v; },
+    /** M-4143: the Hub keeps each person's directory answer; this is its background refresh reaching `login` now. */
+    refreshPerson: async (login: string) => { await http.checkPerson!(people.get(login)!.key); },
+    /** M-4143: the Hub holds no directory answer for `login` (its row says 'unknown'): its next check reads the directory live. */
+    forgetEligibility: (login: string) => { db.prepare("UPDATE hub_people SET status='unknown' WHERE person=?").run(personKeyString(people.get(login)!.key)); },
     /** The directory renames an account (its key stays); the old login may later be given to someone else. */
     rename: (from: string, to: string) => { const p = people.get(from)!; people.delete(from); p.login = to; p.password = `pw-${to}`; people.set(to, p); },
     setAuditFails: (v: boolean, action?: string) => { auditFails = v; auditFailAction = action; },

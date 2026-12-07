@@ -2154,7 +2154,12 @@ export class KiroBackend implements CliBackend {
 
   getErrorPatterns(): ErrorPattern[] {
     return [
-      { pattern: /model.*not available|Please use '\/model'/i, type: "model_error", action: "notify", message: "Model unavailable — use /model to switch" },
+      // 3.5.0 added a startup warning, "warning: chat.defaultModel <id>: is not available, so the session keeps its
+      // default model": kiro carries on with its default, so it is no model error (a match would restart a resumed
+      // agent onto the fallback model, decideKiroModelError). Excluded per line, by its "chat.defaultModel" prefix too:
+      // the error monitor reads the pane unjoined, and below ~105 columns "keeps its default model" wraps to the next
+      // row while the first still reads "model … not available" (Fable, #4242 F1). Everything else matches as before.
+      { pattern: /^(?!.*(?:keeps its default model|chat\.defaultModel)).*model.*not available|Please use '\/model'/im, type: "model_error", action: "notify", message: "Model unavailable — use /model to switch" },
       { pattern: /Response timed out/i, type: "timeout", action: "notify", message: "Kiro response timed out (generation too long) — please try again", skipCooldown: true, skipRecoveryWait: true },
       // Session/login expiry. kiro had NO auth pattern, so an expired login was
       // silent: it kept accepting work and failing every turn. Strings taken from
@@ -2215,7 +2220,7 @@ export class KiroBackend implements CliBackend {
         ),
         type: "auth_error",
         action: "pause",
-        message: "Kiro account is not connected or its login expired — connect it in Settings → Agents → AI accounts and API keys → Accounts, or send /login in chat",
+        message: "Kiro account is not connected or its login expired — connect it in Settings → AI accounts & keys → Accounts, or send /login in chat",
       },
       // Backend unreachable. Live 2026-09-03: runtime.us-east-1.kiro.dev stopped
       // answering for hours; every kiro instance printed
@@ -2478,8 +2483,8 @@ export class KiroBackend implements CliBackend {
     };
   }
 
-  // kiro's in-session `/model` opens an interactive picker (not a one-shot
-  // command), so a runtime paste can't select a specific model — use restart.
+  // The strategy for a blind paste: restart. A TUI (v2 engine) instance from 2.30.0 takes `/model ID` and `/effort LEVEL` in place,
+  // typed and verified by the fleet through CLI_RUNTIME_SWITCH (M-3180), with this restart as its fallback; classic and V3 restart.
   getModelSwitchStrategy(): "runtime" | "restart" { return "restart"; }
 
   /**
@@ -2521,7 +2526,7 @@ export class KiroBackend implements CliBackend {
 
   // `kiro-cli chat --effort <EFFORT>` (low|medium|high|xhigh|max) — it is on the
   // `chat` SUBCOMMAND, which is why a top-level `--help` search misses it. No
-  // `/effort` in the TUI command table, so changing it needs a respawn. Keep
+  // `/effort` in the classic command table, so changing it needs a respawn (the TUI's: see getModelSwitchStrategy). Keep
   // this capability surface stable when the binary is absent or old; buildCommand
   // is the compatibility boundary that omits an unsupported flag and warns.
   getEffortStrategy(): "runtime" | "restart" { return EFFORT_CAPABILITIES["kiro-cli"].strategy; }

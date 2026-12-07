@@ -4,6 +4,8 @@ import { register, t } from "/assets/app-i18n.js";
 import { Skeleton, ErrorState } from "/assets/ui-states.js";
 import { api } from "./settings-confirm.js";
 import { hs, setupError } from "./settings-hub-setup-strings.js";
+import { HUB_NAME_MAX } from "./hub-client.js";   // M-3235: the one Hub-name maximum (what the brand shows)
+import { dateTimeText } from "/assets/clock-text.js";
 // These words travel with the new renderer, even when the tab retains the setup dictionary.
 register("hubSetupReady", {
   en: {
@@ -195,7 +197,7 @@ export function HubSetupSettings() {
       <p class="note" role="status">${step} / 4 · ${hs(titles[step])}</p>
       <form class="form" onSubmit=${step === 3 ? prepare : step === 4 ? e => e.preventDefault() : next}>
       <fieldset class="form" disabled=${busy}>
-      ${step === 1 ? html`${field("name", { required: false, max: 64, hint: "nameHint" })}<div class="grid2">${field("webOrigin", { type: "url" })}${field("memberOrigin", { type: "url" })}</div><p class="note">${hs("addressHint")}</p>
+      ${step === 1 ? html`${field("name", { required: false, max: HUB_NAME_MAX, hint: "nameHint" })}<div class="grid2">${field("webOrigin", { type: "url" })}${field("memberOrigin", { type: "url" })}</div><p class="note">${hs("addressHint")}</p>
         <div class="grid2">${field("webHost")}${field("webPort", { type: "number", min: 1, maxNumber: 65535 })}${field("memberHost")}${field("memberPort", { type: "number", min: 1, maxNumber: 65535 })}</div><p class="note">${hs("listenHint")}</p>
         ${select("coexistence", [["", "choose"], ["dedicated", "dedicated"], ["same-user-pilot", "shared"]], "coexistenceHint")}
         ${select("certificate", [["generate", "generate"], ["import", "import"]], "certificateHint")}
@@ -223,7 +225,7 @@ export function HubSetupSettings() {
         ].map(([key, value]) => html`<div class="kv"><span class="k">${hs(key)}</span><span class="v mono">${value}</span></div>`)}
         <div class="kv"><span class="k">${hs("ca")}</span><span class="v">${form.ca === "system" ? hs("system") : html`<span>${fingerprints.map(fp => html`<${Fingerprint} value=${fp} />`)}</span>`}</span></div>
         </div></details>
-        <p class="note">${hs("expires")}: ${new Date(review.expiresAt).toLocaleString()}</p><p class="note">${hs("reviewHint")}</p>` : null}
+        <p class="note">${hs("expires")}: ${dateTimeText(review.expiresAt)}</p><p class="note">${hs("reviewHint")}</p>` : null}
       <div class="s-row">
         ${step > 1 ? html`<button class="btn" type="button" onClick=${() => { clearDraft(); setFailureCode(""); setStep(step === 4 ? (form.certificate === "import" ? 1 : 2) : step - 1); }}>${hs("back")}</button>` : null}
         ${step < 4 ? html`<button class="btn btn-primary" type="submit">${hs(step === 3 ? "test" : "next")}</button>` : html`<button class="btn btn-primary" type="button" disabled=${!review} onClick=${commit}>${hs("create")}</button>`}

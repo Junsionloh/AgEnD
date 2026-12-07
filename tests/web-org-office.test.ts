@@ -12,7 +12,8 @@
  * - The skin seam: the built-in pixel skin draws every pose; a skin pack's manifest is checked and drawn from its strips.
  * - On the page: an Office button beside Canvas and List (kept per device); desks open the chat; the filter is kept.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { openDisplay } from "./helpers/office-display.js";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
 import { fire, MiniElement } from "./helpers/mini-dom.js";
 
@@ -54,6 +55,9 @@ beforeAll(async () => {
 });
 afterAll(() => { p.restore(); delete (globalThis as any).fetch; });
 beforeEach(async () => {
+  p.document.body.dataset.chatWorkspace = "1"; p.document.body.dataset.chatLayoutScope = "example-scope";
+  (globalThis as any).AgendAuth = { sessionEnded: () => false };
+  (p.window as any).open = vi.fn(() => ({ opener: null }));
   await p.unmount();
   p.storage.clear();
   offices = { rev: 0, offices: [] };
@@ -536,7 +540,9 @@ describe("the Office view on the page", () => {
   it("an Office button beside Canvas and List, kept per device; the desks in the lobby-then-teams order", async () => {
     await mount();
     const btns = p.root.querySelectorAll(".oc-tools .seg-inline button");
-    expect(btns.map((b: any) => b.textContent.trim())).toEqual(["Canvas", "List", "Office"]);
+    // @ts-expect-error — a JS module of the app, with no types
+    const testRoom = (await import("../src/ui/fleet-test-room.js") as any).testRoomShown();
+    expect(btns.map((b: any) => b.textContent.trim())).toEqual(testRoom ? ["Canvas", "List", "Office", "Test Room"] : ["Canvas", "List", "Office"]);
     btns[2].click(); await settle(4);
     expect(localStorage.getItem("agend_org_mode")).toBe("office");
     expect(!!p.root.querySelector(".oc-svg")).toBe(false);
@@ -556,7 +562,8 @@ describe("the Office view on the page", () => {
     quill.click(); await settle(2);
     expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("quill");   // #2661: a click opens the card
     p.root.querySelector(".oo-card-chat").click(); await settle(2);                         // its Chat opens the chat
-    expect(location.pathname).toBe("/ui/chat/quill");
+    expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/quill?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");
   });
   it("#2661: a desk opens its card — a popover, not a modal: the same again, Esc or a press elsewhere closes it, another switches; the card's level and rows", async () => {
     levels = { enabled: true, unit: 100_000, detail: true, levels: {
@@ -582,7 +589,8 @@ describe("the Office view on the page", () => {
     expect(p.root.querySelector(".oo-card-rows").textContent).toContain("12.3K work tokens · 45 requests");
     expect(p.root.querySelector(".oo-card-now").textContent).toContain("Typing away");
     expect(p.root.querySelector(".oo-card .oo-badge.tier-4").textContent).toBe("50");
-    expect(p.root.querySelectorAll(".oo-card-actions button").map((b: any) => b.textContent)).toEqual(["Find in office", "Chat"]);
+    // M-3293: Pat and Feed on the dashboard's own Office ("Drag and pat" on by default); never on a share link.
+    expect(p.root.querySelectorAll(".oo-card-actions button").map((b: any) => b.textContent)).toEqual(["Pat", "Feed", "Find in office", "Chat"]);
     fire(desk("quill"), "pointerdown", { pointerType: "mouse" }); await settle(2);   // a whole gesture (#2761 review): press,
     fire(desk("quill"), "pointerup", { pointerType: "mouse" }); desk("quill").click(); await settle(2);   // then the click
     expect(card()).toBeNull();                                               // the same person again: closed
@@ -612,7 +620,7 @@ describe("the Office view on the page", () => {
   });
   it("who is shown: a team, then pinned people — kept per browser; the Find box dims the rest", async () => {
     await office();
-    const [, , team] = p.root.querySelectorAll(".oo-bar select");
+    const team = p.root.querySelector(".oo-team");
     team.value = "t1"; fire(team, "change"); await settle(3);
     expect(desks()).toEqual(["nova", "tide"]);
     expect(JSON.parse(localStorage.getItem("agend_org_office_filter")!)).toEqual({ team: "Web", pinned: [] });
@@ -646,10 +654,12 @@ describe("the Office view on the page", () => {
     });
     afterEach(() => { (globalThis as any).fetch = base; delete (globalThis as any).AgendAuth; delete (p.window as any).AgendAuth; delete document.body.dataset.tier; delete document.body.dataset.publicLink; });
     const editBtn = () => p.root.querySelector(".oo-edit");
-    it("offered to an admin session only: not to a read-only one, a guest page or the public link", async () => {
+    it("offered to an admin session only: not to a read-only one or a guest page — over the public link too (M-3278)", async () => {
       auth(false); await office(); expect(editBtn()).toBeNull();
       await p.unmount(); auth(true); document.body.dataset.tier = "guest"; await office(); expect(editBtn()).toBeNull();
-      await p.unmount(); delete document.body.dataset.tier; document.body.dataset.publicLink = "1"; await office(); expect(editBtn()).toBeNull();
+      await p.unmount(); delete document.body.dataset.tier; document.body.dataset.publicLink = "1"; await office(); expect(editBtn()?.textContent.trim()).toBe("Edit offices");   // M-3278
+      await p.unmount(); auth(false); await office(); expect(editBtn()).toBeNull();          // M-3278: a read-only session over the link: none
+      auth(true);
       await p.unmount(); delete document.body.dataset.publicLink; await office(); expect(editBtn()?.textContent.trim()).toBe("Edit offices");
     });
     it("#2636: Share… for an admin session, here or over the public link (the user's choice) — never a read-only one or a guest page", async () => {
@@ -658,7 +668,7 @@ describe("the Office view on the page", () => {
       await p.unmount(); auth(true); document.body.dataset.tier = "guest"; await office(); expect(share()).toBeNull();
       await p.unmount(); delete document.body.dataset.tier; document.body.dataset.publicLink = "1"; await office();
       expect(share()?.textContent.trim()).toBe("Share…");
-      expect(editBtn()).toBeNull();                                            // editing the offices stays local
+      expect(editBtn()?.textContent.trim()).toBe("Edit offices");             // M-3278: an admin edits the offices over the link too
       await p.unmount(); delete document.body.dataset.publicLink; await office(); expect(share()?.textContent.trim()).toBe("Share…");
       share().click(); await settle(3);
       expect(p.root.querySelector(".os-form")).not.toBeNull();
@@ -897,12 +907,14 @@ describe("the Office view on the page", () => {
       click(from); await settle(1);
       expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("atlas");   // #2661: a click opens the card
       p.root.querySelector(".oo-card-chat").click(); await settle(2);                         // its Chat opens the chat
-      expect(location.pathname).toBe("/ui/chat/atlas");   // where it is drawn, just set off
+      expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/atlas?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");   // where it is drawn, just set off
       nav.navigate("/ui/fleet/org"); await settle(3);
       click(still); await settle(1);
       expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("loner");   // #2661: a click opens the card
       p.root.querySelector(".oo-card-chat").click(); await settle(2);                         // its Chat opens the chat
-      expect(location.pathname).toBe("/ui/chat/loner");   // sitting still: at its seat
+      expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/loner?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");   // sitting still: at its seat
     } finally { delete proto.getContext; }
   });
   it("an accepted far-out custom layout at DPR 3: the canvas and its layers stay within a paintable bitmap (#2431 review)", async () => {
@@ -948,7 +960,7 @@ describe("the Office view on the page", () => {
     expect(sw.querySelectorAll("option").map((o: any) => o.textContent.trim())).toEqual(["Whole fleet", "Ops room"]);
     sw.value = "ops"; fire(sw, "change"); await settle(3);
     expect(desks()).toEqual(["nova", "tide", "quill"]);
-    expect(p.root.querySelectorAll(".oo-bar select")).toHaveLength(1);           // the team filter is the auto office's
+    expect([...p.root.querySelectorAll(".oo-bar select")].filter((s: any) => !s.classList.contains("oo-talk-mode"))).toHaveLength(1);           // the team filter is the auto office's
     expect(localStorage.getItem("agend_org_office")).toBe("ops");
   });
   it("#2431: an office whose stored style this page does not know says so (drawn as Desks), never pretends it is Desks", async () => {
@@ -966,7 +978,7 @@ describe("the Office view on the page", () => {
     levels = { enabled: true, unit: 100_000, detail: false, levels: { quill: { level: 77 } } };   // #2661: its badge on the tag
     try {
       await office();
-      const style = p.root.querySelectorAll(".oo-bar select")[1];
+      await openDisplay(p.root); const style = p.root.querySelector(".oo-style");
       expect(style.querySelectorAll("option").map((o: any) => o.textContent.trim())).toEqual(["Desks", "Studio", "Cozy", "Guild", "School"]);
       style.value = "studio"; fire(style, "change"); await settle(4);
       expect(localStorage.getItem("agend_org_office_skin")).toBe("studio");
@@ -980,12 +992,13 @@ describe("the Office view on the page", () => {
       // #2540: the canvas fills the stage (960 px here); the 1280×720 scene is fitted in it.
       expect(p.root.querySelector(".oo-canvas").style.width).toBe("960px");
       await p.unmount(); await mount();
-      expect(p.root.querySelectorAll(".oo-bar select")[1].value).toBe("studio");
+      await openDisplay(p.root); expect(p.root.querySelector(".oo-style").value).toBe("studio");
       const quill = p.root.querySelectorAll(".oo-desk").find((b: any) => b.getAttribute("data-name") === "quill");
       quill.click(); await settle(2);
       expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("quill");   // #2661: a click opens the card
       p.root.querySelector(".oo-card-chat").click(); await settle(2);                         // its Chat opens the chat
-      expect(location.pathname).toBe("/ui/chat/quill");
+      expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/quill?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");
     } finally { delete proto.getContext; }
   });
   it("on a canvas: the layers are drawn once, the people each frame; the loop stops with the view", async () => {
@@ -1007,7 +1020,8 @@ describe("the Office view on the page", () => {
       await settle(2);
       expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("tide");   // #2661: a click opens the card
       p.root.querySelector(".oo-card-chat").click(); await settle(2);                         // its Chat opens the chat
-      expect(location.pathname).toBe("/ui/chat/tide");
+      expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/tide?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");
       const n = main.calls.length;
       await p.unmount(); await settle(4);
       expect(main.calls.length).toBe(n);

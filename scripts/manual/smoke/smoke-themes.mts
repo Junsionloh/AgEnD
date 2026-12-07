@@ -7,7 +7,7 @@ import { bootFixture, matrix, caseName, shotPath, PICTURES, TEXT } from "../smok
 
 const SMOKE = "smoke-themes";
 const fx = await bootFixture({ port: Number(process.env.HP ?? 48320) });
-const LONG = "rd1-platform-backend-sr4-server-t1547091841202130997", CJK = "研一官網-t1544335726169165914";
+const LONG = "synthetic-gateway-worker-for-long-name-layout-probes", CJK = "示範文件撰寫與校對助理-layout-probes";
 const enc = encodeURIComponent;
 const fm = fx.fm;
 

@@ -11,6 +11,8 @@ import type { HubPollBallot } from "../types.js";
 
 /** The `hub` section the sealed manifest covers — frozen, validated, never re-read from a request. */
 export interface HubHttpConfig {
+  /** AD sign-in supports exact email/UPN aliases; show the matching hint only on capable shells. */
+  readonly loginWithEmail?: boolean;
   readonly hubId: string;
   readonly name: string;
   readonly memberOrigin: string;
@@ -20,24 +22,52 @@ export interface HubHttpConfig {
 /** S1's `signAsker` over `hub/keys/issuer-key.pem`; S3 never opens a key file. */
 export interface HubIssuer {
   readonly keyId: string;
+  signRoomAsker?(envelope: Omit<import("../room-asker-identity-model.js").HubRoomAskerIdentity,"signature">):import("../room-asker-identity-model.js").HubRoomAskerIdentity;
   sign(envelope: Omit<HubAskerEnvelope, "signature">): HubAskerEnvelope;
 }
 /** Encrypted question/answer payloads (S5, under content.key). One payload per record; S5 chooses the ref. */
 export interface HubContentStore {
   put(tx: HubTx, payload: { question?: string; answer?: string; buttons?: HubAnswerButtons; pollBallot?: HubPollBallot }): string;
+  /** Stores with audit-bound ciphertext seal app content to its immutable message instead of exposing an audit pointer. */
+  bindMessage?(tx: HubTx, ref: string, messageId: string): void;
+  removeContent?(tx: HubTx, refs: readonly string[]): void;
+  removeMessage?(tx: HubTx, messageId: string, refs: readonly string[]): void;
+  redactRoomContext?(tx: HubTx, ref: string, question: string): void;
   /** S3's own room projection only, after its audience check. Undefined: retention removed it (shown as expired). */
   get(ref: string): { question?: string; answer?: string; buttons?: HubAnswerButtons; pollBallot?: HubPollBallot } | undefined;
 }
 export interface HubHttpDeps {
+  /** Production supplies this only from the mounted, exclusive SQLite owner. */
+  roomStreamAuthority?(): import("./stream-authority.js").RoomStreamAuthority | undefined;
+  /** Mount-owned key material for encrypting SMTP credentials and authenticating unsubscribe links. */
+  emailKey?: Buffer;
+  /** Separate HMAC key for viewer-scoped grouping in the owner message list. */
+  ownerConversationKey?: Buffer;
+  contentRetentionDays?(): number;
+  roleAdmin?: import("../roles/admin-types.js").RoleAdminControl;
+  /** Mount-local personal execution adapter; absent leaves personal sources unusable. */
+  personal?: import("../personal/types.js").HubPersonalPort;
+  /** The immutable personal-mode installer advertised by the mounted Hub. */
+  personalInstaller?(): import("../../runtime-install.js").RuntimeInstallerInfo;
+  /** One Hub-owned coordinator supplies the owner model and turn adapter. Never set by a browser request. */
+  personalAgents?(core: import("./core.js").HubCore): {
+    owner: import("../personal/owner-host.js").HubPersonalOwnerHost;
+    turns: import("../personal/turns.js").HubPersonalTurns;
+  };
+  versionRegistry?: import("../published-version.js").PublishedVersionLookup;
   /** One mount-local Team service supplies routes, live permission reads and snapshot pickers. */
   teams?(core: import("./core.js").HubCore): import("../teams/types.js").HubTeams;
   /** Server-owned diagnostics; protocol responses never disclose internal causes. */
   log?(level: "info" | "warn", message: string, meta?: Record<string, unknown>): void;
   /** C supplies consent/expiry storage; R supplies current room effects on the same Core/DB. */
   roomInvitations?(core: import("./core.js").HubCore, host: import("../invitations.js").RoomInvitationHost): import("../invitations.js").HubRoomInvitations;
+  /** M-3341 A1 foundation; production registration waits for the owner's A2 response UI. */
+  roomAgentRequests?(core: import("./core.js").HubCore, host: import("../invitations.js").RoomInvitationHost): import("../room-agent-requests.js").HubRoomAgentRequests;
   roomTeams?: import("../teams/types.js").HubTeamReader;
   /** C-owned Team list projection; suggestions confer no creation/membership authority. */
-  roomTeamCandidates?(db: Database.Database, prefix: string): readonly { id: string; name: string; people: number }[];
+  roomTeamCandidates?(db: Database.Database, prefix: string, viewer: import("../types.js").PersonId | null): readonly { id: string; name: string; people: number }[];
+  /** M-3533 R1: offer the room office (room-office-v1); absent until the room page draws it (R1-page). */
+  roomOffice?: boolean;
   /** Track A's optional host adapter; absent means the room assistant is disabled. */
   roomAssistant?: import("../rooms/types.js").RoomAssistantPort;
   /** Track A owns settings validation and physical worker drain. */
@@ -53,6 +83,7 @@ export interface HubHttpDeps {
   /** Server-owned group permits; absent only in legacy injected compositions. */
   groups?: import("../group-policy/authorization.js").HubGroupAuthorization;
   management?: Pick<import("../roles/authority.js").HubManagementAuthority, "require">;
+  roomCreation?: Pick<import("../roles/authority.js").HubManagementAuthority, "requireRoomCreation">;
   /**
    * #3298 S-89: Administration → Group permissions and the signed-in welcome. Composed only with S-88's complete control; absent,
    * the routes answer 404 and the session carries no "group-policy-v1" mark (the pages show nothing of it).
@@ -68,12 +99,16 @@ export interface HubHttpDeps {
   /** Original security-notice recipients; independent of operational group or administrator permissions. */
   memberAddressNotices?: import("../settings-member-address-notices.js").HubMemberAddressNotices;
   directoryNotices?: Pick<import("../settings-directory-notices.js").HubDirectoryNotices, "forSession" | "acknowledgeSession">;
+  /** M-3975: the people-search index. Admin-only status, switch and refresh; searches go through the directory. */
+  peopleIndex?: import("../directory/people-index.js").HubPeopleIndex;
   store: HubTransportStore;
   /** Reconnect member links only after a committed authorization-version change. Absent: no resumable sharing. */
   refreshAuthorization?(): void;
   config: HubHttpConfig;
   /** M-2682: Administration → This Hub — what it is (read-only) and, with the host's writer, its rename. Absent: 404. */
   hubSettings?: Readonly<Omit<import("../settings-api.js").HubSettingsHttpDeps, "name">>;
+  /** M-3887: the host process's own update card ("AgEnD on this Hub"). Absent: 404, and the feature isn't offered. */
+  selfUpdate?: import("../self-update-api.js").HubSelfUpdateHost;
   preview?: Readonly<import("../preview.js").HubPreviewView>;
   issuer: HubIssuer;
   /** Re-read on every use: null before HubServer exists and after fence/close — then work is unavailable, never queued. */

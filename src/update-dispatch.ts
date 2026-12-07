@@ -19,10 +19,12 @@ import { constants } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { isExactVersion } from "./update-check.js";
+import { npmGlobalPrefix } from "./update-npm-env.js";
 
 export interface DispatchDeps {
   /** `env.PATH` (#3440) replaces PATH for that one program: an npm is asked in the PATH the update will run with. */
-  run(command: string, args: string[], timeoutMs: number, env?: { PATH: string }): Promise<{ status: number | null; stdout: string }>;
+  run(command: string, args: string[], timeoutMs: number, env?: { PATH: string }, /** M-3806: where it runs (default: here). */ cwd?: string): Promise<{ status: number | null; stdout: string }>;
   readFile(path: string): Promise<string>;
   realpath(path: string): Promise<string>;
   /** An executable file there (#3440). */
@@ -40,9 +42,9 @@ export interface DispatchDeps {
 }
 
 export const defaultDispatchDeps: DispatchDeps = {
-  run: async (command, args, timeoutMs, env) => {
+  run: async (command, args, timeoutMs, env, cwd) => {
     try {
-      const { stdout } = await promisify(execFile)(command, args, { encoding: "utf8", timeout: timeoutMs, ...(env ? { env: { ...process.env, ...env } } : {}) });
+      const { stdout } = await promisify(execFile)(command, args, { encoding: "utf8", timeout: timeoutMs, ...(env ? { env: { ...process.env, ...env } } : {}), ...(cwd ? { cwd } : {}) });
       return { status: 0, stdout: String(stdout) };
     } catch (err) {
       const code = (err as { code?: unknown }).code;
@@ -101,8 +103,8 @@ export function colocatedNpm(packageDir: string | null | undefined, platform: No
  * unknowable. A location that cannot be read (EACCES, the package being replaced) is NOT a checkout: guessing from
  * PATH then could update another install (#3443 review), so it refuses. No package directory at all: PATH's npm, as before.
  */
-type RunningInstall = { kind: "global"; root: string } | { kind: "checkout" } | { kind: "unreadable"; reason: string };
-async function runningInstall(deps: DispatchDeps): Promise<RunningInstall> {
+export type RunningInstall = { kind: "global"; root: string } | { kind: "checkout" } | { kind: "unreadable"; reason: string };
+export async function runningInstall(deps: DispatchDeps): Promise<RunningInstall> {
   if (!deps.packageDir) return { kind: "checkout" };
   let real: string;
   try { real = await deps.realpath(deps.packageDir); }
@@ -121,7 +123,12 @@ async function askNpm(deps: DispatchDeps, env?: { PATH: string }): Promise<NpmAn
   const last = (text: string) => text.trim().split("\n").pop()?.trim() ?? "";
   const ask = (what: string) => deps.run("npm", [what, "-g"], 15_000, env);
   const [root, prefix] = await Promise.all([ask("root"), ask("prefix")]);
-  return root.status === 0 && prefix.status === 0 && last(root.stdout) && last(prefix.stdout) ? { root: last(root.stdout), prefix: last(prefix.stdout) } : null;
+  if (root.status !== 0 || prefix.status !== 0 || !last(root.stdout) || !last(prefix.stdout)) return null;
+  // M-3806: npm 11/12 print `***` for a UUID in the path; then the prefix is asked the way npm tells a child.
+  if (!npmGlobalPrefix.masked(root.stdout) && !npmGlobalPrefix.masked(prefix.stdout)) return { root: last(root.stdout), prefix: last(prefix.stdout) };
+  const real = await deps.run("npm", npmGlobalPrefix.ASK, 15_000, env, npmGlobalPrefix.neutralCwd());   // never a project's own `node` (Fable #4526 F2)
+  const where = npmGlobalPrefix.resolve(prefix.stdout, root.stdout, () => real.status === 0 ? real.stdout : "");
+  return where.prefix && where.root ? { root: where.root, prefix: where.prefix } : null;
 }
 
 /**
@@ -255,7 +262,30 @@ export async function resolveInstalledAgend(deps: DispatchDeps = defaultDispatch
 export const DELAYED_UPDATE_SCRIPT = 'sleep 2 && PATH="${1%/*}:$PATH" && export PATH && exec "$1" update';
 /** #3443 review: with the proving npm's directory (`$2`, data) ahead of the agend's own — it may hold no npm (a custom prefix). */
 export const DELAYED_UPDATE_SCRIPT_NPM = 'sleep 2 && PATH="$2:${1%/*}:$PATH" && export PATH && exec "$1" update';
-export function updateCommand(agend: string, npmDir?: string): { command: string; args: string[] } {
+/**
+ * M-3140: the same update pinned to one exact version (`agend update --version <v>`): a Hub's recommended version, which
+ * the plain update (the install's own channel) may never reach. The version is a positional argument too — data, never
+ * spliced into the script — and must be an exact semver, or nothing is built.
+ */
+export const DELAYED_UPDATE_SCRIPT_PIN = 'sleep 2 && PATH="${1%/*}:$PATH" && export PATH && exec "$1" update --version "$2"';
+export const DELAYED_UPDATE_SCRIPT_NPM_PIN = 'sleep 2 && PATH="$2:${1%/*}:$PATH" && export PATH && exec "$1" update --version "$3"';
+/**
+ * S-327: `<installed agend> update --go-back <attempt>`, the same way (2 s from now, detached `sh`, the agend's own bin
+ * first on PATH). Go back runs no npm, so no npm directory. The attempt id is a positional argument — data, never spliced
+ * into the script — and must be an update's id, or nothing is built.
+ */
+export const DELAYED_GO_BACK_SCRIPT = 'sleep 2 && PATH="${1%/*}:$PATH" && export PATH && exec "$1" update --go-back "$2"';
+export function goBackCommand(agend: string, attemptId: string): { command: string; args: string[] } {
+  if (!/^\d{8}T\d{6}Z-[a-f0-9]{8}$/.test(attemptId)) throw new Error("not an update's id");
+  return { command: "sh", args: ["-c", DELAYED_GO_BACK_SCRIPT, "sh", agend, attemptId] };
+}
+export function updateCommand(agend: string, npmDir?: string, version?: string): { command: string; args: string[] } {
+  if (version !== undefined) {
+    if (!isExactVersion(version)) throw new Error("not an exact version");
+    return npmDir && isAbsolute(npmDir)
+      ? { command: "sh", args: ["-c", DELAYED_UPDATE_SCRIPT_NPM_PIN, "sh", agend, npmDir, version] }
+      : { command: "sh", args: ["-c", DELAYED_UPDATE_SCRIPT_PIN, "sh", agend, version] };
+  }
   return npmDir && isAbsolute(npmDir)
     ? { command: "sh", args: ["-c", DELAYED_UPDATE_SCRIPT_NPM, "sh", agend, npmDir] }
     : { command: "sh", args: ["-c", DELAYED_UPDATE_SCRIPT, "sh", agend] };

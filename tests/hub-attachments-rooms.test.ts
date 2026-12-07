@@ -15,16 +15,39 @@ async function world(r: Rig, names = ["Sales"]) {
   await r.http.receive(r.frame("exposure.snapshot", { revision: 1, exposures: es }, link) as never, link);
   const o = await r.signIn("olivia"), a = await r.signIn("alex"), rooms: string[] = [], grants: string[] = [];
   for (const e of es) {
-    const g = await r.call(o, "POST", "/hub/v1/grants", { exposureId: e.id, exposureRevision: 1, login: "alex", days: 7 });
+    const g = await r.fixtureGrant(o, { exposureId: e.id, exposureRevision: 1, login: "alex", days: 7 });
     grants.push(g.json.grant.id);
     rooms.push((await r.call(a, "POST", "/hub/v1/rooms", { exposureId: e.id, grantId: g.json.grant.id })).json.room.id);
   }
-  const upload = async (roomId: string, name: string, body: string) => {
+  const upload = async (roomId: string, name: string, body: string | Blob) => {
     const res = await fetch(`${r.base}/hub/v1/rooms/${roomId}/files`, { method: "POST", body, headers: { Origin: "https://hub.example.test", Cookie: a.cookie, "X-AgEnD-Hub-CSRF": a.csrf, "X-File-Name": name } });
     return { status: res.status, json: await res.json() as any };
   };
   return { owner, fleetId, link, es, o, a, rooms, grants, upload };
 }
+
+it("deletes only the asker's own question, including its bound file, and withdraws queued delivery", async () => {
+  rig = await s3bRig({ attachments: true, realAudit: true });
+  const w = await world(rig), room = w.rooms[0]!, path = `/hub/v1/rooms/${room}/messages`;
+  rig.setTransport(false);
+  const upload = await w.upload(room, "statement.txt", "private text file");
+  expect(upload.status).toBe(200);
+  const asked = await rig.call(w.a, "POST", path, { idempotencyKey: randomUUID(), text: "private question", files: [upload.json.file.id] });
+  expect(asked.status).toBe(200);
+  const target = `${path}/${asked.json.id}`;
+  expect((await rig.call(w.o, "DELETE", target)).status).toBe(404);
+  expect((await rig.call(w.a, "DELETE", target)).status).toBe(200);
+  expect((await rig.call(w.a, "DELETE", target)).status).toBe(200);
+  expect(rig.db.prepare("SELECT stage, reason_code FROM hub_messages WHERE id=?").get(asked.json.id))
+    .toEqual({ stage: "cancelled", reason_code: "author-deleted" });
+  const last = await rig.call(w.a, "GET", path);
+  expect(last.json.messages[0]).toMatchObject({ id: asked.json.id, removed: "author", text: "" });
+  expect(last.json.messages[0]).not.toHaveProperty("files");
+  expect(JSON.stringify(last.json)).not.toContain("private question");
+  expect(rig.db.prepare("SELECT 1 FROM hub_attachments WHERE id=?").get(upload.json.file.id)).toBeUndefined();
+  expect(rig.db.prepare("SELECT reason_code,content_ref FROM hub_audit WHERE action='question.deleted' AND message_id=?").all(asked.json.id))
+    .toEqual([{ reason_code: "author", content_ref: null }]);
+});
 
 it("a link that loses attachments-v1: a new question with files is refused, and a queued one fails visibly instead of being sent without them", async () => {
   rig = await s3bRig({ attachments: true }); const w = await world(rig);
@@ -55,6 +78,24 @@ it("a file belongs to its room: another room of the same asker cannot serve or a
   expect((await rig.call(w.a, "POST", `/hub/v1/rooms/${w.rooms[1]}/messages`, { idempotencyKey: randomUUID(), text: "x", files: [f.json.file.id] })).status).toBe(404);
 });
 
+it("M-4144: an image with no words is a one-to-one question; no words and no files is still refused", async () => {
+  rig = await s3bRig({ attachments: true }); const w = await world(rig);
+  const empty = await rig.call(w.a, "POST", `/hub/v1/rooms/${w.rooms[0]}/messages`, { idempotencyKey: randomUUID(), text: "   " });
+  expect([empty.status, empty.json.code]).toEqual([400, "invalid"]);
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("image body")]);
+  const f = await w.upload(w.rooms[0]!, "chart.png", new Blob([png]));
+  expect(f.status).toBe(200);
+  const asked = await rig.call(w.a, "POST", `/hub/v1/rooms/${w.rooms[0]}/messages`, { idempotencyKey: randomUUID(), text: "", files: [f.json.file.id] });
+  expect(asked.status).toBe(200);
+  await rig.http.receive(rig.frame("reconcile", { afterReceiptSequence: 0, messages: [] }, w.link) as never, w.link);
+  await vi.waitFor(() => expect(rig!.sent.some(s => s.frame.type === "question")).toBe(true));
+  const q = rig.sent.find(s => s.frame.type === "question")!.frame as any;
+  expect(q.payload.text).toBe("");
+  expect(q.payload.attachments.map((a: { id: string }) => a.id)).toEqual([f.json.file.id]);
+  const history = await rig.call(w.a, "GET", `/hub/v1/rooms/${w.rooms[0]}/messages`);
+  expect(history.status).toBe(200);
+});
+
 // ── Prism R1 on #3247 ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** A question with one file, sent to the fleet; returns how to pull its first chunk. */
@@ -71,10 +112,10 @@ async function sentWithFile(r: Rig) {
 it("P1: every chunk is a fresh disclosure — a permitted pull works; after a grant revoke, an exposure withdrawal or a disabled person it is refused", async () => {
   for (const change of ["none", "revoke", "withdraw", "disable-asker", "disable-owner"] as const) {
     rig = await s3bRig({ attachments: true }); const w = await sentWithFile(rig);
-    if (change === "revoke") expect((await rig.call(w.o, "DELETE", `/hub/v1/grants/${w.grants[0]}?revision=1`)).status).toBe(200);   // the real catalog path
+    if (change === "revoke") expect((await rig.fixtureRevokeGrant(w.o, w.grants[0], 1)).status).toBe(200);   // the real catalog path
     if (change === "withdraw") await rig.http.receive(rig.frame("exposure.snapshot", { revision: 2, exposures: [] }, w.link) as never, w.link);
-    if (change === "disable-asker") rig.setEligible("alex", false);
-    if (change === "disable-owner") rig.setEligible("olivia", false);
+    if (change === "disable-asker") rig.setEligible("alex", false); await rig.refreshPerson("alex");
+    if (change === "disable-owner") rig.setEligible("olivia", false); await rig.refreshPerson("olivia");
     if (change === "none") expect(Buffer.from((await w.get()).payload.data, "base64").toString()).toBe("private question file");
     else await expect(w.get(), change).rejects.toThrow();
     await rig.close(); rig = null;
@@ -82,6 +123,7 @@ it("P1: every chunk is a fresh disclosure — a permitted pull works; after a gr
 });
 it("P1: a revocation that lands while the eligibility check is held stops that very chunk", async () => {
   rig = await s3bRig({ attachments: true }); const w = await sentWithFile(rig);
+  rig.forgetEligibility("alex"); rig.forgetEligibility("olivia");   // M-4143: no kept answer, so the check reads the directory
   const real = rig.directory.checkEligibility.bind(rig.directory);
   let release!: () => void; const held = new Promise<void>(r => { release = r; });
   rig.directory.checkEligibility = async (key) => { await held; return real(key); };

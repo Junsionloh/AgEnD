@@ -20,6 +20,7 @@ import { useLease } from "/assets/app-ctx.js";
 import * as paneContext from "/assets/app-ctx.js";
 import { PanelHeader, setTitle, statusClass, statusLabel, openDrawer } from "/assets/app-shell.js";
 import { InstanceSwitch } from "/assets/instance-switch.js";
+import { AgentSheetButton, usePhone } from "/assets/agent-sheet.js";
 import { HeaderSlot, HeaderTools } from "/assets/header-tools.js";
 import { Empty, ErrorState, Skeleton } from "/assets/ui-states.js";
 import { toast } from "/assets/ui-toast.js";
@@ -63,8 +64,8 @@ register("log", {
   "zh-TW": {
     offTitle: "紀錄未開啟",
     offBody: "開啟後可逐步看到每個 agent 的工作：收到的要求、回覆、每次工具呼叫的參數與結果、錯誤，以及 fleet 事件。只在這個分頁開著時讀取 agent 自己的對話紀錄，機密值會遮蔽。",
-    enable: "開啟紀錄", enabling: "等待 fleet admin 確認，確認卡片上有說明確認方式…", enabled: "紀錄已開啟。",
-    enableFailed: "紀錄沒有開啟：{0}", offPublic: "fleet admin 可以在「設定 → 網頁儀表板」開啟。",
+    enable: "開啟紀錄", enabling: "等待 fleet 管理員確認，確認卡片上有說明確認方式…", enabled: "紀錄已開啟。",
+    enableFailed: "紀錄沒有開啟：{0}", offPublic: "fleet 管理員可以在「設定 → 網頁儀表板」開啟。",
     unsupported: "{0} 沒有 AgEnD 讀得到的對話紀錄，所以這裡只顯示 fleet 事件。「檢視」可以看它的畫面。",
     unsupportedNoView: "{0} 沒有 AgEnD 讀得到的對話紀錄，所以這裡只顯示 fleet 事件。",
     kiroWhy: "只有在 AgEnD 能證明 kiro 目前所在的對話時，才會顯示它自己的步驟。{0}目前先顯示 fleet 事件。",
@@ -89,7 +90,7 @@ register("log", {
     ev_backend_unreachable: "連不到 CLI", ev_startup_backend_unreachable: "啟動時連不到 CLI", ev_backend_launch_warning: "啟動警告",
     ev_clear_action: "對話已清除", ev_normal_exit_action: "已結束", ev_reply_drop_detected: "有回覆遺失",
     ev_reply_drop_recovered: "遺失的回覆已補回", ev_reply_drop_unrecovered: "遺失的回覆沒有補回",
-    ev_supervision_ended: "監督結束", ev_tmux_server_crash: "tmux 當掉", ev_malformed_tool_call: "格式錯誤的工具呼叫", ev_health_check_error: "健康檢查錯誤", ev_context_lost: "改用全新對話：context 遺失", ev_working_state: "工作狀態紀錄", ev_kiro_reconcile: "Kiro 對話接續處理",
+    ev_supervision_ended: "監督結束", ev_tmux_server_crash: "tmux 當掉", ev_malformed_tool_call: "格式錯誤的工具呼叫", ev_health_check_error: "健康檢查錯誤", ev_context_lost: "改用全新對話：上下文遺失", ev_working_state: "工作狀態紀錄", ev_kiro_reconcile: "Kiro 對話接續處理",
   },
 });
 /** Why a kiro Log shows fleet events only (kiro-log-gate.ts): each is worded above. */
@@ -121,6 +122,7 @@ export function LogPanel({ route, navKey }) {
 }
 
 function LogView({ name, inst, navKey, exec, awaiting }) {
+  const phone = usePhone();   // M-3166 PR 5: a phone's header is "← name ● ⋯" (the ⋯ sheet holds the rest)
   const lease = useLease(`log:${name}`);
   const [state, setState] = useState({ phase: "loading" });   // loading | off | on | failed
   const [steps, setSteps] = useState([]);
@@ -135,7 +137,6 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
   const cursor = useRef({ key: null, after: null, skip: false, before: null, ev: 0, trimmed: false, epoch: 0 });
   const reading = useRef(false), again = useRef(false);
   const scroller = useRef(null), pinned = useRef(true);
-  const overPublicLink = globalThis.document?.body?.dataset?.publicLink === "1";
   const polling = globalThis.document?.body?.dataset?.webTransport === "poll";
 
   // The permission card's POST: under this page's lease, so a card left behind by a navigation sends nothing later.
@@ -268,8 +269,7 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
   else if (state.phase === "loading") content = html`<${Skeleton} lines=${6} />`;
   else if (state.phase === "off") {
     content = html`<div class="log-off center"><${Empty} icon="tasks" title=${tl("offTitle")} hint=${tl("offBody")}
-      action=${overPublicLink ? html`<p class="note">${tl("offPublic")}</p>`
-        : html`<button type="button" class="btn btn-primary log-enable" disabled=${enabling} onClick=${enable}>${enabling ? tl("enabling") : tl("enable")}</button>`} /></div>`;
+      action=${html`<button type="button" class="btn btn-primary log-enable" disabled=${enabling} onClick=${enable}>${enabling ? tl("enabling") : tl("enable")}</button>`} /></div>`;
   } else {
     const why = info && info.reason ? (info.reason === "unsupported" ? tl(inst && inst.pane_view === false ? "unsupportedNoView" : "unsupported", info.backend)
       : KIRO_REASONS.has(info.reason) ? tl("kiroWhy", tl(info.reason))
@@ -288,7 +288,7 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
       ${["all", "tools", "errors"].map((k) => html`<button key=${k} type="button" class=${`chip-btn${filter === k ? " on" : ""}`} aria-pressed=${filter === k ? "true" : "false"} onClick=${() => setFilter(k)}>${tl(k)}</button>`)}
       <span class="grow"></span><span class="log-live" title=${tl("live")}><span class="dot running" aria-hidden="true"></span>${tl("live")}</span></div>` : null;
   return html`<div data-effect-panel="log" class="panel p-log">
-    <${PanelHeader} title=${name} sub=${sub} pageControls=${{ navKey }} nav=${html`<${InstanceSwitch} name=${name} current="log" />`}><${HeaderTools} navKey=${navKey} /><${HeaderSlot} /></${PanelHeader}>
+    <${PanelHeader} title=${name} sub=${sub} pageControls=${{ navKey }} nav=${html`<${InstanceSwitch} name=${name} current="log" />`}><${HeaderTools} navKey=${navKey} /><${HeaderSlot} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="log" navKey=${navKey} />` : null}</${PanelHeader}>
     ${tools}
     <div data-trust="panel-content" class="panel-body log-body" ref=${scroller} onScroll=${onScroll}><div class="col log-col">${content}</div></div>
   </div>`;

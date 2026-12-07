@@ -1,3 +1,6 @@
+import {roomHistoryOptions} from "./hub/room-history-model.js";
+export { ProposeContactChangeArgs, ContactStateArgs } from "./contact-change-proposals.js";
+import {roomMemberOptions} from "./hub/room-members-model.js";
 /**
  * zod schemas for outbound tool-call args.
  *
@@ -5,6 +8,7 @@
  * and JSON Schema generation for MCP tool listings (in channel/mcp-tools.ts).
  */
 import { z } from "zod";
+import { ReplyPreviewsSchema } from "./reply-preview-spec.js";
 
 // ── Shared field schemas ────────────────────────────────────────────────
 // Reused across multiple tools; declaring once avoids drift.
@@ -29,28 +33,29 @@ const ChannelAddressFields = {
 
 /** The reply tool's buttons and poll, shared with report_result to the Hub (one shape, one validation). */
 export const ReplyButtonsArg = z.array(z.object({
-    label: z.string().min(1).max(80).describe("What the button says: one line of plain text, at most 80 characters."),
-    value: z.string().max(200).optional().describe("What you receive when it is clicked, if not the label (at most 200 characters; never shown on the platform)."),
+    label: z.string().min(1).max(80).describe("One line of plain text"),
+    value: z.string().max(200).optional().describe("What you receive on a click, if not the label; never shown"),
   })).min(1).max(10).optional()
-    .describe("Up to 10 buttons under the text (needs text; not with stickers). The first click by someone who may talk to you there answers for everyone and comes back to you as a message: `[button] <label>` (and `(value: …)` when it differs). Unanswered buttons expire after 24 h. With `poll`, they are a poll's options instead.");
+    .describe("Up to 10 buttons under the text (needs text; not with stickers). The first click by someone who may talk to you answers for everyone and comes back as `[button] <label>` (with `(value: …)` when it differs); they expire after 24 h. With `poll`, they are its options.");
 export const ReplyPollArg = z.object({
-    seconds: z.number().int().min(10).max(86400).describe("When the poll closes: 10 s to 24 h after it is posted."),
-    multi: z.boolean().optional().describe("Each voter may pick several options (a click toggles one). Default: one."),
-    reveal: z.enum(["close", "live"]).optional().describe("\"close\" (default): while open only \"N answered\" and the time left show, the counts at close. \"live\": the counts show as votes come."),
-    show_voters: z.boolean().optional().describe("At close, also post who picked what in the chat. Default: counts only. You get the voters either way."),
+    seconds: z.number().int().min(10).max(86400).describe("Closes this many seconds after posting"),
+    multi: z.boolean().optional().describe("Voters may pick several options"),
+    reveal: z.enum(["close", "live"]).optional().describe("close (default): counts shown at close; live: as votes come"),
+    show_voters: z.boolean().optional().describe("At close, also post who picked what (you get the voters either way)"),
   }).optional()
-    .describe("Make the buttons (2–10) a timed poll: everyone who may talk to you there votes once, may change their vote, and is told their own choice privately. At the deadline you get one message from AgEnD in the poll's chat, `[poll results]`: each option's count and voters, each with an id and the ms from the poll opening (just before it is posted) to their last change; answer it in the chat. AgEnD only counts votes: post the right answer and any scores yourself. The reply's result has `poll_id`.");
+    .describe("Make the buttons (2–10) a timed poll; one vote each, changeable. At the deadline one `[poll results]` message comes to you in that chat: answer it there. The result has `poll_id`.");
 export const ReplyArgs = z.object({
   ...ChannelAddressFields,
   text: z.string().optional()
-    .describe("The message. Required unless you send stickers; with stickers it may be omitted."),
+    .describe("The message; may be omitted only with stickers"),
   reply_to: z.string().optional()
-    .describe("Message ID to thread under. Use message_id from the inbound block."),
+    .describe("message_id from the inbound block to thread under"),
+  previews: ReplyPreviewsSchema.optional().describe("After editing code, up to 10 web Preview buttons: [{path:'src/app.ts',line:1000,endLine:1002}], relative to your working folder (no .., absolute paths or symlinks). Admin sessions only; not for General/coordinator folders or a paired Windows computer; Discord/Telegram show path:line."),
   files: z.array(z.string()).optional()
-    .describe("Absolute file paths to attach (at most 20). Files under the AgEnD state dir (~/.agend, incl. workspaces/) are refused — copy an artifact to /tmp first and attach that. For HTML the web chat should preview, attach a .html file (it previews at once up to 8 MB, after the person confirms up to 50 MB) rather than pasting the page into text: a long ```html block is split on Discord/Telegram; keep ```html blocks for short snippets. The preview has no network: inline libraries, unless the fleet allows CDN ones (web.preview_cdn: cdnjs /ajax/libs/, jsDelivr /npm/)."),
-  format: MessageFormat.optional().describe("Rendering mode. Default: 'text'."),
+    .describe("Absolute paths to attach (at most 20); files under ~/.agend are refused, so copy to /tmp first. For an HTML page, attach a .html file instead of a long ```html block (the web previews it; no network unless web.preview_cdn allows a CDN, so inline libraries)."),
+  format: MessageFormat.optional().describe("Default: text"),
   stickers: z.array(NonEmptyString).max(3).optional()
-    .describe("Up to 3 sticker ids from list_stickers, sent with the text (Discord: the same message; Telegram: after it). Stickers are never written in the text."),
+    .describe("Up to 3 sticker ids from list_stickers; never write them in the text"),
   buttons: ReplyButtonsArg,
   poll: ReplyPollArg,
 });
@@ -82,7 +87,7 @@ export const ValidateConfigArgs = z.object({});
 
 // ── Schedules ───────────────────────────────────────────────────────────
 
-export const CreateScheduleArgs = z.object({
+export const CreateScheduleArgs = z.strictObject({
   cron: NonEmptyString.optional()
     .describe("Recurring cron expression, e.g. '0 7 * * *'. Mutually exclusive with at."),
   at: OneShotAt.optional()
@@ -108,7 +113,7 @@ export const ListSchedulesArgs = z.object({
   target: z.string().optional().describe("Filter by target instance name"),
 });
 
-export const UpdateScheduleArgs = z.object({
+export const UpdateScheduleArgs = z.strictObject({
   id: NonEmptyString.describe("Schedule ID"),
   cron: NonEmptyString.optional().describe("New recurring cron expression; clears at"),
   at: OneShotAt.optional().describe("New one-shot ISO datetime; clears cron"),
@@ -133,7 +138,7 @@ export const TaskBoardArgs = z.object({
   limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
-  action: z.enum(["create", "list", "claim", "done", "update", "get", "mine", "move", "projects", "create_project", "move_project"])
+  action: z.enum(["create", "list", "claim", "done", "update", "get", "mine", "move", "projects", "create_project", "move_project", "watch", "unwatch", "attach", "edit_comment"])
     .describe("Operation to perform"),
   title: z.string().optional().describe("Task title (create/update)"),
   description: z.string().optional().describe("Task details; a board card's goal (create/update)"),
@@ -151,14 +156,15 @@ export const TaskBoardArgs = z.object({
     z.enum(["open", "claimed", "review", "done", "blocked", "cancelled"]),
     z.array(z.enum(["open", "claimed", "review", "done", "blocked", "cancelled"])),
   ]).optional()
-    .describe("Filter by status (list) — a single status or an array of statuses. Omit for live-only (open/claimed/blocked/review)."),
+    .describe("list: a status or an array of them; omit for live-only (open/claimed/blocked/review)"),
   verbose: z.boolean().optional()
-    .describe("list: return full task records instead of compact rows (default false)"),
-  stale: z.boolean().optional().describe("list: only claimed cards whose assignee stopped (crashed, paused, stuck, waiting on a prompt, or quiet)"),
+    .describe("list: full task records instead of compact rows"),
+  stale: z.boolean().optional().describe("list: only claimed cards whose assignee stopped"),
   // The task board (docs/design/task-board.md): naming one of these makes create/update a board card's.
-  project: z.union([z.string(), z.number().int()]).nullable().optional().describe("Project name or id: a new main task's (create), a filter (list). update / move_project: a main task's project by its id, or null / \"none\" to take it out of its project (sub tasks follow)"),
+  project: z.union([z.string(), z.number().int()]).nullable().optional().describe("Project name or id (create, list filter); by id for update/move_project, null or \"none\" takes a main task out; create without it: the only project, else the one you lead, else ask"),
   name: z.string().optional().describe("A new project's name (create_project)"),
-  ids: z.array(z.string()).optional().describe("Main tasks to move to `project`, e.g. [\"M-3\", \"M-4\"] (move_project): each is moved or refused on its own"),
+  watcher: z.string().optional().describe("watch / unwatch: the instance (default: yourself; another only on a card you may edit)"),
+  ids: z.array(z.string()).optional().describe("move_project: main tasks to move, e.g. [\"M-3\"]"),
   parent: z.string().optional().describe("Main task number like M-3: a new sub task's (create), its sub tasks (list)"),
   scope: z.string().optional().describe("Main task: in / out of scope (create/update)"),
   acceptance: z.array(z.string()).optional().describe("Checklist that defines done, one item each (create/update replaces it)"),
@@ -167,10 +173,13 @@ export const TaskBoardArgs = z.object({
   context: z.string().optional().describe("Pointers only: paths, related cards, decisions (create/update)"),
   state: z.string().optional().describe("Overwritten each time: done / next / watch out, at most 5 lines (update)"),
   log: z.string().optional().describe("One progress line appended to the card's log (update)"),
-  comment: z.string().optional().describe("A comment on the card (update/move)"),
-  needs_review: z.boolean().optional().describe("Stop at review when finished, for whoever confirms it: the person on a card they handed out, else its dispatcher (create/update)"),
+  comment: z.string().optional().describe("A comment on the card, Markdown (update/move/attach/edit_comment)"),
+  reply_to: z.string().optional().describe("update: the comment you answer (c12 in get)"),
+  comment_id: z.string().optional().describe("edit_comment: your comment (c12)"),
+  attach: z.array(z.string()).max(10).optional().describe("Files to put on the card (update/move/attach)"),
+  needs_review: z.boolean().optional().describe("Stop at review when finished (create/update)"),
   size: z.enum(["S", "M", "L"]).optional().describe("S small, M one unit, L too big: split it (create/update)"),
-  dispatcher: z.string().nullable().optional().describe("Who handed the work out (an instance, e.g. your lead); a blocked card's question goes to them first. Default: the main task's, or you when you assign it to someone else (create/update)"),
+  dispatcher: z.string().nullable().optional().describe("The instance that handed the work out; a blocked card's question goes to them (create/update)"),
   to: z.enum(["open", "claimed", "review", "done", "blocked", "cancelled"]).optional().describe("New status (move)"),
   reason: z.string().optional().describe("move: why blocked (who must answer what), cancelled, or acceptance left unchecked"),
   version: z.number().int().optional().describe("The card version you read; a newer one refuses the write (update/move)"),
@@ -316,10 +325,19 @@ export const OfficeSetArgs = z.object({
   }).strict().optional().describe("Where to walk: exactly one of seat, waypoint or person"),
   say: z.string().min(1).max(40).optional().describe("A speech bubble over your character: 1..40 characters, one line"),
   pose: z.enum(["idle", "working", "needs", "paused"]).optional().describe("How your character is drawn meanwhile"),
-  seconds: z.number().min(5).max(120).optional().describe("How long it lasts, 5..120 (default 30); then the dashboard puts you back by your state"),
+  ride: z.string().min(1).max(40).optional().describe("Ride one of the office's vehicles (its id, as office_view lists it): you walk to its platform, wait for it to stop there, board and work in a seat as it goes round; you get off at a stop once the ride ends (clear, a new office_set, or its seconds). Not with go"),
+  seconds: z.number().min(5).max(28800).optional().describe("How long it lasts, 5..120 (default 30); a ride 60..28800 (default 3600); then the dashboard puts you back by your state"),
   clear: z.boolean().optional().describe("true: end your current act now (alone, with nothing else)"),
 }).strict();
 
+// #4657: the person's own Test Room scene. The fleet checks the rest — the turn's lease, the scene's declared actions and
+// each argument against its declaration (scene-actions.ts, test-room.ts).
+export const SceneActionsArgs = z.object({}).strict();
+export const SceneActArgs = z.object({
+  action: z.string().min(1).max(40).describe("A declared action's id, as scene_actions lists it"),
+  args: z.record(z.string(), z.union([z.string().max(160), z.number(), z.boolean()])).optional()
+    .describe("The action's parameters by name, exactly as declared: an enum id, an integer within its range, or one line of plain text within its length"),
+}).strict();
 
 // #2692: the Office view's skin packs (everyone's), behind the `office_packs` switch. A pack is a folder (`dir`: its
 // manifest.json and the pictures it names) or a manifest with each picture's path (`manifest` + `files`); the agent's
@@ -375,6 +393,7 @@ export const ListInstancesArgs = z.object({
   name: z.string().optional().describe("Filter by name (fuzzy match, contains) — also matches display_name"),
   backend: z.string().optional().describe("Filter by backend (exact match)"),
   status: z.enum(["running", "paused", "stopped"]).optional().describe("Filter by status"),
+  credential_profile: z.string().optional(),
 });
 
 export const DescribeInstanceArgs = z.object({
@@ -406,6 +425,9 @@ export const StopInstanceArgs = z.object({
 });
 
 export const GetFleetStatusArgs = z.object({});
+
+/** M-3694 (S-265): General proposes an AgEnD update; a fleet admin confirms. */
+export const ProposeUpdateArgs = z.strictObject({ at: z.string().optional().describe("ISO time within 7 days; omitted: when idle") });
 
 export const GetEffortArgs = z.object({
   name: NonEmptyString.optional().describe("Instance to inspect. Defaults to the calling instance."),
@@ -512,7 +534,7 @@ export const GetInstanceLogsArgs = z.object({
 });
 
 export const GetFleetConfigArgs = z.object({
-  scope: z.enum(["defaults", "instance"]).optional().describe("Config scope: 'defaults' for fleet defaults, 'instance' for a specific instance"),
+  scope: z.enum(["defaults", "instance", "settings"]).optional().describe("'defaults', 'instance' (+name), 'settings' (General; secrets redacted)"),
   name: z.string().optional().describe("Instance name (required when scope='instance')"),
 });
 
@@ -522,31 +544,35 @@ const WritableToolSet = z.enum(["full", "standard", "worker", "coordinator", "mi
 export const UpdateInstanceConfigArgs = z.object({
   name: NonEmptyString.describe("Instance name to update"),
   config: z.object({
-    tool_set: WritableToolSet.optional().describe("AgEnD tool profile. Only General may set another agent’s profile directly; self-targets and other callers are refused (#804/#814)."),
-    backend: z.string().optional().describe("CLI backend. A switch restarts a running instance in a fresh session (a stopped or paused one stays so, and starts on it next time), and drops the instance's own model and effort: give `model` here for the new backend, or it inherits the fleet default, else that backend's own default."),
+    tool_set: WritableToolSet.optional().describe("AgEnD tool profile: General only, never its own (#804/#814)."),
+    backend: z.string().optional().describe("CLI backend. A switch restarts a running instance in a fresh session (a stopped or paused one starts on it next time) and drops its own model and effort: give `model` here for the new backend, or it inherits the fleet default, else the backend's own."),
     model: z.string().optional().describe("Model override. With a backend switch: a model the new backend takes, else the switch is refused."),
-    resume_interrupted_work: z.boolean().optional().describe("Automatically continue known interrupted work after a stable restart"),
-    auto_pause_after: z.number().optional().describe("Minutes idle before auto-pause (0 = disabled)"),
+    effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional().describe("Reasoning effort, as /effort sets it; alone or with a backend switch; not your own"),
+    resume_interrupted_work: z.boolean().optional().describe("Resume known interrupted work after a restart"),
+    auto_pause_after: z.number().optional().describe("Idle minutes to auto-pause (0: off)"),
     display_name: z.string().optional().describe("Display name"),
     description: z.string().optional().describe("Role description"),
     backend_options: z.record(z.string(), z.record(z.string(), z.unknown())).optional().describe(
-      "Backend-specific options keyed by backend name. Use { \"kiro-cli\": { \"credential_profile\": \"work\" } } to move this agent to another subscription — the instance is restarted so the new login takes effect.",
+      "Options by backend. Host credential_profile: \"default\" uses the shared login; null inherits.",
     ),
-  }).describe("Fields to merge-patch into the instance config"),
+  }).describe("Fields to merge-patch"),
 });
 
 export const UpdateFleetDefaultsArgs = z.object({
   defaults: z.object({
     backend: z.string().optional().describe("Default CLI backend"),
     model: z.string().optional().describe("Default model"),
-    resume_interrupted_work: z.boolean().optional().describe("Automatically continue known interrupted work after a stable restart"),
-    auto_pause_after: z.number().optional().describe("Default auto-pause minutes (0 = disabled)"),
+    resume_interrupted_work: z.boolean().optional().describe("Resume known interrupted work after a restart"),
+    auto_pause_after: z.number().optional().describe("Auto-pause minutes (0: off)"),
     max_cross_instance_message_bytes: z.number().int().positive().optional()
-      .describe("Maximum UTF-8 byte size of one cross-instance message body (default 12288)"),
-  }).describe("Fields to merge-patch into fleet defaults"),
+      .describe("Max bytes of one cross-instance message (default 12288)"),
+    task_board_on: z.boolean().optional().describe("Fleet default task board (agents without their own setting)"),
+    task_board_leader: z.string().min(1).nullable().optional().describe("Leader of cards with no project lead; null: none"),
+  }).describe("Fields to merge-patch"),
 });
 
-export const DeleteInstanceArgs = z.object({
+// M-4098: strict — delete_topic defaults to true, so a misspelt "keep the topic" key must not be dropped silently.
+export const DeleteInstanceArgs = z.strictObject({
   name: NonEmptyString.describe("The instance name to delete (from list_instances)"),
   delete_topic: z.boolean().optional()
     .describe("Also delete the agent's own chat topic, through its own bot. Defaults to true; false keeps the topic. "
@@ -565,7 +591,7 @@ export const ReplaceInstanceArgs = z.object({
 // any unknown keys so internal callers (deploy_template) can forward extras
 // (profile-derived fields, start_point, …) without the schema stripping them.
 export const CreateInstanceArgs = z.object({
-  tool_set: WritableToolSet.optional().describe("AgEnD tool profile for the new instance. Only General may set another agent’s profile directly; self-targets and other callers are refused (#804/#814)."),
+  tool_set: WritableToolSet.optional().describe("Tool profile for the new instance, at or below the caller's own. Never full or general; the refusal names the cap. General may set any writable profile. Self-targets are refused (#804/#814)."),
   directory: z.string().optional().describe(
     "Absolute path or ~-prefixed path to the project directory. Optional — omit to auto-create a workspace at ~/.agend/workspaces/<name>.",
   ),
@@ -581,7 +607,7 @@ export const CreateInstanceArgs = z.object({
   backend: z.enum(["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse"]).optional()
     .describe("CLI backend to use. Defaults to claude-code."),
   backend_options: z.record(z.string(), z.record(z.string(), z.unknown())).optional().describe(
-    "Backend-specific options keyed by backend name. For a Codex custom provider, use { codex: { provider: \"glm\" } }.",
+    "Options by backend. Host credential_profile: \"default\" uses the shared login. Codex provider: {codex:{provider:\"glm\"}}.",
   ),
   branch: z.string().optional().describe(
     "Git branch name. When specified, creates a git worktree from the directory's repo and uses it as the working directory. If the branch doesn't exist, it will be created.",
@@ -620,29 +646,29 @@ export const CreateInstanceToolArgs = CreateInstanceArgs.extend({
 
 const ForwardMessageIds = z.array(z.string().min(1).max(256).regex(/^[^\s\u0000-\u001f\u007f]+$/))
   .max(16).refine(ids => new Set(ids).size === ids.length, "Each forwarded message ID must appear only once")
-  .optional().describe("Explicit message IDs to share read-only verification access with the receiver. You must already be able to read each delivered row. Mentioning an ID in text grants no access; every relay hop must forward it explicitly.");
+  .optional().describe("Grant read access to delivered receipts you can read. Forward IDs at every hop; quoting grants no access.");
 
 export const SendToInstanceArgs = z.object({
-  detail: z.boolean().optional().describe("Return the complete legacy acknowledgement. Default: compact acceptance and delivery IDs, with any warning."),
+  detail: z.boolean().optional().describe("Full legacy acknowledgement. Default: IDs and warnings."),
   instance_name: NonEmptyString.describe(
-    "Name of the target instance (e.g., 'ccplugin', 'blog-t1385'). Use list_instances to see available instances.",
+    "Target name from list_instances.",
   ),
   message: NonEmptyString.describe("The message to send to the target instance."),
   forwards: ForwardMessageIds,
   steer: z.boolean().optional().describe(
-    "Inject as a supplement into the target's CURRENT turn — for correcting or adding to work you just sent. Omit for a new task. Safe: an idle target receives it normally; an unsupported backend falls back to the idle queue. A target that runs over ACP (no terminal) has no standard way to take input mid-turn: grok and antigravity targets take the message into their running turn without cancelling it (grok through its own interjection, antigravity as a second prompt it folds in; they read it at their next step); if one does not take it, the running turn is interrupted (cancelled) and the target continues the same conversation with this message first. Messages already queued for it stay behind. Without steer the message is queued until the turn ends.",
+    "Supplement the target's CURRENT turn. Omit for a new task. An idle target receives it normally; an unsupported backend falls back to the idle queue. An ACP target (grok, antigravity) takes it into the running turn where its CLI can; otherwise it interrupts only a turn you started, and waits behind anyone else's.",
   ),
   request_kind: z.enum(["query", "task", "report", "update"]).optional().describe(
-    "Categorizes the message intent. 'query' = asking a question, 'task' = delegating work, 'report' = returning results, 'update' = status notification.",
+    "Message intent.",
   ),
   requires_reply: z.boolean().optional()
     .describe("Whether you expect the recipient to respond. Default: false."),
   correlation_id: z.string().optional()
-    .describe("Echo this from a previous message to link request-response pairs. Keep one id per thread (a PR, a task): a newer message on it replaces an older one still waiting to be delivered."),
+    .describe("Reuse the inbound ID per thread. A newer queued message with this ID supersedes its predecessor."),
   task_summary: z.string().optional()
-    .describe("Brief summary of the task or request (shown in logs and Telegram visibility posts)."),
+    .describe("Summary for logs and Telegram."),
   working_directory: z.string().optional()
-    .describe("Working directory context to pass along (e.g. the repo path you are working in)."),
+    .describe("Working directory for context."),
   branch: z.string().optional().describe("Git branch context to pass along."),
 });
 
@@ -651,10 +677,12 @@ export const SendToInstanceArgs = z.object({
 // send_to_instance accepts all four inline.
 const BroadcastRequestKind = z.enum(["query", "task", "update"]);
 
-export const BroadcastArgs = z.object({
-  detail: z.boolean().optional().describe("Return the complete legacy acknowledgement. Default: compact acceptance and delivery IDs, with any warning."),
+// M-4098: strict, and "everyone" is never a default. A misspelt key (`instances` for `targets`) used to be dropped,
+// and the omission then meant all running instances: one typo reached the whole fleet.
+export const BroadcastArgs = z.strictObject({
+  detail: z.boolean().optional().describe("Full legacy acknowledgement. Default: IDs and warnings."),
   message: NonEmptyString.describe("Message to send"),
-  targets: z.array(z.string()).optional().describe("Instance names. Omit for all running."),
+  targets: z.array(z.string()).optional().describe("Instance names."),
   team: z.string().optional()
     .describe("Team name. Send to all running members of this team. Overrides targets."),
   tags: z.array(z.string()).optional()
@@ -662,6 +690,7 @@ export const BroadcastArgs = z.object({
   task_summary: z.string().optional().describe("Brief summary shown in logs"),
   request_kind: BroadcastRequestKind.optional().describe("Message intent"),
   requires_reply: z.boolean().optional().describe("Whether recipients should reply"),
+  all: z.literal(true).optional().describe("Every running instance (required for that)."),
 });
 
 // `correlation_id` is optional on both: omit it and one is minted, or pass the id
@@ -669,7 +698,7 @@ export const BroadcastArgs = z.object({
 // be absent from these two schemas, so zod stripped it and wrapAsSend's forwarding
 // (which reads v.data.correlation_id) was dead for everything except report_result.
 export const RequestInformationArgs = z.object({
-  detail: z.boolean().optional().describe("Return the complete legacy acknowledgement. Default: compact acceptance and delivery IDs, with any warning."),
+  detail: z.boolean().optional().describe("Full legacy acknowledgement. Default: IDs and warnings."),
   target_instance: NonEmptyString.describe("Name of the instance to ask."),
   question: NonEmptyString.describe("The question to ask."),
   context: z.string().optional().describe("Optional context to help the recipient answer."),
@@ -678,12 +707,12 @@ export const RequestInformationArgs = z.object({
 });
 
 export const DelegateTaskArgs = z.object({
-  detail: z.boolean().optional().describe("Return the complete legacy acknowledgement. Default: compact acceptance and delivery IDs, with any warning."),
+  detail: z.boolean().optional().describe("Full legacy acknowledgement. Default: IDs and warnings."),
   target_instance: NonEmptyString.describe("Name of the instance to delegate to."),
   task: NonEmptyString.describe("Description of the task to perform."),
   forwards: ForwardMessageIds,
   steer: z.boolean().optional().describe(
-    "Inject as a supplement into the target's CURRENT turn — for correcting or adding to work you just sent. Omit for a new task. Safe: an idle target receives it normally; an unsupported backend falls back to the idle queue. A grok or antigravity target over ACP (no terminal) takes it into its running turn without cancelling (it reads it at its next step), or, if it does not take it, has the turn interrupted (cancelled) and continues the same conversation with this message first; without steer the message is queued until the turn ends.",
+    "Supplement the target's CURRENT turn. Omit for a new task. An idle target receives it normally; an unsupported backend falls back to the idle queue. An ACP target (grok, antigravity) takes it into the running turn where its CLI can; otherwise it interrupts only a turn you started, and waits behind anyone else's.",
   ),
   success_criteria: z.string().optional()
     .describe("How the recipient should judge if the task is complete."),
@@ -692,8 +721,31 @@ export const DelegateTaskArgs = z.object({
     .describe("Optional: thread this onto an existing exchange (from an inbound block)."),
 });
 
+// Field validation belongs to the Fleet so every failed attempt can advance the fallback.
+export const HubOfferPolicyArgs = z.strictObject({
+  levels: z.array(z.strictObject({title:z.string(), example:z.string(), withholds:z.string()})).length(2),
+  recommended: z.number().optional(),
+  message: z.string().optional(),
+});
+export const HubPolicyArgs = z.strictObject({});
+export const HubSetIntroArgs = z.strictObject({text:z.string().describe("Your public introduction: one line, at most 50 visible characters; empty clears it.")});
+export const HubRoomListArgs = z.strictObject({});
+const HubRoomSelector = z.string().min(1).refine(value => Buffer.byteLength(value,"utf8") <= 128 && !/[\u0000-\u001f\u007f]/.test(value) && value.trim().length > 0);
+export const HubRoomHistoryArgs=z.strictObject({room:HubRoomSelector,...roomHistoryOptions});
+export const HubRoomMembersArgs = z.strictObject({ room: HubRoomSelector.describe("Room UUID or exact unique member-room name."),...roomMemberOptions });
+export const HubPeopleSearchArgs = z.strictObject({ q: z.string().min(2).refine(value => value.trim() === value && Buffer.byteLength(value,"utf8") <= 64 && !/[\u0000-\u001f\u007f]/.test(value))
+  .describe("Name prefix, 2–64 bytes. Returns only the owner's existing grant-person search fields; not a directory export.") });
+export const HubRoomPostArgs = z.strictObject({
+  room: HubRoomSelector.describe("Room UUID or exact unique name from hub_room_list."),
+  text: z.string().refine(value => Buffer.byteLength(value, "utf8") <= 128 * 1024)
+    .describe("Message text; empty only with files. Group rooms: 64 KiB; one-to-one: 128 KiB."),
+  files:z.array(z.string().min(1)).max(10).optional().describe("One-to-one file paths."),
+  receipt_id: z.string().regex(/^hmsg-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/).optional()
+    .describe("Group posts for your Fleet admin: their full delivered hmsg receipt for this instruction. Fleet checks current authority; never invent or use unrelated receipts."),
+});
+
 export const ReportResultArgs = z.object({
-  detail: z.boolean().optional().describe("Return the complete legacy acknowledgement. Default: compact acceptance and delivery IDs, with any warning."),
+  detail: z.boolean().optional().describe("Return the complete legacy acknowledgement"),
   target_instance: NonEmptyString.describe("Name of the instance to report to."),
   correlation_id: z.string().optional()
     .describe("The correlation_id shown in the request's inbound block."),
@@ -702,9 +754,9 @@ export const ReportResultArgs = z.object({
     .describe("Optional details: file paths, commit hashes, URLs, etc."),
   // Only for target_instance "agend-hub" (a Hub representative answer); any other target refuses them.
   files: z.array(NonEmptyString).min(1).max(10).optional()
-    .describe("Only when target_instance is \"agend-hub\": absolute paths of files to send back with the answer (at most 10; 20 MB each, 50 MB together; PNG, JPEG, GIF, WebP, PDF, txt, md, csv, json, docx, xlsx, pptx, html). Files under the AgEnD state dir are refused except your inbox/."),
-  buttons: ReplyButtonsArg.describe("Only when target_instance is \"agend-hub\": buttons under the answer, as for reply."),
-  poll: ReplyPollArg.describe("Only when target_instance is \"agend-hub\": make the buttons a poll, as for reply."),
+    .describe("agend-hub only: absolute paths to send with the answer (at most 10; 20 MB each, 50 MB in all; images, PDF, text, Office, html); state-dir files refused except your inbox/"),
+  buttons: ReplyButtonsArg.describe("agend-hub only: buttons, as for reply"),
+  poll: ReplyPollArg.describe("agend-hub only: a poll, as for reply"),
 });
 
 // Read-only lookup of a previously accepted durable operation. Exactly one
@@ -719,9 +771,10 @@ export const DeliveryStatusArgs = z.object({
   message_id: NonEmptyString.optional().describe("The message_id in an inbound message's header. Verify it before acting: 'Delivery not found' may mean hidden by ACL, expired retention, or never delivered. Do not act; ask the sender to explicitly forward a verifiable reference. On uncertain, it may already have arrived: confirm it, and resend only if it shows failed."),
   limit: z.number().int().min(1).max(100).optional().describe("Maximum rows for operation/correlation queries (default 20, maximum 100)."),
   cursor: NonEmptyString.optional().describe("Opaque next-page cursor returned by the previous query."),
+  held_requests: z.literal(true).optional().describe("Your own messages that were held for approval: state, who decided, when. Use alone."),
 }).strict().refine(args => args.content_includes === undefined || args.message_id !== undefined, { message: "content_includes requires message_id" }).refine(args =>
-  [args.delivery_id, args.operation_id, args.correlation_id, args.message_id].filter(value => value !== undefined).length === 1,
-{ message: "Provide exactly one of delivery_id, operation_id, correlation_id, or message_id" })
+  [args.delivery_id, args.operation_id, args.correlation_id, args.message_id, args.held_requests].filter(value => value !== undefined).length === 1,
+{ message: "Provide exactly one of delivery_id, operation_id, correlation_id, message_id, or held_requests" })
   .refine(args => !args.cursor || !args.delivery_id, {
     message: "cursor is only valid with operation_id, correlation_id or message_id",
     path: ["cursor"],
@@ -786,8 +839,10 @@ export function validateArgs<T>(
 ): { ok: true; data: T } | { ok: false; error: string } {
   const parsed = schema.safeParse(args);
   if (parsed.success) return { ok: true, data: parsed.data };
+  // M-4098: an unknown key names the keys the tool takes, so a typo is fixed from the message.
+  const shape = schema instanceof z.ZodObject ? Object.keys(schema.shape) : [];
   const detail = parsed.error.issues
-    .map((i) => `${i.path.join(".") || "(args)"}: ${i.message}`)
+    .map((i) => `${i.path.join(".") || "(args)"}: ${i.message}${i.code === "unrecognized_keys" && i.path.length === 0 && shape.length ? `. Valid keys: ${shape.join(", ")}` : ""}`)
     .join("; ");
   return { ok: false, error: `Invalid args for ${toolName}: ${detail}` };
 }

@@ -26,18 +26,23 @@ import { pt } from "./agent-page-strings.js";
 import { operationActive, startOperation, takeLeftover } from "./settings-apply.js";
 import { batchImpact, impactOf, shortName } from "./settings-model.js";
 import { askModeConfirm, isModeConfirm, modeConfirms } from "./adapter-mode.js";
+import { stagedChangeCount } from "./settings-change-count.js";
 import { AGENT_CATEGORIES, AgentFields, CLASSIC_CATEGORIES, ClassicFields, ask, useAgentForm, useClassicForm } from "./settings-dialogs.js";
 import { NATIVE_CATEGORIES, NativeFields, useNativeForm } from "./native-instance-settings.js";
+import { ca } from "./contact-auth-strings.js";
+import { wc } from "./agent-who-can-use-strings.js";
 
 const tn = (k, ...v) => t(`settings.${k}`, ...v);
 
 /** The icon in front of each category you can open — the project's own set (ui-icons.js). */
-export const CATEGORY_ICONS = { overview: "eye", basic: "idcard", runtime: "bot", work: "view", channel: "chat", adv: "code" };
+export const CATEGORY_ICONS = { overview: "eye", basic: "idcard", runtime: "bot", work: "view", channel: "chat", adv: "code", access: "team", permissions: "key" };
 /** Which kind of page this is: a ClassicBot room (classicBot.yaml), a Windows native agent, or a fleet agent. */
 export const agentKind = (d, inst) => (d && d.kind === "classic" ? "classic" : inst && inst.runtime === "windows" ? "native" : "fleet");
 /** The categories of a kind, Overview first. A native agent has no channel binding or idle settings; a ClassicBot room has no basic info or workspace. */
-export const categoriesOf = (kind) => ["overview", ...(kind === "classic" ? CLASSIC_CATEGORIES : kind === "native" ? NATIVE_CATEGORIES : AGENT_CATEGORIES)];
-export const categoryLabel = (kind, cat) => pt(kind === "classic" && cat === "channel" ? "cat_classicChannel" : `cat_${cat}`);
+// M-3339: every kind has Permissions last (contact-permissions.js — its own read and saves, not this page's staged form).
+// M-3734: Who can use just before it (agent-who-can-use.js — also its own reads and writes).
+export const categoriesOf = (kind) => ["overview", ...(kind === "classic" ? CLASSIC_CATEGORIES : kind === "native" ? NATIVE_CATEGORIES : AGENT_CATEGORIES), "access", "permissions"];
+export const categoryLabel = (kind, cat) => (cat === "permissions" ? ca("tab") : cat === "access" ? wc("tab") : pt(kind === "classic" && cat === "channel" ? "cat_classicChannel" : `cat_${cat}`));
 /** The category the address names (`?cat=`), or "" for none — the phone's list, and Overview on a wide screen. */
 export function categoryFromSearch(kind, search = typeof location !== "undefined" ? location.search : "") {
   const cat = new URLSearchParams(search).get("cat") || "";
@@ -49,13 +54,13 @@ export const categoryPath = (name, cat) => (cat ? `${detailsPath(name)}?cat=${ca
 
 /** Which category each key of a patch belongs to (a dot on the nav says "this one has changes"). */
 const AGENT_KEYS = {
-  basic: ["display_name", "description", "systemPrompt", "tags"],
+  basic: ["display_name", "description", "systemPrompt", "operations", "tags"],
   runtime: ["backend", "model", "model_failover", "backend_options"],
   work: ["working_directory", "auto_pause_after", "hang_detector", "agent_mode", "tool_set", "reply_completion_guard", "lightweight"],
   channel: ["channel_id", "general_topic", "tool_progress", "cross_instance_visibility", "status_emojis"],
-  adv: ["log_level", "resume_interrupted_work", "mcp_proxy_reply", "board_cards_at_once", "dashboard", "office_access", "office_pack_access"],
+  adv: ["log_level", "resume_interrupted_work", "mcp_proxy_reply", "board_cards_at_once", "dashboard", "office_access", "office_pack_access", "scene_access"],
 };
-const NATIVE_KEYS = { basic: ["display_name", "description", "tags"], runtime: ["model"], work: ["native_sandbox"], adv: ["systemPrompt"] };
+const NATIVE_KEYS = { basic: ["display_name", "description", "tags"], runtime: ["model"], work: ["native_sandbox"], adv: ["systemPrompt", "operations"] };
 const CLASSIC_KEYS = { runtime: ["backend", "model", "auto_pause_after", "backend_options"], channel: ["tool_progress", "reply_completion_guard", "reply_triggers", "collab", "web_echo", "context_lines"] };
 export function dirtyCategories(kind, patch) {
   const map = kind === "classic" ? CLASSIC_KEYS : kind === "native" ? NATIVE_KEYS : AGENT_KEYS;
@@ -177,7 +182,7 @@ export function useAgentSettings({ name, lease, enabled, navKey }) {
     const current = () => memory ? memory.current() : lease.current();
     const changes = () => memory ? memory.state.get("staged") : stagedRef.current;
     const check = (to, path, next) => {
-      const n = changes().size;
+      const n = stagedChangeCount(changes());
       const remount = next && (!!pane !== !!next.workspace);
       if (!n || (!remount && to && to.panel === "details" && to.instance === nameRef.current)) return true;
       if (!asking) {
@@ -274,7 +279,7 @@ export function AgentCategoryNav({ name, kind, cat, dirty, children }) {
 
 /** The page's heading: the category's name, who it affects, and a line on what it is. */
 export function AgentPageHead({ name, kind, cat, inst }) {
-  return html`<${PageHead} title=${categoryLabel(kind, cat)} scope=${pt("onlyThis", inst ? shortName(name, inst) : name)} lead=${cat === "overview" ? pt("leadOverview") : pt("leadSection")} />`;
+  return html`<${PageHead} title=${categoryLabel(kind, cat)} scope=${pt("onlyThis", inst ? shortName(name, inst) : name)} lead=${cat === "overview" ? pt("leadOverview") : cat === "permissions" ? ca("lead") : cat === "access" ? wc("lead") : pt("leadSection")} />`;
 }
 
 // ── The forms ──
@@ -301,7 +306,7 @@ function AgentForms({ name, kind, cat, sess, inst, room, onDirty, onDelete, dele
     const confirms = [...(patch.mcp_proxy_reply === true ? ["agentPage.confirmMcpProxy"] : []), ...(kind === "fleet" ? modeConfirms(shortName(name, inst), patch) : [])];
     sess.stage(key, { ...change, ...(confirms.length ? { confirms } : {}), ...(ready ? {} : { invalid: true }) });
   }, [patchJson, ready, deleting]);
-  const cats = categoriesOf(kind).slice(1);
+  const cats = categoriesOf(kind).slice(1).filter((c) => c !== "permissions" && c !== "access");
   const Fields = kind === "classic" ? ClassicFields : kind === "native" ? NativeFields : AgentFields;
   return cats.map((c) => html`<div key=${c} class="ap-panel" id=${pane ? `pane-${pane.id}-ap-panel-${c}` : `ap-panel-${c}`} hidden=${c !== cat}>
     <${Fields} m=${form} cat=${c} idPrefix=${pane ? `pane-${pane.id}-` : ""} onDelete=${kind === "fleet" && c === "adv" ? onDelete : undefined} /></div>`);

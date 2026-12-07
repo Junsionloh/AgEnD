@@ -101,17 +101,29 @@ describe("#2246 step 3: task board cards in Needs you", () => {
   it("a card to confirm and a blocked one, in the server's words, each opening its card; a card nobody has is under the board", async () => {
     app.appStore.set({ needs: [
       { id: "task:u1:review:1", type: "task", instance: "api-server", reason: "task_review", detail: "(the fleet's words)", since: Date.now() - 60_000,
-        card: { code: "M-3", version: 4, title: "Weekly leaderboard", gap: { unchecked: 2, noResult: true } } },
+        card: { code: "M-3", version: 4, title: "Weekly leaderboard", gap: { unchecked: 2, total: 3 } } },
       { id: "task:u2:blocked:1", type: "task", instance: "", reason: "task_blocked", detail: "S-5 Build the API — Ties?", since: Date.now() - 60_000, card: { code: "S-5", version: 2 } },
     ] });
     await mount(); await settle(4);
     // A card's line in the page's language (its fields), else the server's words.
-    expect(p.root.querySelectorAll(".n-detail").map((e: any) => e.textContent)).toEqual(["M-3 Weekly leaderboard — not wrapped up: 2 checklist item(s) unchecked, no result", "S-5 Build the API — Ties?"]);
+    expect(p.root.querySelectorAll(".n-detail").map((e: any) => e.textContent)).toEqual(["M-3 Weekly leaderboard — 1 of 3 checklist items ticked", "S-5 Build the API — Ties?"]);
     expect(p.root.querySelectorAll(".n-title strong").map((e: any) => e.textContent)).toEqual(["Waiting for your confirmation", "Blocked: asks you"]);
     expect(p.root.querySelectorAll(".n-group-head").map((e: any) => e.textContent)).toEqual(["api-server", "Task board (nobody assigned)"]);
     expect(p.root.querySelectorAll(".n-item a").map((a: any) => [a.textContent, a.getAttribute("href")])).toEqual([
       ["Open the card", "/ui/fleet?card=M-3"], ["Open chat", "/ui/chat/api-server"], ["Open the card", "/ui/fleet?card=S-5"]]);
     expect(reqs).toEqual([]);
+  });
+  it("M-4164: no gap and an older server's gap (unchecked/noResult, no total) both render the title alone", async () => {
+    app.appStore.set({ needs: [
+      { id: "task:u3:review:1", type: "task", instance: "api-server", reason: "task_review", detail: "(the fleet's words)", since: Date.now() - 60_000,
+        card: { code: "M-7", version: 1, title: "All ticked" } },
+      { id: "task:u4:review:1", type: "task", instance: "api-server", reason: "task_review", detail: "(the fleet's words)", since: Date.now() - 60_000,
+        card: { code: "M-8", version: 1, title: "Older server", gap: { unchecked: 0, noResult: true } } },
+      { id: "task:u5:review:1", type: "task", instance: "api-server", reason: "task_review", detail: "(the fleet's words)", since: Date.now() - 60_000,
+        card: { code: "M-9", version: 1, title: "Older server, unticked", gap: { unchecked: 2, noResult: true } } },
+    ] });
+    await mount(); await settle(4);
+    expect(p.root.querySelectorAll(".n-detail").map((e: any) => e.textContent)).toEqual(["M-7 All ticked", "M-8 Older server", "M-9 Older server, unticked"]);
   });
 });
 
@@ -155,7 +167,7 @@ describe("the panel renders the server's list and reads nothing itself (#1374)",
     await mount(); await settle(4);
     expect(p.root.querySelectorAll(".n-group-head").map((e: any) => e.textContent)).toEqual(["api-server", "qa-bot", "docs-writer"]);
     expect(p.root.querySelectorAll(".n-title strong").map((e: any) => e.textContent)).toEqual(["Waiting at its terminal", "Permission needed", "Crashed", "Could not confirm delivery"]);
-    expect(p.root.querySelectorAll(".n-age").map((e: any) => e.textContent)).toEqual(["2 min", "2 min", "47 min", "3 h"]);
+    expect(p.root.querySelectorAll(".n-age").map((e: any) => e.textContent)).toEqual(["2 min ago", "2 min ago", "47 min ago", "3 h ago"]);
     expect(p.root.querySelectorAll(".n-item a").map((a: any) => a.getAttribute("href"))).toEqual(["/ui/chat/api-server", "/ui/chat/api-server", "/ui/chat/qa-bot", "/ui/chat/docs-writer"]);
     // Resolved anywhere: the server's next list drops it, and so does the panel.
     app.appStore.set({ needs: ITEMS.filter(i => i.id !== "delivery:d1") });

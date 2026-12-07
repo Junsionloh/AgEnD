@@ -7,7 +7,8 @@
 //   PUT /ui/office-level-titles, an admin's — Settings → Web dashboard);
 // - this browser's own choices (localStorage; blocked storage: this page only, as the canvas's Canvas/List): which
 //   office is shown, the auto office's member filter; #2540: the view (zoom and centre) and the
-//   fit mode (Fit or Fill) per office; #2554: whether All offices shows the lobby tile.
+//   fit mode (Fit or Fill) per office; #2554: whether All offices shows the lobby tile; #4010: the carousel's
+//   offices and interval (playing is not kept).
 // - the skin packs an admin uploaded (#2513: GET /ui/office-skins, POST to upload one, DELETE to remove one;
 //   src/web-office-skins.ts). The office editor and the layout editor call saveOffices() with the whole list and the rev
 //   they read (a change in between answers 409).
@@ -15,21 +16,68 @@
 // - #2692: the agents' pack changes (GET / POST /ui/office-pack-changes, an admin's): which agents may change packs, the
 //   fleet's approval mode, the changes waiting for a yes, and the newest log entries.
 import { AUTO_ID, filterOk, officesOk } from "./fleet-office-model.js";
+import { carouselSavedOk } from "./fleet-office-carousel.js";
 import { fitModeOk, savedOk } from "./fleet-office-view.js";
 import { levelsOk } from "./fleet-office-levels.js";
 import { checkLevels } from "./fleet-office-pack.js";
 
 const CHOICE_KEY = "agend_org_office", FILTER_KEY = "agend_org_office_filter", SKIN_KEY = "agend_org_office_skin", ASLEEP_KEY = "agend_org_office_hide_asleep", NIGHT_KEY = "agend_org_office_night";
+/** M-3293: "Drag and pat" here (default: on; reduced motion turns it off whatever this says). */
+const PLAY_KEY = "agend_org_office_play";
+/** M-3293: the agents told about their pats and feeds, from this device (a list of names; default: none). */
+const TELL_KEY = "agend_org_office_tell";
+const MINI_OFF_KEY = "agend_org_office_hide_minimap", NAMES_OFF_KEY = "agend_org_office_hide_names", RENAME_KEY = "agend_org_office_names";
+/** A name this browser gives a person: at most this long; at most RENAME_MAX of them kept. */
+export const RENAME_LEN = 24, RENAME_MAX = 200;
+/** The names this browser gives people ({ instance: name }), kept only when each is a short one-line string. */
+export function renamesOk(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out = {};
+  for (const [k, n] of Object.entries(v).slice(0, RENAME_MAX)) {
+    const s = typeof n === "string" ? n.replace(/[\u0000-\u001f\u007f]/g, "").trim() : "";
+    if (k && k.length <= 200 && s && s.length <= RENAME_LEN) out[k] = s;
+  }
+  return out;
+}
+const TELL_MAX = 200;
 /** #2554: "0" when All offices leaves the lobby tile out (default: shown). */
 const LOBBY_KEY = "agend_org_office_lobby";
 /** #2946: whether the key to the items in the air is open here (default: folded). */
 const KEY_OPEN_KEY = "agend_org_office_key";
 /** #2861: whether the dialogue box shows here (default: off — nothing changes until a person ticks it). */
 const DIALOGUE_KEY = "agend_org_office_dialogue";
+const TALK_KEY = "agend_org_office_talk";
+const TALK_READ_KEY = "agend_org_office_talk_read";
+/** #4010: { ids, interval } — the offices in the carousel and the seconds each is shown (playing is not kept). */
+const CAROUSEL_KEY = "agend_org_office_carousel";
 /** #2540: { "<office>@<style>": [k, cx, cy] (and a 1 after them: a fit) } — the last VIEWS_MAX views, the most recent last. */
 const VIEW_KEY = "agend_org_office_view", VIEWS_MAX = 32;
 /** #2540: { "<office>@<style>": "cover" } — the offices whose fit fills the panel (the rest: "contain"), the last VIEWS_MAX. */
 const FIT_KEY = "agend_org_office_fit";
+/** M-3445 (#4266): { "<office>@<style>": { "<name>": { "<area>": slot } } } — per-device seat choices from dragging an agent onto another seat. */
+const SEATS_KEY = "agend_org_office_seats", SEATS_MAX = 32, SEAT_AGENTS_MAX = 500, SEAT_AREAS_MAX = 32, SEAT_SLOT_MAX = 64;
+const UNSAFE_KEY = new Set(["__proto__", "constructor", "prototype"]);
+const safeKey = (k, max = 200) => typeof k === "string" && k.length > 0 && k.length <= max && !UNSAFE_KEY.has(k);
+/** M-3445 (#4266): validate a per-office seat preference map ({ [name]: { [area]: slot } }). */
+export function seatPrefsOk(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  let agents = 0;
+  for (const [name, areas] of Object.entries(raw)) {
+    if (agents >= SEAT_AGENTS_MAX) break;
+    if (!safeKey(name, 200) || !areas || typeof areas !== "object" || Array.isArray(areas)) continue;
+    const clean = {};
+    let count = 0;
+    for (const [area, slot] of Object.entries(areas)) {
+      if (count >= SEAT_AREAS_MAX) break;
+      if (!safeKey(area, 64) || !Number.isInteger(slot) || slot < 0 || slot >= SEAT_SLOT_MAX) continue;
+      clean[area] = slot;
+      count++;
+    }
+    if (count > 0) { out[name] = clean; agents++; }
+  }
+  return out;
+}
 const PACK_ID = /^[A-Za-z0-9_-]{1,40}$/;
 /** #2692: GET /ui/office-pack-changes, checked: { approval, agents: [names], pending: [views], log: [entries] } (anything odd dropped). */
 export function packChangesOk(d) {
@@ -65,10 +113,11 @@ export function actsOk(list, now) {
   const str = (v) => typeof v === "string" && v.length > 0 && v.length <= 200, num = (v) => typeof v === "number" && Number.isFinite(v);
   return (Array.isArray(list) ? list : []).filter((a) => a && typeof a === "object" && str(a.instance) && str(a.office) && num(a.until)
     && (a.x === undefined || num(a.x)) && (a.y === undefined || num(a.y)) && (a.person === undefined || str(a.person))
-    && (a.say === undefined || (typeof a.say === "string" && a.say.length <= 40)) && (a.pose === undefined || ["idle", "working", "needs", "paused"].includes(a.pose)))
+    && (a.say === undefined || (typeof a.say === "string" && a.say.length <= 40)) && (a.pose === undefined || ["idle", "working", "needs", "paused"].includes(a.pose))
+    && (a.ride === undefined || str(a.ride)))
     .map((a) => ({ instance: a.instance, office: a.office, until: a.until - skew, ...(num(a.since) ? { since: a.since } : {}), ...(str(a.state) ? { state: a.state } : {}),
       ...(num(a.x) && num(a.y) ? { x: a.x, y: a.y } : {}),
-      ...(a.person ? { person: a.person } : {}), ...(a.say ? { say: a.say } : {}), ...(a.pose ? { pose: a.pose } : {}) }));
+      ...(a.person ? { person: a.person } : {}), ...(a.say ? { say: a.say } : {}), ...(a.pose ? { pose: a.pose } : {}), ...(a.ride ? { ride: a.ride } : {}) }));
 }
 export function createOfficeStore({ fetch: get = globalThis.fetch, storage } = {}) {
   const st = () => { try { return storage || globalThis.localStorage || null; } catch { return null; } };
@@ -185,10 +234,19 @@ export function createOfficeStore({ fetch: get = globalThis.fetch, storage } = {
     },
     /**
      * The office shown here: an id (one the host no longer has falls back to the auto office where it is used), or
-     * #2554's All offices (fleet-office-overview.js ALL_ID; with fewer than two offices stored: the auto office).
+     * #2554's All offices (fleet-office-overview.js ALL_ID; with fewer than two offices stored: the auto office), or
+     * #4010's carousel (fleet-office-carousel.js CAROUSEL_ID; with fewer than two ticked: the whole fleet).
      */
-    choice: () => { const v = read(CHOICE_KEY); return typeof v === "string" && v && v.length <= 40 ? v : AUTO_ID; },
+    /** The office picked here, else `none` (by default the whole fleet's). */
+    choice: (none = AUTO_ID) => { const v = read(CHOICE_KEY); return typeof v === "string" && v && v.length <= 40 ? v : none; },
     saveChoice: (id) => write(CHOICE_KEY, String(id)),
+    /** #4010: this browser's carousel pick ({ ids, interval }), or null (nothing saved here yet). */
+    carousel: () => {
+      const raw = read(CAROUSEL_KEY);
+      if (!raw) return null;
+      try { return carouselSavedOk(JSON.parse(raw)); } catch { return null; }
+    },
+    saveCarousel: (v) => write(CAROUSEL_KEY, JSON.stringify(carouselSavedOk(v))),
     filter: () => { const s = read(FILTER_KEY); try { return filterOk(s ? JSON.parse(s) : null); } catch { return filterOk(null); } },
     saveFilter: (f) => write(FILTER_KEY, JSON.stringify(filterOk(f))),
     /** The whole fleet's style here: a skin id ("pixel": desks, "studio" and "cozy": zones); none chosen yet: cozy (#2631); an unknown one is the default where used. */
@@ -199,9 +257,44 @@ export function createOfficeStore({ fetch: get = globalThis.fetch, storage } = {
     /** Whether paused and stopped people are left out of the Office here (default: shown). */
     hideAsleep: () => read(ASLEEP_KEY) === "1",
     saveHideAsleep: (v) => write(ASLEEP_KEY, v ? "1" : "0"),
+    /** Whether the name tags (and their level badges) are left out of the scene here (default: shown). */
+    namesOff: () => read(NAMES_OFF_KEY) === "1",
+    saveNamesOff: (v) => write(NAMES_OFF_KEY, v ? "1" : "0"),
+    /** Whether the minimap is left out here (default: shown). */
+    miniOff: () => read(MINI_OFF_KEY) === "1",
+    saveMiniOff: (v) => write(MINI_OFF_KEY, v ? "1" : "0"),
+    /** The names this browser gives people ({ instance: name }); only this browser sees them. */
+    renames: () => { try { return renamesOk(JSON.parse(read(RENAME_KEY) || "{}")); } catch { return {}; } },
+    /** Give `instance` a name here ("" gives back its own); the names as they are now. */
+    saveRename: (instance, name) => {
+      let all = {};
+      try { all = renamesOk(JSON.parse(read(RENAME_KEY) || "{}")); } catch { /* none */ }
+      delete all[instance];
+      const next = renamesOk(name ? { ...all, [instance]: name } : all);
+      write(RENAME_KEY, JSON.stringify(next));
+      return next;
+    },
     /** #2568: whether the idle go to bed at night (00:00–06:00 on this device's clock) here (default: off). */
     nightOn: () => read(NIGHT_KEY) === "1",
     saveNightOn: (v) => write(NIGHT_KEY, v ? "1" : "0"),
+    /** M-3293: whether a person can be picked up, patted and fed here (default: on). */
+    playOn: () => read(PLAY_KEY) !== "0",
+    savePlayOn: (v) => write(PLAY_KEY, v ? "1" : "0"),
+    /** M-3293: whether `name` is told (with its next real message) about this device's pats and feeds (default: no). */
+    tellOn: (name) => { try { const l = JSON.parse(read(TELL_KEY) || "[]"); return Array.isArray(l) && l.includes(name); } catch { return false; } },
+    saveTell: (name, v) => {
+      let l = [];
+      try { const x = JSON.parse(read(TELL_KEY) || "[]"); if (Array.isArray(x)) l = x.filter((n) => typeof n === "string" && n !== name); } catch { /* none */ }
+      write(TELL_KEY, JSON.stringify((v ? [...l, name] : l).slice(-TELL_MAX)));
+    },
+    /** M-3293: tell `instance` about a pat or a feed (only when tellOn says so: the caller asks). { ok, queued } or { ok: false }. */
+    async tell(instance, kind) {
+      try {
+        const r = await get("/ui/office-tell", { method: "POST", headers, body: JSON.stringify({ instance, kind }) });
+        const d = await r.json().catch(() => ({}));
+        return r.ok ? { ok: true, queued: d.queued === true } : { ok: false, status: r.status };
+      } catch { return { ok: false, status: 0 }; }
+    },
     /** #2554: whether All offices shows the lobby tile (the instances in no stored office) here (default: shown). */
     lobbyTile: () => read(LOBBY_KEY) !== "0",
     /** #2946: whether the key to the items carried between desks is open here (default: folded). */
@@ -210,6 +303,12 @@ export function createOfficeStore({ fetch: get = globalThis.fetch, storage } = {
     /** #2861: whether the dialogue box shows here (default: off). */
     dialogueOn: () => read(DIALOGUE_KEY) === "1",
     saveDialogueOn: (v) => write(DIALOGUE_KEY, v ? "1" : "0"),
+    /** How a person is talked to from here (fleet-office-talk.js TALK_MODES), as kept; null: never picked. */
+    talkMode: () => read(TALK_KEY),
+    saveTalkMode: (v) => write(TALK_KEY, String(v)),
+    /** How a reply plays in the box and the bubble (fleet-office-talk.js READ_MODES), as kept; null: never picked. */
+    talkRead: () => read(TALK_READ_KEY),
+    saveTalkRead: (v) => write(TALK_READ_KEY, String(v)),
     saveLobbyTile: (v) => write(LOBBY_KEY, v ? "1" : "0"),
     /** The view kept for `key` (an office and its style): { k, cx, cy } (fleet-office-view.js savedOf), or null. */
     view: (key) => {
@@ -235,6 +334,23 @@ export function createOfficeStore({ fetch: get = globalThis.fetch, storage } = {
       try { const o = JSON.parse(read(FIT_KEY) || "{}"); if (o && typeof o === "object" && !Array.isArray(o)) m = o; } catch { m = {}; }
       const next = Object.entries(m).filter(([k2, v]) => k2 !== key && v === "cover").slice(-(VIEWS_MAX - 1));
       write(FIT_KEY, JSON.stringify(Object.fromEntries(fitModeOk(mode) === "cover" ? [...next, [key, "cover"]] : next)));
+    },
+    /** M-3445 (#4266): per-device seat choices for `key` (`<office>@<style>`): { [name]: { [area]: slot } }. */
+    seats: (key) => {
+      if (!safeKey(key, 100)) return {};
+      try {
+        const m = JSON.parse(read(SEATS_KEY) || "{}");
+        return m && typeof m === "object" && !Array.isArray(m) && Object.prototype.hasOwnProperty.call(m, key) ? seatPrefsOk(m[key]) : {};
+      } catch { return {}; }
+    },
+    /** M-3445 (#4266): save per-device seat choices for `key`, LRU-capped at SEATS_MAX offices. */
+    saveSeats: (key, prefs) => {
+      if (!safeKey(key, 100)) return;
+      let m = {};
+      try { const o = JSON.parse(read(SEATS_KEY) || "{}"); if (o && typeof o === "object" && !Array.isArray(o)) m = o; } catch { m = {}; }
+      const clean = seatPrefsOk(prefs);
+      const next = Object.entries(m).filter(([k2, v]) => k2 !== key && safeKey(k2, 100) && v && typeof v === "object" && !Array.isArray(v)).slice(-(SEATS_MAX - 1));
+      write(SEATS_KEY, JSON.stringify(Object.fromEntries(Object.keys(clean).length ? [...next, [key, clean]] : next)));
     },
   };
 }

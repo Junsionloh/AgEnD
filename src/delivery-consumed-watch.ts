@@ -64,6 +64,8 @@ interface ConsumedWatchCommon {
   consumed(via: ConsumedVia, evidence: string): void;
   /** #3030: the leading marker to look for; default the delivery's own `[agend-delivery-id:<deliveryId>]`. */
   marker?: string;
+  /** #3898: with `marker`, the exact text pasted: also proves a message the CLI merged into one entry with others. */
+  wire?: string;
   /**
    * #3030: how long (ms, monotonic) the CLI has been idle without a break, or null while it is busy or unknown. With
    * `notTaken`, an idle stretch of CONSUMED_WATCH.notTakenIdleMs after the transcript was read to its end, and no
@@ -163,6 +165,8 @@ export class ConsumedWatch {
         }
         if (found === "unavailable") return this.end("unavailable");
         if (this.offset > before) { this.idleLooks = 0; return this.schedule(CONSUMED_WATCH.catchUpMs); }
+        // M-2403: a complete read that moved nothing (not one still in flight: "pending") is the transcript's end.
+        if (found === "no-match" && this.notTakenNow()) return;
         if (++this.idleLooks >= CONSUMED_WATCH.idleLooksBeforeBackoff) {
           this.idleLooks = 0; this.interval = Math.min(this.interval * 2, CONSUMED_WATCH.maxTickMs);
         }
@@ -234,7 +238,7 @@ export class ConsumedWatch {
         const kind = this.target.backend === "grok"
           ? grokConsumedMarker(text, this.target.grokSessionId ?? "", this.target.marker ?? `[agend-delivery-id:${this.target.deliveryId}]`)
           : this.target.marker
-          ? transcriptDeltaMarkerKind(text, this.target.backend, this.target.marker)
+          ? transcriptDeltaMarkerKind(text, this.target.backend, this.target.marker, this.target.wire)
           : transcriptDeltaDeliveryMarker(text, this.target.backend, this.target.deliveryId);
         if (kind === "user") found = { via: "turn", evidence: "transcript-consumed:user-entry" };
         else if (kind === "absorbed") found = { via: "mid_turn", evidence: "transcript-consumed:absorbed-mid-turn" };

@@ -130,17 +130,18 @@ describe("formatDiscordUsageActivity", () => {
     expect(text).not.toMatch(/weekly|reset|重置|\(.*d.*h.*\)/i);
   });
 
-  it("renders Q Developer Pro as an explicit unlimited entitlement", () => {
+  it("renders rejected usage as unmeasurable without inventing a monthly limit", () => {
     const payload: UsagePayload = {
       fetchedAt: PAYLOAD.fetchedAt,
       providers: [{
-        id: "kiro", name: "Kiro", plan: "Q Developer Pro", status: "ok",
-        unlimited: true, hint: "♾️ Unlimited", metrics: [],
+        id: "kiro", name: "Kiro", plan: "Kiro", status: "ok",
+        hint: "Not measurable — usage access was rejected (HTTP 403).", metrics: [],
       }],
     };
-    expect(formatUsageSummary(payload)).toContain("Kiro (Q Developer Pro): ♾️ Unlimited");
+    expect(formatUsageSummary(payload)).toContain("Not measurable — usage access was rejected (HTTP 403).");
     expect(formatUsageSummary(payload)).not.toContain("no credit usage");
-    expect(formatDiscordUsageActivity(payload)).toBe("⚡ Kiro ♾️ Unlimited");
+    expect(formatDiscordUsageActivity(payload)).toBe("⚡ Usage unavailable");
+    expect(formatUsageSummary(payload)).not.toMatch(/unlimited|♾️/i);
   });
 
   it("keeps each configured Codex source as its own activity entry", () => {

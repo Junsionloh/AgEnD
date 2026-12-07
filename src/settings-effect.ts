@@ -1,3 +1,8 @@
+import { getLocale, t } from "./locale.js";
+import { RequestContextControlDecisionSchema, RequestContextControlViewSchema, type RequestContextControlView } from "./request-context-control-api.js";
+import {parseHostAlertSettings,type HostAlertSettings} from './host-monitoring-alert-settings.js';
+import { applyUpdatesPatch } from "./update-settings.js";
+import { monitoringConfig, parseMonitoringSettings } from "./host-monitoring-config.js";
 import { officeInputPatch } from "./dashboard-permissions.js";
 import { addsSecondGeneral, generalNames, isWebOnlyFleetConfig } from "./web-only-fleet.js";
 
@@ -20,11 +25,11 @@ import { agentConflict, draftQuickstart, draftWebOnly, newConnectionConflict, pl
 import type { FleetConfig } from "./types.js";
 import { channelWithDefaults } from "./config.js";
 import { settingsChangeDiff, type SettingsChangeDiff } from "./settings-change.js";
-import { applyAppearanceChanges, applyGuestsPatch, applyVerifiedAuthorityPatch, parseAppearanceSettingsBody, parseWebSettingsBody } from "./web-settings-patch.js";
+import { applyAppearanceChanges, applyGuestsPatch, applyVerifiedAuthorityPatch, guestsConversionFailure, guestsPreconditionFailure, parseAppearanceSettingsBody, parseWebSettingsBody } from "./web-settings-patch.js";
 import { SettingsConfirmationError } from "./settings-confirmation.js";
 import { validateFleetConfig, validateClassicBotConfig } from "./config-validator.js";
 import { settingsEffectAuthority, settingsSecretAuthority, type SettingsChangeAuthority } from "./settings-authority.js";
-import { quickLinkEffective } from "./authority/web-authority.js";
+import { namedLinkEffective, quickLinkEffective } from "./authority/web-authority.js";
 import { parseNativeInstanceCreate, nativePaneTopicTarget } from "./native-instance-input.js";
 import { parseRuntimesSettingsBody } from "./runtime-switches.js";
 import { parseGeneralSwitchInput } from "./general-binding.js";
@@ -32,7 +37,7 @@ import { settingsFingerprint } from "./settings-transaction.js";
 import { parseHubBrowserCertificateApply, type HubBrowserCertificateProposal } from "./hub-browser-certificate-policy.js";
 import { parseHubRetention } from "./hub-retention-policy.js";
 import { parseHubMembership } from "./hub-membership-settings.js";
-import { settingsSummary, translatedSummary, type SettingsSummaryPresentation } from "./settings-summary.js";
+import { settingsSummary, summaryLine, summaryMessage, translatedSummary, type SettingsSummaryPresentation } from "./settings-summary.js";
 import { hostUpdateAckError, hostUpdatePlan } from "./web-host-install.js";
 import { LATEST_ACK_FIELD } from "./cli-audited.js";
 import { runtimeFacts } from "./cli-registry.js";
@@ -47,6 +52,10 @@ export interface SettingsSecretProof {
 }
 export interface SettingsEffectContext {
   config: FleetConfig | null; classic: Record<string, any>;
+  requestContextControl?(): RequestContextControlView | null;
+  hostMonitoringAvailable?(): boolean;
+  hostMonitoringDrive?(): string | undefined;
+  hostAlertSettings?():HostAlertSettings;
   proof?(kind: "provider" | "secret" | "binding", target: string, verification: string, binding?: string, key?: string): SettingsSecretProof | null;
   generalLocation?(input: unknown): { summary: string[]; summary_i18n?: SettingsSummaryPresentation; connections: string[] };
   /** S3c (S-55): a Hub exposure publish's summary (absent: no Hub member here). Throws on a refused input. */
@@ -54,11 +63,16 @@ export interface SettingsEffectContext {
   hubMembership?(): { enabled: boolean };
   hubPilotTrust?(): { enabled: boolean };
   hubExposure?(input: unknown): { summary: string[]; summary_i18n?: SettingsSummaryPresentation };
+  /** M-4183 S-322: a held change to this Fleet's shared agents on the Hub (grants, extends, resume, findable on, previous list). */
+  /** S-324: `labels` are the names the Hub confirmed when the change was proposed (the confirmation gate resolves them). */
+  hubOwnerChanges?(input: unknown, labels?: Readonly<Record<string, string | { name: string; login: string }>>): { summary: string[]; summary_i18n?: SettingsSummaryPresentation };
   /** S3c PR B: a Hub pairing step's summary (connect, confirm the fingerprint, disconnect). Throws on a refused input. */
   hubPairing?(action: "connect" | "confirm" | "disconnect", input: unknown): { summary: string[]; summary_i18n?: SettingsSummaryPresentation };
+  /** M-3734: each guest's derived agents now (#1920's access while no grants are saved), for Start from today's guests. */
+  guestDerivedScopes?(): Record<string, string[]>;
 }
 /** The dashboard's host CLI installs (web-host-install.ts): the change this gate holds is "install <CLI>" — only its id is ever in the request. */
-export const HOST_CLI_PATHS: ReadonlySet<string> = new Set(["/ui/host-install", "/ui/host-update"]);
+export const HOST_CLI_PATHS: ReadonlySet<string> = new Set(["/ui/host-install", "/ui/host-update", "/ui/host-native-switch", "/ui/host-npm-remove"]);
 /**
  * AGEND-148 (Prism R3 on #3539): installing — and so Updating — an AI CLI on a paired Windows computer from the dashboard (runtime-api.ts). The Update button reuses this route, and Install
  * had inherited it unguarded; both are held changes like the host's. Only the CLI's id is ever in the request; which version, folder and checks are the Runtime's (the pinned table).
@@ -68,6 +82,7 @@ export const isRuntimeCliInstallPath = (path: string): boolean => RUNTIME_CLI_IN
 /** Any dashboard route that installs or updates an AI CLI somewhere (the AgEnD computer, or a paired one): only a signed-in local administrator proposes it, never over the public link. */
 export const isCliInstallPath = (path: string): boolean => HOST_CLI_PATHS.has(path) || isRuntimeCliInstallPath(path);
 export function isSettingsMutation(method: string, path: string): boolean {
+  if (method === "POST" && path === "/api/settings/request-context") return true;
   if (method === "POST" && /^\/api\/hub\/member\/company-join\/(start|resume|repair-trust|reconnect|remove)$/.test(path)) return true;
   if (method === "PUT" && (path === "/api/settings/hub/membership" || path === "/api/settings/hub/pilot-trust")) return true;
   if (method === "POST" && path === "/api/settings/hub/browser-certificate/apply") return true;
@@ -75,6 +90,7 @@ export function isSettingsMutation(method: string, path: string): boolean {
   if (method === "PUT" && (path === "/api/settings/hub/run" || path === "/api/settings/hub/preview")) return true;   // #3451 (M-2682)
   if (method === "POST" && path === "/api/settings/general-location") return true;
   if (method === "POST" && path === "/api/hub/member/exposures") return true;      // S3c: an owner's publish/revise
+  if (method === "POST" && path === "/api/hub/member/agents/changes") return true;   // M-4183 S-322: widening who may ask (G2)
   if (method === "POST" && /^\/api\/hub\/member\/pairing\/(?:connect|confirm|disconnect)$/.test(path)) return true;   // S3c PR B
   if (method === "POST" && path === "/api/settings/public-tunnel-token/apply") return true;
   // AGEND-144 (Prism on #3536/#3539): installing an AI CLI on the AgEnD computer from the dashboard is a held change like any other that acts on the host.
@@ -82,7 +98,7 @@ export function isSettingsMutation(method: string, path: string): boolean {
   // AGEND-148: and on a paired Windows computer (Install, and the Runtime's Update which is that install over an older copy). The computer's owner's own switch is asked there, separately.
   if (method === "POST" && isRuntimeCliInstallPath(path)) return true;
   if (!["POST", "PUT", "PATCH", "DELETE"].includes(method)) return false;
-  return /^\/api\/settings\/(?:fleet\/(?:defaults|channels|web|appearance|runtimes|instances(?:\/[^/]+)?)|classic\/(?:defaults|channels\/[^/]+)|(?:provider-secrets|secrets)\/[^/]+\/apply|connections\/[^/]+\/(?:secret|binding)\/apply|quickstart\/commit)$/.test(path)
+  return /^\/api\/settings\/(?:fleet\/(?:defaults|channels|web|appearance|runtimes|monitoring|updates|host-alerts|instances(?:\/[^/]+)?)|classic\/(?:defaults|channels\/[^/]+)|(?:provider-secrets|secrets)\/[^/]+\/apply|connections\/[^/]+\/(?:secret|binding)\/apply|quickstart\/commit)$/.test(path)
     || path === "/ui/config" || path === "/ui/instances" || /^\/ui\/instances\/[^/]+\/delete$/.test(path);
 }
 function record(body: unknown): Record<string, any> {
@@ -107,6 +123,63 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
 } {
   const cfg = context.config, before: any = { fleet: structuredClone(cfg), classic: structuredClone(context.classic) }, after = structuredClone(before);
   const operation = `${method} ${path}`;
+  if (path === "/api/settings/request-context") {
+    const parsed = RequestContextControlDecisionSchema.safeParse(body);
+    if (method !== "POST" || !parsed.success) throw new SettingsConfirmationError(400, "invalid-request");
+    const input = parsed.data;
+    if (input.action === "check") return { diff: null };
+    const view = RequestContextControlViewSchema.safeParse(context.requestContextControl?.());
+    if (!view.success) throw new SettingsConfirmationError(503, "unavailable");
+    if (input.action === "enable" && view.data.enableUnavailable)
+      throw new SettingsConfirmationError(409, t("request_context_control.enableUnavailable"));
+    if (input.revision !== view.data.revision || input.action === "resolve" && !view.data.blockers.some(b => b.id === input.blockerId && b.action === input.resolution))
+      throw new SettingsConfirmationError(409, "stale");
+    const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    const suffix = input.action === "resolve" ? input.resolution : input.action;
+    const keys = { enable: "enableTitle", disable: "confirmTitle", "stop-waiting": "waitTitle", "stop-work": "stopTitle", decline: "decline", withdraw: "withdraw", acknowledge:"ackTitle", retire:"retireTitle" } as const;
+    const line = (backend: string, ui: string, ...args: (string | number)[]) => summaryLine(t(`request_context_control.${backend}`, ...args), summaryMessage(`requestContextControl.${ui}`, ...args));
+    // M-3963: a grouped earlier result names how many messages the one Acknowledge covers.
+    const group = input.action === "resolve" && input.resolution === "acknowledge" ? view.data.blockers.find(b => b.id === input.blockerId && (b.count ?? 1) > 1) : undefined;
+    const groupTitle = group?.id.startsWith("legacy-uncertain-all:") ? "ackAllTitle" : "ackManyTitle";
+    const summary = [group ? line(groupTitle, groupTitle, group.count!) : line(suffix, keys[suffix])];
+    if (input.action === "enable") {
+      summary.push(line("floor", "floorBefore"));
+      if (view.data.goBack) {
+        const options: Intl.DateTimeFormatOptions = getLocale() === "zh-TW"
+          ? { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: view.data.goBack.timeZone }
+          : { dateStyle: "medium", timeStyle: "short", timeZone: view.data.goBack.timeZone };
+        summary.push(line("goBack", "goBack", new Intl.DateTimeFormat(getLocale(), options).format(new Date(view.data.goBack.availableUntil))));
+      }
+      if (view.data.restartCount) summary.push(line("restart", "restart", view.data.restartCount));
+    } else if (input.action === "disable") summary.push(line("offBody", "confirmBody"));
+    else if (input.action === "resolve" && input.resolution === "stop-work") {
+      summary.push(line("stopBody", "stopBody"));
+      if(view.data.goBack)summary.push(line("stopGoBack","stopGoBack"));
+    }
+    else if (input.action === "resolve" && input.resolution === "stop-waiting") summary.push(line("waitBody", "waitBody"));
+    else if (input.action === "resolve" && input.resolution === "acknowledge")summary.push(group ? line("ackManyBody", "ackManyBody") : line("ackBody","ackBody"));
+    else if (input.action === "resolve" && input.resolution === "retire") {
+      summary.push(line("retireBody", "retireBody"));
+      // M-3897 (Sentinel's Go back contract): a retirement ends Go back for the latest update; say so when it is offered.
+      if (view.data.goBack) {
+        const options: Intl.DateTimeFormatOptions = getLocale() === "zh-TW"
+          ? { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: view.data.goBack.timeZone }
+          : { dateStyle: "medium", timeStyle: "short", timeZone: view.data.goBack.timeZone };
+        summary.push(line("retireGoBack", "retireGoBack", new Intl.DateTimeFormat(getLocale(), options).format(new Date(view.data.goBack.availableUntil))));
+      }
+    }
+    return { diff: { ...diff, section: "access", fingerprint: settingsFingerprint([operation, input, view.data]),
+      ...settingsSummary(summary), affectedConnections: [], authority: HUB_AUTHORITY } };
+  }
+  if(path==='/api/settings/fleet/host-alerts'){
+    if(method!=='PUT'||!context.hostAlertSettings)throw new SettingsConfirmationError(503,'host_alert_unavailable');
+    let next:HostAlertSettings,previous:HostAlertSettings;
+    try{next=parseHostAlertSettings(body);previous=parseHostAlertSettings(context.hostAlertSettings());}catch{throw new SettingsConfirmationError(400,'invalid_alert_settings');}
+    const fingerprint=settingsFingerprint([operation,previous,next]);if(settingsFingerprint(previous)===settingsFingerprint(next))return {diff:null};
+    const diff=settingsChangeDiff({}, {}, {operation,force:true})!;
+    const summary=[`Host alerts: Needs you ${next.needsYou?'on':'off'}; General ${next.general?'on':'off'}`,...Object.entries(next.rules).map(([key,r])=>`${key}: ${r.kind}; warning ${r.warning}; urgent ${r.urgent}; clear ${r.clear}; holds ${r.warningMs}/${r.urgentMs}/${r.clearMs} ms; samples ${r.warningSamples}/${r.urgentSamples}${r.kind==='memory'?`; critical only ${r.criticalOnly===true?'on':'off'}`:''}`)];
+    return {diff:{...diff,fingerprint,summary,affectedConnections:[]}};
+  }
   if (path === "/ui/host-install") {
     const input = record(body);
     if (method !== "POST" || Object.keys(input).length !== 1 || typeof input.backend !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(input.backend))
@@ -142,6 +215,19 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     const input = { backend: b.backend, target: plan.target }, diff = settingsChangeDiff({}, {}, { operation, force: true })!;
     return { diff: { ...diff, section: "access", fingerprint: settingsFingerprint([operation, input]),
       ...settingsSummary([plan.target === null ? translatedSummary("host_cli.update_latest", input.backend) : translatedSummary("host_cli.update", input.backend, plan.target)]), affectedConnections: [], authority: HUB_AUTHORITY } };
+  }
+  // M-3307 (#4146): switching an npm-global Claude Code to Claude's native install, and then (a separate held change) removing the npm copy. Claude Code only; the request is
+  // exactly `{ backend: "claude-code" }`. Which release (the audited one) and which npm copy are the server's; whether the install is npm-global (or native, for the removal) is
+  // checked again when it runs.
+  if (path === "/ui/host-native-switch" || path === "/ui/host-npm-remove") {
+    if (method !== "POST") throw new SettingsConfirmationError(404, "unavailable");
+    const b = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
+    if (!b || b.backend !== "claude-code" || Object.keys(b).length !== 1) throw new SettingsConfirmationError(400, "install_args");
+    const plan = hostUpdatePlan("claude-code");
+    if (path === "/ui/host-native-switch" && (!plan || plan.target === null)) throw new SettingsConfirmationError(400, "unsupported");
+    const input = { backend: "claude-code", ...(path === "/ui/host-native-switch" ? { target: plan!.target } : {}) }, diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    return { diff: { ...diff, section: "access", fingerprint: settingsFingerprint([operation, input]),
+      ...settingsSummary([path === "/ui/host-native-switch" ? translatedSummary("host_cli.native_switch", plan!.target!) : translatedSummary("host_cli.npm_remove")]), affectedConnections: [], authority: HUB_AUTHORITY } };
   }
   if (isRuntimeCliInstallPath(path)) {
     if (method !== "POST") throw new SettingsConfirmationError(404, "unavailable");
@@ -202,7 +288,7 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
   // #2453 (§0.2): the trusted effect — the named-link option off before, on after — marks the change as one that opens a
   // public link (a Notice for every confirmation from another device; never over a link while a code is asked).
   // §0.3: likewise the quick-link option, on its value as in force (explicit, else the release default) before and after.
-  const opensPublicLink = () => (before.fleet?.web?.verified_authority?.named_link !== true && after.fleet?.web?.verified_authority?.named_link === true)
+  const opensPublicLink = () => (!namedLinkEffective(before.fleet?.web?.verified_authority) && namedLinkEffective(after.fleet?.web?.verified_authority))
     || (!quickLinkEffective(before.fleet?.web?.verified_authority) && quickLinkEffective(after.fleet?.web?.verified_authority));
   const scoped = (diff: SettingsChangeDiff | null, authority?: SettingsChangeAuthority): SettingsChangeDiff | null => diff
     ? { ...diff, authority: authority ?? settingsEffectAuthority(before.fleet, after.fleet, before.classic, after.classic), ...(opensPublicLink() ? { opensLink: true as const } : {}) } : null;
@@ -223,6 +309,20 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     try { preview = context.hubExposure(body); } catch (err) {
       const code = String((err as { code?: string }).code ?? "conflict");
       throw new SettingsConfirmationError(code === "hub_member_unavailable" ? 404 : 409, code);
+    }
+    const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    return { diff: { ...diff, fingerprint: settingsFingerprint([operation, body]), summary: preview.summary, summary_i18n: preview.summary_i18n, affectedConnections: [],
+      authority: HUB_AUTHORITY } };
+  }
+  // M-4183 S-322 (design §2 G2): one batch that widens who may ask this Fleet's shared agents. Like publish, nothing in
+  // the fleet config changes: the effect is the request, and each item's operation id is held with it, so a retried
+  // Apply replays on the Hub instead of repeating.
+  if (path === "/api/hub/member/agents/changes") {
+    if (method !== "POST" || !context.hubOwnerChanges) throw new SettingsConfirmationError(404, "hub_member_unavailable");
+    let preview: { summary: string[]; summary_i18n?: SettingsSummaryPresentation };
+    try { preview = context.hubOwnerChanges(body); } catch (err) {
+      const code = String((err as { code?: string }).code ?? "conflict");
+      throw new SettingsConfirmationError(code === "hub_member_unavailable" ? 404 : code === "invalid" ? 400 : 409, code);
     }
     const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
     return { diff: { ...diff, fingerprint: settingsFingerprint([operation, body]), summary: preview.summary, summary_i18n: preview.summary_i18n, affectedConnections: [],
@@ -326,6 +426,11 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     if (parsed.officeLevels !== undefined) after.fleet.web.office_levels = parsed.officeLevels;
     if (parsed.previewCdn !== undefined) after.fleet.web.preview_cdn = parsed.previewCdn;
     if (parsed.loginQr !== undefined) after.fleet.web.login_qr = parsed.loginQr;
+    if (parsed.chatArchive) {                                                  // M-3281
+      const ca: Record<string, any> = { ...cfg.web?.chat_archive };
+      if (parsed.chatArchive.filesMaxGb === null) delete ca.files_max_gb; else ca.files_max_gb = parsed.chatArchive.filesMaxGb;
+      if (Object.keys(ca).length) after.fleet.web.chat_archive = ca; else delete after.fleet.web.chat_archive;
+    }
     if (parsed.publicLink && Object.keys(parsed.publicLink).length) after.fleet.web.public_link = { ...cfg.web?.public_link, ...parsed.publicLink };
     if (sessionPatch) {
       const local: Record<string, any> = { ...cfg.web?.session?.local, ...sessionPatch };
@@ -345,6 +450,9 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
       after.fleet.web_terminal = wt;
     }
     if (parsed.guests) {
+      // M-3734: a grant changed since the page read it is refused here, before any confirmation is asked for.
+      if (guestsPreconditionFailure(cfg.web?.guests, parsed.guests)
+        || guestsConversionFailure(parsed.guests, parsed.guests.if_grants === "unset" ? context.guestDerivedScopes?.() : undefined)) throw new SettingsConfirmationError(409, "guest_grant_changed");
       const applied = applyGuestsPatch(cfg.web?.guests, parsed.guests);
       if (applied.next) after.fleet.web.guests = applied.next; else delete after.fleet.web.guests;
     }
@@ -352,6 +460,21 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
       const applied = applyVerifiedAuthorityPatch(cfg.web?.verified_authority, parsed.verifiedAuthority);
       if (applied.next) after.fleet.web.verified_authority = applied.next; else delete after.fleet.web.verified_authority;
     }
+  } else if (path === "/api/settings/fleet/monitoring") {
+    if (!cfg) throw new SettingsConfirmationError(503, "fleet_unavailable");
+    const parsed = parseMonitoringSettings(body);
+    if ("error" in parsed) throw new SettingsConfirmationError(400, parsed.error);
+    const drive=context.hostMonitoringDrive?.();
+    before.fleet.monitoring={...monitoringConfig(cfg.monitoring),...(drive?{wsl_drive:drive}:{})};
+    const monitoring = { ...before.fleet.monitoring, ...parsed.patch };
+    if (monitoring.enabled && context.hostMonitoringAvailable?.() !== true) throw new SettingsConfirmationError(409, "monitoring_unavailable");
+    after.fleet.monitoring = monitoring;
+  } else if (path === "/api/settings/fleet/updates") {
+    // M-3770 1.4 (#4487 review P1): one parser with the handler; each key judged by direction (updatesLoosened, settings-change.ts).
+    if (!cfg) throw new SettingsConfirmationError(503, "fleet_unavailable");
+    const applied = applyUpdatesPatch(cfg.updates, body);
+    if (!applied.ok) throw new SettingsConfirmationError(400, applied.error === "invalid_updates" ? "invalid_updates" : "invalid_updates_body");
+    after.fleet.updates = applied.next;
   } else if (path === "/api/settings/fleet/runtimes") {
     if (!cfg) throw new SettingsConfirmationError(503, "fleet_unavailable");
     // M-2255: one parser with the handler; each switch is judged by direction (settings-change.ts).

@@ -3,6 +3,11 @@
 // Advanced's "Version and update" card, and /update in a chat opening the same dialog. The server is faked (GET /ui/update).
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
+// M-3770: the update check also refreshes the pre-flight (#4480 §4); its probes are stubbed here (no npm or systemctl runs).
+vi.mock("../src/update-readiness.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../src/update-readiness.js")>();
+  return { ...real, runUpdatePreflight: vi.fn(async () => real.summarize([{ id: "P1", ok: true }, { id: "P2", ok: true }, { id: "P3", ok: true }, { id: "P4", ok: true }, { id: "P8", ok: true }, { id: "P9", ok: true }], Date.now())) };
+});
 
 type Req = { method: string; url: string; key: string | null; body: any };
 let reqs: Req[] = [];
@@ -92,7 +97,7 @@ describe("M-2738: the update line", () => {
     expect(line()?.className).toContain("bad");
     expect(line()?.getAttribute("role")).toBe("alert");
     expect(line()?.textContent).toContain("Update failed: the update source could not be reached.");
-    expect(line()?.textContent).toContain("AgEnD is still v2.3.5-beta.2; nothing was changed.");
+    expect(line()?.textContent).toContain("AgEnD is still on v2.3.5-beta.2. Nothing was changed.");
     expect(line()?.textContent).not.toMatch(/npm|ENOTFOUND|registry/);
     expect(!!button("Try again")).toBe(true);
     await press("See the full log");

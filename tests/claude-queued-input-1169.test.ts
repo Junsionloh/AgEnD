@@ -57,7 +57,27 @@ const QUEUED = ["busy-queued", "busy-queued-long", "long-busy-queued", "tool-que
   // …and the 2.1.318 audit's.
   .concat("claude-2.1.318-busy-queued.pane.txt")
   // …and the 2.1.322 audit's.
-  .concat("claude-2.1.322-busy-queued.pane.txt");
+  .concat("claude-2.1.322-busy-queued.pane.txt")
+  // …and the 2.1.326 audit's: the marker is now a `⎿  Queued · ctrl+x ctrl+s to send now` row.
+  .concat("claude-2.1.326-busy-queued.pane.txt")
+  // …and the 2.1.327 audit's (the same marker).
+  .concat("claude-2.1.327-busy-queued.pane.txt")
+  // …and the 2.1.329 audit's (the same marker).
+  .concat("claude-2.1.329-busy-queued.pane.txt")
+  // …and the 2.1.330 audit's (the same marker).
+  .concat("claude-2.1.330-busy-queued.pane.txt")
+  // …and the 2.1.331 audit's (the same marker).
+  .concat("claude-2.1.331-busy-queued.pane.txt")
+  // …and the 2.1.332 audit's (the same marker).
+  .concat("claude-2.1.332-busy-queued.pane.txt")
+  // …and the 2.1.333 audit's (the same marker).
+  .concat("claude-2.1.333-busy-queued.pane.txt")
+  // …and the 2.1.334 audit's (the same marker).
+  .concat("claude-2.1.334-busy-queued.pane.txt")
+  // …and the 2.1.337 audit's (the same marker).
+  .concat("claude-2.1.337-busy-queued.pane.txt")
+  // …and the 2.1.325 audit's.
+  .concat("claude-2.1.325-busy-queued.pane.txt");
 
 describe("the backend", () => {
   const backend = new ClaudeCodeBackend("/nonexistent-1169");

@@ -11,7 +11,7 @@ import type { WebConfig, WebGuestsConfig, WebVerifiedAuthorityConfig } from "./t
 
 export const WEB_TERMINAL_TTL_MINUTES = { min: 1, max: 20 } as const;
 /** What Settings → Web may write; everything else under web: / web_terminal: is fleet.yaml's. */
-export const WEB_SETTINGS_BODY_KEYS = ["notify_login", "experimental", "echo_to_channel", "log_tab", "log_thinking", "usage_report_on_public_link", "office_levels", "preview_cdn", "login_qr", "public_link", "session", "web_terminal", "guests", "verified_authority"] as const;
+export const WEB_SETTINGS_BODY_KEYS = ["notify_login", "experimental", "echo_to_channel", "log_tab", "log_thinking", "usage_report_on_public_link", "office_levels", "preview_cdn", "login_qr", "public_link", "session", "web_terminal", "guests", "verified_authority", "chat_archive"] as const;
 
 export type WebSettingsBody = {
   echo?: boolean;
@@ -20,7 +20,7 @@ export type WebSettingsBody = {
   logTab?: boolean;
   /** AGEND-181: thinking in the chat timeline (web.log_thinking; default off). */
   logThinking?: boolean;
-  /** #2122: the usage report over the temporary public link (web.usage_report_on_public_link). */
+  /** #2122: the usage report over the public link (web.usage_report_on_public_link; M-3278: on by default). */
   usageOnPublicLink?: boolean;
   /** #2661: Office levels (web.office_levels). */
   officeLevels?: boolean;
@@ -37,6 +37,12 @@ export type WebSettingsBody = {
   guests?: GuestsPatch;
   /** #1939 S2a: web authority (Settings → Web → Web authority). */
   verifiedAuthority?: VerifiedAuthorityPatch;
+  /**
+   * M-3281: `chat_archive.files_max_gb` — the archived chat files' size limit (GB; null: back to the default, 5). Lowering it
+   * below what is kept removes the oldest files, so that write carries `confirm_remove: true` (the page's confirmation that
+   * named how much goes); without it the handler refuses with what would be removed.
+   */
+  chatArchive?: { filesMaxGb: number | null; confirmRemove: boolean };
 };
 /** The whole body, or what is wrong with it (the handler's 400 message). */
 export function parseWebSettingsBody(body: unknown): WebSettingsBody | { error: string } {
@@ -65,6 +71,8 @@ export function parseWebSettingsBody(body: unknown): WebSettingsBody | { error: 
   if (guests === "invalid") return { error: "guests must be { enabled?, chat?: boolean|null, open_instances?: { <connection>: [instance…]|null }, narrow?: { \"<connection>:<user>\": [instance…]|null }, grants?: { \"<connection>:<user>\": { name?, instances: [instance…] }|null } }" };
   const verifiedAuthority = verifiedAuthorityPatch(patch.verified_authority);
   if (verifiedAuthority === "invalid") return { error: "verified_authority must be { enabled?, loopback_only?: boolean|null, max_session_hours?: number|null }" };
+  const chatArchive = chatArchivePatch(patch.chat_archive);
+  if (chatArchive === "invalid") return { error: "chat_archive must be { files_max_gb: 0..100000|null, confirm_remove?: boolean }" };
   return {
     ...(patch.notify_login !== undefined ? { notifyLogin: patch.notify_login as WebConfig["notify_login"] } : {}),
     ...(patch.echo_to_channel !== undefined ? { echo: patch.echo_to_channel as boolean } : {}),
@@ -77,15 +85,32 @@ export function parseWebSettingsBody(body: unknown): WebSettingsBody | { error: 
     ...(patch.public_link !== undefined ? { publicLink: patch.public_link as NonNullable<WebConfig["public_link"]> } : {}),
     ...(guests ? { guests } : {}),
     ...(verifiedAuthority ? { verifiedAuthority } : {}),
+    ...(chatArchive ? { chatArchive } : {}),
     ...(publicLinkSession ? { publicLinkSession } : {}),
     session, terminal,
   };
 }
 
+/** M-3281: the bounds of `web.chat_archive.files_max_gb` (GB), as the validator's. */
+export const CHAT_ARCHIVE_FILES_GB = { min: 0, max: 100_000 } as const;
+/** M-3281: `chat_archive` as Settings writes it — only `files_max_gb` (retention_days stays fleet.yaml's). */
+function chatArchivePatch(v: unknown): { filesMaxGb: number | null; confirmRemove: boolean } | null | "invalid" {
+  if (v === undefined) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return "invalid";
+  const o = v as Record<string, unknown>;
+  if (Object.keys(o).some(k => k !== "files_max_gb" && k !== "confirm_remove") || !("files_max_gb" in o)) return "invalid";
+  const gb = o.files_max_gb;
+  if (gb !== null && (typeof gb !== "number" || !Number.isFinite(gb) || gb < CHAT_ARCHIVE_FILES_GB.min || gb > CHAT_ARCHIVE_FILES_GB.max)) return "invalid";
+  if (o.confirm_remove !== undefined && typeof o.confirm_remove !== "boolean") return "invalid";
+  return { filesMaxGb: gb as number | null, confirmRemove: o.confirm_remove === true };
+}
+
 /**
  * #1920 phase 3: `guests` — `{ enabled?, chat?: boolean | null, open_instances?: { <connection id>: [instance…] | null },
  * narrow?: { "<connection id>:<user id>": [instance…] | null } }`; null = back to the default (the key leaves fleet.yaml).
- * The session limits stay fleet.yaml's. Names are checked for shape here; the validator judges the whole result.
+ * M-3276: `session?: { absolute_hours?: number | null, idle_minutes?: number | null }` — a guest's sign-in limits (Settings →
+ * Access & security → Guests). Names and numbers are checked for shape here; the validator judges the whole result (its
+ * bounds, idle ≤ absolute).
  */
 export type GuestsPatch = {
   enabled?: boolean | null;
@@ -94,6 +119,15 @@ export type GuestsPatch = {
   narrow?: Record<string, string[] | null>;
   /** #2348: per `<connection id>:<user id>` — the grant (replaced whole), or null to remove it. */
   grants?: Record<string, { name?: string; instances: string[]; level?: "trusted" } | null>;
+  /** M-3276: the guest session limits, each a number or null (back to the default). */
+  session?: { absolute_hours?: number | null; idle_minutes?: number | null };
+  /**
+   * M-3734 (Prism #4461 P2): a precondition, never written — each named person's grant as the page showed it (null: none),
+   * or "unset": no grants saved yet (#1920's derived access). Checked when the change is admitted and again when it
+   * applies (a confirmation's replay): a grant changed since it was read refuses the whole save (409), so a whole-grant
+   * write never puts back what someone else changed meanwhile, and what the page warned about is what is written.
+   */
+  if_grants?: Record<string, { name?: string; instances: string[]; level?: "trusted" } | null> | "unset";
 };
 const GUEST_ACCOUNT_KEY = /^[A-Za-z0-9_.-]{1,64}:[0-9A-Za-z_-]{1,64}$/;
 /** #2348: one grant as the patch carries it: `{ name?, instances, level? }`, or null (removed). #2855: level "chat" (the
@@ -139,6 +173,31 @@ export function guestsPatch(raw: unknown): GuestsPatch | null | "invalid" {
       if (map) out[k] = map;
       continue;
     }
+    if (k === "session") {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return "invalid";
+      const session: { absolute_hours?: number | null; idle_minutes?: number | null } = {};
+      for (const [key, n] of Object.entries(v)) {
+        if ((key !== "absolute_hours" && key !== "idle_minutes") || (n !== null && (typeof n !== "number" || !Number.isFinite(n)))) return "invalid";
+        session[key] = n as number | null;
+      }
+      if (Object.keys(session).length) out.session = session;
+      continue;
+    }
+    if (k === "if_grants") {
+      if (v === "unset") { out.if_grants = "unset"; continue; }
+      if (!v || typeof v !== "object" || Array.isArray(v)) return "invalid";
+      const expected: Record<string, { name?: string; instances: string[]; level?: "trusted" } | null> = Object.create(null);
+      const entries = Object.entries(v);
+      if (!entries.length || entries.length > 500) return "invalid";
+      for (const [key, raw] of entries) {
+        if (!GUEST_ACCOUNT_KEY.test(key)) return "invalid";
+        const grant = guestGrant(raw);
+        if (grant === "invalid") return "invalid";
+        expected[key] = grant;
+      }
+      out.if_grants = expected;
+      continue;
+    }
     if (k === "grants") {
       if (!v || typeof v !== "object" || Array.isArray(v)) return "invalid";
       const grants: Record<string, { name?: string; instances: string[] } | null> = Object.create(null);
@@ -158,6 +217,44 @@ export function guestsPatch(raw: unknown): GuestsPatch | null | "invalid" {
   }
   return Object.keys(out).length ? out : null;
 }
+/**
+ * M-3734: why a guests patch's precondition (`if_grants`) no longer holds against `current` (web.guests now), or null when
+ * it holds or there is none. A grant is compared as the patch carries one: its name, its agents in order, its level.
+ */
+export function guestsPreconditionFailure(current: WebGuestsConfig | undefined, patch: GuestsPatch): { account?: string } | null {
+  const want = patch.if_grants;
+  if (!want) return null;
+  const saved = current?.grants;
+  if (want === "unset") return saved === undefined ? null : {};
+  if (saved === undefined) return { account: Object.keys(want)[0] };
+  const norm = (g: unknown) => {
+    const v = guestGrant(g);
+    return v && v !== "invalid" ? JSON.stringify([v.name ?? "", v.instances, v.level ?? "chat"]) : v === null ? "none" : "invalid";
+  };
+  for (const [account, grant] of Object.entries(want)) {
+    const have = Object.hasOwn(saved, account) ? saved[account] : null;
+    if (norm(have) !== norm(grant)) return { account };
+  }
+  return null;
+}
+
+/**
+ * M-3734 (Prism #4461 R1): "Start from today's guests" (`if_grants: "unset"` with `grants`) must be today's derived access
+ * exactly — each guest with any agent now gets a grant of exactly those agents, and no one else gets one. Checked against
+ * the scopes the fleet computes now (`scopes`: each account's derived agents; undefined: not known here, refused), when
+ * the save is admitted and again as it applies, so access narrowed since the page read it is never put back.
+ */
+export function guestsConversionFailure(patch: GuestsPatch, scopes: Record<string, string[]> | undefined): { account?: string } | null {
+  if (patch.if_grants !== "unset" || !patch.grants) return null;
+  if (!scopes) return {};
+  const now = new Map(Object.entries(scopes).filter(([, list]) => Array.isArray(list) && list.length > 0));
+  const asked = Object.entries(patch.grants).filter(([, grant]) => grant && grant.instances.length > 0);
+  if (asked.length !== now.size) return { account: [...now.keys()].find((k) => !asked.some(([a]) => a === k)) ?? asked.find(([a]) => !now.has(a))?.[0] };
+  const same = (a: string[], b: string[]) => a.length === b.length && [...a].sort().every((n, i) => n === [...b].sort()[i]);
+  for (const [account, grant] of asked) if (!now.has(account) || !same(grant!.instances, now.get(account)!)) return { account };
+  return null;
+}
+
 /** `web.guests` after a patch (a copy; null removes; an emptied map leaves; nothing left: undefined), and the file edits. */
 export function applyGuestsPatch(current: WebGuestsConfig | undefined, patch: GuestsPatch):
   { next: WebGuestsConfig | undefined; changes: Array<{ path: string[]; value: unknown; remove?: true }> } {
@@ -180,6 +277,17 @@ export function applyGuestsPatch(current: WebGuestsConfig | undefined, patch: Gu
       else { merged[k] = list; changes.push({ path: ["web", "guests", key, k], value: list }); }
     }
     if (Object.keys(merged).length) next[key] = { ...merged }; else delete next[key];
+  }
+  // M-3276: the session limits, key by key (null removes one; an emptied session leaves).
+  if (patch.session) {
+    const merged: { absolute_hours?: number; idle_minutes?: number } = { ...(current?.session ?? {}) };
+    for (const key of ["absolute_hours", "idle_minutes"] as const) {
+      if (!(key in patch.session)) continue;
+      const v = patch.session[key];
+      if (v === null || v === undefined) { delete merged[key]; changes.push({ path: ["web", "guests", "session", key], value: undefined, remove: true }); }
+      else { merged[key] = v; changes.push({ path: ["web", "guests", "session", key], value: v }); }
+    }
+    if (Object.keys(merged).length) next.session = merged; else delete next.session;
   }
   // #2348: grants, each replaced whole or removed. An emptied map stays ({}): its presence is what makes grants the
   // only scope, and taking the last person's access away must not bring the derived scope back.

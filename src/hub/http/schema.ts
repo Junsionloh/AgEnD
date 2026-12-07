@@ -1,3 +1,23 @@
+import { HUB_EMAIL_MIGRATION } from "../email/schema.js";
+import {HUB_ROOM_HISTORY_MIGRATION} from "../rooms/history.js";
+import { HUB_ROOM_AGENT_DISCOVERY_MIGRATION } from "../room-agent-discovery-model.js";
+import { HUB_LAPSE_EVIDENCE_MIGRATION } from "../lapse-carry.js";
+import {HUB_ROOM_PURPOSE_MIGRATION} from "../rooms/purpose.js";
+import { HUB_ROOM_OFFICE_MIGRATION, HUB_ROOM_OFFICE_STYLE_MIGRATION } from "../rooms/office.js";
+import { HUB_SESSION_LIMITS_MIGRATION } from "../session-limits.js";
+import { HUB_ROOM_AGENT_REQUESTS_MIGRATION } from "../room-agent-requests.js";
+import { HUB_AGENT_INTRO_TOOL_MIGRATION } from "../agent-intro-tool.js";
+import { HUB_AGENT_INTROS_MIGRATION } from "../agent-intro.js";
+import { HUB_AGENT_CHARACTERS_MIGRATION, HUB_AGENT_PICTURES_MIGRATION } from "../agent-pictures.js";
+import { HUB_SHARING_WITHDRAWAL_MIGRATION } from "../sharing-withdrawal.js";
+import { HUB_SHARING_REQUESTS_MIGRATION } from "../sharing-requests.js";
+import { HUB_SHARING_RETENTION_MIGRATION } from "../sharing-retention.js";
+import { HUB_AGENT_CATALOG_MIGRATION } from "../agent-catalog.js";
+import { HUB_PERSONAL_AGENTS_MIGRATION, HUB_PERSONAL_ANSWER_ONLY_MIGRATION } from "../personal/schema.js";
+import {HUB_ROOM_BRIEF_MIGRATION} from "../rooms/brief.js";
+import { HUB_ROOM_CONTEXT_MIGRATION } from "../rooms/context-cursor.js";
+import { HUB_MCP_AUTH_MIGRATION } from "../mcp/auth-schema.js";
+import { HUB_MCP_DOOR_MIGRATION } from "../mcp/door-schema.js";
 /**
  * AgEnD Hub P1, slice 3: S3's own tables in the Hub server DB (`hub/hub.sqlite`), as S5 `HubMigration`s (component
  * "s3-http"). Nothing migrates on import; S5 runs `up` inside its immediate migration transaction.
@@ -6,12 +26,17 @@
  * secrets are kept only as SHA-256 digests.
  */
 import type Database from "better-sqlite3";
+import { HUB_DIRECT_POSTS_MIGRATION } from "../direct-posts.js";
+import { HUB_ADMIN_DASHBOARD_MIGRATION } from "../admin-dashboard.js";
 import { HUB_PERSON_PREFS_MIGRATION } from "../person-prefs.js";
 import { HUB_BUTTONS_MIGRATION } from "../buttons.js";
 import { HUB_SESSION_AUTHENTICATION_MIGRATION } from "../session-directory-transition.js";
 import { HUB_SESSION_EPOCH_MIGRATION } from "../session-epoch.js";
-import { HUB_ROOMS_MIGRATION, HUB_ROOM_AGENTS_MIGRATION, HUB_ROOM_RETRY_MIGRATION, HUB_ROOM_CREATORS_MIGRATION, HUB_ROOM_ASSISTANT_MIGRATION, HUB_ROOM_DIRECTORY_MIGRATION } from "../rooms/schema.js";
+import { HUB_ROOMS_MIGRATION, HUB_ROOM_AGENTS_MIGRATION, HUB_ROOM_RETRY_MIGRATION, HUB_ROOM_CREATORS_MIGRATION, HUB_ROOM_ASSISTANT_MIGRATION, HUB_ROOM_DIRECTORY_MIGRATION, HUB_ROOM_AGENT_POSTS_MIGRATION, HUB_ROOM_REACTIONS_MIGRATION, HUB_ROOM_BUTTONS_MIGRATION, HUB_ROOM_PINS_MIGRATION, HUB_ROOM_MEMBER_AGENTS_MIGRATION } from "../rooms/schema.js";
 
+import { HUB_FLEET_UPDATES_MIGRATION } from "../fleet-updates.js";
+import { HUB_RECOMMENDATIONS_MIGRATION } from "../recommendations.js";
+import { HUB_FLEET_VERSIONS_MIGRATION } from "../fleet-versions.js";
 export interface HubHttpMigration { readonly component: string; readonly version: number; up(db: Database.Database): void }
 
 const V1 = `
@@ -105,10 +130,112 @@ export const HUB_HTTP_MIGRATIONS: readonly HubHttpMigration[] = Object.freeze([
     db.exec("ALTER TABLE hub_exposures ADD COLUMN sharing_epoch INTEGER NOT NULL DEFAULT 0 CHECK(sharing_epoch>=0)");
   } }),
   HUB_ROOMS_MIGRATION,
+  HUB_ROOM_MEMBER_AGENTS_MIGRATION,
+  HUB_ROOM_HISTORY_MIGRATION,
+  HUB_ROOM_PURPOSE_MIGRATION,
   HUB_ROOM_AGENTS_MIGRATION,
+  HUB_SHARING_WITHDRAWAL_MIGRATION,
   HUB_ROOM_RETRY_MIGRATION,
   HUB_ROOM_CREATORS_MIGRATION,
   HUB_ROOM_ASSISTANT_MIGRATION,
   HUB_ROOM_DIRECTORY_MIGRATION,
   HUB_PERSON_PREFS_MIGRATION,
+  HUB_ROOM_AGENT_POSTS_MIGRATION,
+  HUB_ROOM_REACTIONS_MIGRATION,
+  HUB_ROOM_BUTTONS_MIGRATION,
+  HUB_FLEET_VERSIONS_MIGRATION,
+  HUB_AGENT_CATALOG_MIGRATION,
+  HUB_SHARING_REQUESTS_MIGRATION, HUB_SHARING_RETENTION_MIGRATION,
+  HUB_RECOMMENDATIONS_MIGRATION, HUB_FLEET_UPDATES_MIGRATION,
+  HUB_ADMIN_DASHBOARD_MIGRATION,
+  HUB_ROOM_CONTEXT_MIGRATION,
+  HUB_ROOM_BRIEF_MIGRATION,
+  HUB_MCP_AUTH_MIGRATION, HUB_MCP_DOOR_MIGRATION,
+  HUB_PERSONAL_AGENTS_MIGRATION,
+  HUB_PERSONAL_ANSWER_ONLY_MIGRATION,
+  HUB_AGENT_INTROS_MIGRATION,
+  HUB_AGENT_INTRO_TOOL_MIGRATION,
+  HUB_ROOM_PINS_MIGRATION,
+  HUB_ROOM_AGENT_REQUESTS_MIGRATION,
+  HUB_ROOM_AGENT_DISCOVERY_MIGRATION,
+  HUB_ROOM_OFFICE_MIGRATION,
+  HUB_LAPSE_EVIDENCE_MIGRATION,
+  HUB_ROOM_OFFICE_STYLE_MIGRATION,
+  HUB_SESSION_LIMITS_MIGRATION,
+  HUB_AGENT_PICTURES_MIGRATION,
+  HUB_DIRECT_POSTS_MIGRATION,
+  Object.freeze({ component: "s3-direct-reopens", version: 1, up(db: Database.Database) {
+    db.exec(`CREATE TABLE hub_direct_reopens(id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES hub_rooms(id) ON DELETE CASCADE,
+      sequence INTEGER NOT NULL, at INTEGER NOT NULL, UNIQUE(room_id,sequence))`);
+  } }),
+  HUB_AGENT_CHARACTERS_MIGRATION,
+  Object.freeze({ component: "s3-hidden-direct-chats", version: 1, up(db: Database.Database) {
+    db.exec(`CREATE TABLE hub_hidden_direct_chats (
+      room_id TEXT PRIMARY KEY REFERENCES hub_rooms(id) ON DELETE CASCADE, grant_id TEXT NOT NULL);
+      CREATE TRIGGER hub_show_chat_on_question AFTER INSERT ON hub_messages BEGIN
+        DELETE FROM hub_hidden_direct_chats WHERE room_id=NEW.room_id; END;
+      CREATE TRIGGER hub_show_chat_on_answer AFTER UPDATE OF answer_ref ON hub_messages
+        WHEN NEW.answer_ref IS NOT NULL AND OLD.answer_ref IS NOT NEW.answer_ref BEGIN
+        DELETE FROM hub_hidden_direct_chats WHERE room_id=NEW.room_id; END;
+      CREATE TRIGGER hub_show_chat_on_post AFTER INSERT ON hub_direct_posts BEGIN
+        DELETE FROM hub_hidden_direct_chats WHERE room_id=NEW.room_id; END;
+      CREATE TABLE hub_hidden_assistant_chats(room_id TEXT PRIMARY KEY REFERENCES hub_group_rooms(id) ON DELETE CASCADE);
+      CREATE TRIGGER hub_show_assistant_chat_on_post AFTER INSERT ON hub_room_posts
+        WHEN NEW.author_kind='person' OR (NEW.author_kind='assistant' AND NEW.stage='answered') BEGIN
+        DELETE FROM hub_hidden_assistant_chats WHERE room_id=NEW.room_id; END;
+      CREATE TRIGGER hub_show_assistant_chat_on_answer AFTER UPDATE OF stage ON hub_room_posts
+        WHEN NEW.author_kind='assistant' AND NEW.stage='answered' AND OLD.stage IS NOT NEW.stage BEGIN
+        DELETE FROM hub_hidden_assistant_chats WHERE room_id=NEW.room_id; END;`);
+  } }),
+  Object.freeze({ component: "s3-owner-direct", version: 1, up(db: Database.Database) {
+    db.exec(`ALTER TABLE hub_rooms ALTER COLUMN grant_id DROP NOT NULL;
+      CREATE UNIQUE INDEX hub_owner_direct_active ON hub_rooms(asker,exposure_id)
+        WHERE grant_id IS NULL AND state='active';
+      CREATE VIEW hub_direct_room_access AS SELECT id,asker,exposure_id,owner_at_creation,
+        COALESCE(grant_id,id) AS grant_id,state,created_at FROM hub_rooms;`);
+  } }),
+  Object.freeze({ component: "s3-room-creation-everyone", version: 1, up(db: Database.Database) {
+    db.exec("CREATE TABLE hub_room_creation_everyone(enabled INTEGER PRIMARY KEY CHECK(enabled=1))");
+  } }),
+  Object.freeze({ component: "s3-nested-grants", version: 1, up(db: Database.Database) {
+    db.exec("ALTER TABLE hub_grants ADD COLUMN include_nested INTEGER NOT NULL DEFAULT 0 CHECK(include_nested IN (0,1))");
+  } }),
+  HUB_EMAIL_MIGRATION,
+  // M-4150 B: a person's AD group facts, kept per (person, the nested-group ids a check asks about), as their eligibility
+  // is kept on hub_people (HubCore.keptGroups). Only a complete answer for an active person; refreshed every 12 hours
+  // while used in the last 7 days, dropped after 7 days unused, on 'disabled'/'unknown', and on a directory-settings save.
+  // Fable R1 (#4805): hub_people_groups_generation counts the drops of a person's rows; a read stores its answer only
+  // if no drop happened since it started, so an older in-flight read cannot bring back what a drop removed. (Its own
+  // table: hub_people's columns are classified by the room-stream authority, and group facts are no stream input.)
+  Object.freeze({ component: "s3-people-groups", version: 1, up(db: Database.Database) {
+    db.exec(`CREATE TABLE hub_people_groups (
+      person TEXT NOT NULL, nested TEXT NOT NULL, facts TEXT NOT NULL,
+      observed_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+      PRIMARY KEY (person, nested));
+      CREATE INDEX hub_people_groups_due ON hub_people_groups(observed_at);
+      CREATE TABLE hub_people_groups_generation (person TEXT PRIMARY KEY, generation INTEGER NOT NULL);`);
+  } }),
+  // M-4183 S-317 (G10): a Fleet's owner-manage write and its result, recorded with the effect, so a retry of the same
+  // operation id from the same Fleet, credential generation and owner gets the first answer. Kept 24 hours.
+  Object.freeze({ component: "s3-owner-operations", version: 1, up(db: Database.Database) {
+    db.exec(`CREATE TABLE hub_owner_operations (
+      fleet_id TEXT NOT NULL, operation_id TEXT NOT NULL, generation INTEGER NOT NULL, owner TEXT NOT NULL,
+      op TEXT NOT NULL, digest TEXT NOT NULL, exposure_id TEXT, groups INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL, at INTEGER NOT NULL,
+      PRIMARY KEY (fleet_id, operation_id));
+      CREATE INDEX hub_owner_operations_at ON hub_owner_operations(at);`);
+  } }),
+  Object.freeze({ component: "s3-message-deletion", version: 1, up(db: Database.Database) {
+    db.exec("ALTER TABLE hub_room_posts ADD COLUMN deleted_at INTEGER; ALTER TABLE hub_messages ADD COLUMN deleted_at INTEGER; ALTER TABLE hub_messages ADD COLUMN deleted_answer INTEGER NOT NULL DEFAULT 0; ALTER TABLE hub_room_deliveries ADD COLUMN payload_redacted INTEGER NOT NULL DEFAULT 0;");
+  } }),
+  Object.freeze({ component: "s3-message-moderation", version: 1, up(db: Database.Database) {
+    db.exec(`ALTER TABLE hub_room_posts ADD COLUMN deleted_by TEXT CHECK(deleted_by IN ('author','manager','owner','with-question'));
+      ALTER TABLE hub_messages ADD COLUMN answer_deleted_at INTEGER;
+      ALTER TABLE hub_direct_posts ADD COLUMN deleted_at INTEGER;
+      CREATE INDEX hub_answer_delete_owner ON hub_messages(owner) WHERE answer_ref IS NOT NULL AND answer_deleted_at IS NULL AND deleted_answer=0;
+      CREATE INDEX hub_answer_delete_exposure ON hub_messages(exposure_id) WHERE answer_ref IS NOT NULL AND answer_deleted_at IS NULL AND deleted_answer=0;
+      CREATE INDEX hub_direct_post_delete_owner ON hub_direct_posts(owner) WHERE deleted_at IS NULL;
+      CREATE INDEX hub_direct_post_delete_exposure ON hub_direct_posts(exposure_id) WHERE deleted_at IS NULL;
+      CREATE INDEX hub_room_post_delete_owner ON hub_room_posts(author_subject) WHERE author_kind='agent' AND deleted_at IS NULL;
+      CREATE INDEX hub_room_post_delete_exposure ON hub_room_posts(author_id) WHERE author_kind='agent' AND deleted_at IS NULL;`);
+  } }),
 ]);

@@ -1,3 +1,6 @@
+import {createPrivateKey} from "node:crypto";
+import {signRoomAsker,roomAskIdentityDigest} from "../src/hub/room-asker-identity.js";
+import {HUB_ROOM_ASKER_IDENTITY_CAPABILITY} from "../src/hub/room-asker-identity-model.js";
 /** Owned TLS/WSS + SQLite factory integration. Delivery and state are inert Fleet-host callbacks. */
 import { afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
@@ -6,7 +9,8 @@ import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { createHubMemberFactory, memberSet, type HubRepresentativeHost } from "../src/hub/compose/member.js";
 import { MEMBER_COMPONENTS } from "../src/hub/runtime.js";
-import { HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY } from "../src/hub/protocol.js";
+import { HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_POST_CAPABILITY } from "../src/hub/protocol.js";
+import type { AgentRoomPort } from "../src/hub/member/room-post.js";
 import type { HubMountedService } from "../src/hub/mount.js";
 import type { HubMemberExposureApi } from "../src/hub/member/exposure-api.js";
 import type { HubRepresentativeDelivery } from "../src/hub/representative.js";
@@ -16,23 +20,35 @@ import { HubMemberProfileStore } from "../src/hub/profile.js";
 import { beginHubPairing, claimHubPairing } from "../src/hub/pairing-client.js";
 import { HubRoomAskAdapter, verifyRoomAskJournal } from "../src/hub/member/room-ask.js";
 import { HubProtocolError } from "../src/hub/validation.js";
-import { hubRig } from "./helpers/hub-rig.js";
+import { hubRig, publishAgentWithSharingPolicy } from "./helpers/hub-rig.js";
 
-const capabilities = [...HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY];
+const capabilities = [...HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_POST_CAPABILITY];
 const rigs: Awaited<ReturnType<typeof hubRig>>[] = [], services: HubMountedService[] = [];
 afterEach(async () => { for (const s of services.splice(0)) { s.fence(); await s.close(); } for (const r of rigs.splice(0)) await r.close(); });
-async function harness(withState = true) {
-  const r = await hubRig({ serverCapabilities: capabilities }); rigs.push(r); const profile = await r.pair();
+async function harness(withState = true, withPost = false, withNotify = true, withIdentity = false) {
+  const r = await hubRig({ serverCapabilities: withIdentity?[...capabilities,"fleet-update-v1",HUB_ROOM_ASKER_IDENTITY_CAPABILITY]:capabilities }); rigs.push(r); const profile = await r.pair();
   let epoch = 0;
+  const postRoom = randomUUID(), postMessage = randomUUID();
+  let rooms: AgentRoomPort | null = null;
   r.setReceive(async (frame, link) => {
     epoch = link.linkEpoch;
     if (frame.type === "reconcile") return { v: 1, type: "reconcile", requestId: frame.requestId, linkEpoch: link.linkEpoch,
       payload: { receipts: [], nextReceiptSequence: 0, more: false } };
+    if (frame.type === "room.list") return {v:1,type:"room.list-result",requestId:frame.requestId,linkEpoch:link.linkEpoch,
+      payload:{ok:true,exposureId:frame.payload.exposureId,rooms:[{id:postRoom,name:"Weekly"}]}};
+    if (frame.type === "room.post") return {v:1,type:"room.post-result",requestId:frame.requestId,linkEpoch:link.linkEpoch,
+      payload:{ok:true,roomId:postRoom,messageId:postMessage,at:Date.now()}};
+    if(frame.type === "room.members")return {v:1,type:"room.members-result",requestId:frame.requestId,linkEpoch:link.linkEpoch,
+      payload:{ok:true,roomId:postRoom,members:[{id:"corp/person-A",kind:"person",name:"Alex",presence:"online"}]}};
+    if(frame.type === "people.search")return {v:1,type:"people.search-result",requestId:frame.requestId,linkEpoch:link.linkEpoch,
+      payload:{ok:true,people:[{id:"corp/person-A",name:"Alex",login:"alex"}],truncated:false}};
   });
   let api: HubMemberExposureApi | null = null, reports: Parameters<HubRepresentativeHost["attachReports"]>[0] = null;
   let failed: Parameters<HubRepresentativeHost["attachReports"]>[1] = null;
   const logs: { message: string; meta?: Record<string, unknown> }[] = [];
   const inputs: HubRepresentativeDelivery[] = [];
+  const notifications: import("../src/hub/member/room-post-answers.js").RoomPostNotification[]=[];
+  const seen: string[] = [];   // M-3313: what the Fleet's look (sawText) was handed, as each frame arrived
   let token = "test-current-agent-token";
   const readState = vi.fn((): AgentStateInput => ({ process: "running", execution: "idle" }));
   const representative = {
@@ -41,23 +57,66 @@ async function harness(withState = true) {
     attachReports: (handler: typeof reports, failure: typeof failed) => { reports = handler; failed = failure; },
     ...(withState ? { readState } : {}),
   };
+  let askerPort:Pick<HubRoomAskAdapter,"verifiedAsker">|null=null;
   const create = createHubMemberFactory({ home: r.memberHome, components: MEMBER_COMPONENTS, boundHub: () => profile.hub.hubId,
     agents: () => [{ name: "general", display: "General" }], representative,
+    attachRoomAskers:port=>{askerPort=port;},
+    ...(withIdentity?{fleetInfo:{version:"2.3.5",runsAsService:true},versionRegistry:async()=>"found" as const,updates:{idle:()=>false,canInstall:async()=>false,launch:async()=>false,notify:()=>true}}:{}),
+    ...(withPost ? {attachAgentRooms:(value:AgentRoomPort|null)=>{rooms=value;},...(withNotify?{roomNotify:async(input:import("../src/hub/member/room-post-answers.js").RoomPostNotification)=>{
+      if(!input.stillCurrent()||!await input.beforeInput())return false;notifications.push(input);return true;}}:{})} : {}),
     attachExposures: value => { api = value; }, attachAttention: () => {}, pokeAttention: () => {}, report: () => {},
+    sawText: text => { seen.push(text); },
     log: (_level, message, meta) => { logs.push({ message, meta }); } });
   const start = async () => { const service = await create({}, () => true); services.push(service); await service.start(); return service; };
-  const send = (type: "room.ask" | "room.answer-ack", payload: any) => r.server.send(profile.fleetId,
+  const send = (type: "room.ask" | "room.answer-ack" | "room.post-answer", payload: any) => r.server.send(profile.fleetId,
     { v: 1, type, requestId: randomUUID(), linkEpoch: epoch, payload });
-  const publish = () => api!.publish({ agent: "general", dataViewId: "agent", tools: [], expectedRevision: 0 });
+  const publish = (expectedRevision = 0) => publishAgentWithSharingPolicy(api!, "general", expectedRevision);
   const ask = (id: string): HubRoomAsk => ({ messageId: randomUUID(), roomId: randomUUID(), roomName: "Weekly", exposureId: id,
     asker: { name: "Alex" }, text: "What changed?", context: [] });
   const row = (id: string) => { const db = new Database(join(r.memberHome, memberSet(profile.hub.hubId).database), { readonly: true });
     try { return db.prepare("SELECT state FROM hub_room_asks WHERE message_id=?").get(id); } finally { db.close(); } };
-  return { r, profile, inputs, readState, start, publish, ask, send, row, representative, logs, epoch: () => epoch, api: () => api!,
+  return { r, profile, askerPort:()=>askerPort,inputs, notifications, seen, postRoom, postMessage, readState, start, publish, ask, send, row, representative, logs, epoch: () => epoch, api: () => api!, rooms:()=>rooms,
     replace: () => { token = "replacement-agent-token"; },
     report: (text: string) => reports!({ caller: "general", correlationId: inputs.at(-1)!.correlationId, text, callerCurrent: () => true }),
     failed: () => failed!(inputs.at(-1)!.correlationId, "general") };
 }
+
+it("offers room-post only with the composed port and uses the exact current consent on the real member link", async () => {
+  const h=await harness(true,true),service=await h.start(),exposure=h.publish();
+  const caller={agent:"general",current:()=>true};
+  expect(h.rooms()!.available()).toBe(true);
+  expect(await h.rooms()!.rooms(caller)).toMatchObject({ok:true,exposureId:exposure.exposureId,rooms:[{name:"Weekly"}]});
+  expect(await h.rooms()!.members(caller,"Weekly")).toMatchObject({ok:true,members:[{name:"Alex"}]});
+  expect(await h.rooms()!.people(caller,"Al")).toMatchObject({ok:true,people:[{login:"alex"}]});
+  const operationId=randomUUID();
+  expect(await h.rooms()!.post(caller,{room:"Weekly",text:"Posted",operationId})).toMatchObject({ok:true});
+  const sent=h.r.received.find(frame=>frame.type==="room.post");
+  expect(sent).toMatchObject({payload:{exposureId:exposure.exposureId,idempotencyKey:operationId,text:"Posted"}});
+  h.replace();expect((await h.rooms()!.rooms(caller)).ok).toBe(false);
+  service.fence();expect(h.rooms()).toBeNull();
+});
+it("routes a reply by the saved post, durably inputs once and ACKs it without affecting room asks",async()=>{
+  const h=await harness(true,true);await h.start();const exposure=h.publish(),caller={agent:"general",current:()=>true};
+  const operationId=randomUUID();await h.rooms()!.post(caller,{room:"Weekly",text:"Update",operationId});
+  const frame={id:randomUUID(),idempotencyKey:operationId,postId:h.postMessage,roomId:h.postRoom,exposureId:exposure.exposureId!,message:{id:randomUUID(),author:{name:"Alex"},text:"Reply",at:Date.now()}};
+  await h.send("room.post-answer",{...frame,postId:randomUUID()});
+  expect(h.notifications).toHaveLength(0);
+  await h.send("room.post-answer",frame);await vi.waitFor(()=>expect(h.notifications).toHaveLength(1));
+  await vi.waitFor(()=>expect(h.r.received.some(f=>f.type==="room.post-answer-ack"&&f.payload.id===frame.id)).toBe(true));
+  await h.send("room.post-answer",frame);await new Promise(resolve=>setTimeout(resolve,25));expect(h.notifications).toHaveLength(1);
+  expect(h.notifications[0]).toMatchObject({agent:"general",id:frame.id});expect(h.inputs).toHaveLength(0);
+  expect(await h.rooms()!.members(caller,"Weekly")).toMatchObject({ok:true});
+});
+it("keeps the feature off when answer notification delivery is not composed",async()=>{
+  const h=await harness(true,true,false);await h.start();h.publish();expect(h.rooms()!.available()).toBe(false);
+  await expect(h.r.server.send(h.profile.fleetId,{v:1,type:"room.post-result",requestId:randomUUID(),linkEpoch:h.epoch(),
+    payload:{ok:true,roomId:randomUUID(),messageId:randomUUID(),at:Date.now()}})).rejects.toThrow("incompatible");
+});
+it("does not advertise room-post on a host without the port even when the Hub offers it", async () => {
+  const h=await harness();await h.start();h.publish();
+  await expect(h.r.server.send(h.profile.fleetId,{v:1,type:"room.post-result",requestId:randomUUID(),linkEpoch:h.epoch(),
+    payload:{ok:true,roomId:randomUUID(),messageId:randomUUID(),at:Date.now()}})).rejects.toThrow("incompatible");
+});
 
 it("composes negotiated room delivery, text reports, exact ACK and viewer-neutral presence", async () => {
   const h = await harness(); await h.start(); const exposure = h.publish();
@@ -170,7 +229,7 @@ it("refuses a withdrawn room ask without dropping the link, then delivers a vali
     message: "Hub room ask not admitted", meta: expect.objectContaining({ reason: "denied" }) })));
   expect(h.epoch()).toBe(epoch); expect(h.inputs).toHaveLength(0);
   const revision = h.api().list()[0]!.revision;
-  const current = h.api().publish({ agent: "general", dataViewId: "agent", tools: [], expectedRevision: revision });
+  const current = h.publish(revision);
   await h.send("room.ask", h.ask(current.exposureId!));
   await vi.waitFor(() => expect(h.inputs).toHaveLength(1)); expect(h.epoch()).toBe(epoch);
 });
@@ -194,4 +253,28 @@ it.each(["backpressure", "unexpected"] as const)("preserves the link failure pat
     await vi.waitFor(() => expect(h.logs).toContainEqual({ message: "Hub link held", meta: { code: kind === "backpressure" ? "backpressure" : "unavailable" } }));
     expect(h.logs.filter(row => row.message === "Hub room ask not admitted")).toEqual([]); expect(h.inputs).toHaveLength(0);
   } finally { spy.mockRestore(); }
+});
+
+it("M-3313: a room ask (its context too) and a room post's answer are shown to the Fleet's look as the link receives them (Fable #4165 F1)", async () => {
+  const h = await harness(true, true); await h.start(); const exposure = h.publish();
+  const ask = { ...h.ask(exposure.exposureId!), text: "my code ABCDEFGHJKMNPQRSTVWX", context: [{ author: "Sam", text: "earlier QQQQQQQQQQQQQQQQQQQ2", at: Date.now() }] };
+  await h.send("room.ask", ask);
+  await vi.waitFor(() => expect(h.seen.some(t => t.includes("ABCDEFGHJKMNPQRSTVWX") && t.includes("QQQQQQQQQQQQQQQQQQQ2"))).toBe(true));
+  const caller = { agent: "general", current: () => true }, operationId = randomUUID();
+  await h.rooms()!.post(caller, { room: "Weekly", text: "Update", operationId });
+  await h.send("room.post-answer", { id: randomUUID(), idempotencyKey: operationId, postId: h.postMessage, roomId: h.postRoom, exposureId: exposure.exposureId!,
+    message: { id: randomUUID(), author: { name: "Alex" }, text: "reply ZZZZZZZZZZZZZZZZZZZ3", at: Date.now() } });
+  await vi.waitFor(() => expect(h.seen.some(t => t.includes("ZZZZZZZZZZZZZZZZZZZ3"))).toBe(true));
+});
+
+it("composes the pinned verifier and destination-bound getter on the actual TLS member path",async()=>{
+ const h=await harness(true,false,true,true),service=await h.start(),e=h.publish();
+ const ask=h.ask(e.exposureId!),now=Date.now(),proof=signRoomAsker({v:1,issuer:h.profile.hub.hubId,issuerKeyId:h.profile.issuerKeyId,destinationFleetId:h.profile.fleetId,messageId:ask.messageId,roomId:ask.roomId,exposureId:ask.exposureId,exposureRevision:e.revision,linkEpoch:h.epoch(),subject:{kind:"agent",id:`exposure/${randomUUID()}`,displayName:"Actual source agent"},contentDigest:roomAskIdentityDigest(ask),issuedAt:now,expiresAt:now+120000,retainedUntil:now+3600000,nonce:"a".repeat(64)},createPrivateKey(readFileSync(join(h.r.root,"hub/keys/issuer-key.pem"))));
+ await h.send("room.ask",{...ask,askerIdentity:proof});await vi.waitFor(()=>expect(h.inputs).toHaveLength(1));const input=h.inputs[0]!;
+ expect(input.verifiedHubAsker).toEqual({hubId:h.profile.hub.hubId,...proof.subject});expect(h.askerPort()!.verifiedAsker(ask.messageId,input.roomAskerDestination!)).toEqual(input.verifiedHubAsker);
+ await h.report("Answer from the fixture");expect(h.askerPort()!.verifiedAsker(ask.messageId,input.roomAskerDestination!)).toEqual(input.verifiedHubAsker);
+ service.fence();await service.close();expect(h.askerPort()).toBeNull();
+ // Reopen with no room identity consumer. The selected-set opener/migrations and strict journal reader are unchanged.
+ const legacy=createHubMemberFactory({home:h.r.memberHome,boundHub:()=>h.profile.hub.hubId,components:MEMBER_COMPONENTS,agents:()=>[],representative:{deliver:async()=>false,agentToken:()=>null,attachReports:()=>{}},attachExposures:()=>{},attachAttention:()=>{},pokeAttention:()=>{},report:()=>{},log:()=>{}});
+ const reopened=await legacy({},()=>true);services.push(reopened);await reopened.start();
 });

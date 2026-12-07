@@ -8,7 +8,7 @@ import type { HubAnswer, HubAuditRecord, HubReceipt, HubRequestContext, HubTx, P
 import { buttonsDigest, validHubAnswerButtons } from "./buttons-model.js";
 import { personKeyString } from "./identity.js";
 import { HubProtocolError } from "./validation.js";
-import { exposureOf, grantApplies, grantOf, readExposure, readGrant } from "./catalog.js";
+import { exposureOf, grantApplies, grantOf, readExposure, readDirectAccess } from "./catalog.js";
 import { readMessage, type MessageRow } from "./policy.js";
 import { personFromString, type HubCore } from "./http/core.js";
 import type { HubGrantSubjectProof } from "./grant-access.js";
@@ -64,6 +64,7 @@ export class HubButtonsService {
   /** Called with the accepted answer's own transaction. Metadata has already been bound by its exact release lease. */
   record(db: Database.Database, tx: HubTx, msg: MessageRow, answer: HubAnswer, now: number): void {
     if (!answer.buttons) return;
+    if(msg.fleet_id===null)throw new HubProtocolError("incompatible");
     if (!validHubAnswerButtons(answer.buttons)) throw new HubProtocolError("invalid");
     const b = answer.buttons;
     db.prepare(`INSERT INTO hub_answer_buttons(id,room_id,message_id,answer_id,digest,created_at,expires_at,state,result_state,result_key)
@@ -83,8 +84,8 @@ export class HubButtonsService {
   /** A published answer's continuation has its own bounded lifetime; current source identities/revisions never change. */
   private authorized(db: Database.Database, row: Row, now: number, proof?: HubGrantSubjectProof) {
     const data = this.source(db, row), msg = data.msg;
-    const room = db.prepare("SELECT * FROM hub_rooms WHERE id=?").get(row.room_id) as Room | undefined;
-    const e = readExposure(db, msg.exposure_id), g = readGrant(db, msg.grant_id);
+    const room = db.prepare("SELECT * FROM hub_direct_room_access WHERE id=?").get(row.room_id) as Room | undefined;
+    const e = readExposure(db, msg.exposure_id), g = readDirectAccess(db, msg.grant_id);
     if (!room || room.state !== "active" || room.asker !== msg.asker || room.exposure_id !== msg.exposure_id || room.grant_id !== msg.grant_id
       || room.owner_at_creation !== msg.owner || !e || !g) throw new HubProtocolError("revoked");
     const exposure = exposureOf(e), grant = grantOf(g);
@@ -103,7 +104,7 @@ export class HubButtonsService {
   }
   private audit(tx: HubTx, msg: MessageRow, action: string, result: HubAuditRecord["result"], requestId: string,
     actor: HubAuditRecord["actor"], contentRef?: string): void {
-    this.core.audit(tx, { requestId, actor, action, result, messageId: msg.id, roomId: msg.room_id, fleetId: msg.fleet_id,
+    this.core.audit(tx, { requestId, actor, action, result, messageId: msg.id, roomId: msg.room_id, fleetId: msg.fleet_id??undefined,
       exposureId: msg.exposure_id, ownerAtEvent: personFromString(msg.owner), grantId: msg.grant_id, grantRevision: msg.grant_revision,
       ...(contentRef ? { contentRef } : {}) });
   }

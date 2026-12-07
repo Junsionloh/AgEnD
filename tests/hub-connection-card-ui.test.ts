@@ -104,13 +104,49 @@ describe("one Hub connection card", () => {
     const f = await fixture({ enabled: true, pairing: paired("offline") }); await until(() => f.p.root.querySelector(".hub-exposures"));
     expect(f.p.root.querySelector("#hub-connection").getAttribute("data-state")).toBe("connecting"); expect(f.p.root.querySelector(".dot.ok")).toBeNull();
   });
+  const restart = () => ({ version: "2.4.1-beta.3", expectedBy: Date.now() + 300_000 });
+  it("M-3887 S3: an offline link the Hub said is restarting for an update says so, never Connected", async () => {
+    const f = await fixture({ enabled: true, pairing: { ...paired("offline"), hubRestart: restart() } }); await until(() => f.p.root.querySelector(".hub-exposures"));
+    const card = f.p.root.querySelector("#hub-connection");
+    expect(card.getAttribute("data-state")).toBe("connecting"); expect(f.p.root.querySelector(".dot.ok")).toBeNull();
+    expect(card.textContent).toContain("Hub restarting");
+    expect(card.textContent).toContain("The Hub is restarting to update to v2.4.1-beta.3. This Fleet reconnects by itself, usually within a minute or two.");
+    expect(card.textContent).not.toContain("Waiting for the Hub link");
+    // The restart hint comes first, directly under the tag; a planned restart offers no "reconnect" help or button.
+    const kids = [...card.childNodes].filter((n: any) => n.nodeType === 1) as any[];
+    expect(kids[0].localName).toBe("header"); expect(kids[1].getAttribute("class")).toContain("hub-restart-hint");
+    // Lumen (M-3887): the Hub is down, so Open Hub is not the primary action while it restarts.
+    const open = [...card.querySelectorAll("a.btn")].find((x: any) => x.textContent === "Open Hub") as any;
+    expect(open).toBeTruthy(); expect(open.getAttribute("class")).toBe("btn");
+    await until(() => card.querySelector(".hub-connection-settings"));
+    expect(card.querySelector(".hub-reconnect-help")).toBeNull();
+    expect(card.textContent).not.toContain("A temporary outage reconnects automatically");
+  });
+  it("M-3887 S3: the restarting words in zh-TW", async () => {
+    const f = await fixture({ enabled: true, language: "zh-TW", pairing: { ...paired("offline"), hubRestart: restart() } }); await until(() => f.p.root.querySelector(".hub-exposures"));
+    const text = f.p.root.querySelector("#hub-connection").textContent;
+    expect(text).toContain("Hub 重新啟動中");
+    expect(text).toContain("Hub 正在更新到 v2.4.1-beta.3，重新啟動中。這個 Fleet 會自動重新連接，通常一兩分鐘內完成。");
+  });
+  it.each([["past its time", { expectedBy: -1 }], ["a markup version", { version: "<b>x</b>" }], ["a non-string version", { version: 7 }]] as const)("M-3887 S3: a notice %s is the plain offline text", async (_, over) => {
+    const r = restart(), hubRestart = { ...r, ...over, ...("expectedBy" in over ? { expectedBy: Date.now() - 1 } : {}) };
+    const f = await fixture({ enabled: true, pairing: { ...paired("offline"), hubRestart } }); await until(() => f.p.root.querySelector(".hub-exposures"));
+    expect(f.p.root.querySelector("#hub-connection").textContent).toContain("Waiting for the Hub link");
+    expect(f.p.root.querySelector("#hub-connection").textContent).not.toContain("restarting");
+    await until(() => f.p.root.querySelector("#hub-connection .hub-reconnect-help"));   // an unplanned outage keeps its recovery help
+  });
+  it("M-3887 S3: an online link ignores a leftover restart notice", async () => {
+    const f = await fixture({ enabled: true, pairing: { ...paired("online"), hubRestart: { version: "2.4.1", expectedBy: Date.now() + 300_000 } } }); await until(() => f.p.root.querySelector(".hub-exposures"));
+    expect(f.p.root.querySelector("#hub-connection").textContent).not.toContain("restarting");
+    expect(f.p.root.querySelector(".dot.ok")).not.toBeNull();
+  });
   it.each([{ ok: false }, { ok: true, enabled: false, connectionCardV1: false, pairing: { state: "unpaired" } }, { ok: true, enabled: false, connectionCardV1: true, pairing: { state: "paired" } }])("unknown/incompatible reads never invent an unconnected form %j", async bad => {
     const f = await fixture({ bad }); expect(f.p.root.querySelector("form")).toBeNull(); expect(f.p.root.textContent).toContain("could not be read"); expect(f.calls.every(c => !c.init.method)).toBe(true);
   });
   it("an earlier host retains its original UI and sends no write", async () => {
     const f = await fixture({ legacy: true }); await until(() => f.p.root.querySelector("#hub-membership")); expect(f.calls.every(c => !c.init.method)).toBe(true);
   });
-  it("public pages make no private read", async () => { const f = await fixture({ public: true }); expect(f.calls).toEqual([]); expect(f.p.root.textContent).toBe(""); });
+  it("M-3278: a public-link page (its admin session) reads the connection as a local page does", async () => { const f = await fixture({ public: true }); expect(f.calls.length).toBeGreaterThan(0); });
   it("a late read after unmount cannot publish a member mark or connect", async () => {
     const d = deferred(), f = await fixture({ heldRead: d.promise }); await f.p.unmount(); d.resolve(response({ ok: true, enabled: true, connectionCardV1: true, pairing: paired() })); await settle(20);
     expect(f.p.document.body.dataset.hub).toBeUndefined(); expect(f.c.pairing).not.toHaveBeenCalled();
@@ -146,7 +182,7 @@ describe("M-2921: the connected and held card (spec 1.1 / 1.3)", () => {
   it("connected: titled by the Hub's name, with the owner line and this Fleet's name; 「移除這個連接」 asks once, then removes exactly this pairing", async () => {
     const f = await fixture({ enabled: true, pairing: paired(), display }); await until(() => f.p.root.querySelector(".hub-owner-line"));
     expect(f.p.root.querySelector(".hub-connection-summary").textContent).toContain("Acme Hub");
-    expect(f.p.root.querySelector(".hub-owner-line").textContent).toBe("Connected with 王小明's company account \u00b7 This Fleet is called \u201cbuild-box\u201d");
+    expect(f.p.root.querySelector(".hub-owner-line").textContent).toBe("Connected with 王小明's organization account \u00b7 This Fleet is called \u201cbuild-box\u201d");
     expect(f.p.root.querySelector(".hub-rights-line").textContent).toBe("Whether you can share agents or chat depends on what your Hub administrator allows; the Hub's home page shows yours.");   // M-2988 round 2 (option A)
     await click(f.p, "Remove this connection");
     expect(f.p.root.textContent).toContain("Remove the connection to \u201cAcme Hub\u201d? Agents you share will stop answering.");
@@ -189,7 +225,7 @@ describe("M-2921: the connected and held card (spec 1.1 / 1.3)", () => {
   async function typeAddress(f: any, value: string) {
     const address = f.p.root.querySelector("#hubCompanyAddress"); address.value = value; fire(address, "input"); await settle(4); fire(address, "blur"); await settle(20);
   }
-  it("P6: a Hub that offers company sign-in hides Other ways; typing another address brings it back", async () => {
+  it("P6: a Hub that offers organization sign-in hides Other ways; typing another address brings it back", async () => {
     const f = await fixture({ probe: a => a === "https://hub.example.test" ? offer : { ...offer, companyJoin: false } }); await until(() => f.p.root.querySelector("#hubCompanyAddress"));
     expect(f.p.root.querySelector(".hub-connection-manual")).toBeTruthy();
     await typeAddress(f, "hub.example.test");
@@ -198,7 +234,7 @@ describe("M-2921: the connected and held card (spec 1.1 / 1.3)", () => {
     await typeAddress(f, "other.example.test");
     expect(f.p.root.querySelector(".hub-connection-manual")).toBeTruthy();
   });
-  it.each([["no company sign-in", { ...offer, companyJoin: false }], ["an untrusted certificate", { ok: false, reason: "certificate" }], ["an unreachable Hub", { ok: false, reason: "unreachable" }]])("P6: %s keeps Other ways", async (_label, answer) => {
+  it.each([["no organization sign-in", { ...offer, companyJoin: false }], ["an untrusted certificate", { ok: false, reason: "certificate" }], ["an unreachable Hub", { ok: false, reason: "unreachable" }]])("P6: %s keeps Other ways", async (_label, answer) => {
     const f = await fixture({ probe: () => answer }); await until(() => f.p.root.querySelector("#hubCompanyAddress"));
     await typeAddress(f, "hub.example.test");
     expect(f.calls.some(c => c.path.endsWith("/probe"))).toBe(true);
@@ -217,7 +253,7 @@ describe("M-2921: the connected and held card (spec 1.1 / 1.3)", () => {
     expect(f.calls.filter(c => c.path.endsWith("/company-join/start"))).toHaveLength(1);
     expect(f.p.root.querySelector(".hub-connection-manual")).toBeNull();
   });
-  it.each([["no company sign-in", { status: 409, body: { ok: false, error: "incompatible" } }], ["the start fails", { status: 503, body: { ok: false, error: "unavailable" } }], ["the start request throws", "throw"]])("P6 + pilot trust: %s after the trust press brings Other ways back", async (_label, answer: any) => {
+  it.each([["no organization sign-in", { status: 409, body: { ok: false, error: "incompatible" } }], ["the start fails", { status: 503, body: { ok: false, error: "unavailable" } }], ["the start request throws", "throw"]])("P6 + pilot trust: %s after the trust press brings Other ways back", async (_label, answer: any) => {
     vi.stubGlobal("open", vi.fn());
     const f = await fixture({ probe: () => selfSigned, start: () => answer }); await until(() => f.p.root.querySelector("#hubCompanyAddress"));
     await typeAddress(f, "hub.example.test");
@@ -233,5 +269,28 @@ describe("M-2921: the connected and held card (spec 1.1 / 1.3)", () => {
     await click(f.p, "Cancel"); await until(() => f.p.root.querySelector("#hubCompanyAddress"));
     await typeAddress(f, "other.example.test");
     expect(f.p.root.querySelector(".hub-connection-manual")).toBeTruthy();
+  });
+});
+
+describe("M-4029 module load recovery", () => {
+  it.each(["join", "connection", "legacy join"] as const)("offers a page reload when the %s module fails", async module => {
+    const loadFailure = () => { throw new TypeError("module request failed"); };
+    if (module !== "connection") vi.doMock("../src/ui/settings-hub-company-join.js", loadFailure);
+    else vi.doMock("../src/ui/settings-hub.js", loadFailure);
+    try {
+      const { p, calls } = await fixture(module === "connection" ? { enabled: true, pairing: paired() } : { legacy: module === "legacy join" });
+      const card = module === "legacy join" ? ".hub-membership-settings" : "#hub-connection";
+      const reload = vi.fn();
+      p.window.location.reload = reload;
+      await until(() => p.root.querySelector(card + " [role=alert]"));
+      expect(p.root.querySelectorAll(card + " .skeleton")).toHaveLength(0);
+      const before = calls.length;
+      await click(p, "Reload the page");
+      expect(reload).toHaveBeenCalledOnce();
+      expect(calls.slice(before)).toEqual([]);
+    } finally {
+      vi.doUnmock("../src/ui/settings-hub-company-join.js");
+      vi.doUnmock("../src/ui/settings-hub.js");
+    }
   });
 });

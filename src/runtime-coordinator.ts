@@ -1,3 +1,4 @@
+import {NATIVE_EXEC_INPUT_CAPABILITY,validateNativeExecInputClaim,validateNativeExecInputProof,nativeExecInputRequestDigest} from "./native-exec-input.js";
 /** Durable machine registration and outbound-client transport; never starts a remote shell. */
 import { createHash, randomBytes, randomUUID, timingSafeEqual, type KeyObject } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
@@ -7,15 +8,17 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { readBoundedWebBody } from "./web-body.js";
 import { atomicWriteFileSync } from "./atomic-write.js";
-import { validateNativeTask, type NativeTaskInput } from "./windows-cli-worker.js";
+import { validateNativeTask, validWindowsDirectory, type NativeTaskInput } from "./windows-cli-worker.js";
+import { isPersonalProfile, assertPersonalTask, personalTaskFailure } from "./runtime-personal-protocol.js";
 import { inventoryProbed, type WindowsCliProbe, type WindowsCliTask } from "./windows-cli.js";
 import type { NativeCliRow } from "./windows-cli-worker.js";
-import { isNativeProviderId } from "./windows-cli-providers.js";
+import { nativeProvider, isNativeProviderId } from "./windows-cli-providers.js";
 import { assertCredentialProfileCli, assertCredentialProfileName, parseCredentialProfileReport } from "./runtime-credential-profiles.js";
 import { parseAccountIdentity } from "./claude-auth-status.js";
 import { RuntimeUpdateActivity, type RuntimeUpdateFence } from "./runtime-update-activity.js";
 import { parseRuntimeUpdateControl, RUNTIME_MANAGED_UPDATE_CAPABILITY, validRuntimeUpdateId, type RuntimeUpdateServerPhase } from "./runtime-update-protocol.js";
 import { parseRuntimeUpdateReport, parseRuntimeUpdateStatusFrame, RUNTIME_UPDATE_STATUS_CAPABILITY } from "./runtime-update-status.js";
+import { REQUEST_CONTEXT_CALL_CAPABILITY, validateRequestContextCallStamp, type RequestContextCallStamp } from "./request-context-call-protocol.js";
 import { validatePaneMcpBody, type PaneMcpBody } from "./runtime-pane-mcp-protocol.js";
 import { validateRuntimePaneRequest, validateRuntimePaneSnapshot, validateRuntimePaneShutdown, type RuntimePaneRequest, type RuntimePaneSnapshot } from "./runtime-pane-protocol.js";
 import { withNativePaneVerification } from "./runtime-pane-native.js";
@@ -82,12 +85,24 @@ function inventory(value: unknown): WindowsCliProbe {
       readOnlySupport: row.readOnlySupport, permissionNote: row.permissionNote, models,
       ...(row.reason !== undefined ? { reason: row.reason as string } : {}),
       ...((MODEL_SOURCES as readonly unknown[]).includes(row.modelsSource) ? { modelsSource: row.modelsSource as NativeCliRow["modelsSource"] } : {}) };
+    if(row.personalStatus!==undefined){
+      if(typeof row.personalStatus!=="string"||!["ready","sandbox-unavailable","profile-unavailable"].includes(row.personalStatus))throw new RuntimeProtocolError("Invalid personal profile status");
+      entry.personalStatus=row.personalStatus as NativeCliRow["personalStatus"];
+    }
+    if (row.answerOnlyStatus !== undefined) {
+      if (row.id !== "codex" || !["ready", "profile-unavailable"].includes(String(row.answerOnlyStatus))) throw new RuntimeProtocolError("Invalid Answer only status");
+      entry.answerOnlyStatus = row.answerOnlyStatus as NativeCliRow["answerOnlyStatus"];
+    }
     seen.add(row.id); clis.push(entry);
   }
   if (Buffer.byteLength(JSON.stringify(value)) > RUNTIME_MAX_FRAME_BYTES / 2) throw new RuntimeProtocolError("Runtime inventory is too large");
   if (value.probedAt !== undefined && value.probedAt !== null && (typeof value.probedAt !== "number" || !Number.isFinite(value.probedAt))) throw new RuntimeProtocolError("Invalid runtime inventory");
   const probe: WindowsCliProbe = { clis, home: value.home, ...(value.probedAt !== undefined ? { probedAt: value.probedAt as number | null } : {} as { probedAt: null }),
     ...(typeof value.hostname === "string" && value.hostname.trim() && value.hostname.length <= 255 && !/[\x00-\x1f\x7f]/.test(value.hostname) ? { hostname: value.hostname.trim() } : {}) };
+  if (value.personalFolder !== undefined) {
+    if (!validWindowsDirectory(value.personalFolder)) throw new RuntimeProtocolError("Invalid personal folder report");
+    probe.personalFolder = value.personalFolder;
+  }
   const field = (error: unknown): string => /^Invalid (?:credential profile report|account identity): [A-Za-z ,.]{1,48}$/.test(String((error as Error)?.message)) ? String((error as Error).message).replace(/^Invalid (?:credential profile report|account identity): /, "") : "invalid";
   if (value.credentialProfiles !== undefined) {
     try { probe.credentialProfiles = parseCredentialProfileReport(value.credentialProfiles); } catch (error) { throw new RuntimeProtocolError(`Invalid runtime credential profiles (${field(error)})`); }
@@ -172,7 +187,7 @@ const COMMAND_HARD_CAP = 4096, COMMAND_SOFT_CAP = 2048, COMMAND_KEEP_MS = 7 * 24
 const TOMBSTONE_CAP = 65_536, TOMBSTONE_KEEP_MS = 30 * 24 * 3_600_000;
 interface Connection {
   ws: WebSocket; machineId: string; generation: number; bootId?: string; ready: boolean; alive: boolean; helloTimer: NodeJS.Timeout;
-  activity: RuntimeUpdateActivity; managedUpdate?: boolean; updateStatusProtocol?: boolean;
+  activity: RuntimeUpdateActivity; requestContextProtocol?: boolean; managedUpdate?: boolean; updateStatusProtocol?: boolean;
   statusAllowance?: { at: number; tokens: number };
   hello?: { runtimeInfo?: RuntimeInfo; paneProtocol?: 1; inventory?: WindowsCliProbe };
   update?: { id: string; phase: "prepared" | "committed" | "trial"; fence: RuntimeUpdateFence };
@@ -187,8 +202,10 @@ const interrupted = (command: { operation: RuntimeOperation }): "failed" | "unce
 interface Pending { machineId: string; generation: number; resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }
 export interface RuntimeCoordinatorEvent { type: "machine" | "task" | "pane"; machineId: string; task?: WindowsCliTask; pane?: RuntimePaneSnapshot }
 export interface RuntimeCoordinatorOptions {
+  /** Internal dormant rollout seam, not a remote configuration knob. */
+  requestContextProtocol?: 1;
   changed?(event?: RuntimeCoordinatorEvent): void;
-  handlePaneMcp?(machineId: string, body: PaneMcpBody, current: () => boolean): Promise<unknown>;
+  handlePaneMcp?(machineId: string, body: PaneMcpBody, current: () => boolean, stamp?: RequestContextCallStamp): Promise<unknown>;
   handleMcp?(machineId: string, runId: string, body: unknown): Promise<unknown>;
   /** Injectable clock for pairing expiry and offline tests. */
   now?(): number;
@@ -201,6 +218,31 @@ export interface RuntimeCoordinatorOptions {
 export type { RuntimeMachine } from "./runtime-protocol.js";
 
 export class RuntimeCoordinator {
+  /** Passive cutover inventory: never construct the coordinator to inspect a cold journal.
+   * An unresolved run is activity evidence only; it never supplies request scope or execution authority.
+   */
+  static requestContextPendingRunsOnDisk(home:string):Readonly<{revision:string;runs:ReadonlyArray<{id:string;machineId:string}>}> {
+    const path=join(home,"runtime-machines.json");let stat;
+    try{stat=lstatSync(path);}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return Object.freeze({revision:"absent",runs:Object.freeze([])});throw error;}
+    if(!stat.isFile()||stat.isSymbolicLink()||stat.size>MAX_STORE_BYTES)throw Error("Runtime activity journal unavailable");
+    const bytes=readFileSync(path),state=JSON.parse(bytes.toString("utf8"));
+    if(!record(state)||state.version!==1||!Array.isArray(state.commands)||!Array.isArray(state.machines)||!Array.isArray(state.pairings))throw Error("Runtime activity journal unavailable");
+    const runs:Array<{id:string;machineId:string}>=[],seen=new Set<string>();
+    for(const row of state.commands){
+      if(!record(row)||!text(row.id,128)||seen.has(row.id)||!UUID.test(String(row.machineId))||!/^[a-f0-9]{64}$/.test(String(row.digest))
+        ||!["probe","workspace","run","cancel","reconcile","recover"].includes(String(row.operation))||!["pending","accepted","failed","uncertain"].includes(String(row.state))
+        ||!Number.isSafeInteger(row.seq)||Number(row.seq)<0)throw Error("Runtime activity command unavailable");
+      seen.add(row.id);
+      if(row.task!==undefined&&(!record(row.task)||!["queued","starting","running","cancelling","completed","failed","cancelled"].includes(String(row.task.status))
+        ||row.task.finishedAt!==undefined&&(typeof row.task.finishedAt!=="number"||!Number.isFinite(row.task.finishedAt))
+        ||row.task.outcomeConfirmed!==undefined&&typeof row.task.outcomeConfirmed!=="boolean"))throw Error("Runtime activity outcome unavailable");
+      const task=row.task as WindowsCliTask|undefined;
+      if(row.operation==="run"&&row.state!=="failed"&&(!task||!terminal(task)||task.outcomeConfirmed===false))runs.push(Object.freeze({id:row.id,machineId:String(row.machineId)}));
+    }
+    const after=lstatSync(path);if(after.ino!==stat.ino||after.dev!==stat.dev||after.size!==stat.size||after.mtimeMs!==stat.mtimeMs)throw Error("Runtime activity journal changed");
+    return Object.freeze({revision:createHash("sha256").update(bytes).digest("hex"),runs:Object.freeze(runs)});
+  }
+
   private readonly paneEpoch = randomUUID();
   private readonly path: string;
   private state: State;
@@ -217,6 +259,26 @@ export class RuntimeCoordinator {
   private readonly limits = new Map<string, { count: number; until: number }>();
   private readonly heartbeat: NodeJS.Timeout;
   private closed = false;
+  private physicalMessages=0;
+  private requestContextRetired=false;
+  private readonly transportClosed=new Promise<void>(resolve=>this.server.once("close",()=>resolve()));
+  private requestContextRetirement?:Promise<void>;
+  requestContextPhysicallyIdle():boolean {
+    return this.physicalMessages===0&&this.pending.size===0&&this.panePending.size===0&&this.accountPending.size===0&&this.paneToolPending.size===0
+      &&[...this.machineActivity.values()].every(activity=>activity.pending===0)&&[...this.connections.values()].every(connection=>connection.ws.bufferedAmount===0)&&this.state.machines.every(row=>!this.hasActiveTask(row.machine.id));
+  }
+  async retireForRequestContext():Promise<void>{
+    if(!this.requestContextPhysicallyIdle())throw Error("Runtime coordinator handlers or executions remain in flight");
+    if(!this.requestContextRetirement){
+      const sockets=[...new Set([...this.server.clients,...[...this.connections.values()].map(connection=>connection.ws)])];
+      const closed=sockets.map(ws=>ws.readyState===WebSocket.CLOSED?Promise.resolve():new Promise<void>(resolve=>ws.once("close",()=>resolve())));
+      this.close();for(const ws of sockets)if(ws.readyState!==WebSocket.CLOSED)ws.terminate();
+      this.requestContextRetirement=Promise.all([...closed,this.transportClosed]).then(()=>{});
+    }
+    await this.requestContextRetirement;
+    if(!this.requestContextPhysicallyIdle())throw Error("Runtime coordinator retirement is unconfirmed");
+    this.requestContextRetired=true;
+  }
   private identityValue?: RuntimeServerIdentity;
   /** `enroll-hello` sessions: the fresh private key made for one request, kept in memory only for two minutes and spent by its one `enroll` (or dropped). Keyed by the caller's nonce. */
   private readonly hellos = new Map<string, { privateKey: KeyObject; ephemeral: string; tid: string; expiresAt: number }>();
@@ -260,6 +322,14 @@ export class RuntimeCoordinator {
       || this.state.commands.some(row => !record(row) || !text(row.id, 128) || !UUID.test(String(row.machineId)) || !/^[a-f0-9]{64}$/.test(row.digest)
         || !["probe", "workspace", "run", "cancel", "reconcile", "recover"].includes(row.operation)
         || !["pending", "accepted", "failed", "uncertain"].includes(row.state) || !Number.isSafeInteger(row.seq) || row.seq < 0)) throw Error("Malformed runtime machine store");
+    // Additive v1 evidence is strict when present; old rows never acquire an input proof at restart.
+    for(const command of this.state.commands){
+      if(record(command.payload)&&command.payload.execInput!==undefined){
+        const claim=validateNativeExecInputClaim(command.payload.execInput),task=validateNativeTask(command.payload.task);
+        if(command.operation!=="run"||command.payload.profile!==undefined||claim.requestId!==task.requestId||claim.requestSha256!==nativeExecInputRequestDigest(task,command.payload))throw Error("Malformed native exec input claim");
+      }
+      if(command.task?.execInputProof!==undefined)this.validateTask(command,command.task);
+    }
     // A coordinator restart never grants execution authority or redelivers an in-flight command.
     for (const row of this.state.machines) {
       if (row.machine.status === "online") row.machine.status = "offline";
@@ -282,6 +352,7 @@ export class RuntimeCoordinator {
   }
   private now(): number { return this.options.now?.() ?? Date.now(); }
   private save(): void {
+    if(this.requestContextRetired)throw Error("Runtime coordinator factory is retired");
     const value = JSON.stringify(this.state);
     if (Buffer.byteLength(value) > MAX_STORE_BYTES) throw Error("Runtime machine journal limit reached");
     for (let attempt = 0; ; attempt++) {
@@ -327,10 +398,10 @@ export class RuntimeCoordinator {
   }
   /**
    * issues a one-time install-command token. The same people who may create a pairing code may issue one (the caller checked
-   * for an administrator session on the dashboard, never the bare header token, #3327); `actor` is only the opaque handle recorded for them. A new token ends every earlier unused one. The token is returned
+   * for an administrator session on the dashboard, never the bare header token, #3327); `actor` is only the opaque handle recorded for them. A new token ends every earlier unused one by default; the Hub's owner flow explicitly supersedes only that actor's tokens. The token is returned
    * here and nowhere else: the journal keeps its SHA-256 only.
    */
-  createEnrollment(actor: string): RuntimeEnrollment {
+  createEnrollment(actor: string, options: { supersede?: "actor" } = {}): RuntimeEnrollment {
     if (this.closed) throw Error("Runtime coordinator is closed");
     if (!text(actor, 64)) throw Error("Invalid enrollment actor");
     const now = this.now(), identity = this.identity(), previousRows = structuredClone(this.state.enrollments!);
@@ -339,7 +410,7 @@ export class RuntimeCoordinator {
     let rows = this.state.enrollments!.filter(row => (row.usedAt ?? row.revokedAt ?? row.expiresAt) + ENROLLMENT_KEEP_MS > now);
     while (rows.length >= ENROLLMENT_CAP) { const ended = rows.findIndex(row => this.enrollmentStatus(row) !== "unused"); if (ended < 0) throw Error("Too many install-command tokens"); rows = rows.filter((_, index) => index !== ended); }
     this.state.enrollments = rows;
-    for (const row of rows) if (this.enrollmentStatus(row) === "unused") { row.revokedAt = now; events.push({ at: now, event: "superseded", enrollmentId: row.id, actor }); }
+    for (const row of rows) if (this.enrollmentStatus(row) === "unused" && (options.supersede !== "actor" || row.createdBy === actor)) { row.revokedAt = now; events.push({ at: now, event: "superseded", enrollmentId: row.id, actor }); }
     const token = generateEnrollToken(), id = randomUUID(), expiresAt = now + ENROLL_TTL_MS;
     rows.push({ id, tokenHash: hashEnrollToken(token), fingerprint: identity.fingerprint, createdAt: now, expiresAt, createdBy: actor });
     events.push({ at: now, event: "issued", enrollmentId: id, actor });
@@ -592,11 +663,11 @@ export class RuntimeCoordinator {
     const connection: Connection = { ws, machineId: row.machine.id, generation: row.machine.generation, ready: false, alive: true, activity, helloTimer: setTimeout(() => ws.close(1008, "Runtime hello required"), 10_000) };
     connection.helloTimer.unref(); this.connections.set(row.machine.id, connection);
     ws.on("pong", () => { connection.alive = true; if (this.current(connection)) row.machine.lastSeenAt = this.now(); });
-    ws.on("message", (data, binary) => { if (binary) { ws.close(1008, "Runtime requires JSON text frames"); return; } void this.message(connection, data).catch(error => {
+    ws.on("message", (data, binary) => { if (binary) { ws.close(1008, "Runtime requires JSON text frames"); return; } this.physicalMessages++;void this.message(connection, data).catch(error => {
       // The cause (a static validation message) goes to the log and, trimmed, to the runtime so its terminal can show it.
       const reason = error instanceof RuntimeProtocolError ? `Invalid runtime message: ${error.message}`.replace(/[^ -~]/g, "?").slice(0, 120) : "Invalid runtime message";
       this.options.warn?.({ machineId: connection.machineId, code: 1008, reason, detail: error instanceof Error ? error.message : String(error) }, "Runtime connection closed because of an invalid runtime message"); ws.close(1008, reason);
-    }); });
+    }).finally(()=>{this.physicalMessages--;}); });
     ws.on("error", () => { /* close owns disconnect handling */ });
     ws.on("close", () => {
       clearTimeout(connection.helloTimer);
@@ -641,9 +712,19 @@ export class RuntimeCoordinator {
       || value.threadId !== undefined && !text(value.threadId, 256)
       || value.threadId !== undefined && command.payload.resumeSessionId !== undefined && value.threadId !== command.payload.resumeSessionId
       || value.outcomeConfirmed !== undefined && typeof value.outcomeConfirmed !== "boolean") throw new RuntimeProtocolError("Invalid runtime task snapshot");
-    return { id: value.id as string, cli: value.cli as WindowsCliTask["cli"], cwd: value.cwd as string, sandbox: value.sandbox as WindowsCliTask["sandbox"], ...(value.model ? { model: value.model as string } : {}),
+    const personal = isPersonalProfile(command.payload.profile);
+    if (value.answer !== undefined && (!personal || typeof value.answer !== "string" || !value.answer.trim() || Buffer.byteLength(value.answer) > 64 * 1024
+      || value.status !== "completed" || value.outcomeConfirmed !== true) || personal && (value.output !== "" || value.status === "completed" && value.answer === undefined)
+      || value.personalFailure !== undefined && (!personal || !personalTaskFailure(value.personalFailure))) throw new RuntimeProtocolError("Invalid personal task result");
+    const claim=command.payload.execInput===undefined?undefined:validateNativeExecInputClaim(command.payload.execInput);
+    const proof=value.execInputProof===undefined?undefined:validateNativeExecInputProof(value.execInputProof,claim);
+    if(proof&&(!claim||value.status==="starting"||!isNativeProviderId(input.cli)||proof.transport!==nativeProvider(input.cli).promptTransport))throw new RuntimeProtocolError("Unexpected native exec input proof");
+    const previous=command.task?.execInputProof;
+    if(previous&&proof&&JSON.stringify(previous)!==JSON.stringify(proof))throw new RuntimeProtocolError("Native exec input proof changed");
+    return { ...(proof||previous?{execInputProof:proof??previous}:{}),id: value.id as string, cli: value.cli as WindowsCliTask["cli"], cwd: value.cwd as string, sandbox: value.sandbox as WindowsCliTask["sandbox"], ...(value.model ? { model: value.model as string } : {}),
       status: value.status as WindowsCliTask["status"], startedAt: value.startedAt, output: value.output,
-      ...(value.finishedAt !== undefined ? { finishedAt: value.finishedAt as number } : {}), ...(value.error ? { error: value.error as string } : {}), ...(value.threadId ? { threadId: value.threadId as string } : {}), ...(value.outcomeConfirmed !== undefined ? { outcomeConfirmed: value.outcomeConfirmed as boolean } : {}) };
+      ...(value.finishedAt !== undefined ? { finishedAt: value.finishedAt as number } : {}), ...(value.error ? { error: value.error as string } : {}), ...(value.threadId ? { threadId: value.threadId as string } : {}), ...(value.outcomeConfirmed !== undefined ? { outcomeConfirmed: value.outcomeConfirmed as boolean } : {}),
+      ...(typeof value.answer === "string" ? { answer: value.answer } : {}), ...(personalTaskFailure(value.personalFailure) ? { personalFailure: value.personalFailure } : {}) };
   }
   private admitting(connection: Connection): boolean {
     return connection.ready && !connection.update && connection.activity.accepting && this.current(connection)
@@ -722,6 +803,7 @@ export class RuntimeCoordinator {
       connection.bootId = value.bootId; connection.managedUpdate = managed;
       connection.updateStatusProtocol = runtimeInfo?.capabilities.includes(RUNTIME_UPDATE_STATUS_CAPABILITY) === true;
       if (connection.updateStatusProtocol && !validRuntimeUpdateId(value.bootId)) throw new RuntimeProtocolError("Invalid Runtime status handshake");
+      connection.requestContextProtocol = this.options.requestContextProtocol === 1 && runtimeInfo?.capabilities.includes(REQUEST_CONTEXT_CALL_CAPABILITY) === true && value.paneProtocol === 1;
       connection.hello = { runtimeInfo, ...(value.paneProtocol === 1 ? { paneProtocol: 1 } : {}), inventory: reportedInventory };
       if (value.updateTrialId !== undefined) {
         const fence = connection.activity.tryFence(value.updateTrialId as string, () => this.current(connection), () => this.updateIdle(connection));
@@ -730,7 +812,7 @@ export class RuntimeCoordinator {
       }
       connection.ready = true; clearTimeout(connection.helloTimer);
       if (!connection.update) this.promoteRuntime(connection);
-      this.send(connection, { v: 1, type: "welcome", machineId: connection.machineId, generation: connection.generation, ...(managed ? { updateProtocol: 1 } : {}), ...(connection.updateStatusProtocol ? { updateStatusProtocol: 1 } : {}) });
+      this.send(connection, { v: 1, type: "welcome", machineId: connection.machineId, generation: connection.generation, ...(managed ? { updateProtocol: 1 } : {}), ...(connection.updateStatusProtocol ? { updateStatusProtocol: 1 } : {}), ...(connection.requestContextProtocol ? { requestContextProtocol: 1 } : {}) });
       if (connection.update) return; // A trial has authenticated, but cannot receive tasks or an automatic CLI probe.
       this.emit({ type: "machine", machineId: connection.machineId });
       // alpha.2 polish (dev-claude's no-chat e2e): a runner that brings no CLI inventory (just paired, nothing detected
@@ -756,7 +838,9 @@ export class RuntimeCoordinator {
       this.save(); this.emit({ type: "machine", machineId: connection.machineId }); return;
     }
     if (value.type === "pane.tool.request") {
-      if (row.machine.paneProtocol !== 1 || Object.keys(value).some(key => !["v", "type", "id", "body"].includes(key)) || !UUID.test(String(value.id))) throw new RuntimeProtocolError("Invalid pane MCP transport request");
+      if (row.machine.paneProtocol !== 1 || Object.keys(value).some(key => !["v", "type", "id", "body", "requestContext"].includes(key)) || !UUID.test(String(value.id))) throw new RuntimeProtocolError("Invalid pane MCP transport request");
+      if (value.requestContext !== undefined && !connection.requestContextProtocol || connection.requestContextProtocol && value.requestContext === undefined) throw new RuntimeProtocolError("Originating-call protocol not negotiated or stamp missing");
+      const stamp = value.requestContext !== undefined ? validateRequestContextCallStamp(value.requestContext) : undefined;
       const body = validatePaneMcpBody(value.body), id = value.id as string;
       const key = `${connection.machineId}:${connection.generation}:${id}`;
       if (this.paneToolPending.size >= 128 || this.paneToolPending.has(key)) throw new RuntimeProtocolError("Pane MCP transport backlog or duplicate request");
@@ -767,7 +851,7 @@ export class RuntimeCoordinator {
       try {
         if (!current() || !this.options.handlePaneMcp || !connection.activity.accepting || connection.activity.pending >= 128) throw new RuntimeProtocolError("Pane MCP scope unavailable");
         // The activity token belongs to the underlying handler, not the deadline race that may finish first.
-        const physical = connection.activity.run(() => this.options.handlePaneMcp!(connection.machineId, body, current));
+        const physical = connection.activity.run(() => stamp ? this.options.handlePaneMcp!(connection.machineId, body, current, stamp) : this.options.handlePaneMcp!(connection.machineId, body, current));
         const result = await Promise.race([physical, new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => { active = false; reject(Error("Pane MCP deadline")); }, 80_000); timer.unref();
         })]);
@@ -913,12 +997,19 @@ export class RuntimeCoordinator {
     const connection = this.connections.get(machineId);
     return connection && this.admitting(connection) ? `${this.paneEpoch}:${machineId}:${connection.generation}` : null;
   }
+  /** Actual connection negotiation, captured synchronously for cutover; an advertisement alone is not readiness. */
+  requestContextReadiness(machineId:string){
+    const connection=this.connections.get(machineId),generation=this.paneTransportEpoch(machineId);
+    if(this.closed||!connection||!generation||connection.hello?.paneProtocol!==1)return null;
+    return Object.freeze({id:machineId,generation,connected:true as const,requestContextVersion:connection.requestContextProtocol?1:0});
+  }
   /** Pane input replay/sequence authority lives in its pane ledger; reads never fill the exec-task journal. */
   async callPane(machineId: string, raw: RuntimePaneRequest, maxAgents = 4): Promise<unknown> {
     const request = validateRuntimePaneRequest(raw);
     if (!Number.isInteger(maxAgents) || maxAgents < 1 || maxAgents > 16) throw Error("Invalid machine pane limit");
     const machine = this.entry(machineId).machine, connection = this.connections.get(machineId);
     if (this.closed || machine.status !== "online" || machine.paneProtocol !== 1 || !connection || !this.admitting(connection)) throw Error("Pane runtime is offline, updating or unsupported");
+    if ((request.action === "input" && request.requestContext || request.action === "key" && request.cancelTurn) && !connection.requestContextProtocol) throw Error("Originating-call protocol not negotiated");
     if (this.panePending.size >= 64) throw Error("Pane transport capacity reached");
     const id = randomUUID();
     return new Promise((resolve, reject) => {
@@ -971,8 +1062,17 @@ export class RuntimeCoordinator {
     if (machine.status !== "online" || !connection || !this.admitting(connection)) throw Error("Runtime machine is offline or updating");
     let id = randomUUID(), normalized = payload;
     if (operation === "run") {
-      if (!record(payload) || Object.keys(payload).some(k => !["task", "resumeSessionId", "context", "mcp", "credentialProfile"].includes(k))) throw Error("Invalid runtime run payload");
+      if (!record(payload) || Object.keys(payload).some(k => !["task", "profile", "resumeSessionId", "context", "mcp", "credentialProfile", "execInput"].includes(k))) throw Error("Invalid runtime run payload");
       const task = validateNativeTask(payload.task);
+      if(payload.execInput!==undefined){
+        const claim=validateNativeExecInputClaim(payload.execInput);
+        if(!connection.requestContextProtocol||!machine.runtimeInfo?.capabilities.includes(NATIVE_EXEC_INPUT_CAPABILITY))throw Error("Native exec input protocol not negotiated");
+        if(payload.profile!==undefined||claim.requestId!==task.requestId||claim.requestSha256!==nativeExecInputRequestDigest(task,payload))throw Error("Native exec input composition changed");
+      }
+      if (payload.profile !== undefined) {
+        if (!isPersonalProfile(payload.profile) || !machine.runtimeInfo?.capabilities.includes(payload.profile)) throw Error("Personal-agent profile was not negotiated");
+        assertPersonalTask(task, payload);
+      }
       if (payload.credentialProfile !== undefined) { assertCredentialProfileName(payload.credentialProfile); assertCredentialProfileCli(task.cli); }
       if (payload.resumeSessionId !== undefined && !text(payload.resumeSessionId, 256) || payload.context !== undefined && (typeof payload.context !== "string" || payload.context.length > 2000 || payload.context.includes("\0"))) throw Error("Invalid runtime turn context");
       if (payload.mcp !== undefined && (!record(payload.mcp) || Object.keys(payload.mcp).some(k => k !== "tools") || !Array.isArray(payload.mcp.tools) || !payload.mcp.tools.length || payload.mcp.tools.length > 128 || payload.mcp.tools.some(v => typeof v !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(v)))) throw Error("Invalid runtime tool scope");

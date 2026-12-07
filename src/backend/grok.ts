@@ -31,7 +31,7 @@ const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
  *   ┃  ↑/↓ navigate · y copy                                                Enter:submit
  *   Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss
  *
- * Before the recorded reset: Shift+x (`X`) closes it with nothing selected (1.0.70 audit; 1.0.77 after Esc needs Space
+ * Before the recorded reset: Shift+x (`X`) closes it with nothing selected (1.0.70 audit; after Esc use Tab
  * first). Never Enter, never a digit, never `y` — digit 3 does not move grok's highlight, and Enter on the default
  * (option 1, Upgrade) is a paid action. The modal leaves no error row, so the quota pause comes from dismissIncident.
  *
@@ -42,7 +42,7 @@ const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
  * re-shows the picker on option 1; the next scan Shift+x-pauses again.
  */
 const GROK_LEGEND_QUESTION = /^Tab:next answer\s+│\s+Esc:scrollback\s+│\s+Shift\+x:dismiss$/;
-const GROK_LEGEND_SCROLLBACK = /^Tab\/Space:question\s+│\s+Ctrl\+e:collapse thinking\s+│\s+Ctrl\+x:shortcuts$/;
+const GROK_LEGEND_SCROLLBACK = /^Tab(?:\/Space)?:question\s+│\s+Ctrl\+e:collapse thinking\s+│\s+Ctrl\+x:shortcuts$/;
 /** One option row: its number and label exactly; its description whole, or cut by grok with "…" on a narrow pane (80 columns). */
 function grokOption(n: number, label: string, description: string) {
   const row = new RegExp(`^${n} \\(○\\) ${label}(?:\\s{2,}(\\S.*))?$`);
@@ -188,20 +188,141 @@ function grokWeeklyLimitTryAgainDialog(instanceDir: string, pending: GrokTryAgai
   };
 }
 
-/** 1.0.77: Esc:scrollback unbinds Shift+x; Space (the legend's Tab/Space:question) restores the picker. */
+/**
+ * Grok Build's free-usage modal (1.0.100 and 1.0.104). Every option is a paid upgrade:
+ *
+ *   ┃  You hit your free usage limit.
+ *   ┃  1 (○) Upgrade to SuperGrok        For everyday coding and productivity tasks
+ *   ┃  2 (○) Upgrade to SuperGrok Plus   Significantly higher usage and rate limits
+ *   ┃  3 (○) Upgrade to SuperGrok Heavy  Get the most out of Grok Build. Highest usage limits.
+ *   ┃  ↑/↓ navigate · y copy                                                Enter:submit
+ *   Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss
+ *
+ * Shift+x (`X`) closes it with nothing selected. Never Enter, never a digit, never `y`:
+ * Enter on the default (option 1) buys SuperGrok. There is no Try Again row. Esc is
+ * scrollback and unbinds Shift+x. That footer gets Tab, which returns the picker, and
+ * then the question-legend dialog sends X. X is not sent into the scrollback screen.
+ */
+const GROK_FREE_USAGE_TITLE = "You hit your free usage limit.";
+function grokFreeUsageActive(pane: string, legend: "question" | "scrollback" = "question"): boolean {
+  const pattern = /You hit your free usage limit\./;
+  pattern.lastIndex = 0;
+  if (!pattern.test(pane)) return false;
+  const lines = pane.split(/\r?\n/).map(line => line.trimEnd());
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end].trim()) end--;
+  if (end < 0) return false;
+  const footer = lines[end].trim();
+  const legendTest = legend === "scrollback" ? GROK_LEGEND_SCROLLBACK : GROK_LEGEND_QUESTION;
+  if (!legendTest.test(footer)) return false;
+  const text = (line: string) => line.replace(/^\s*┃\s?/, "").trim();
+  const first = Math.max(0, end - 14);
+  const current = lines.slice(first, end + 1);
+  const find = (predicate: (line: string) => boolean, from = 0) => {
+    for (let i = from; i < current.length; i++) if (predicate(text(current[i]!))) return i;
+    return -1;
+  };
+  const title = find(line => line === GROK_FREE_USAGE_TITLE);
+  const submit = find(line => /^↑\/↓ navigate · y copy\s+Enter:submit$/.test(line), title + 1);
+  if (title < 0 || submit < 0) return false;
+  // Exactly the three known upgrades, in order. Any extra or unknown numbered row is a modal we do not know.
+  const options = current.slice(title + 1, submit).map((line, i) => ({ i: title + 1 + i, t: text(line) })).filter(r => /^\d+ \(/.test(r.t));
+  const known = [
+    grokOption(1, "Upgrade to SuperGrok", "For everyday coding and productivity tasks"),
+    grokOption(2, "Upgrade to SuperGrok Plus", "Significantly higher usage and rate limits"),
+    grokOption(3, "Upgrade to SuperGrok Heavy", "Get the most out of Grok Build. Highest usage limits."),
+  ];
+  if (options.length !== 3 || !options.every((r, k) => known[k]!(r.t))) return false;
+  if (![title, options[0]!.i, options[1]!.i, options[2]!.i, submit].every(index => /^\s*┃/.test(current[index]!))) return false;
+  const between = current.slice(submit + 1).map(text).filter(Boolean);
+  return between.length === 1 && legendTest.test(between[0]!);
+}
+function grokFreeUsageDialog(): RuntimeDialog {
+  const pattern = /You hit your free usage limit\./;
+  return {
+    pattern,
+    keys: ["X"],
+    literalKeys: true,
+    description: "Grok free usage limit — Shift+x closes it",
+    blocksDelivery: true,
+    inputBlocked: true,
+    verifyAfterKeys: true,
+    autoResolutionKey: "grok-free-usage-limit",
+    answeredByAgend: true,
+    interactionKind: "grok_free_usage",
+    dismissIncident: { type: "quota", action: "pause", message: "Grok free usage limit used up — paused", notice: quotaPausedLine("Grok", "free") },
+    isActive: pane => grokFreeUsageActive(pane),
+  };
+}
+
+/** Esc on the free-usage modal. Tab returns the picker; Shift+x is unbound until then. */
+function grokFreeUsageScrollbackDialog(): RuntimeDialog {
+  const pattern = /You hit your free usage limit\./;
+  return {
+    pattern,
+    keys: ["\t"],
+    literalKeys: true,
+    description: "Grok free usage limit scrollback — Tab returns to the picker so Shift+x can close it",
+    blocksDelivery: true,
+    inputBlocked: true,
+    verifyAfterKeys: true,
+    autoResolutionKey: "grok-free-usage-scrollback",
+    answeredByAgend: true,
+    isActive: pane => grokFreeUsageActive(pane, "scrollback"),
+  };
+}
+
+/** Esc unbinds Shift+x. Tab restores the picker on 1.0.77 and 1.0.88; 1.0.88 no longer accepts Space. */
 function grokWeeklyLimitScrollbackDialog(): RuntimeDialog {
   const pattern = /You hit your weekly limit\./;
   return {
     pattern,
-    keys: [" "],
+    keys: ["\t"],
     literalKeys: true,
-    description: "Grok Build weekly limit scrollback (Grok 週限) — Space returns to the picker so Shift+x can dismiss",
+    description: "Grok Build weekly limit scrollback (Grok 週限) — Tab returns to the picker so Shift+x can dismiss",
     blocksDelivery: true,
     inputBlocked: true,
     verifyAfterKeys: true,
     autoResolutionKey: "grok-weekly-limit-scrollback",
     answeredByAgend: true,
     isActive: pane => grokWeeklyLimitActive(pane, "scrollback"),
+  };
+}
+
+/** 1.0.88 paints a composer behind sign-in, including when discovery is offline. Never type into it. */
+/**
+ * M-4044: "Subagents are still running. Stop them?" — what grok asks when Ctrl+C (AgEnD's cancel key) lands on a turn
+ * that is waiting for a subagent (spawn_subagent with background false). Live on 1.0.70, 1.0.92 and 1.0.97. The options
+ * are `1 Stop running`, `2 Continue to run` and two "Always" rows. 1.0.70 preselects Stop running; from 1.0.92 Continue
+ * to run is preselected and rows 3 and 4 swapped. So the dialog is recognised by its question and its `1 … Stop running`
+ * row, never by which row is preselected, and it must be the current bottom of the pane: no composer after the
+ * question, and its own legend last.
+ */
+const GROK_STOP_SUBAGENTS_Q = "Subagents are still running. Stop them?";
+const GROK_STOP_SUBAGENTS_ROW = /\b1 \([○●]\) Stop running\b/;
+const GROK_STOP_SUBAGENTS_LEGEND = /Enter:confirm\s+│\s+Esc:keep running\s*$/;
+/** M-4044: how long after AgEnD's own cancel key the dialog counts as the answer to that Stop. */
+export const GROK_STOP_ANSWER_MS = 10_000;
+export function grokStopSubagentsShowing(pane: string): boolean {
+  const rows = pane.replace(/\r/g, "").split("\n").map(r => r.trimEnd()).filter(r => r.trim() !== "");
+  if (!GROK_STOP_SUBAGENTS_LEGEND.test(rows.at(-1) ?? "")) return false;
+  const tail = rows.slice(-14);
+  const q = tail.findIndex(r => r.includes(GROK_STOP_SUBAGENTS_Q));
+  if (q < 0) return false;
+  const after = tail.slice(q);
+  return after.some(r => GROK_STOP_SUBAGENTS_ROW.test(r)) && !after.some(r => /│\s*❯/.test(r));
+}
+
+function grokSignInDialog(): RuntimeDialog {
+  const pattern = /^[ \t]*Sign in with Grok[ \t]+l[ \t]*\r?\n[ \t]*Quit[ \t]+q[ \t]*$/m;
+  return {
+    pattern,
+    isActive: pane => pattern.test(pane)
+      && /^[ \t]*Grok Build[ \t]+\d+\.\d+\.\d+(?:[^\r\n]*)$/.test(pane.trimEnd().split(/\r?\n/).at(-1) ?? ""),
+    keys: [],
+    blocksDelivery: true,
+    inputBlocked: true,
+    description: "Grok sign-in screen — wait for user authorization (no auto-dismiss)",
   };
 }
 
@@ -425,6 +546,24 @@ export class GrokBackend implements CliBackend {
   // Cached from buildCommand/writeConfig so getSessionId() (which takes no args)
   // can scope to grok's per-cwd session directory.
   private workingDirectory?: string;
+  /**
+   * M-4044: one Stop of AgEnD's own, as one episode: armed when its cancel key was confirmed sent (Daemon.sendEscape);
+   * `answering` once the modal was seen while armed — it then stays AgEnD's through both keys of the answer; spent when
+   * the poller has delivered both keys (onAnswered), or the first time the modal is gone, or when the window ends unseen.
+   * A modal still showing after that, an identical one replacing it, or a second one needs a second Stop.
+   */
+  private ownStop: { at: number; answering: boolean } | null = null;
+  noteCancelSent(): void { this.ownStop = { at: performance.now(), answering: false }; }
+  /** Whether the modal on `pane` answers AgEnD's own Stop. Advances the episode (see ownStop). */
+  private ownStopFor(pane: string): boolean {
+    const own = this.ownStop;
+    if (!own) return false;
+    const showing = grokStopSubagentsShowing(pane);
+    if (own.answering) { if (!showing) this.ownStop = null; return showing; }
+    if (performance.now() - own.at > GROK_STOP_ANSWER_MS) { this.ownStop = null; return false; }
+    if (showing) own.answering = true;
+    return showing;
+  }
   /** Try-again keys are in flight: keep matching until the modal leaves (see grokWeeklyLimitTryAgainDialog). */
   private readonly grokWeeklyTryAgainPending: GrokTryAgainGate = { value: false, claimFailed: false };
 
@@ -644,6 +783,17 @@ export class GrokBackend implements CliBackend {
         action: "failover",
         message: "Grok rate limit reached",
       },
+      // Compaction can report a quota denial as Unauthorized (401). The framed
+      // error's payload takes precedence over that status; a plain auth failure
+      // stays below. Bound the continuation to four adjacent box rows, including
+      // the 80-column "out of" / "credits" wrap captured on 1.0.89.
+      {
+        pattern: /^[ \t]*┃[ \t]+Compaction failed:[^\r\n]*(?:\r?\n[ \t]*┃[ \t][^\r\n]*){0,4}?(?:usage(?:[ \t]+|\r?\n[ \t]*┃[ \t]+)limit(?:[ \t]+|\r?\n[ \t]*┃[ \t]+)reached|out(?:[ \t]+|\r?\n[ \t]*┃[ \t]+)of(?:[ \t]+|\r?\n[ \t]*┃[ \t]+)credits)/im,
+        type: "quota",
+        action: "notify",
+        message: "Grok quota/credits exhausted",
+        notice: () => quotaLine("Grok", "quota_credits"),
+      },
       // 401: intentionally broad backstop; the primary gate is LOGIN_FLOWS.grok.authCheck.
       // The 1.0.52 audit pinned this screen as idle (no auth error raised), so this
       // pattern fires only if future CLI versions show a status code (#1792 follow-up).
@@ -677,7 +827,7 @@ export class GrokBackend implements CliBackend {
   getStartupDialogs(): StartupDialog[] {
     const dir = this.instanceDir;
     return [
-      // After the recorded reset: Try Again (question) or Space (scrollback) first so the ready pattern cannot
+      // After the recorded reset: Try Again (question) or Tab (scrollback) first so the ready pattern cannot
       // mistake "Grok Build" in the credits row for a composer. Hold is the fallback (before the reset, and if
       // Try Again is already claimed this launch). Never a paid option from startup.
       grokWeeklyLimitTryAgainDialog(dir, this.grokWeeklyTryAgainPending),
@@ -686,6 +836,10 @@ export class GrokBackend implements CliBackend {
       { ...grokWeeklyLimitDialog(dir, this.grokWeeklyTryAgainPending), keys: [], holdOnly: true, verifyAfterKeys: false, answeredByAgend: false, dismissIncident: undefined, literalKeys: undefined,
         isActive: pane => grokWeeklyLimitActive(pane, "either"),
         heldReason: () => { noteGrokWeeklyLimitSeen(dir); return null; } },
+      // Same rule as the weekly hold: the ready pattern matches "Grok Build" in the Heavy row, so this
+      // must block delivery. Needs you names Shift+x. The runtime scanner dismisses with that key.
+      { ...grokFreeUsageDialog(), keys: [], holdOnly: true, verifyAfterKeys: false, answeredByAgend: false, dismissIncident: undefined, literalKeys: undefined },
+      { ...grokFreeUsageScrollbackDialog(), keys: [], holdOnly: true, verifyAfterKeys: false, answeredByAgend: false, literalKeys: undefined },
       // Animated intro logo (spinning braille X). It redraws continuously, so
       // AgEnD's idle detector (2s of silence) never fires and messages queue
       // forever. User-confirmed fix: one Enter skips to the ready prompt.
@@ -705,6 +859,7 @@ export class GrokBackend implements CliBackend {
       // mistaken for the idle prompt. (The "[Click here to Upgrade]" banner is
       // non-blocking and is intentionally NOT listed — nothing to dismiss.)
       { pattern: /Waiting for approval|Log in to continue|device.*approval/i, keys: [], description: "Grok device-flow login — wait for user authorization (no auto-dismiss)" },
+      grokSignInDialog(),
     ];
   }
 
@@ -753,6 +908,8 @@ export class GrokBackend implements CliBackend {
 
   getRuntimeDialogs(): RuntimeDialog[] {
     const dir = this.instanceDir;
+    // M-4044: the Stop episode this dialog object found active; its answer spends that episode and no newer one.
+    let answering: { at: number; answering: boolean } | null = null;
     return [
       // Same intro-logo skip as startup: if a respawn/crash leaves the pane on the
       // spinning splash, the 5s error-monitor cycle dismisses it without waiting
@@ -767,6 +924,21 @@ export class GrokBackend implements CliBackend {
       grokWeeklyLimitTryAgainDialog(dir, this.grokWeeklyTryAgainPending),
       grokWeeklyLimitDialog(dir, this.grokWeeklyTryAgainPending),
       grokWeeklyLimitScrollbackDialog(),
+      grokFreeUsageScrollbackDialog(),
+      grokFreeUsageDialog(),
+      grokSignInDialog(),
+      // M-4044: AgEnD's own Stop met "Subagents are still running. Stop them?": the person asked to stop, so stop them
+      // too — row 1 by its number (the same row in every version), then Enter. Only right after AgEnD's own cancel key.
+      // literalKeys: "1" is typed as a key, never pasted (a paste submits its own Enter).
+      { pattern: /Subagents are still running\. Stop them\?/,
+        isActive: pane => { const own = this.ownStopFor(pane); answering = own ? this.ownStop : null; return own; },
+        keys: ["1", "Enter"], literalKeys: true, blocksDelivery: true, answeredByAgend: true,
+        onAnswered: () => { if (answering && this.ownStop === answering) this.ownStop = null; answering = null; },
+        description: "Grok 'Subagents are still running. Stop them?' after AgEnD's Stop — Stop running" },
+      // The same question opened by someone else's Ctrl+C (an attached pane): theirs to answer; held, never answered.
+      { pattern: /Subagents are still running\. Stop them\?/, isActive: pane => grokStopSubagentsShowing(pane) && !this.ownStopFor(pane),
+        keys: [], holdOnly: true, inputBlocked: true, blocksDelivery: true,
+        description: "Grok 'Subagents are still running. Stop them?' — waiting for a person" },
       // Mid-task tool-approval prompt ("1. Yes, always  2. Yes  3. No"). Select
       // option 1 so the fleet runs unattended. Primary mechanism is
       // --always-approve at launch; this is the net if that flag is absent/ignored.
@@ -800,7 +972,7 @@ export class GrokBackend implements CliBackend {
   getEffortStrategy(): "runtime" | "restart" | "unsupported" { return EFFORT_CAPABILITIES["grok"].strategy; }
   getEffortLevels(): string[] { return [...EFFORT_CAPABILITIES["grok"].levels]; }
 
-  // grok's in-session model switch is a picker → restart to apply reliably.
+  // Fleet first attempts the version-gated, verified inline path (M-3180); restart is the conservative fallback.
   getModelSwitchStrategy(): "runtime" | "restart" { return "restart"; }
 
   async listModels(): Promise<import("./types.js").ModelOption[]> {

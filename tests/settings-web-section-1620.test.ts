@@ -70,7 +70,7 @@ const saveButton = () => (p.root.querySelector("[role=region]")?.querySelectorAl
 describe("Settings → Web, as rendered", () => {
   it("#2347: its parts are where each belongs — Access & security, Chat & connections (web echo), Web dashboard; none in Agent defaults", async () => {
     const { SETTINGS_SECTIONS } = await import("/assets/app-route.js");
-    expect(SETTINGS_SECTIONS).toEqual(["preferences", "look", "agents", "runtimes", "agent-defaults", "notifications", "chat", "web-dashboard", "access", "hub", "advanced"]);
+    expect(SETTINGS_SECTIONS).toEqual(["preferences", "look", "agents", "runtimes", "accounts", "agent-defaults", "notifications", "chat", "web-dashboard", "access", "hub", "advanced"]);
     const ids = ["webEchoToChannel", "publicWebLink", "webSessionAbsolute", "webTerminalEnabled", "webLogTab", "webUsagePublic"];
     const where: Record<string, boolean[]> = {};
     for (const section of ["access", "chat", "web-dashboard", "agent-defaults"]) { const w = await open({}, section); where[section] = ids.map((id) => !!w.$(id)); }
@@ -107,13 +107,13 @@ describe("Settings → Web, as rendered", () => {
     expect(w.webWrites().map(s => s.body)).toEqual([{ session: { local: { absolute_hours: 24, idle_hours: 6 } }, web_terminal: { enabled: false, ttl_minutes: 5 } }]);
   });
 
-  it("#2122: Usage report over the public link — off by default; ticking it stages exactly that key; it says it applies at once", async () => {
+  it("#2122 / M-3278: Usage report over the public link — on by default; unticking it stages exactly that key; it says it applies at once", async () => {
     const w = await open({}, "web-dashboard");
-    expect(w.$("webUsagePublic").checked).toBe(false);
-    expect(w.text()).toContain("Fleet → Usage (up to 400 days of each agent's tokens, requests, messages and API-equivalent amounts) is offered over the temporary public link too. Off by default; guests never see it. Applies at once.");
-    await w.check(w.$("webUsagePublic"), true);
+    expect(w.$("webUsagePublic").checked).toBe(true);
+    expect(w.text()).toContain("Fleet → Usage (up to 400 days of each agent's tokens, requests, messages and API-equivalent amounts) is offered to an admin over the public link too (temporary or fixed). On by default; guests never see it. Applies at once.");
+    await w.check(w.$("webUsagePublic"), false);
     await w.review(); await w.apply();
-    expect(w.webWrites().map(s => s.body)).toEqual([{ usage_report_on_public_link: true }]);
+    expect(w.webWrites().map(s => s.body)).toEqual([{ usage_report_on_public_link: false }]);
   });
 
   it("#2911 (7): CDN libraries in previews — off by default; says plainly the requests leave this machine; ticking it stages exactly that key", async () => {
@@ -208,12 +208,12 @@ describe("Settings → Web, as rendered", () => {
     select.value = "false"; fire(select, "change"); await settle(); await w.apply();
     expect(w.webWrites().at(-1)?.body).toEqual({ notify_login: false });
   });
-  it.each([[{ notify_login: true, notice_delivery: { login: "dm" } }], [{ notify_login: "dm" }]])("a legacy DM setting %j shows as Topic; the select stays disabled on the public link", async web => {
+  it.each([[{ notify_login: true, notice_delivery: { login: "dm" } }], [{ notify_login: "dm" }]])("a legacy DM setting %j shows as Topic; the select is editable on the public link too (M-3278)", async web => {
     p.document.body.setAttribute("data-public-link", "1");
     const w = await open({ web }, "access");
     expect(w.$("webNotifyLogin").value).toBe("true");
     expect(w.$("webNotifyLogin").closest(".field").textContent).toContain("In effect: Topic");
-    expect(w.$("webNotifyLogin").closest("fieldset").disabled).toBe(true);
+    expect(w.$("webNotifyLogin").closest("fieldset").disabled).toBe(false);
     expect(w.webWrites()).toEqual([]);
   });
   it("lists every other web setting read-only, with its value from fleet.yaml or the one in effect, marked default (#2347 §10)", async () => {
@@ -226,6 +226,8 @@ describe("Settings → Web, as rendered", () => {
       ["web.usage_panel", "true default", true],
       ["web.search", "not set (no age limit; 300,000-row cap)", false],
       ["web.provider_secrets", "false default", true], ["web.upload_max_file_mb", "50 default", true], ["web.upload_max_total_mb", "100 default", true],
+      // M-3281: the archive — its messages' age limit (read-only here) and its files' limit in effect (edited under Web dashboard).
+      ["web.chat_archive", "messages kept with no age limit; their files up to 5 GB for all agents together, the oldest removed first (the limit: Web dashboard → Archived chat files)", false],
       ["web_terminal.bind", "0.0.0.0", false], ["web_terminal.tunnel", "none default", true],
     ]);
     expect(p.root.querySelectorAll(".s-web-ro input, .s-web-ro select, .s-web-ro textarea").length).toBe(0);
@@ -243,15 +245,15 @@ describe("Settings → Web, as rendered", () => {
     expect(value()).toBe("90");
   });
 
-  it("over the temporary public link: the web form is disabled and says why (the server refuses Web writes there); nothing can be staged", async () => {
+  it("M-3278: over the temporary public link an admin edits the web form as anywhere; the fixed address's token is offered too (part 4)", async () => {
     p.document.body.setAttribute("data-public-link", "1");
     const w = await open();
-    // The user's decision (2026-10-22): an admin may change the fleet's settings over the link — but not these, which the
-    // server keeps refusing there; so no general "read-only" note either.
-    expect([p.root.querySelector(".s-web-fields").hasAttribute("disabled"), !!w.$("webPublicRefused"), !!p.root.querySelector(".s-readonly")]).toEqual([true, true, false]);
+    // M-3278 (decision 7933bf90): the Web fields are an admin's over the link too — enabled, no refusal note, no read-only note.
+    expect([p.root.querySelector(".s-web-fields").hasAttribute("disabled"), !!w.$("webPublicRefused"), !!p.root.querySelector(".s-readonly")]).toEqual([false, false, false]);
+    expect(w.$("publicTunnelToken")).not.toBeNull();   // M-3278 part 4: the fixed address's token too
     await w.type(w.$("webSessionAbsolute"), "6");
     await w.review(); await w.apply();
-    expect([p.root.querySelector("[role=region]"), w.webWrites()]).toEqual([null, []]);   // #2347: no Save bar over the link
+    expect(w.webWrites().length).toBe(1);
   });
 
   it("from the dashboard's own address the same form is enabled (control)", async () => {
@@ -279,7 +281,7 @@ describe("#2907 review (5): the Test connection uses a typed token only while it
 describe("#2307 fixed public link settings and write-only token", () => {
   it.each([
     ["en", "Set token", "Paste only the long string that starts with eyJ."],
-    ["zh-TW", "設定 token", "請只貼上以 eyJ 開頭的長字串。"],
+    ["zh-TW", "設定權杖", "請只貼上以 eyJ 開頭的長字串。"],
   ])("shows a safe localized token-format hint and permits retry (%s)", async (language, label, hint) => {
     const { setLang } = await import("/assets/app-i18n.js");
     setLang(language);
@@ -328,11 +330,11 @@ describe("#2307 fixed public link settings and write-only token", () => {
       expect(sent.filter(s => s.path.endsWith("/apply"))[1].body.verification_id).toBe("clear-proof");
     } finally { (globalThis as any).fetch = fakeFetch; }
   });
-  it("does not expose connector inputs or token endpoints through a public-link settings page", async () => {
+  it("M-3278: a public-link settings page offers the token (its admin session; the server refuses anyone else) and its fields are editable (part 3)", async () => {
     p.document.body.setAttribute("data-public-link", "1");
     const w = await open();
-    expect(w.$("publicTunnelToken")).toBeNull();
-    expect(sent.filter(s => s.path.startsWith("/api/settings/public-tunnel-token"))).toHaveLength(0);
+    expect(w.$("publicTunnelToken")).not.toBeNull();
+    expect(w.$("publicWebHostname")?.closest("fieldset")?.disabled).toBe(false);   // M-3278 part 3: the admin edits the form
     // #2636 follow-up (the user's choice): the Office share links card, with its Revoke, is an admin's over the link too.
     expect(p.root.querySelector(".os-card")).not.toBeNull();
     expect(sent.some(s => s.method === "GET" && s.path === "/ui/office-share")).toBe(true);
@@ -397,13 +399,13 @@ describe("#2344 Web edits join the existing Apply draft automatically", () => {
     await w.type(w.$("publicWebOriginPort"), "19300"); expect(w.webWrites()).toEqual([]); await w.apply();
     expect(w.webWrites().map(s => s.body)).toEqual([{ echo_to_channel: false, session: { local: { absolute_hours: null, idle_hours: null } }, web_terminal: { enabled: null, ttl_minutes: null }, public_link: { origin_port: 19300 } }]);
   });
-  it("public-link fields cannot auto-stage even if an input event is forged", async () => {
+  it("M-3278: over the public link an admin's Web edits join the Apply draft as anywhere", async () => {
     p.document.body.setAttribute("data-public-link", "1"); const w = await open();
     await w.type(w.$("publicWebHostname"), "chat.example.com");
     const { SettingsPanel } = await import("/ui/js/panel-settings.js");
     await p.mount(h(SettingsPanel, { route: { panel: "settings", section: "web-dashboard" }, navKey: "settings:web-dashboard" })); await settle();
     await w.check(w.$("webLogTab"), true);
-    expect(pending()).toBeNull(); await w.apply(); expect(w.webWrites()).toEqual([]);
+    expect(pending()).not.toBeNull(); await w.apply(); expect(w.webWrites().length).toBe(1);
   });
   it("typing a secret never joins the Web draft or sends token material before Set token", async () => {
     const w = await open({ web: { public_link: { hostname: "chat.example.com", tunnel_token_env: "MY_CUSTOM_CONNECTOR" } } });

@@ -1,6 +1,6 @@
 # 已配對的 Windows Runtime：連接電腦與一行安裝
 
-這一頁說明如何把另一台 Windows 電腦接上你的 AgEnD，以及 **Windows（PowerShell）一行安裝**。完整的英文說明（網路連線、Tailscale Serve、SSH 轉發、清單與模型、斷線復原、憑證輪換）在 [Paired Windows runtimes](remote-runtime.md)。
+這一頁說明如何把另一台 Windows 電腦接上你的 AgEnD，以及 **Windows（PowerShell）一行安裝**。若要比較本機 Windows CLI 與另一台電腦上的 Runtime，請先看[在 Windows 上執行 Agent](windows-runtime.zh-TW.md)。
 
 ## 連接電腦
 
@@ -91,7 +91,7 @@ agend-runtime connect --server "https://your-agend-host"
 
 - *權限邊界不變。* 能打開 **設定 → Runtime** 的人，本來就看得到配對碼、也能核准待處理的電腦；同一個頁面發出的 token 不會多給任何權限。
 - *真正新增的風險是指令外洩。* 指令可能留在聊天紀錄、AI 對話紀錄、截圖、PowerShell 的 PSReadLine 歷史（`ConsoleHost_history.txt`）或 CI log 裡。拿到的人只要在它**有效且未使用時**，就能把**他自己的電腦**註冊成你的 Runtime，之後 AgEnD 派的工作（程式碼、提示詞、Agent 可用的 repo 憑證）就會送到那台電腦。緩解措施：15 分鐘、只能用一次、被下一個指令取代、可撤銷、只存雜湊、token 絕不出現在參數、環境變數或檔案、電腦加入後頁面會通知並可一鍵撤銷，且每次使用都有稽核紀錄。剩下的風險是「產生指令到使用或撤銷」之間的空窗：**請把指令當成密碼**，不要貼到聊天或工單，看到不認識的電腦就撤銷。把它貼進 AI agent 的對話，就會留在那段對話的歷史裡；這是讓 agent 代為執行的代價。
-- *用過的 token 無法重送*，請求也無法重送（它的新金鑰已用掉）。無法證明自己是被釘選的 AgEnD 的伺服器收不到 token。而且**夾在中間的伺服器讀不到它**：占用同一位址、又有自己合法憑證的伺服器，可以把 `enroll-hello` 轉給真的 AgEnD、拿到有效的證明，但後面的 token 與憑證是加密給只有真 AgEnD 持有的金鑰，中繼端只看得到密文。它可以丟棄或延遲這次交換（Runtime 會停下並說明，token 不會被用掉），但既讀不到也改不了：任何一個方向改一個位元組，AES-GCM 檢查都會失敗。（以真的中繼端夾在真的 Runtime client 與真的 coordinator 之間做了測試。）
+- *用過的 token 無法重送*，請求也無法重送（它的新金鑰已用掉）。無法證明自己是被釘選的 AgEnD 的伺服器收不到 token。而且**夾在中間的伺服器讀不到它**：佔用同一位址、又有自己合法憑證的伺服器，可以把 `enroll-hello` 轉給真的 AgEnD、拿到有效的證明，但後面的 token 與憑證是加密給只有真 AgEnD 持有的金鑰，中繼端只看得到密文。它可以丟棄或延遲這次交換（Runtime 會停下並說明，token 不會被用掉），但既讀不到也改不了：任何一個方向改一個位元組，AES-GCM 檢查都會失敗。（以真的中繼端夾在真的 Runtime client 與真的 coordinator 之間做了測試。）
 - *不在保護範圍內：* 執行指令的那台電腦上的 script block logging 或工作階段紀錄會記下貼上的文字；拿到指令的人或工具當然能使用它（這正是它的用途）。**如果指令是透過外層的 `powershell -Command "<指令>"` 執行**（AI agent 或 CI 常這樣做），指令文字（含 token）會出現在**外層** PowerShell 的命令列：在程序清單、Windows 的程序建立事件（4688，若有開命令列稽核）和 script-block 日誌（4104）裡，直到 token 被用掉或過期。Runtime 自己的命令列不會有 token。已被撤銷的 profile 必須先 `agend-runtime disconnect`，新的指令才能再加入。如果交換在 AgEnD 已經用掉 token、答案卻還沒送達時中斷，會留下一台已核准、卻沒有人持有憑證的電腦：請在頁面撤銷它。
 - *配對碼這條路不變：* 配對碼只能在互動式終端機輸入；token 是另一條有時效的授權，不是把配對碼放進參數。
 
@@ -206,11 +206,35 @@ Runtime 連上之後（第一次，或已儲存的配對資料重新連線），
 
 Runtime 會在那台電腦上讀取 `claude auth status`，對每個 credential profile 與電腦自己的預設登入，回報**完整的 email 與方案**，顯示成 `work · alice@example.com · Team`（設定 → Runtime 的電腦卡片，以及 Agent 的「Claude 帳號」選單）。同一個人的多個帳號前綴通常相同，縮短成 `al***@example.com` 會讓兩個帳號看起來一樣，所以顯示完整地址。email 只會經由 Runtime 與所配對 AgEnD 之間已驗證的連線傳送；不會被記錄，也不會出現在錯誤訊息、audit、通知或聊天回覆裡，Runtime 只把它存在該 profile 自己資料夾內的狀態快取中（Windows 上受該使用者資料夾的 ACL 保護，POSIX 為 `0600`）。沒有 email、含非 ASCII 字元、含空白或第二個 `@`、或超過 254 字元時不會回報（絕不截短後送出）；API key 登入顯示為「沒有帳號 email（API key）」。方案是 `free`、`pro`、`max`、`team`、`enterprise` 或 `unknown` 其中之一；AgEnD 只接受這個格式（舊版 Runtime 已快取的 `ab***@example.com` 仍可接受），其他一律視為通訊協定錯誤，錯誤訊息只指出欄位，不會附上內容。只有按「重新偵測」或 `agend-runtime login` 之後才會更新；不認得這個欄位的舊版 Runtime 就只是不顯示。
 
-**只有直接連到 dashboard 的 fleet 管理員看得到這些詳細資訊**（email 與方案；「直接連到」是指這台電腦、區網、tailnet 或自己的 proxy，見[三種連線方式比較](web-dashboard.zh-TW.md#三種連線方式比較)），在 Runtime 頁、Claude 帳號選單、設定 → Agents 與設定 → Accounts 看到。其他人看到的是同一個頁面但沒有這兩項，profile 名稱與是否已登入照舊：經由臨時公開連結或固定位址（named tunnel）登入的 session 看不到，即使是 fleet 管理員也一樣；guest、唯讀 session，以及用 CLI header token 呼叫的 Agent 也看不到。Agent 工具與 Agent 能讀到的內容裡也沒有。
+**只有 fleet 管理員的 session 看得到這些詳細資訊**（email 與方案），不論是直接連到 dashboard（這台電腦、區網、tailnet 或自己的 proxy），或自 M-3278 起經由臨時公開連結或固定位址（named tunnel），見[三種連線方式比較](web-dashboard.zh-TW.md#三種連線方式比較)；在 Runtime 頁、Claude 帳號選單、設定 → Agents 與設定 → Accounts 看到。其他人看到的是同一個頁面但沒有這兩項，profile 名稱與是否已登入照舊：任何一種連線方式的 guest、唯讀 session，以及用 CLI header token 呼叫的 Agent 都看不到。Agent 工具與 Agent 能讀到的內容裡也沒有。
 
 
 ## Profile 資料夾的 Windows 權限
 
-Runtime 在讀取 profile 狀態前會檢查 Windows ACL，`--profile`／`AGEND_RUNTIME_HOME` 指定的自訂路徑也一樣。新目錄在建立時就只允許目前 Windows 使用者與 SYSTEM 存取。現有目錄不會被自動更改權限：擁有者及檔案、子目錄的存取權都只可屬於目前使用者、SYSTEM 或本機 Administrators。提高權限的 Windows 程序可能以 Administrators 作為新檔案的預設擁有者；它沿用同一組受信任身分，不會因此允許其他一般使用者或服務帳號。遇到 reparse point、共用子檔案、無法讀取的 ACL，或其他一般帳號可替換的父目錄，就會在讀取狀態前拒絕。父目錄的 ACL 與無關檔案都不會被改寫。
+Runtime 在讀取 profile 狀態前會檢查 Windows ACL，`--profile`／`AGEND_RUNTIME_HOME` 指定的自訂路徑也一樣。新目錄在建立時就只允許目前 Windows 使用者與 SYSTEM 存取。現有目錄不會被自動更改權限：擁有者及檔案、子目錄的存取權都只可屬於目前使用者、SYSTEM 或本機 Administrators。提高權限的 Windows 程序可能以 Administrators 作為新檔案的預設擁有者；它沿用同一組受信任身分，不會因此允許其他一般使用者或服務帳號。遇到 reparse point、共用子檔案、無法讀取的 ACL，或其他一般帳號可替換的父目錄，就會在讀取狀態前拒絕。父目錄的 ACL 與無關檔案都不會被改寫。如果是已確認的本機 NTFS 磁碟區，而且設定檔路徑在根目錄下已有權限受限的目錄，磁碟區根目錄可以保留「修改」權限。Runtime 仍會檢查路徑上的每一個目錄，包括子目錄是否繼承了「修改」權限。
+
+如果錯誤訊息指出某個上層目錄的 Windows ACL，訊息會列出該目錄和觸發檢查的權限。請 IT 檢查該目錄的權限與沿路繼承的設定。如果必須保留這些權限，請在上層目錄已限制權限的磁碟區選擇專用目錄，再用 `--profile` 指定。Windows 分別檢查建立子項目、刪除現有目錄與重新導向目錄所需的權限。[檔案與目錄權限](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants) · [重新解析點所需權限](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4aeefef8-92c3-4abc-af7a-a610caf8a165)
 
 每次最多檢查 20,000 個項目、25 秒（PowerShell 程序最多 30 秒），因此很大或很慢的 profile 也可能被拒絕。請選擇新的專用目錄，或由目錄擁有者檢查並限制既有權限；不要把整個家目錄或共用工作目錄當成 profile。舊的共用 profile 會被拒絕，不會自動改權限或搬移內容。這不能隔離同一個 Windows 使用者、SYSTEM 或本機管理員；機器憑證也尚未加密，請勿共用或同步 profile。CLI 既有登入檔、profile 擁有權與移除標記維持原樣。
+
+
+## 私人網路與模型清單
+
+配對不會開放防火牆或對外發布儀表板。另一台電腦必須能連到 Fleet，遠端位址使用具有有效憑證的 HTTPS，代理伺服器也必須支援 `/runtime/v1/connect` 的 WebSocket 升級。在私人網路上使用 Tailscale Serve 時，先從主機確認儀表板能從回送位址開啟，再用 `tailscale serve status` 核對既有對應。Windows 電腦使用該主機的 HTTPS 位址。若使用 SSH 本機轉發，Runtime 使用的是 Windows 電腦上的回送位址；連線期間需保持該 SSH 通道開啟。
+
+配對後，選擇該電腦並更新 CLI 清單。建立 Agent 或選模型會讀取上一次成功偵測到的結果。更新失敗時仍會保留舊清單；請核對更新時間。只有已安裝且相容的 CLI 可選。若 Runtime 本機的清單損毀，必須重新偵測。
+
+## 斷線、修復與輪換電腦憑證
+
+短暫斷線時，Runtime 保留工作狀態並重連；重連不會自動再送一次提示。若重啟後顯示未完成工作的狀態不明，先檢查 Windows 上對應的處理程序，確認已停止才執行復原。若更新在切換前失敗，管理式安裝會回到先前已驗證的版本；配對與 CLI 帳號設定會保留。
+
+要輪換同一台電腦的連線憑證，先在 Runtime 視窗按 Ctrl+C，背景執行則用 `agend-runtime stop`。以同一位 Windows 使用者，在原本解壓縮的資料夾執行：
+
+```powershell
+.\agend-runtime.cmd rotate
+.\agend-runtime.cmd start
+```
+
+若使用具名設定檔，兩個指令都要傳同一個 `--profile DIRECTORY`。輪換會保留配對、電腦身分與工作紀錄。如果連線中斷而無法確認結果，保留原本資料夾，使用同一份設定檔重試。設定檔仍在使用時，Runtime 會拒絕輪換。送出請求前，Runtime 會先把候選憑證寫入設定檔的 `connection.json`。輪換尚未完成時請保留這份檔案。
+
+已撤銷的電腦無法透過輪換恢復連線。持有目前憑證的人也能要求輪換，因此若懷疑憑證遭竊，請撤銷該電腦。

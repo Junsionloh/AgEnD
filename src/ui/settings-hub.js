@@ -4,7 +4,6 @@
 // Hub key's fingerprint), the key changed (both keys, labelled; only pair again or disconnect), on hold (why) — then
 // this fleet's own agents with a Share switch each, against the revision shown (a stale tab gets a conflict, never a
 // silent widening). Everything goes through hubClient(); until slice 1 that is a stub, and the card says so.
-import { register, t } from "/assets/app-i18n.js";
 import { html, useEffect, useRef, useState } from "/assets/app-html.js";
 import { Skeleton, ErrorState } from "/assets/ui-states.js";
 import { Icon } from "/assets/ui-icons.js";
@@ -21,11 +20,11 @@ import { confirmPlace, pendingView } from "./hub-confirm-place.js";
 import { hq } from "./hub-quick-strings.js";
 import { hp } from "./hub-pairing-progress-strings.js";
 import { hpf, pairingCodeState, pairingFailure } from "./hub-pairing-form-strings.js";
+import { HubUpdateConsent } from "./settings-hub-updates.js";
+import { timeText } from "/assets/clock-text.js";
+import { HubOwnerDetail, OwnerRowPending, OwnerRowSharing, ownerHeadingLine, ownerRowLine, readOwnerView } from "./settings-hub-owner.js";
+import { ow } from "./settings-hub-owner-strings.js";
 
-register("hubSharingFleet", {
-  en: { hint: "To pause and resume without clearing the allow list, open this agent under My shared agents on the Hub. Turning Share off stops sharing." },
-  "zh-TW": { hint: "要保留允許名單並暫停或繼續分享，請在 Hub「我分享的 Agent」開啟這個 Agent。關閉「分享」會停止分享。" },
-});
 const CONNECT_ERRORS = { address: "errAddress", code: "errCode", busy: "errBusy", unreachable: "errUnreachable", refused: "errRefused" };
 const HOLDS = new Set(["unknown_outcome", "expired", "unsaved", "refused", "revoked", "disconnected", "rejected"]);
 const PUBLISH_ERRORS = { conflict: "errConflict", unsaved: "errUnsaved", not_paired: "errNotPaired", not_enforceable: "agentNotShareable",
@@ -56,7 +55,7 @@ function Fingerprint({ label, fp }) {
 }
 
 export const hubConnectEmbedV1 = true;
-export function HubConnectCard({ embedded = false, onPairing, labels = {}, prefill = null } = {}) {
+export function HubConnectCard({ embedded = false, onPairing, labels = {}, prefill = null, restarting = false } = {}) {
   const client = hubClient();
   const [pairing, setPairing] = useState(null);
   const [readError, setReadError] = useState(false);
@@ -168,7 +167,7 @@ export function HubConnectCard({ embedded = false, onPairing, labels = {}, prefi
           <p class="note">${hw("hubProgressHidden")}</p>`
         : html`<p class="hub-steps-lead">${hw("pendingSteps")}</p>
           <ul class="hub-steps">${step(p.ownerConfirmed, "ownerStep")}${step(p.adminApproved, "adminStep")}</ul>`}
-      ${Number.isFinite(p.expiresAt) ? html`<p class="note">${hw("expires", new Date(p.expiresAt).toLocaleTimeString())}</p>` : null}
+      ${Number.isFinite(p.expiresAt) ? html`<p class="note">${hw("expires", timeText(p.expiresAt))}</p>` : null}
       <div class="field-row"><button type="button" class="btn" disabled=${busy} onClick=${cancel}>${hw("cancel")}</button></div>
     </div>`;
   } else if (p.state === "paired") {
@@ -186,7 +185,8 @@ export function HubConnectCard({ embedded = false, onPairing, labels = {}, prefi
       </div>
     </div>`;
     // An older Hub may close without an authentication status. Recovery is offered conditionally, never inferred.
-    if (p.link === "offline") body = html`${body}<div class="hub-reconnect-help" role="note">
+    // M-3887 S3: not while the Hub has said it restarts for an update — a planned restart needs no Reconnect.
+    if (p.link === "offline" && !restarting) body = html`${body}<div class="hub-reconnect-help" role="note">
       <p class="note">${hw("offlineRecovery") === "hub.offlineRecovery" ? hw("offline") : hw("offlineRecovery")}</p>
       <button type="button" class="btn hub-repair" disabled=${busy} onClick=${() => disconnect(name)}>${hw("repair")}</button>
     </div>`;
@@ -220,9 +220,12 @@ export function HubConnectCard({ embedded = false, onPairing, labels = {}, prefi
     ${!embedded ? html`<h3>${hw("title")}</h3><p class="note">${hw("lead")}</p>` : null}
     ${client.stub ? html`<p class="note hub-preview" role="note">${hw("preview")}</p>` : null}
     ${body}
-    ${p?.state === "paired" && client.pairingNotices?.().length ? html`<${PairingNotices} memberNotices=${client.pairingNotices()} memberOrigin=${safeWebOrigin(p)} />` : null}
+    ${p?.state === "paired" && client.pairingNotices?.().length ? html`<${PairingNotices} key=${p.binding} memberNotices=${client.pairingNotices()} memberOrigin=${safeWebOrigin(p)}
+      reviewMember=${client.noticeReviewAvailable?.() ? id => client.reviewPairingNotice(id, p) : null} />` : null}
     ${msg && waitingForPairing(msg, p) ? html`<p class=${msg.error ? "err" : "note"} role=${msg.error ? "alert" : "status"}>${msg.text}</p>` : null}
     ${p && p.state === "paired" ? html`<${HubExposures} key=${`${p.binding}|${p.hub.hubId}|${p.hub.fingerprint?.digest}|${safeWebOrigin(p)}`} client=${client} pairing=${p} />` : null}
+    ${/* M-3145 (versions spec §4.1): under Shared agents, the owner's switch for updates started by this Hub's administrator. */ ""}
+    ${p && p.state === "paired" ? html`<${HubUpdateConsent} client=${client} hubName=${p.hub.name || p.hub.memberOrigin || ""} />` : null}
   </${Frame}>`;
 }
 
@@ -234,18 +237,60 @@ export function HubConnectCard({ embedded = false, onPairing, labels = {}, prefi
 function HubExposures({ client, pairing }) {
   const store = useStore(appStore);
   const [rows, setRows] = useState(null);
+  const [contactChoices, setContactChoices] = useState({});
   const [readError, setReadError] = useState(false);
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
   const live = useRef(true), seq = useRef(0), polling = useRef(false), busyRef = useRef(null);
+  // M-4183 S-323: the owner's view over owner-manage-v1 (heading line, each shared row's summary), read on mount and when
+  // the link comes back online, never on every pairing tick (each read is a Hub round trip). One row open at a time.
+  const [ownerView, setOwnerView] = useState(null);
+  const [open, setOpen] = useState(null);
+  const ownerSeq = useRef(0);
+  const loadOwner = () => {
+    const n = ++ownerSeq.current;
+    return readOwnerView(client).then(v => { if (live.current && n === ownerSeq.current) setOwnerView(v); },
+      () => { if (live.current && n === ownerSeq.current) setOwnerView({ state: "error", error: "unavailable" }); });
+  };
+  // Offline retires the read in flight (Prism #4871 r1: a late answer put Details back); coming back starts one new read.
+  useEffect(() => {
+    if (pairing?.link !== "offline") { loadOwner(); return; }
+    ownerSeq.current++;
+    setOwnerView(v => v && v.state !== "absent" ? { state: "error", error: "unavailable" } : v);
+  }, [pairing?.link]);
+  const owned = ownerView && ownerView.state !== "absent";
   // Only the newest read lands (a slower older answer never overwrites a newer one). A background read (below) keeps the
   // rows it has on a failure instead of turning the list into an error.
   const load = (background = false) => {
     const n = ++seq.current; if (!background) setReadError(false);
-    return client.exposures().then((r) => { if (live.current && n === seq.current) { setRows(r); setReadError(false); } },
+    return client.exposures().then((r) => { if (live.current && n === seq.current) { setRows(r); setReadError(false);
+      setContactChoices(current => Object.fromEntries(Object.entries(current).filter(([agent]) => !r.some(row => row.agent === agent && row.state === "published")))); } },
       () => { if (live.current && n === seq.current && !background) setReadError(true); });
   };
   useEffect(() => { live.current = true; load(); return () => { live.current = false; }; }, []);
+  // M-4208: the agent page's Hub card links here at its row (#hub-agent-<name>). Once the rows are drawn, that row is
+  // brought into view and, when it is shared, its Details open (they show once the owner view is read).
+  const arrived = useRef(false);
+  useEffect(() => {
+    if (arrived.current || !rows) return;
+    arrived.current = true;
+    let agent = "";
+    try { agent = typeof location !== "undefined" && location.hash.startsWith("#hub-agent-") ? decodeURIComponent(location.hash.slice(11)) : ""; } catch { agent = ""; }
+    const row = agent ? rows.find(r => r && r.agent === agent) : null;
+    if (!row) return;
+    if (row.state === "published") setOpen(row.agent);
+    setTimeout(() => { if (live.current) document.getElementById(`hub-agent-${row.agent}`)?.scrollIntoView?.({ block: "start" }); }, 0);
+  }, [rows]);
+  // The owner view follows the shared rows: a newly shared agent or a new revision reads it again (Prism #4871 r1); a poll
+  // that changes nothing reads nothing, and the first rows don't (the mount read covers them).
+  const sharedKey = rows ? rows.filter(r => r.state === "published" && !r.pending).map(r => `${r.exposureId}:${r.revision}`).sort().join(",") : null;
+  const lastSharedKey = useRef(null);
+  useEffect(() => {
+    const before = lastSharedKey.current; lastSharedKey.current = sharedKey;
+    if (before === null || pairing?.link === "offline") return;   // the effect runs only when the key changed
+    if (ownerView && ownerView.state === "absent") return;
+    loadOwner();
+  }, [sharedKey]);
   // M-3007 (Prism #3763 r1): a share the Hub refuses (or later accepts) changes the rows with no action on this page, so
   // they are read again on the card's own visible pairing poll: each poll hands this list a new `pairing` (no second
   // subscription). One read per tick at most, none while one is in flight or a switch is being saved. This component is
@@ -256,11 +301,11 @@ function HubExposures({ client, pairing }) {
     if (!live.current || polling.current || busyRef.current) return;
     polling.current = true; load(true).finally(() => { polling.current = false; });
   }, [pairing]);
-  const toggle = async (row, on) => {
+  const toggle = async (row, on, contactLimit = contactChoices[row.agent] ?? (row.contactLimit !== false)) => {
     if (busy) return;
     setBusy(row.agent); busyRef.current = row.agent; setMsg(null);
     try {
-      const r = await client.setExposed(row.agent, on, row.revision, on ? AGENT_CHOICE : null);
+      const r = await client.setExposed(row.agent, on, row.revision, on ? { ...AGENT_CHOICE, contactLimit } : null);
       if (!live.current) return;
       if (!r.ok) { setMsg({ error: true, text: hw(PUBLISH_ERRORS[r.error] || "errUnsaved") }); if (r.error === "conflict") await load(); return; }
       if (!on && r.remote === "pending") setMsg({ error: false, text: hw("withdrawPending") });
@@ -281,33 +326,79 @@ function HubExposures({ client, pairing }) {
     if (row && !row.pending && row.revision > msg.pending.revision && (row.state === "published") === msg.pending.on)
       setMsg(current => current === msg ? null : current);
   }, [rows, msg]);
+  // S-324 (Prism #4894 r4): whether THIS row renders the owner's Details (the owner view and the share list load apart and
+  // can disagree, first load included): only such a row has the local add path, so only it drops the Hub page link.
+  const ownerDetail = (row) => ownerView?.state === "ready" && row.state === "published" && !row.pending
+    && !!(ownerRowLine(ownerView.summaries.get(row.exposureId)) || (ownerView.more && !ownerView.summaries.has(row.exposureId)));
+  const addsHere = (row) => ownerDetail(row) && typeof client.ownerApply === "function" && typeof client.ownerSearch === "function";
+  // M-4208 (design §3, "Freeze and Withdraw"): a share stopped on the Hub (the owner summary says frozen) shows the Share
+  // switch off with "Sharing stopped on the Hub" under it; there is no second button and no Hub-page link. Turning the
+  // switch on is the ordinary confirmed publish at the row's revision, a new revision that lifts the stop on the Hub
+  // (catalog.ts); a frozen revision's grants never carry (lapse-carry.ts), so the owner chooses who may ask again. Its
+  // Details stay read-only (S-325), and its "ask only when needed" choice waits for that publish like an unshared row's.
+  const stoppedOnHub = (row) => row.state === "published" && ownerView?.state === "ready" && ownerView.summaries.get(row.exposureId)?.state === "frozen";
   return html`<div class="hub-exposures">
     <h4>${hw("sharedTitle")}</h4>
     <p class="note">${hw("agentLead")}</p>
-    <p class="note hub-sharing-hint">${t("hubSharingFleet.hint")}</p>
+    <p class="note">${hw("classicRoomLead")}</p>
+    ${owned && ownerHeadingLine(ownerView) ? html`<p class=${`note shared-agent-heading${ownerView.state === "error" ? " shared-agent-unreachable" : ""}`} role=${ownerView.state === "error" ? "status" : null}>${ownerHeadingLine(ownerView)}</p>` : null}
+    ${/* S-325: what Pause keeps, once under the heading (design §6), where the rows offer it. */ ""}
+    ${ownerView?.state === "ready" && typeof client.ownerPause === "function" ? html`<p class="note shared-agent-pause-note">${ow("pauseNote")}</p>` : null}
     ${readError ? html`<${ErrorState} message=${hw("errFailed")} onRetry=${load} />` : !rows ? html`<${Skeleton} variant="rows" lines=${3} />` : null}
+    ${["contactLimitNotice", "sharingPolicyNotice"].map(notice => rows?.some(row => row[notice]) ? html`<div key=${notice} class="note hub-contact-notice" role="status">
+      <p>${hw(notice)}</p>
+      <button type="button" class="btn btn-sm" disabled=${busy !== null} onClick=${async () => {
+        setBusy("notice");
+        try { if (!(await (notice === "sharingPolicyNotice" ? client.acknowledgeSharingPolicyNotice() : client.acknowledgeContactLimitNotice()))) throw Error(); await load(); }
+        catch { if (live.current) setMsg({ error: true, text: hw("errUnsaved") }); }
+        finally { if (live.current) setBusy(null); }
+      }}>${hw("contactNoticeDone")}</button>
+    </div>` : null)}
     ${rows && !rows.length ? html`<p class="note">${hw("noAgents")}</p>` : null}
-    ${rows && rows.length ? html`<ul class="hub-exposure-list">${rows.map((row) => html`<li key=${row.agent} class=${`hub-exposure${row.state === "published" ? " is-shared" : ""}`}>
+    ${rows && rows.length ? html`<ul class="hub-exposure-list">${rows.map((row) => (stopped => html`<li key=${row.agent} id=${`hub-agent-${row.agent}`} class=${`hub-exposure${row.state === "published" && !stopped ? " is-shared" : ""}`}>
       <label class="hub-exposure-main">
-        <input class="s-ui-toggle" type="checkbox" role="switch" checked=${row.state === "published" && row.reason !== "hub_refused"} aria-label=${hw("share", row.display)}
-          disabled=${busy !== null || !!row.pending || row.state === "frozen" || row.reason === "hub_refused" || (row.state !== "published" && !row.enforceable)}
+        <input class="s-ui-toggle" type="checkbox" role="switch" checked=${row.state === "published" && row.reason !== "hub_refused" && !stopped} aria-label=${hw("share", row.display)}
+          disabled=${busy !== null || !!row.pending || row.reason === "hub_refused" || (row.state !== "published" && !row.enforceable)}
           onChange=${(e) => toggle(row, e.target.checked)} />
-        <span class="hub-exposure-name">${row.display}${row.display !== row.agent ? html` <small><code>${row.agent}</code></small>` : null}</span>
+        <span class="hub-exposure-name">${row.display}${row.kind==="classic-room"?html` <span class="tag">${hw("classicRoomTag")}</span>`:null}${row.display !== row.agent ? html` <small><code>${row.agent}</code></small>` : null}</span>
       </label>
+      <label class="check hub-contact-limit">
+        <input type="checkbox" checked=${contactChoices[row.agent] ?? (row.contactLimit !== false)}
+          disabled=${busy !== null || !!row.pending || row.reason === "hub_refused"}
+          onChange=${e => {
+            const on = e.target.checked;
+            if (row.state === "published" && !stopped) toggle(row, true, on);
+            else setContactChoices(current => ({ ...current, [row.agent]: on }));
+          }} />
+        <span>${hw("contactLimit")}</span>
+      </label>
+      <small class="note hub-contact-hint">${hw("contactLimitHint")}</small>
       ${row.pending ? html`<small class="hub-exposure-why hub-exposure-pending">${hw("waitingConfirm")}</small>`
-        : row.state === "frozen" ? html`<small class="hub-exposure-why">${hw("frozen")}</small>`
+        : row.state === "frozen" || stopped ? html`<small class="hub-exposure-why hub-exposure-stopped">${hw("frozen")}<span class="note"> ${ow("stoppedNote")}</span></small>`
         : !row.enforceable && row.state !== "published" ? html`<small class="hub-exposure-why">${hw(row.reason === "delivery_unavailable" ? "agentDeliveryUnavailable" : "agentNotShareable")}</small>`
         : row.reason === "hub_refused" ? html`<small class="hub-exposure-why hub-exposure-refused">${hr("note")}
             <button type="button" class="btn btn-sm" disabled=${busy !== null} onClick=${() => toggle(row, false)}>${hr("withdraw")}</button></small>`
-        : row.reason === "republish_required" ? html`<small class="hub-exposure-why hub-exposure-republish">${hw("republishRequired")}
+        : row.reason === "republish_required" || row.reason === "share_lapsed" ? html`<small class="hub-exposure-why hub-exposure-republish">${hw(row.reason === "share_lapsed" ? "shareLapsed" : "republishRequired")}
             <button type="button" class="btn btn-sm" disabled=${busy !== null} onClick=${() => toggle(row, true)}>${hw("shareAgain")}</button></small>`
         : row.policy && row.policy.dataView === AGENT_CHOICE.dataViewId ? html`<small class="hub-exposure-why">${hw("agentShared")}</small>`
         : row.policy ? html`<small class="hub-exposure-why">${hw("policy", row.policy.dataView, row.policy.tools.join(", ") || "—")}</small>` : null}
       ${!row.enforceable && row.state !== "frozen" && guidanceFor(row.reason)
         ? html`<small class="hub-exposure-why hub-provider-guidance">${hw(guidanceFor(row.reason))}</small>` : null}
+      ${ownerDetail(row) ? html`<div class="shared-agent-row">
+        ${!stopped && ownerRowLine(ownerView.summaries.get(row.exposureId)) ? html`<small class="shared-agent-summary">${ownerRowLine(ownerView.summaries.get(row.exposureId))}</small>` : null}
+        <span class="shared-agent-row-end">${open !== row.agent ? html`<${OwnerRowPending} client=${client} exposureId=${row.exposureId} />` : null}
+        <${OwnerRowSharing} client=${client} exposureId=${row.exposureId} summary=${ownerView.summaries.get(row.exposureId)} open=${open === row.agent}
+          onOpen=${() => setOpen(row.agent)} onChanged=${loadOwner} />
+        <button type="button" class="btn btn-sm shared-agent-toggle" aria-expanded=${open === row.agent ? "true" : "false"} aria-controls=${`hub-owner-${row.agent}`}
+          aria-label=${ow(open === row.agent ? "hideDetailsFor" : "detailsFor", row.display)} onClick=${() => setOpen(current => current === row.agent ? null : row.agent)}>${ow(open === row.agent ? "hideDetails" : "details")}</button></span>
+      </div>
+      ${open === row.agent ? html`<div id=${`hub-owner-${row.agent}`}><${HubOwnerDetail} key=${`${row.exposureId}:${row.revision}`} client=${client} exposureId=${row.exposureId}
+        canGrantGroups=${ownerView.canGrantGroups === true} groupRealm=${ownerView.groupRealm ?? null} onChanged=${loadOwner} /></div>` : null}` : null}
+      ${/* One way to allow someone per row (Lumen #4894): the Hub page link only where this page can't add people itself. */ ""}
       ${row.state === "published" && row.reason !== "hub_refused" && !row.pending && /^[a-f0-9-]{36}$/.test(row.exposureId || "") && safeWebOrigin(pairing)
+        && !addsHere(row) && !stopped
         ? html`<div class="field-row"><a class="btn btn-sm" href=${`${safeWebOrigin(pairing)}/ui/hub/exposures?agent=${encodeURIComponent(row.exposureId)}&grant=1`} target="_blank" rel="noopener noreferrer">${allowOnHubLabel()}</a></div>` : null}
-    </li>`)}</ul>` : null}
+    </li>`)(stoppedOnHub(row)))}</ul>` : null}
     ${msg ? html`<p class=${msg.error ? "err" : "note"} role=${msg.error ? "alert" : "status"}>${msg.pending ? confirmPlace("share", pendingView(store, msg.pending.id)) : msg.text}</p>` : null}
   </div>`;
 }

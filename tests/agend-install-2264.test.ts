@@ -26,25 +26,32 @@ import { acquireInstallLock, type InstallLock } from "../src/install-lock.js";
 const REPO = join(import.meta.dirname, "..");
 const lockReaders = createRequire(import.meta.url)("../launcher/install-admission.cjs") as { processStart(pid: number): string | null; startTicks(pid: number): string | null; bootId(): string | null; parse(t: string): unknown; holderState(l: unknown, d: unknown): string };
 const roots: string[] = [];
+// Liveness is simulated through deps.alive. Stay outside Linux's allocatable
+// PID range so the independent native ownership probe cannot find a host process.
+const MOCK_FLEET_PID = 2_000_000_001;
+/** M-3805: every install the installer runs allows its own scripts (npm 12 skips them otherwise). */
+const ALLOW = "--allow-scripts=@songsid/agend";
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
 function release(dir: string, version: string, opts: { brokenVersion?: string } = {}): string {
   const pkg = join(dir, `src-${version}`);
-  mkdirSync(join(pkg, "bin"), { recursive: true });
   mkdirSync(join(pkg, "launcher"), { recursive: true });
-  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@songsid/agend", version, bin: { agend: "bin/agend", "agend-install": "launcher/agend-install.cjs" } }));
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@songsid/agend", version, bin: { agend: "launcher/agend", "agend-install": "launcher/agend-install.cjs" } }));
   // The fake agend: its version, and a log of the service calls the installer makes through it.
-  writeFileSync(join(pkg, "bin", "agend"), `#!/bin/sh
+  writeFileSync(join(pkg, "launcher", "agend"), `#!/bin/sh
 [ "$1" = "--version" ] && { echo ${opts.brokenVersion ?? version}; exit 0; }
 echo "$*" >> "\${AGEND_HOME}/agend-calls.log"
 exit 0
 `);
-  chmodSync(join(pkg, "bin", "agend"), 0o755);
+  chmodSync(join(pkg, "launcher", "agend"), 0o755);
   cpSync(join(REPO, "launcher", "fleet-service-owner.cjs"), join(pkg, "launcher", "fleet-service-owner.cjs"));
   cpSync(join(REPO, "launcher", "launchd-session-type.cjs"), join(pkg, "launcher", "launchd-session-type.cjs"));
   cpSync(join(REPO, "launcher", "agend-install.cjs"), join(pkg, "launcher", "agend-install.cjs"));
   cpSync(join(REPO, "launcher", "private-home.cjs"), join(pkg, "launcher", "private-home.cjs"));
+  cpSync(join(REPO, "launcher", "npm-allow-scripts.cjs"), join(pkg, "launcher", "npm-allow-scripts.cjs"));   // M-3805
+  cpSync(join(REPO, "launcher", "npm-global-prefix.cjs"), join(pkg, "launcher", "npm-global-prefix.cjs"));   // M-3806
   cpSync(join(REPO, "launcher", "install-admission.cjs"), join(pkg, "launcher", "install-admission.cjs"));   // the lock's process readers
+  cpSync(join(REPO, "launcher", "stable-agend-path.cjs"), join(pkg, "launcher", "stable-agend-path.cjs"));
   chmodSync(join(pkg, "launcher", "agend-install.cjs"), 0o755);
   const packed = spawnSync("npm", ["pack", "--silent", "--pack-destination", dir], { cwd: pkg, encoding: "utf8", env: npmEnv(dir) });
   if (packed.status !== 0) throw new Error(`npm pack: ${packed.stderr}`);
@@ -70,6 +77,8 @@ ${opts.foreignNpm ? `echo "  999999       1 npm install something-else"` : ""}
     npm_config_prefix: join(root, "prefix"), npm_config_cache: join(root, "cache"), npm_config_audit: "false", npm_config_fund: "false",
     npm_config_update_notifier: "false", npm_config_offline: "true", npm_config_loglevel: "error",
     ...(home ? { AGEND_HOME: home } : {}),
+    // M-3302: the installer waits up to 3 min for the foreign npm before its own; here it goes on at once (and says so).
+    ...(opts.foreignNpm ? { AGEND_INSTALL_OTHER_NPM_WAIT_MS: "0" } : {}),
   };
 }
 /** The user's systemd unit (what `agend install` made before): the installer then refreshes it through the new release. */
@@ -85,7 +94,7 @@ function scratch() {
   const root = mkdtempSync(join(tmpdir(), "agend-2264-")); roots.push(root);
   const home = join(root, "agend-home"); mkdirSync(home, { recursive: true });
   mkdirSync(join(root, "prefix"), { recursive: true });
-  mkdirSync(join(root, "user-home"), { recursive: true });
+  mkdirSync(join(root, "user-home"), { recursive: true, mode: 0o700 });
   const npm = (args: string[], env: NodeJS.ProcessEnv = npmEnv(root, home)) => spawnSync("npm", args, { encoding: "utf8", env, timeout: 120_000 });
   const pkgDir = join(root, "prefix", "lib", "node_modules", "@songsid", "agend");
   const bin = join(root, "prefix", "bin", "agend");
@@ -138,7 +147,12 @@ describe("#2264 the user's interrupted update, with real npm", { timeout: 240_00
     const run = s.npm(["exec", "--yes", "--package", v2, "--", "agend-install", "--upgrade", "--spec", v2]);
     expect(run.status, run.stdout + run.stderr).toBe(0);
     expect(s.version()).toBe("2.0.0");
-    expect(readlinkSync(s.bin)).toContain("@songsid/agend/bin/agend");
+    expect(readlinkSync(s.bin)).toContain("@songsid/agend/launcher/agend");
+    if ((process.getuid?.() ?? 0) > 0 && ["linux", "darwin"].includes(process.platform)) {
+      const shortcut = join(s.root, "user-home", ".local/bin/agend");
+      expect(realpathSync(shortcut)).toBe(realpathSync(s.bin));
+      expect(existsSync(join(s.root, "user-home", ".profile"))).toBe(false);
+    }
     expect(existsSync(sibling), "npm's sibling is out of the way").toBe(false);
     expect(readdirSync(dirname(s.pkgDir)).filter(n => n.startsWith(".agend-"))).toEqual([]);
     // Nothing is deleted: the lock, the partial new package, npm's retired bin link — kept in quarantine as evidence.
@@ -212,6 +226,9 @@ describe("#2264 the user's interrupted update, with real npm", { timeout: 240_00
     const run = s.npm(["exec", "--yes", "--package", v2, "--", "agend-install", "--spec", v2], npmEnv(s.root, s.home, { foreignNpm: true }));
     expect(run.status).toBe(1);
     expect(run.stdout).toMatch(/another npm is running on this host, so what an earlier install left .* was not touched/);
+    expect(run.stdout).toMatch(/another npm is changing packages on this host \(pid 999999: npm install\).*before installing AgEnD/);
+    expect(run.stdout).not.toContain("something-else");
+    expect(run.stdout).toMatch(/the other npm is still running after 0 min .*going on/);
     expect(existsSync(sibling), "left exactly where npm put it").toBe(true);
   });
 
@@ -361,9 +378,9 @@ function oldLock(pid: number, processStart = FAKE_START): string {
  * on disk, npm and the new `agend` as recorded stubs. `onInstall` runs inside each `npm install -g`; `live` are the pids
  * that count as running.
  */
-function unitRig(opts: { onInstall?: (n: number) => void; installStatus?: number[]; live?: number[]; onStep?: (step: string) => void } = {}) {
+function unitRig(opts: { onInstall?: (n: number) => void; installStatus?: number[]; live?: number[]; onStep?: (step: string) => void; prefixName?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), "agend-2264-unit-")); roots.push(root);
-  const prefix = join(root, "prefix"), nodeModules = join(prefix, "lib", "node_modules"), home = join(root, "agend-home"), userHome = join(root, "user-home");
+  const prefix = join(root, opts.prefixName ?? "prefix"), nodeModules = join(prefix, "lib", "node_modules"), home = join(root, "agend-home"), userHome = join(root, "user-home");
   for (const d of [nodeModules, home, userHome, join(prefix, "bin")]) mkdirSync(d, { recursive: true });
   const calls: string[] = [], log: string[] = [];
   const live = new Set([...(opts.live ?? []), 4242]);
@@ -402,7 +419,18 @@ function unitRig(opts: { onInstall?: (n: number) => void; installStatus?: number
 }
 
 /** The rig's deps with this host's real process readers (pids, start times, open files). */
-const realDepsFor = (r: ReturnType<typeof unitRig>) => ({ ...r.deps, lockReaders: undefined, alive: (p: number) => { try { process.kill(p, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } } });
+/**
+ * M-3268: the real /proc scan, judging only the processes a test owns — this one and the pids it names (its children);
+ * every other process reads as another user's, so a runner's unrelated non-dumpable process can never make a case
+ * that expects "moved" answer "cannot be told". `inner` is a case's own stat (an injected failure), kept for its pids.
+ */
+const ownedOnly = (pids: readonly number[], inner: (p: string) => { uid: number } = statSync) => (p: string) => {
+  const m = /^\/proc\/(\d+)$/.exec(p);
+  if (m && Number(m[1]) !== process.pid && !pids.includes(Number(m[1]))) return { uid: -1 };
+  return inner(p);
+};
+const realDepsFor = (r: ReturnType<typeof unitRig>, pids: readonly number[] = []) => ({ ...r.deps, lockReaders: undefined, procStat: ownedOnly(pids),
+  alive: (p: number) => { try { process.kill(p, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } } });
 
 describe("#2264 review (Prism r1 P1): the installer owns the prefix before it touches anything, until it is done", () => {
   // Prism r2: admission is announce-then-check — nothing of another installer is moved to decide it.
@@ -505,7 +533,7 @@ for (let attempt = 0; attempt < 400; attempt++) {
     r.deps.run = ((cmd: string, args: string[]) => args[0] === "--version" ? { status: 1, stdout: "", stderr: "" } : run(cmd, args)) as typeof r.deps.run;
     expect(installer.main(["--spec", `@songsid/agend@${OWN_VERSION}`], r.deps)).toBe(1);
     expect(seen).toEqual([4242, "peer refused", 4242, "peer refused", 4242, "peer refused"]);
-    expect(r.calls.filter(c => c.startsWith("npm install -g"))).toEqual([`npm install -g @songsid/agend@${OWN_VERSION}`, `npm install -g @songsid/agend@${OWN_VERSION}`, "npm install -g @songsid/agend@0.0.1"]);
+    expect(r.calls.filter(c => c.startsWith("npm install -g"))).toEqual([`npm install -g @songsid/agend@${OWN_VERSION} ${ALLOW}`, `npm install -g @songsid/agend@${OWN_VERSION} ${ALLOW}`, `npm install -g @songsid/agend@0.0.1 ${ALLOW}`]);
     expect(r.read(r.lock), "released at the end").toBeNull();
   });
 
@@ -531,9 +559,9 @@ describe("#2264 review (Prism r1 P1): the service stays under the manager it has
     ["the launchd job", r => { mkdirSync(join(r.userHome, "Library", "LaunchAgents"), { recursive: true }); writeFileSync(join(r.userHome, "Library", "LaunchAgents", "com.agend.fleet.plist"), "<plist/>"); }],
   ];
   it.each(cases)("%s, fleet running: `install --no-activate`, then `restart --yes` — never a plain `install` that writes and starts a user unit", (_name, setup) => {
-    const r = unitRig({ live: [9191] });
+    const r = unitRig({ live: [MOCK_FLEET_PID] });
     setup(r);
-    writeFileSync(join(r.home, "fleet.pid"), "9191");
+    writeFileSync(join(r.home, "fleet.pid"), String(MOCK_FLEET_PID));
     expect(installer.main(spec(), r.deps)).toBe(0);
     expect(r.calls.filter(c => c.startsWith("agend"))).toEqual(["agend install --no-activate", "agend restart --yes", "agend shortcuts --hint"]);
   });
@@ -696,7 +724,7 @@ describe("#2264 review (Prism r3 P1): mixed with updaters from before #2264 — 
     await new Promise<void>(resolve => writer.stdout!.once("data", () => resolve()));
     const longAgo = new Date(Date.now() - 60 * 60_000); utimesSync(r.lock, longAgo, longAgo);   // an hour old: age is no evidence
     const inode = statSync(r.lock).ino;
-    const real = realDepsFor(r);
+    const real = realDepsFor(r, [writer.pid!]);
     expect(installer.admit(r.prefix, real, {}).refuse).toMatch(/is being written by another AgEnD install/);
     expect(statSync(r.lock).ino, "the writer's file stays where its claim will find it").toBe(inode);
     writer.stdin!.write("go\n");
@@ -709,6 +737,32 @@ describe("#2264 review (Prism r3 P1): mixed with updaters from before #2264 — 
     expect(got.refuse).toBeUndefined();
     expect(cut.quarantined()).toContain('{"pid":');
     got.release!();
+  });
+
+  // M-3268: the flake on CI (#4090's first run) — an unrelated process of this user that cannot be inspected (a runner's
+  // non-dumpable one: its descriptors EACCES, its command line naming agend or unreadable) made the real all-process scan
+  // answer "cannot be told", so the cut-short case above was refused. The product is right to refuse then; the tests
+  // judge only the processes they own. Here a decoy of that kind runs throughout (python3 sets itself non-dumpable).
+  // Still exposed, by choice (no test hook in the installer's safety scan): the 5 tests above that run the REAL
+  // installer against a cut-short lock ("one run of the target's installer …", "killed before any of the new release
+  // was written …", "a hand-started fleet …", "the user's host after the session ended …", "another npm running on the
+  // host …") scan the whole machine, so a process like this decoy fails them ("cannot be told (EACCES on /proc/<pid>/fd
+  // …)"). Repro: `python3 -c "import ctypes,time; ctypes.CDLL(None).prctl(4,0,0,0,0); time.sleep(300)" agend-decoy &`,
+  // then run this file. If one of them flakes on CI, the next step is a private PID namespace for them.
+  it.skipIf(process.platform !== "linux" || spawnSync("python3", ["-c", "1"]).status !== 0)("an unrelated process that cannot be inspected never decides a test's lock: the cut-short lock is moved (the scan judges the test's own processes) — control: the whole-machine scan refuses because of it", async () => {
+    const decoy = spawn("python3", ["-c", "import ctypes, sys, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(60)", "agend-decoy"], { stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise<void>(resolve => decoy.stdout!.once("data", () => resolve()));
+    try {
+      const cut = unitRig();
+      writeFileSync(cut.lock, '{"pid":');
+      // Control: the decoy is what a runner has — the unscoped scan cannot tell (it names an uninspectable process) and leaves the lock.
+      expect(installer.admit(cut.prefix, { ...realDepsFor(cut), procStat: statSync }, {}).refuse).toMatch(/cannot be told \(EACCES on \/proc\/\d+\/fd/);
+      expect(readFileSync(cut.lock, "utf8")).toBe('{"pid":');
+      const got = installer.admit(cut.prefix, realDepsFor(cut), {});
+      expect(got.refuse).toBeUndefined();
+      expect(cut.quarantined()).toContain('{"pid":');
+      got.release!();
+    } finally { decoy.kill("SIGKILL"); }
   });
 
   // Prism r5: /proc/<pid>/fd is behind ptrace checks — only "gone" (ENOENT) may be skipped; anything else is unknown.
@@ -728,14 +782,14 @@ describe("#2264 review (Prism r3 P1): mixed with updaters from before #2264 — 
         ["its descriptors, EIO", failing(p => p.startsWith(`/proc/${pid}/fd/`), "EIO")],
         ["the lock itself, EACCES", failing(p => p === r.lock, "EACCES")],
       ] as const) {
-        expect(installer.admit(r.prefix, { ...realDepsFor(r), procStat }, {}).refuse, what).toMatch(/is being written by another AgEnD install/);
+        expect(installer.admit(r.prefix, { ...realDepsFor(r, [pid]), procStat: ownedOnly([pid], procStat) }, {}).refuse, what).toMatch(/is being written by another AgEnD install/);
         expect(existsSync(r.lock), `${what}: the lock stays`).toBe(true);
       }
       // Its descriptor list cannot be read: EIO → unknown; EACCES (non-dumpable) on a process whose command line names
       // node → unknown too (an old updater is a node process).
       for (const code of ["EIO", "EACCES"]) {
         const procReaddir = (p: string) => { if (p === `/proc/${pid}/fd`) throw Object.assign(new Error(code), { code }); return readdirSync(p); };
-        expect(installer.admit(r.prefix, { ...realDepsFor(r), procReaddir }, {}).refuse, `descriptor list ${code}`).toMatch(/is being written by another AgEnD install/);
+        expect(installer.admit(r.prefix, { ...realDepsFor(r, [pid]), procReaddir }, {}).refuse, `descriptor list ${code}`).toMatch(/is being written by another AgEnD install/);
       }
     } finally { writer.kill("SIGKILL"); }
   });
@@ -779,12 +833,14 @@ describe("#2264 review (Prism r3 P1): mixed with updaters from before #2264 — 
   it.skipIf(process.platform !== "linux")("a process none of whose descriptors may be inspected (stat and link both EACCES): skipped unless its command line names node/agend — then unknown, naming it", async () => {
     const r = unitRig();
     writeFileSync(r.lock, '{"pid":');   // cut short, its writer gone
+    let owned: number[] = [];
     const deny = (pid: number) => ({
-      procStat: (p: string) => { if (p.startsWith(`/proc/${pid}/fd/`)) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return statSync(p); },
+      procStat: ownedOnly(owned, (p: string) => { if (p.startsWith(`/proc/${pid}/fd/`)) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return statSync(p); }),
       procReadlink: (p: string) => { if (p.startsWith(`/proc/${pid}/fd/`)) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return readlinkSync(p); },
     });
     const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });
     const nodeOne = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    owned = [sleeper.pid!, nodeOne.pid!];
     try {
       await new Promise(resolve => setTimeout(resolve, 150));
       const asSleep = installer.admit(r.prefix, { ...realDepsFor(r), ...deny(sleeper.pid!) }, {});
@@ -803,7 +859,7 @@ describe("#2264 review (Prism r3 P1): mixed with updaters from before #2264 — 
     try {
       await new Promise(resolve => setTimeout(resolve, 100));
       const procReaddir = (p: string) => { if (p === `/proc/${other.pid}/fd`) throw Object.assign(new Error("EIO"), { code: "EIO" }); return readdirSync(p); };
-      expect(installer.admit(r.prefix, { ...realDepsFor(r), procReaddir }, {}).refuse).toMatch(/is being written by another AgEnD install/);
+      expect(installer.admit(r.prefix, { ...realDepsFor(r, [other.pid!]), procReaddir }, {}).refuse).toMatch(new RegExp(`cannot be told \\(EIO on /proc/${other.pid}/fd\\)`));
       expect(readFileSync(r.lock, "utf8")).toBe('{"pid":');
     } finally { other.kill("SIGKILL"); }
   });
@@ -829,5 +885,138 @@ describe("#2264 review (Prism r3 P1): mixed with updaters from before #2264 — 
     writeFileSync(r.lock, '{"pid":');
     expect(installer.admit(r.prefix, { ...r.deps, openedBy: () => null }, {}).refuse).toMatch(/is being written by another AgEnD install/);
     expect(readFileSync(r.lock, "utf8")).toBe('{"pid":');
+  });
+});
+
+describe("M-3302 (#4146): the installer waits, bounded, while another npm changes packages on this host", () => {
+  const CLAUDE_NPM = "7777     1 npm install -g @anthropic-ai/claude-code";
+  /** `busy(step)`: is the other npm running at this poll? Every poll is one `ps`; the clock moves 2 s per sleep. */
+  const rig = (busy: (poll: number, installed: boolean) => boolean, opts: { live?: number[]; waitMs?: number } = {}) => {
+    let installed = false, polls = 0, now = 0;
+    const r = unitRig({ live: opts.live, onInstall: () => { installed = true; } });
+    const run = r.deps.run;
+    const order: string[] = [];
+    const deps = r.deps as Record<string, unknown>;
+    deps.run = ((cmd: string, args: string[]) => {
+      if (cmd === "ps") {
+        polls += 1; const b = busy(polls, installed); order.push(`ps:${b ? "busy" : "idle"}`);
+        return { status: 0, stdout: `4242 1 node agend-install.cjs\n${b ? CLAUDE_NPM + "\n" : ""}`, stderr: "" };
+      }
+      if (cmd === "npm" && args[0] === "install") order.push("npm install");
+      if (args[0] === "restart") order.push("restart");
+      return run(cmd, args);
+    }) as typeof r.deps.run;
+    deps.monotonicNow = () => now;
+    deps.sleep = (ms: number) => { now += ms; };
+    if (opts.waitMs !== undefined) deps.otherNpmWaitMs = opts.waitMs;
+    return { r, order };
+  };
+  const spec = (upgrade = false) => [...(upgrade ? ["--upgrade"] : []), "--spec", `@songsid/agend@${OWN_VERSION}`];
+
+  it("busy for two polls, then gone: it says what it waits for, waits, then installs", () => {
+    const { r, order } = rig(poll => poll <= 2);
+    expect(installer.main(spec(), r.deps)).toBe(0);
+    expect(order.slice(0, 4)).toEqual(["ps:busy", "ps:busy", "ps:idle", "npm install"]);
+    const waiting = r.log.find(l => l.includes("another npm is changing packages"));
+    expect(waiting).toMatch(/pid 7777: npm install\).*before installing AgEnD/);
+    expect(waiting).not.toContain("@anthropic-ai");                    // only the command word, never the argv
+    expect(r.log).toContain("  ✓ the other npm finished");
+  });
+
+  it("never gone: after the bound it goes on, and says so", () => {
+    const { r, order } = rig(() => true, { waitMs: 10_000 });
+    expect(installer.main(spec(), r.deps)).toBe(0);
+    expect(order.filter(o => o === "ps:busy").length).toBe(6);          // the first look, then one per 2 s for 10 s
+    expect(order.indexOf("npm install")).toBe(6);
+    expect(r.log.some(l => /still running after 0 min \(pid 7777.*going on/.test(l))).toBe(true);
+  });
+
+  it("an npm that starts during AgEnD's install is waited for again before the fleet is restarted", () => {
+    let after = 0;
+    const { r, order } = rig((_poll, installed) => installed && ++after <= 2, { live: [MOCK_FLEET_PID] });
+    writeFileSync(join(r.home, "fleet.pid"), String(MOCK_FLEET_PID));
+    mkdirSync(join(r.userHome, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(join(r.userHome, ".config", "systemd", "user", "com.agend.fleet.service"), "[Service]\n");
+    expect(installer.main(spec(true), r.deps)).toBe(0);
+    const at = order.indexOf("restart");
+    expect(at).toBeGreaterThan(0);
+    expect(order.slice(order.indexOf("npm install") + 1, at)).toEqual(["ps:busy", "ps:busy", "ps:idle"]);
+    expect(r.log.some(l => /before restarting the fleet/.test(l))).toBe(true);
+  });
+
+  it("an argv with a credential in it is never printed — only the pid and npm's command word", () => {
+    const { r } = rig(poll => poll === 1);
+    const run = r.deps.run;
+    r.deps.run = ((cmd: string, args: string[]) => cmd === "ps" ? { status: 0, stdout: "4242 1 node agend-install.cjs\n7777 1 npm install -g x --registry https://user:s3cret@registry.example.invalid/\n", stderr: "" } : run(cmd, args)) as typeof r.deps.run;
+    (r.deps as Record<string, unknown>).otherNpmWaitMs = 0;
+    expect(installer.main(spec(), r.deps)).toBe(0);
+    expect(r.log.join("\n")).not.toMatch(/s3cret|registry\.example/);
+    expect(r.log.some(l => l.includes("pid 7777: npm install"))).toBe(true);
+  });
+
+  it("AGEND_INSTALL_OTHER_NPM_WAIT_MS can only shorten the bound: a larger value still stops at 3 min", () => {
+    const { r, order } = rig(() => true);
+    (r.deps as Record<string, unknown>).env = { ...(r.deps.env as Record<string, string>), AGEND_INSTALL_OTHER_NPM_WAIT_MS: String(60 * 60_000) };
+    expect(installer.main(spec(), r.deps)).toBe(0);
+    expect(order.filter(o => o === "ps:busy").length).toBe(1 + (installer as unknown as { OTHER_NPM_WAIT_MS: number }).OTHER_NPM_WAIT_MS / 2000);
+  });
+
+  it("control: no other npm — no wait, no line", () => {
+    const { r } = rig(() => false);
+    expect(installer.main(spec(), r.deps)).toBe(0);
+    expect(r.log.some(l => /another npm is changing packages|other npm/.test(l))).toBe(false);
+  });
+
+  it("npmChangingFromProcessList: the changing rows; reads and exec are not; unreadable is null", () => {
+    const { npmChangingFromProcessList } = installer as unknown as { npmChangingFromProcessList(o: string, p: number): Array<{ pid: number }> | null };
+    expect(npmChangingFromProcessList(`300 1 node x\n${CLAUDE_NPM}\n401 1 npm exec mcp-remote\n402 1 npm ls -g\n`, 300)!.map(r => r.pid)).toEqual([7777]);
+    expect(npmChangingFromProcessList("300 1 node x\n", 300)).toEqual([]);
+    expect(npmChangingFromProcessList("garbage", 300)).toBeNull();
+  });
+});
+
+describe("M-3806: npm 11/12 print `***` for a UUID in the global prefix", () => {
+  const ASK = "npm exec -c node -p process.env.npm_config_global_prefix";
+  const helper = createRequire(import.meta.url)("../launcher/npm-global-prefix.cjs") as { neutralCwd(): string; redact(t: string): string };
+  const neutral = helper.neutralCwd();
+  const PFX = "prefix-0b7e5a2c-3f1d-4c6e-9a8b-1234567890ab";
+  /**
+   * npm redacts the prefix's folder in what it prints. A child it starts is told `answer` (default: the real path) —
+   * but only from the filesystem root: run anywhere else, a project's own `node` answers (Fable #4526 F2).
+   */
+  const masking = (r: ReturnType<typeof unitRig>, answer: string | null = r.prefix) => {
+    const inner = r.deps.run; const seen: string[] = [];
+    r.deps.run = ((cmd: string, args: string[], opts?: { cwd?: string }) => {
+      const line = `${cmd} ${args.join(" ")}`;
+      if (line === "npm root -g" || line === "npm prefix -g") { seen.push(line); const out = inner(cmd, args); return { ...out, stdout: helper.redact(out.stdout) }; }
+      if (line === ASK) {
+        seen.push(`${line} (in ${opts?.cwd ?? "here"})`);
+        if (opts?.cwd !== neutral) return { status: 0, stdout: "/from-project-local-node\n", stderr: "" };
+        return answer !== null ? { status: 0, stdout: `npm notice run\n${answer}\n`, stderr: "" } : { status: 1, stdout: "", stderr: "" };
+      }
+      return inner(cmd, args);
+    }) as typeof r.deps.run;
+    return seen;
+  };
+
+  it("the installer asks from the filesystem root, the way npm tells a child, and locks, installs and links in the real prefix", () => {
+    const locks: boolean[] = [];
+    const r = unitRig({ prefixName: PFX, onInstall: () => { locks.push(existsSync(r.lock)); } });
+    const seen = masking(r);
+    expect(installer.main(["--spec", `@songsid/agend@${OWN_VERSION}`], r.deps)).toBe(0);
+    expect(seen).toContain(`${ASK} (in ${neutral})`);
+    expect(locks, "the lock is in the real prefix while npm installs").toEqual([true]);
+    expect(existsSync(join(r.root, "prefix-***")), "no redacted folder").toBe(false);
+  });
+
+  it("npm can't be asked again, or answers a path it would not have printed that way: it stops before anything, saying npm did not say where it installs", () => {
+    for (const answer of [null, "/from-project-local-node", `/elsewhere/${PFX}`]) {
+      const r = unitRig({ prefixName: PFX });
+      masking(r, answer);
+      expect(installer.main(["--spec", `@songsid/agend@${OWN_VERSION}`], r.deps), String(answer)).toBe(1);
+      expect(r.log.join("\n")).toContain("npm did not say where it installs global packages");
+      expect(r.calls.filter(c => c.startsWith("npm install")), "no install").toEqual([]);
+      expect(existsSync(join(r.root, "prefix-***"))).toBe(false);
+    }
   });
 });

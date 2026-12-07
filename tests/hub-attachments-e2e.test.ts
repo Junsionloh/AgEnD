@@ -8,11 +8,12 @@
  */
 import { afterEach, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { freeHubPort } from "./helpers/hub-rig.js";
+import { hubListenerPorts } from "./helpers/hub-listener-ports.js";
 import { provisionHubIdentity } from "../src/hub/tls.js";
 import { HubTransportStore, migrateHubTransportStore } from "../src/hub/store.js";
 import { HubPairingService } from "../src/hub/pairing.js";
@@ -21,6 +22,9 @@ import { beginHubPairing, claimHubPairing } from "../src/hub/pairing-client.js";
 import { HubMemberClient, type HubMemberLink } from "../src/hub/client.js";
 import { readPrivateFile } from "../src/hub/private-files.js";
 import { messageContentDigest, signAsker, verifyAsker, personKeyString } from "../src/hub/identity.js";
+import { HubCore } from "../src/hub/http/core.js";
+import { HubSessions } from "../src/hub/sessions.js";
+import { HubCatalogService } from "../src/hub/catalog.js";
 import { createHubHttp, HUB_HTTP_MIGRATIONS } from "../src/hub/http/compose.js";
 import { HUB_ATTACHMENTS_MIGRATION, HubAttachmentStore } from "../src/hub/attachments/store.js";
 import { HUB_ATTACHMENT_CHUNK, HUB_OPTIONAL_CAPABILITIES } from "../src/hub/protocol.js";
@@ -28,16 +32,24 @@ import type { HubAttachmentRef, HubAuditRecord, HubDirectory, HubQuestion, HubTx
 
 const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
 const cleanup: (() => Promise<void> | void)[] = [];
-afterEach(async () => { for (const f of cleanup.splice(0).reverse()) await f(); });
+afterEach(async () => {
+  const errors: unknown[] = [];
+  try { for (const dispose of cleanup.splice(0).reverse()) {
+    try { await dispose(); } catch (error) { errors.push(error); }
+  } } finally { vi.restoreAllMocks(); }
+  if (errors.length) throw new AggregateError(errors, "Attachment fixture cleanup failed");
+});
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), randomBytes(2 * HUB_ATTACHMENT_CHUNK + 1234)]);
 const CSV = Buffer.from("region,sales\n" + "north,42\n".repeat(30_000));
 
-async function world(opts: { memberCapabilities?: readonly string[]; hubCapabilities?: readonly string[]; answer?: "file" | "text" } = {}) {
+async function world(opts: { memberCapabilities?: readonly string[]; hubCapabilities?: readonly string[]; answer?: "file" | "text" } = {},
+  probe?: { beforeStart(port: number): Promise<void>; afterClose(port: number): Promise<void> }) {
   mkdirSync(".artifacts", { recursive: true });
   const root = mkdtempSync(join(process.cwd(), ".artifacts/hub-attach-")); chmodSync(root, 0o700);
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const memberHome = join(root, "member"); mkdirSync(memberHome, { mode: 0o700 });
-  const port = await freeHubPort(), memberOrigin = `https://127.0.0.1:${port}`, webOrigin = "https://hub-web.example.test";
+  const ports = hubListenerPorts(); cleanup.push(ports.close);
+  const port = await ports.next(), memberOrigin = `https://127.0.0.1:${port}`, webOrigin = "https://hub-web.example.test";
   const identity = await provisionHubIdentity({ home: root, memberOrigin });
   const issuerKey = createPrivateKey(readPrivateFile(root, "hub/keys/issuer-key.pem"));
   const db = new Database(join(root, "hub.sqlite")); chmodSync(join(root, "hub.sqlite"), 0o600);
@@ -62,15 +74,21 @@ async function world(opts: { memberCapabilities?: readonly string[]; hubCapabili
   let enabled = true, server!: HubServer;
   const pairing = new HubPairingService({ store, directory, enabled: () => enabled, fenceFleet: (id, reason) => server?.fenceFleet(id, reason),
     identity: { hubId: identity.hubId, memberOrigin, webOrigin, spkiSha256: identity.spkiSha256, issuerPublicKey: identity.issuerPublicKey } });
-  const http = createHubHttp({ uow, audit, directory, pairing, store, content, attachments, current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), transport: () => (enabled ? server : null),
+  const deps: Parameters<typeof createHubHttp>[0] = { uow, audit, directory, pairing, store, content, attachments, current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), transport: () => (enabled ? server : null),
     config: Object.freeze({ hubId: identity.hubId, name: "Team Hub", memberOrigin, webOrigin, administrator: people.get("admin")! }),
-    issuer: { keyId: identity.issuerKeyId, sign: (e) => signAsker(e, issuerKey) } }, sql);
+    issuer: { keyId: identity.issuerKeyId, sign: (e) => signAsker(e, issuerKey) } };
+  const http = createHubHttp(deps, sql);
+  const setupCore = new HubCore(deps, sql);
+  const setupSessions = new HubSessions(setupCore);
+  const setupCatalog = new HubCatalogService(setupCore);
   server = new HubServer({ home: root, hubId: identity.hubId, memberOrigin, listen: { host: "127.0.0.1", port }, pairing,
     ...(opts.hubCapabilities ? { capabilities: opts.hubCapabilities } : {}), current: () => enabled, hold: () => {}, receive: (frame, link) => http.receive(frame, link) });
-  await server.start(); cleanup.push(() => server.close());
+  cleanup.push(async () => { await server.close(); await probe?.afterClose(port); });
+  await probe?.beforeStart(port);
+  await server.start();
   const web: Server = createServer((req, res) => { if (!http.handle(req, res)) { res.writeHead(404); res.end(); } });
-  await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
   cleanup.push(() => new Promise<void>((resolve) => web.close(() => resolve())));
+  await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(web.address() as { port: number }).port}`;
   const browser = async (login: string) => {
     const r = await fetch(`${base}/hub/v1/session`, { method: "POST", headers: { "Content-Type": "application/json", Origin: webOrigin }, body: JSON.stringify({ login, password: `pw-${login}` }) });
@@ -83,7 +101,7 @@ async function world(opts: { memberCapabilities?: readonly string[]; hubCapabili
       let json: any = null; try { json = JSON.parse(buf.toString("utf8")); } catch { /* bytes */ }
       return { status: res.status, json, buf, headers: res.headers };
     };
-    return call;
+    return Object.assign(call, { cookie });
   };
   const admin = await browser("admin"), olivia = await browser("olivia"), alex = await browser("alex");
   const offer = await admin("POST", "/hub/v1/admin/pairings", { login: "olivia" });
@@ -137,13 +155,27 @@ async function world(opts: { memberCapabilities?: readonly string[]; hubCapabili
   cleanup.push(() => member.close());
   await member.start();
   await vi.waitFor(async () => expect((await olivia("GET", "/hub/v1/exposures")).json.mine).toHaveLength(1));
-  const g = await olivia("POST", "/hub/v1/grants", { exposureId, exposureRevision: 1, login: "alex", days: 1 });
-  const room = (await alex("POST", "/hub/v1/rooms", { exposureId, grantId: g.json.grant.id })).json.room;
+  const ownerSession = setupSessions.context({ headers: { cookie: olivia.cookie } } as IncomingMessage);
+  const grant = await setupCatalog.grant(ownerSession, { exposureId, exposureRevision: 1, login: "alex", days: 1 });
+  const room = (await alex("POST", "/hub/v1/rooms", { exposureId, grantId: grant.id })).json.room;
   return { db, audits, alex, olivia, room, seen, link: () => link, attachments };
 }
 
+async function competeForPort(port: number) {
+  const server = createNetServer();
+  try { return await new Promise<string>(resolve => {
+    server.once("error", error => resolve((error as NodeJS.ErrnoException).code ?? "unknown"));
+    server.listen(port, "127.0.0.1", () => resolve("bound"));
+  }); }
+  finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
+}
+
 it("both directions end to end: upload → signed question with files → member pulls and checks → answer with a file → asker downloads", async () => {
-  const w = await world();
+  const w = await world({}, {
+    async beforeStart(port) { expect(await competeForPort(port)).toBe("EADDRINUSE"); },
+    // Runs after the real TLS close, before fixture lease disposal can free anything.
+    async afterClose(port) { expect(await competeForPort(port)).toBe("bound"); },
+  });
   // Every optional feature this build offers, as both ends are this build (quota-band-v1 too, since G).
   expect(w.room.features).toEqual(HUB_OPTIONAL_CAPABILITIES.filter(f => f !== "welcome-caps-v1"));
   const png = await w.alex("POST", `/hub/v1/rooms/${w.room.id}/files`, undefined, { bytes: PNG, name: "chart.png" });

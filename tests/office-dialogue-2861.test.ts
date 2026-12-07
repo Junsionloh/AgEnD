@@ -7,17 +7,18 @@
  * - The pack's `portraits` and `dialogBox` (fleet-office-pack.js, page and host alike), and the host's size limits.
  * - The host's talk record (office-talk.ts) and a share's /state: when, never what or by whom; the share's people only.
  * - On the page: off by default — no stream listener, nothing drawn, the bar's one new checkbox; on: a message and its
- *   reply drawn, a status line read out, a click on the box opens the agent's card; a share shows no words.
+ *   reply drawn, a status line read out, a click on the box opens the agent's fresh chat window; a share shows no words.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as D from "../src/ui/fleet-office-dialogue.js";
 import * as PK from "../src/ui/fleet-office-pack.js";
 import { checkSkinUpload, PORTRAIT_MAX } from "../src/web-office-skins.js";
 import { OfficeTalk, TALK_MAX_AGE_MS } from "../src/office-talk.js";
 import { OfficeShareView } from "../src/office-share.js";
+import { openDisplay } from "./helpers/office-display.js";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
 import { fire, MiniElement } from "./helpers/mini-dom.js";
 
@@ -28,8 +29,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 describe("what the box takes from the stream (messageOf, talkOf)", () => {
   it("a person's message is heard, the agent's reply answers; a status line, another role or a replay is nothing", () => {
-    expect(D.messageOf({ instance: "atlas", role: "user", sender: "Han", from: "discord:42", text: "hello", ts: iso(NOW - 5000) }, NOW))
-      .toEqual({ kind: "heard", instance: "atlas", person: { name: "Han", account: "discord:42" }, text: "hello", files: false });
+    expect(D.messageOf({ instance: "atlas", role: "user", sender: "Alex", from: "discord:42", text: "hello", ts: iso(NOW - 5000) }, NOW))
+      .toEqual({ kind: "heard", instance: "atlas", person: { name: "Alex", account: "discord:42" }, text: "hello", files: false });
     expect(D.messageOf({ instance: "atlas", role: "agent", sender: "atlas", text: "hi", ts: iso(NOW) }, NOW)).toEqual({ kind: "answered", instance: "atlas", text: "hi", files: false });
     expect(D.messageOf({ instance: "atlas", role: "status", text: "x", ts: iso(NOW) }, NOW)).toBeNull();
     expect(D.messageOf({ instance: "atlas", role: "user", text: "old", ts: iso(NOW - D.DLG.FRESH_MS - 1) }, NOW)).toBeNull();     // a replay
@@ -54,7 +55,7 @@ describe("the conversations (createDialogue, pickFront, stageOf)", () => {
   it("heard → answered → gone after the hold and fade; never answered → gone after WAIT_MS; a reply with nothing heard is nothing", () => {
     const d = D.createDialogue();
     expect(d.answered("atlas", "hi", 0)).toBeNull();
-    const c = d.heard("atlas", { name: "Han", account: null }, "hello", 1000)!;
+    const c = d.heard("atlas", { name: "Alex", account: null }, "hello", 1000)!;
     expect(d.answered("atlas", "hi there", 2000)).toBe(c);
     expect(d.answered("atlas", "again", 2500)).toBeNull();                 // answered once
     expect([c.text, c.reply]).toEqual(["hello", "hi there"]);
@@ -221,14 +222,14 @@ describe("the host's talk record and a share's /state (no words, no one named, t
   it("OfficeTalk: a person's message is heard, a reply answered; status and odd ones nothing; only the scope, only younger than TALK_MAX_AGE_MS", () => {
     let t = NOW;
     const k = new OfficeTalk(() => t);
-    k.noteMessage({ instance: "atlas", role: "user", text: "secret words", sender: "Han" });
+    k.noteMessage({ instance: "atlas", role: "user", text: "secret words", sender: "Alex" });
     t += 1000;
     k.noteMessage({ instance: "atlas", role: "agent", text: "secret reply" });
     k.noteMessage({ instance: "quill", role: "status", text: "x" });
     k.noteMessage({ instance: "", role: "user" }); k.noteMessage(null); k.noteMessage("x");
     k.noteMessage({ instance: "hidden", role: "user" });
     expect(k.recent(new Set(["atlas", "quill"]))).toEqual({ now: NOW + 1000, items: [{ instance: "atlas", kind: "heard", at: NOW }, { instance: "atlas", kind: "answered", at: NOW + 1000 }] });
-    expect(JSON.stringify(k.recent(new Set(["atlas", "hidden"])))).not.toMatch(/secret|Han/);
+    expect(JSON.stringify(k.recent(new Set(["atlas", "hidden"])))).not.toMatch(/secret|Alex/);
     t = NOW + TALK_MAX_AGE_MS + 1;
     expect(k.recent(new Set(["atlas"])).items).toEqual([{ instance: "atlas", kind: "answered", at: NOW + 1000 }]);
   });
@@ -237,11 +238,11 @@ describe("the host's talk record and a share's /state (no words, no one named, t
     const src: any = {
       status: () => status, org: () => ({ general: ["atlas", "quill"], teams: [] }), offices: () => ({ rev: 1, offices: [{ id: "o1", name: "One", skin: "cozy", members: ["atlas"] }] }),
       acts: () => [], traffic: () => ({ now: iso(NOW), items: [] }), needs: () => [], hidden: () => false,
-      talk: () => ({ now: NOW, items: [{ instance: "atlas", kind: "heard", at: NOW, text: "leak", sender: "Han" }, { instance: "quill", kind: "heard", at: NOW }, { instance: "atlas", kind: "said", at: NOW }] }),
+      talk: () => ({ now: NOW, items: [{ instance: "atlas", kind: "heard", at: NOW, text: "leak", sender: "Alex" }, { instance: "quill", kind: "heard", at: NOW }, { instance: "atlas", kind: "said", at: NOW }] }),
     };
     const one = new OfficeShareView({ office: "o1", text: false }, src).state() as any;
     expect(one.talk).toEqual({ now: NOW, items: [{ instance: "atlas", kind: "heard", at: NOW }] });
-    expect(JSON.stringify(one)).not.toMatch(/leak|Han/);
+    expect(JSON.stringify(one)).not.toMatch(/leak|Alex/);
     const all = new OfficeShareView({ office: "all", text: false }, src).state() as any;
     expect(all.talk.items.map((i: any) => i.instance)).toEqual(["atlas", "quill"]);
     // #3111 review P1: the pack a share hands out — portraits of shown instances only, no person's at all, an NPC's kept;
@@ -298,9 +299,21 @@ describe("the box on the page", () => {
   const office = async () => {
     await p.mount(h(fleet.FleetPanel, { route: { panel: "fleet", tab: "org" }, navKey: `fleet:org|${Math.random()}|en` })); await settle(6);
     p.root.querySelectorAll(".oc-tools .seg-inline button")[2].click(); await settle(6);
+    await openDisplay(p.root);                                              // M-3556: the Dialogue tick is in ⚙ Display options
   };
-  const texts = () => p.root.querySelector(".oo-canvas")._ctx.calls.filter(([k]: any) => k === "fillText").map(([, a]: any) => String(a[0]));
+  const texts = () => (p.root.querySelector(".oo-dialogue-canvas")?._ctx?.calls ?? []).filter(([k]: any) => k === "fillText").map(([, a]: any) => String(a[0]));
   const tick = async (n = 8) => { for (let i = 0; i < n; i++) await settle(2); };
+  /**
+   * The words are typed at DLG.CPS on the page's clock (performance.now), so how much is typed after N frames depended on
+   * how fast the machine ran them: 40 quick setTimeout(0) frames can finish inside the first character's 25 ms, and the
+   * box then holds only "" (release CI 45608520508 at 9c8ba7a5, after #4458 made the drawing lighter). The typing cases
+   * run on a page clock the test moves: `ms` per frame.
+   */
+  const pageClock = () => {
+    let at = performance.now();
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => at);
+    return { frames: async (n: number, ms: number) => { for (let i = 0; i < n; i++) { at += ms; await settle(2); } }, restore: () => spy.mockRestore() };
+  };
   const toggle = () => p.root.querySelector(".oo-dialogue input");
 
   it("off by default: an unticked checkbox, no stream listener, and a message draws nothing", async () => {
@@ -308,7 +321,7 @@ describe("the box on the page", () => {
     expect(toggle().checked).toBe(false);
     expect(p.root.querySelector(".oo-dialogue").textContent).toBe("Dialogue");
     expect(listeners.get("message")?.size ?? 0).toBe(0);
-    emit("message", { instance: "atlas", role: "user", sender: "Han", text: "secret hello", ts: new Date().toISOString() });
+    emit("message", { instance: "atlas", role: "user", sender: "Alex", text: "secret hello", ts: new Date().toISOString() });
     await tick();
     expect(texts().some((s: string) => s.includes("secret"))).toBe(false);
     expect(p.root.querySelector(".oo-dialogue-live")).toBeNull();
@@ -318,36 +331,56 @@ describe("the box on the page", () => {
     fire(toggle(), "change"); await settle(4);
     expect(localStorage.getItem("agend_org_office_dialogue")).toBe("1");
     expect(listeners.get("message")?.size).toBe(1);
-    emit("message", { instance: "atlas", role: "user", sender: "Han", text: "deploy the docs please", ts: new Date().toISOString() });
-    await tick(20);
-    expect(texts()).toEqual(expect.arrayContaining(["Han"]));
-    expect(texts().some((s: string) => "deploy the docs please".startsWith(s) && s.length > 0)).toBe(true);
-    expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Han: deploy the docs please");
+    const clock = pageClock();
+    try {
+      emit("message", { instance: "atlas", role: "user", sender: "Alex", text: "deploy the docs please", ts: new Date().toISOString() });
+      await clock.frames(20, 50);
+      expect(texts()).toEqual(expect.arrayContaining(["Alex"]));
+      expect(texts().some((s: string) => "deploy the docs please".startsWith(s) && s.length > 0)).toBe(true);
+    } finally { clock.restore(); }
+    expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Alex: deploy the docs please");
     emit("message", { instance: "atlas", role: "agent", sender: "atlas", text: "Done.", ts: new Date().toISOString() });
     await tick(20);
     expect(texts()).toEqual(expect.arrayContaining(["Atlas"]));
     expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Atlas: Done.");
     // A replay of an old one is not news.
-    emit("message", { instance: "quill", role: "user", sender: "Han", text: "old news", ts: new Date(Date.now() - 10 * 60_000).toISOString() });
+    emit("message", { instance: "quill", role: "user", sender: "Alex", text: "old news", ts: new Date(Date.now() - 10 * 60_000).toISOString() });
     await tick();
     expect(texts().some((s: string) => s.includes("old news"))).toBe(false);
     // Off again: the listener goes, the box with it.
     fire(toggle(), "change"); await settle(4);
     expect(listeners.get("message")?.size ?? 0).toBe(0);
   });
-  it("a share's talk: no words and no one named — 'Someone', 'Sent Atlas a message.', then 'Replied.'; no stream listener", async () => {
+  const shareTalk = async (clock: ReturnType<typeof pageClock>, msPerFrame: number) => {
     localStorage.setItem("agend_org_office_dialogue", "1");
     const { Office } = await import("/ui/js/fleet-office.js");
     const { buildOrgView } = await import("/ui/js/fleet-org.js");
     const view = buildOrgView(ORG, app.appStore.get());
     const t0 = Date.now();
-    await p.mount(h(Office, { view, traffic: [], talk: { now: t0, items: [{ instance: "atlas", kind: "heard", at: t0 - 1000 }] } })); await tick(20);
-    expect(listeners.get("message")?.size ?? 0).toBe(0);
-    expect(texts()).toEqual(expect.arrayContaining(["Someone"]));
-    expect(texts().some((s: string) => s.length > 0 && "Sent Atlas a message.".startsWith(s))).toBe(true);
-    expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Someone: Sent Atlas a message.");
-    await p.mount(h(Office, { view, traffic: [], talk: { now: t0 + 2000, items: [{ instance: "atlas", kind: "heard", at: t0 - 1000 }, { instance: "atlas", kind: "answered", at: t0 + 1500 }] } })); await tick(20);
-    expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Atlas: Replied.");
+    await p.mount(h(Office, { view, traffic: [], talk: { now: t0, items: [{ instance: "atlas", kind: "heard", at: t0 - 1000 }] } })); await clock.frames(20, msPerFrame);
+    return { view, t0, Office };
+  };
+  it("a share's talk: no words and no one named — 'Someone', 'Sent Atlas a message.', then 'Replied.'; no stream listener", async () => {
+    const clock = pageClock();
+    try {
+      const { view, t0, Office } = await shareTalk(clock, 50);            // 20 frames, 1 s on the page clock: typed out
+      expect(listeners.get("message")?.size ?? 0).toBe(0);
+      expect(texts()).toEqual(expect.arrayContaining(["Someone"]));
+      expect(texts().some((s: string) => s.length > 0 && "Sent Atlas a message.".startsWith(s))).toBe(true);
+      expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Someone: Sent Atlas a message.");
+      await p.mount(h(Office, { view, traffic: [], talk: { now: t0 + 2000, items: [{ instance: "atlas", kind: "heard", at: t0 - 1000 }, { instance: "atlas", kind: "answered", at: t0 + 1500 }] } })); await clock.frames(20, 50);
+      expect(p.root.querySelector(".oo-dialogue-live").textContent).toBe("Atlas: Replied.");
+    } finally { clock.restore(); }
+  });
+  it("control (the CI race, forced): frames that take no time on the page clock type nothing yet — the name is up, the words wait", async () => {
+    const clock = pageClock();
+    try {
+      await shareTalk(clock, 0);
+      expect(texts()).toEqual(expect.arrayContaining(["Someone"]));
+      expect(texts().some((s: string) => s.length > 0 && "Sent Atlas a message.".startsWith(s))).toBe(false);
+      await clock.frames(4, 50);                                           // 200 ms later: the first words are typed
+      expect(texts().some((s: string) => s.length > 0 && "Sent Atlas a message.".startsWith(s))).toBe(true);
+    } finally { clock.restore(); }
   });
   it("reduced motion: the box is drawn whole at once (no typing)", async () => {
     const real = (globalThis as any).matchMedia;
@@ -355,31 +388,116 @@ describe("the box on the page", () => {
     try {
       localStorage.setItem("agend_org_office_dialogue", "1");
       await office();
-      emit("message", { instance: "atlas", role: "user", sender: "Han", text: "whole at once", ts: new Date().toISOString() });
+      emit("message", { instance: "atlas", role: "user", sender: "Alex", text: "whole at once", ts: new Date().toISOString() });
       await settle(2);
-      expect(texts()).toEqual(expect.arrayContaining(["Han", "whole at once"]));
+      expect(texts()).toEqual(expect.arrayContaining(["Alex", "whole at once"]));
     } finally { (globalThis as any).matchMedia = real; }
   });
   it("an agent drawn asleep: its conversation waits (nothing drawn) — hide paused and stopped: not shown at all", async () => {
     app.appStore.set({ ready: true, instances: [{ ...INSTANCES[0], status: "paused" }, INSTANCES[1]], exec: {}, awaiting: {}, needs: [], streamOn });
     localStorage.setItem("agend_org_office_dialogue", "1");
     await office();
-    emit("message", { instance: "atlas", role: "user", sender: "Han", text: "are you there", ts: new Date().toISOString() });
+    emit("message", { instance: "atlas", role: "user", sender: "Alex", text: "are you there", ts: new Date().toISOString() });
     await tick(20);
     expect(texts().some((s: string) => s.startsWith("are"))).toBe(false);
-    emit("message", { instance: "quill", role: "user", sender: "Han", text: "quill please", ts: new Date().toISOString() });
-    await tick(20);
-    expect(texts().some((s: string) => s.length > 2 && "quill please".startsWith(s))).toBe(true);
+    // This pins speaker selection, not how many characters fit into a wall-clock animation frame: the page clock moves.
+    const clock = pageClock();
+    try {
+      emit("message", { instance: "quill", role: "user", sender: "Alex", text: "quill please", ts: new Date().toISOString() });
+      await clock.frames(20, 50);
+      expect(texts().some((s: string) => s.length > 0 && "quill please".startsWith(s))).toBe(true);
+    } finally { clock.restore(); }
   });
-  it("a click on the box opens its agent's card", async () => {
+  it("keeps the dialogue outside the map viewport", async () => {
+    await office(); fire(toggle(), "change"); await settle(4);
+    emit("message", { instance: "atlas", role: "user", sender: "Example colleague", text: "Example update", ts: new Date().toISOString() });
+    await tick(20);
+    const stage = p.root.querySelector(".oo-stage"), dock = p.root.querySelector(".oo-dialogue-canvas");
+    expect(dock).not.toBeNull();
+    expect(dock.parentNode).toBe(stage.parentNode);
+    expect(stage.querySelector(".oo-dialogue-canvas")).toBeNull();
+  });
+  it("releases the dock after an answer expires without losing the map", async () => {
+    const real = (globalThis as any).matchMedia, clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+    (globalThis as any).matchMedia = (q: string) => ({ matches: /reduce/.test(q), addEventListener() {}, removeEventListener() {} });
+    try {
+      await office(); fire(toggle(), "change"); await settle(4);
+      emit("message", { instance: "atlas", role: "user", sender: "Example colleague", text: "Example question", ts: new Date().toISOString() });
+      emit("message", { instance: "atlas", role: "agent", text: "Example answer", ts: new Date().toISOString() });
+      await tick();
+      expect(p.root.querySelector(".oo-dialogue-canvas")).not.toBeNull();
+      clock.mockReturnValue(1000 + D.DLG.HOLD_MS + D.DLG.FADE_MS + 1);
+      app.appStore.set({ exec: { quill: "idle" } }); await tick();
+      expect(p.root.querySelector(".oo-dialogue-canvas")).toBeNull();
+      expect(p.root.querySelector(".oo-canvas")).not.toBeNull();
+    } finally { clock.mockRestore(); (globalThis as any).matchMedia = real; }
+  });
+  it("keeps armed snack placement ahead of a bubble chat click", async () => {
+    const { STUDIO_PACK } = await import("/ui/js/fleet-office-skin.js");
+    const pack = STUDIO_PACK as any, oldSnacks = pack.snacks, oldAuth = (globalThis as any).AgendAuth, oldOpen = (p.window as any).open;
+    const clock = vi.spyOn(performance, "now").mockReturnValue(5000), opened = vi.fn(() => ({ opener: null }));
+    pack.snacks = [{ id: "example-snack", label: { en: "Example snack" }, sprite: { src: "example.png", frames: 1, w: 16, h: 16 }, radius: 300 }];
+    p.document.body.dataset.chatWorkspace = "1"; p.document.body.dataset.chatLayoutScope = "example-scope";
+    (globalThis as any).AgendAuth = { sessionEnded: () => false }; (p.window as any).open = opened;
+    app.appStore.set({ awaiting: { atlas: "Example question" } });
+    try {
+      await office(); await tick();
+      const cv = p.root.querySelector(".oo-canvas");
+      cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 960, height: 600, right: 960, bottom: 600 });
+      let matrix = [1, 0, 0, 1, 0, 0], stack: number[][] = [], point: any = null;
+      for (const [op, args] of cv._ctx.calls) {
+        if (op === "save") stack.push([...matrix]);
+        if (op === "restore") matrix = stack.pop() || matrix;
+        if (op === "setTransform") matrix = args;
+        if (op === "fillText" && ["Need you!", "A question for you", "Over here!"].includes(args[0])) point = { clientX: matrix[0] * args[1] + matrix[4], clientY: matrix[3] * args[2] + matrix[5] };
+      }
+      expect(point).not.toBeNull();
+      fire(cv, "click", point); await settle(4);
+      expect(opened).toHaveBeenCalledTimes(1); // positive: the painted point really opens chat
+      const snack = p.root.querySelector('.oo-snack[data-snack="example-snack"]');
+      expect(snack).not.toBeNull(); snack.click(); await settle(4);
+      expect(snack.getAttribute("aria-pressed")).toBe("true");
+      fire(cv, "click", point); await settle(4);
+      expect(opened).toHaveBeenCalledTimes(1);
+      expect(p.root.querySelector('.oo-snack[data-snack="example-snack"]').getAttribute("aria-pressed")).toBe("false");
+      fire(cv, "click", point); await settle(4);
+      expect(opened).toHaveBeenCalledTimes(2); // normal chat resumes once placement has consumed the mode
+    } finally {
+      await p.unmount(); clock.mockRestore();
+      if (oldSnacks === undefined) delete pack.snacks; else pack.snacks = oldSnacks;
+      (globalThis as any).AgendAuth = oldAuth; (p.window as any).open = oldOpen;
+      delete p.document.body.dataset.chatWorkspace; delete p.document.body.dataset.chatLayoutScope;
+    }
+  });
+  it("a click opens fresh chat without leaving Office; double-click does not open duplicates", async () => {
+    p.document.body.dataset.chatWorkspace = "1";
+    p.document.body.dataset.chatLayoutScope = "example-scope";
+    const priorAuth = (globalThis as any).AgendAuth;
+    (globalThis as any).AgendAuth = { sessionEnded: () => false };
+    const priorOpen = (p.window as any).open;
+    const opened = vi.fn((_url: string) => ({ opener: null })); (p.window as any).open = opened;
+    try {
     await office();
     fire(toggle(), "change"); await settle(4);
-    emit("message", { instance: "atlas", role: "user", sender: "Han", text: "hi", ts: new Date().toISOString() });
+    emit("message", { instance: "atlas", role: "user", sender: "Alex", text: "hi", ts: new Date().toISOString() });
     await tick(20);
-    const cv = p.root.querySelector(".oo-canvas");
-    cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 960, height: 600, right: 960, bottom: 600 });
-    const L = D.fitBox(D.boxLayout(960, 600), 1, false);
+    const cv = p.root.querySelector(".oo-dialogue-canvas");
+    cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 960, height: 180, right: 960, bottom: 180 });
+    const L = D.fitBox(D.boxLayout(960, 180), 1, false);
     fire(cv, "click", { clientX: L.box.x + 40, clientY: L.box.y + L.box.h - 6 }); await settle(4);
-    expect(p.root.querySelector(".oo-card")?.textContent ?? "").toContain("Atlas");
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(opened.mock.calls[0][0]).toBe("/ui/chat/atlas?presentation=popout");
+    fire(cv, "click", { clientX: L.box.x + 40, clientY: L.box.y + L.box.h - 6, detail: 2 });
+    fire(cv, "dblclick", { clientX: L.box.x + 40, clientY: L.box.y + L.box.h - 6 });
+    expect(opened).toHaveBeenCalledTimes(1);
+    fire(cv, "keydown", { key: "Enter" });
+    expect(opened).toHaveBeenCalledTimes(2);
+    fire(cv, "keydown", { key: "Enter", repeat: true });
+    expect(opened).toHaveBeenCalledTimes(2);
+    expect(p.window.location.pathname).toBe("/ui/fleet/org");
+    } finally {
+      (p.window as any).open = priorOpen; (globalThis as any).AgendAuth = priorAuth;
+      delete p.document.body.dataset.chatWorkspace; delete p.document.body.dataset.chatLayoutScope;
+    }
   });
 });

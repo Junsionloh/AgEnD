@@ -4,10 +4,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { join, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeBundle } from "../src/runtime-bundle.js";
-import { RUNTIME_BUNDLE_PATH, RUNTIME_INSTALL_SCRIPT_PATH, RuntimeInstallService } from "../src/runtime-install.js";
+import { RUNTIME_BUNDLE_PATH, RUNTIME_INSTALL_SCRIPT_PATH, renderRuntimeInstallScript, RuntimeInstallService } from "../src/runtime-install.js";
 import { runtimeEnrollCommand, runtimeInstallCommand, runtimeInstallOnlyCommand } from "../src/ui/runtime-commands.js";
 import { runtimeFreshInstallCommand } from "../src/ui/runtime-update-commands.js";
 import { extractPsFunction } from "./support/installer-ps-extract.js";
@@ -135,6 +136,34 @@ function helperRun(s: ReturnType<typeof scratch>, body: string): Promise<string>
     child.once("close", code => { clearTimeout(timer); code === 0 ? done(out.trim()) : reject(Error(`Helper exited ${code}: ${out}`)); });
   });
 }
+
+describe.skipIf(!pwsh)("Personal Runtime privacy diagnostics", () => {
+  it("preserves an unexpected failure from the embedded payload", async () => {
+    const payload = gzipSync(JSON.stringify({ script: "throw 'fixture ACL API error'" })).toString("base64");
+    const initialize = extractPsFunction(TEMPLATE, "Initialize-PersonalInstall").replace("@@AGEND_RUNTIME_PRIVACY@@", payload);
+    const output = await helperRun(scratch(), `${initialize}
+try { Initialize-PersonalInstall 'D:\\fixture' }
+catch { $_.Exception.Message }`);
+    expect(output).toBe("fixture ACL API error");
+  });
+
+  it("tells the user which account blocked the install and how to choose a folder", async () => {
+    const served = renderRuntimeInstallScript(TEMPLATE, bundleA, true);
+    const initialize = extractPsFunction(served, "Initialize-PersonalInstall");
+    const encoded = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(initialize)?.[1];
+    expect(encoded).toBeTruthy();
+    const payload = JSON.parse(gunzipSync(Buffer.from(encoded!, "base64")).toString());
+    payload.script = "$errorWithPrincipal = [InvalidOperationException]::new('fixture refusal'); $errorWithPrincipal.Data['AgEnDAclPrincipal'] = 'FixtureGroup'; throw $errorWithPrincipal";
+    const fixture = initialize.replace(encoded!, gzipSync(JSON.stringify(payload)).toString("base64"));
+    const output = await helperRun(scratch(), `${fixture}
+try { Initialize-PersonalInstall 'D:\\fixture' }
+catch { $_.Exception.Message }`);
+    expect(output).toContain('Windows account "FixtureGroup"');
+    expect(output).toContain("Windows 帳號「FixtureGroup」");
+    expect(output).toContain("$env:AGEND_PERSONAL_RUNTIME_INSTALL_DIR = 'D:\\agend-runtime'");
+  });
+});
+
 const tree = (dir: string): string[] => existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).sort() : [];
 /** Every file under a folder with its bytes and modification time: equal before and after means it was not touched. */
 const snapshot = (dir: string): Record<string, string> => Object.fromEntries(tree(dir).filter(entry => statSync(join(dir, entry)).isFile()).map(entry => [entry, `${sha(readFileSync(join(dir, entry)))}@${statSync(join(dir, entry)).mtimeMs}`]));
@@ -841,5 +870,20 @@ process.stdout.write("RECORDER-CONNECT-RAN\\n");process.exitCode=Number(process.
       const s = scratch(), r = await run(s, { AGEND_RUNTIME_INSTALL_DIR: "relative/place" });
       expect(r.code, r.out).toBe(1); expect(r.out).toContain("must be a full path on a drive"); expect(seen).toEqual([`GET ${RUNTIME_INSTALL_SCRIPT_PATH}`]);
     });
+  });
+});
+
+describe.skipIf(!pwsh)("personal failure advice",()=>{
+  it("refuses a failed download without running it and names the administrator next step",async()=>{
+    const s=scratch();behaviour=(req,res)=>{if(req.url!==RUNTIME_INSTALL_SCRIPT_PATH)return false;res.writeHead(503);res.end("unavailable");return true;};
+    const result=await run(s,{T_COMMAND:runtimeInstallCommand(origin(),active.installer().scriptSha256,"personal")},"paste");
+    expect(result.out).toContain("Ask your Hub administrator. Don't change security settings to get past it.");
+    expect(result.out).not.toContain("or use the ZIP");expect(existsSync(s.install)).toBe(false);expect(seen).toEqual([`GET ${RUNTIME_INSTALL_SCRIPT_PATH}`]);
+  });
+  it("says to install Node and get a new personal command before any install",async()=>{
+    active=new RuntimeInstallService({bundle:()=>bundleA,template:()=>TEMPLATE,personal:true});const s=scratch();
+    const result=await run(s,{PATH:join(s.root,"empty"),T_COMMAND:runtimeInstallCommand(origin(),active.installer().scriptSha256,"personal")});
+    expect(result.code).toBe(1);expect(result.out).toContain('"Node.js is required": install Node.js, then get a new command.');
+    expect(existsSync(s.install)).toBe(false);expect(seen).toEqual([`GET ${RUNTIME_INSTALL_SCRIPT_PATH}`]);
   });
 });

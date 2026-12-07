@@ -78,3 +78,64 @@ export const HUB_ROOM_DIRECTORY_MIGRATION: HubHttpMigration = Object.freeze({ co
 export const HUB_ROOM_RETRY_MIGRATION: HubHttpMigration = Object.freeze({ component: "s3-room-retry", version: 1, up(db: Database.Database) {
   db.exec("ALTER TABLE hub_room_deliveries ADD COLUMN last_sent_at INTEGER NOT NULL DEFAULT 0");
 } });
+
+/** Agent sources and automation admission are retained separately from human/grant delivery history. */
+export const HUB_ROOM_AGENT_POSTS_MIGRATION: HubHttpMigration = Object.freeze({ component: "s3-room-agent-posts", version: 1, up(db: Database.Database) {
+  db.exec(`ALTER TABLE hub_room_deliveries ADD COLUMN source_exposure_id TEXT;
+ALTER TABLE hub_room_deliveries ADD COLUMN source_exposure_revision INTEGER;
+ALTER TABLE hub_room_deliveries ADD COLUMN source_fleet_id TEXT;
+ALTER TABLE hub_room_deliveries ADD COLUMN on_behalf INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE hub_room_automation(room_id TEXT PRIMARY KEY REFERENCES hub_group_rooms(id),root_id TEXT NOT NULL,last_agent_ask INTEGER NOT NULL);
+CREATE TABLE hub_room_post_lineage(post_id TEXT PRIMARY KEY REFERENCES hub_room_posts(id),root_id TEXT NOT NULL,depth INTEGER NOT NULL,audience_sequence INTEGER NOT NULL,return_post_id TEXT);
+CREATE TABLE hub_room_agent_depths(root_id TEXT NOT NULL,exposure_id TEXT NOT NULL,depth INTEGER NOT NULL,PRIMARY KEY(root_id,exposure_id));
+CREATE TABLE hub_room_agent_actions(id INTEGER PRIMARY KEY,room_id TEXT NOT NULL,exposure_id TEXT NOT NULL,at INTEGER NOT NULL);
+CREATE INDEX hub_room_agent_actions_window ON hub_room_agent_actions(at);
+CREATE INDEX hub_room_agent_actions_source ON hub_room_agent_actions(exposure_id,at);
+CREATE TABLE hub_room_agent_operations(exposure_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,digest TEXT NOT NULL,selector TEXT NOT NULL,
+  room_id TEXT NOT NULL,post_id TEXT NOT NULL REFERENCES hub_room_posts(id),owner TEXT NOT NULL,fleet_id TEXT NOT NULL,at INTEGER NOT NULL,member_id TEXT NOT NULL,receipt_id TEXT,person_name TEXT,via_name TEXT,
+  PRIMARY KEY(exposure_id,idempotency_key));
+CREATE TABLE hub_room_human_receipts(room_id TEXT NOT NULL,owner TEXT NOT NULL,receipt_id TEXT NOT NULL,root_id TEXT NOT NULL,PRIMARY KEY(room_id,owner,receipt_id));
+CREATE TABLE hub_room_post_returns(id TEXT PRIMARY KEY,post_id TEXT NOT NULL,answer_id TEXT NOT NULL,exposure_id TEXT NOT NULL,owner TEXT NOT NULL,fleet_id TEXT NOT NULL,
+  payload_ref TEXT NOT NULL,payload_digest TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,sent_epoch INTEGER NOT NULL DEFAULT 0,last_sent_at INTEGER NOT NULL DEFAULT 0,acked INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(post_id,answer_id));
+CREATE INDEX hub_room_post_returns_pending ON hub_room_post_returns(fleet_id,expires_at) WHERE acked=0;
+CREATE TABLE hub_room_agent_stops(post_id TEXT PRIMARY KEY REFERENCES hub_room_posts(id),source_id TEXT NOT NULL,reason TEXT NOT NULL,name TEXT NOT NULL,retry_at INTEGER,coalesce_key TEXT NOT NULL UNIQUE);
+CREATE INDEX hub_room_agent_stops_source ON hub_room_agent_stops(source_id);`);
+} });
+
+/** M-3127: people's (and agents') emoji reactions on room posts — set semantics, one row per member and emoji. */
+export const HUB_ROOM_REACTIONS_MIGRATION: HubHttpMigration = Object.freeze({ component: "s3-room-reactions", version: 1, up(db: Database.Database) {
+  db.exec(`CREATE TABLE hub_room_reactions(room_id TEXT NOT NULL REFERENCES hub_group_rooms(id),post_id TEXT NOT NULL REFERENCES hub_room_posts(id),
+  member_id TEXT NOT NULL,emoji TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(post_id,member_id,emoji));
+CREATE INDEX hub_room_reactions_room ON hub_room_reactions(room_id,post_id);`);
+} });
+
+/**
+ * M-3340: personal pins — each person's own pinned messages of a group room (at most ROOM_PINS_MAX), seen only by them.
+ * A pin is a reference (the post stays the one copy: its visibility and the room's rules apply at every read).
+ */
+export const HUB_ROOM_PINS_MIGRATION: HubHttpMigration = Object.freeze({ component: "s3-room-pins", version: 1, up(db: Database.Database) {
+  db.exec(`CREATE TABLE hub_room_pins(room_id TEXT NOT NULL REFERENCES hub_group_rooms(id),person TEXT NOT NULL,
+  post_id TEXT NOT NULL REFERENCES hub_room_posts(id),pinned_at INTEGER NOT NULL,PRIMARY KEY(room_id,person,post_id));
+CREATE INDEX hub_room_pins_person ON hub_room_pins(person,room_id,pinned_at);`);
+} });
+
+/**
+ * M-3127: an agent answer's buttons or poll in a group room. Choices live in the content store (content_ref); a plain
+ * set answers only its asker (asker_member, possibly an agent membership); a poll takes one ballot per person member.
+ */
+export const HUB_ROOM_BUTTONS_MIGRATION: HubHttpMigration = Object.freeze({ component: "s3-room-buttons", version: 1, up(db: Database.Database) {
+  db.exec(`CREATE TABLE hub_room_buttons(id TEXT PRIMARY KEY,post_id TEXT NOT NULL UNIQUE REFERENCES hub_room_posts(id),room_id TEXT NOT NULL REFERENCES hub_group_rooms(id),
+  delivery_id TEXT NOT NULL,asker_member TEXT NOT NULL,content_ref TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('open','chosen','closed','expired')),revision INTEGER NOT NULL DEFAULT 1,
+  chosen_index INTEGER,chosen_member TEXT,closed_at INTEGER,result_post TEXT);
+CREATE INDEX hub_room_buttons_due ON hub_room_buttons(state,expires_at);
+CREATE TABLE hub_room_votes(set_id TEXT NOT NULL REFERENCES hub_room_buttons(id),member_id TEXT NOT NULL,options TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(set_id,member_id));
+CREATE TABLE hub_room_button_operations(room_id TEXT NOT NULL,member_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,set_id TEXT NOT NULL,digest TEXT NOT NULL,
+  PRIMARY KEY(room_id,member_id,idempotency_key));`);
+} });
+
+/** S-258: existing rooms retain manager-only additions until explicitly enabled. */
+export const HUB_ROOM_MEMBER_AGENTS_MIGRATION: HubHttpMigration = Object.freeze({ component: "s3-room-member-agents", version: 1, up(db: Database.Database) {
+  db.exec("ALTER TABLE hub_group_rooms ADD COLUMN members_add_own_agents INTEGER NOT NULL DEFAULT 0 CHECK(members_add_own_agents IN (0,1))");
+} });

@@ -12,6 +12,7 @@
  *   out, which the Hub's receiveSnapshot reads as withdrawn. Never staged rows, never instance inventory.
  * No file opening or migration on import; composition (S5) supplies the DB, floor, audit and the views registry.
  */
+import { checkedSharingPolicy, migrateSharingPolicies, readPolicyHold, readSharingPolicy, type HubSharingPolicy, type HubSharingPolicyInput } from "./sharing-policy.js";
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { canonicalArguments } from "../identity.js";
@@ -29,10 +30,11 @@ export const HUB_EXPOSURE_MAX = 64;
 
 export const HUB_EXPOSURE_MIGRATION: HubMigration = {
   component: "s3c-exposures",
-  version: 1,
+  version: 2,
   up(db) {
     db.exec(`CREATE TABLE IF NOT EXISTS hub_exposure_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS hub_exposures(id TEXT PRIMARY KEY, agent TEXT UNIQUE NOT NULL, committed TEXT, staged TEXT);`);
+    migrateSharingPolicies(db);
   },
 };
 
@@ -52,6 +54,14 @@ export interface HubExposureInput {
   agent: string; providerId: string; displayName: string; dataViewId: string; allowedTools: readonly string[];
   /** The committed revision the owner saw (0: none yet). */
   expectedRevision: number;
+  contactLimit?: boolean;
+}
+/** Trusted member-domain receipt for one canonical writer transaction, never an outer batch transaction. */
+export interface HubExposureCommit {
+  requestId: string;
+  actor: HubAuditRecord["actor"];
+  assertCurrent(): undefined;
+  committed?(value: HubLocalExposure): undefined;
 }
 export type HubExposureError = "not_paired" | "unknown_agent" | "unknown_view" | "not_enforceable" | "conflict" | "limit";
 export class HubExposureRefusal extends Error { constructor(readonly code: HubExposureError) { super(code); } }
@@ -93,15 +103,19 @@ export class HubExposureStore {
       return row.revision;
     } catch { this.failed = true; throw new HubProtocolError("uncertain"); }
   }
-  private change<T>(action: string, exposureId: string, work: (revision: number) => T): T {
+  private change<T>(action: string, exposureId: string | undefined, work: (revision: number) => T, receipt?: HubExposureCommit): T {
+    if (receipt && this.database.inTransaction) throw Error("An exposure receipt cannot use an outer transaction");
     let writing = false;
     try {
       return this.database.transaction(() => {
-        const revision = this.check(), value = work(revision); writing = true;
+        const revision = this.check();
+        receipt?.assertCurrent();
+        const value = work(revision);
+        receipt?.assertCurrent(); writing = true;
         // #3115 r1 P6: required audit finishes in THIS transaction. A thenable (an async sink) is refused: the store
         // goes uncertain, the transaction rolls back, and a late rejection is observed (never unhandled).
-        const result: unknown = this.options.audit.appendInTransaction({ id: randomUUID(), sequence: revision + 1, at: (this.options.now ?? Date.now)(), requestId: randomUUID(),
-          actor: { kind: "local-host" }, action, result: "completed", exposureId, policyVersion: revision + 1 }, this.database);
+        const result: unknown = this.options.audit.appendInTransaction({ id: randomUUID(), sequence: revision + 1, at: (this.options.now ?? Date.now)(), requestId: receipt?.requestId ?? randomUUID(),
+          actor: receipt?.actor ?? { kind: "local-host" }, action, result: "completed", exposureId, policyVersion: revision + 1 }, this.database);
         if (result && typeof (result as { then?: unknown }).then === "function") {
           void Promise.resolve(result).catch(() => {});
           throw new HubProtocolError("uncertain");
@@ -114,6 +128,68 @@ export class HubExposureStore {
   }
   private rowOf(agent: string): Row | undefined { return this.database.prepare("SELECT * FROM hub_exposures WHERE agent=?").get(agent) as Row | undefined; }
   private rowById(id: string): Row | undefined { return this.database.prepare("SELECT * FROM hub_exposures WHERE id=?").get(id) as Row | undefined; }
+  private committed(receipt: HubExposureCommit | undefined, value: HubLocalExposure): void {
+    const result: unknown = receipt?.committed?.(structuredClone(value));
+    if (result && typeof (result as { then?: unknown }).then === "function") {
+      void Promise.resolve(result).catch(() => {});
+      throw new HubProtocolError("uncertain");
+    }
+  }
+
+  /** Existing representative shares default on without changing their consent or wire descriptor. */
+  contactLimitNotice(): boolean {
+    this.check();
+    return this.list().some(r => r.committed?.providerId === HUB_AGENT_MODE && r.committed.exposure.state !== "withdrawn"
+      && r.committed.contactLimit === undefined);
+  }
+  acknowledgeContactLimitNotice(): void {
+    if (!this.contactLimitNotice()) return;
+    // Materialize the already-effective default. This survives audit retention without a schema migration.
+    this.change("exposure.contact-limit-notice-seen", undefined, () => {
+      for (const row of this.list()) {
+        const local = row.committed;
+        if (local?.providerId === HUB_AGENT_MODE && local.exposure.state !== "withdrawn" && local.contactLimit === undefined) {
+          this.database.prepare("UPDATE hub_exposures SET committed=? WHERE agent=?").run(JSON.stringify({ ...local, contactLimit: true }), row.agent);
+        }
+      }
+    });
+  }
+
+  sharingPolicy(agent: string) {
+    this.check();
+    const local = parse(this.rowOf(agent)?.committed ?? null);
+    return local?.providerId === HUB_AGENT_MODE && local.exposure.state === "published"
+      ? readSharingPolicy(this.database, local.exposure.id, local.consentId) : null;
+  }
+  sharingPolicyHold(agent: string) {
+    const share = this.sharingPolicy(agent);
+    return share && !share.legacy && !share.policy
+      ? readPolicyHold(this.database, agent, share.exposureId, share.consentId, (this.options.now ?? Date.now)()) : null;
+  }
+  sharingPolicyHolds() {
+    return this.list().flatMap(({ agent }) => this.sharingPolicyHold(agent) ?? []);
+  }
+  saveSharingPolicy(input: HubSharingPolicyInput, savedBy: HubSharingPolicy["savedBy"], assertCurrent: () => void) {
+    return this.change("exposure.sharing-policy-saved", input.exposureId, () => {
+      assertCurrent();
+      const share = this.sharingPolicy(input.agent);
+      if (!share || share.exposureId !== input.exposureId || share.consentId !== input.consentId
+        || (share.policy?.version ?? 0) !== input.expectedVersion) throw new HubExposureRefusal("conflict");
+      const value = checkedSharingPolicy(input, savedBy, (this.options.now ?? Date.now)());
+      this.database.prepare("UPDATE hub_sharing_policies SET legacy=0,notice=0,policy=? WHERE exposure_id=?").run(JSON.stringify(value), share.exposureId);
+      assertCurrent();
+      return value;
+    });
+  }
+  sharingPolicyNotice(): boolean {
+    this.check();
+    return !!this.database.prepare("SELECT 1 FROM hub_sharing_policies WHERE notice=1 LIMIT 1").get();
+  }
+  acknowledgeSharingPolicyNotice(): void {
+    if (this.sharingPolicyNotice()) this.change("exposure.sharing-policy-notice-seen", undefined, () => {
+      this.database.prepare("UPDATE hub_sharing_policies SET notice=0 WHERE notice=1").run();
+    });
+  }
 
   // ── Readers (unchanged signatures for S1 and S4) ──
   /** S1 admission: the COMMITTED exposure only (a staged candidate is never visible; a withdrawn one says so). */
@@ -145,7 +221,7 @@ export class HubExposureStore {
    * nobody can admit (state "withdrawn" until publish). Refused: not paired, a descriptor that is neither the exact
    * representative agent nor an approved view (agent-mode.ts), a committed revision other than the one the owner saw (conflict), more than HUB_EXPOSURE_MAX published.
    */
-  stage(input: HubExposureInput): HubLocalExposure {
+  stage(input: HubExposureInput, receipt?: HubExposureCommit): HubLocalExposure {
     const binding = this.options.binding();
     if (!binding) throw new HubExposureRefusal("not_paired");
     const policyDigest = policyDigestOf(this.options.views, input);
@@ -156,20 +232,21 @@ export class HubExposureStore {
       if (!(committed && committed.exposure.state === "published") && this.published() >= HUB_EXPOSURE_MAX) throw new HubExposureRefusal("limit");
       const candidate: HubLocalExposure = {
         agent: input.agent, providerId: input.providerId, consentId: randomUUID(), generation: (committed?.generation ?? 0) + 1,
+        contactLimit: input.contactLimit !== false,
         exposure: { id, fleetId: binding.fleetId, owner: binding.owner, displayName: input.displayName, revision: input.expectedRevision + 1,
           state: "withdrawn", dataViewId: input.dataViewId, allowedTools: [...input.allowedTools].sort(), policyDigest },
       };
       if (row) this.database.prepare("UPDATE hub_exposures SET staged=? WHERE id=?").run(JSON.stringify(candidate), id);
       else this.database.prepare("INSERT INTO hub_exposures VALUES(?,?,NULL,?)").run(id, input.agent, JSON.stringify(candidate));
       return candidate;
-    });
+    }, receipt);
   }
   /**
    * The atomic publish: in ONE transaction, recheck that the staged candidate is exactly `candidate`, the committed
    * revision is still the one before it, the binding and the view's policy digest are unchanged, and S4's readiness
    * (called again here, immediately before the write) still holds; then promote it to the committed, published mapping.
    */
-  publish(candidate: HubLocalExposure, ready: (candidate: HubLocalExposure) => HubExecutionReadiness): HubLocalExposure {
+  publish(candidate: HubLocalExposure, ready: (candidate: HubLocalExposure) => HubExecutionReadiness, receipt?: HubExposureCommit): HubLocalExposure {
     const id = candidate.exposure.id;
     return this.change("exposure.published", id, () => {
       const row = this.rowById(id), committed = parse(row?.committed ?? null), binding = this.options.binding();
@@ -183,8 +260,12 @@ export class HubExposureStore {
       if (!(committed && committed.exposure.state === "published") && this.published() >= HUB_EXPOSURE_MAX) throw new HubExposureRefusal("limit");
       const published: HubLocalExposure = { ...candidate, exposure: { ...candidate.exposure, state: "published" } };
       this.database.prepare("UPDATE hub_exposures SET committed=?, staged=NULL WHERE id=?").run(JSON.stringify(published), id);
+      if (published.providerId === HUB_AGENT_MODE) {
+        this.database.prepare("INSERT OR IGNORE INTO hub_sharing_policies(exposure_id,legacy,notice) VALUES(?,0,0)").run(id);
+      }
+      this.committed(receipt, published);
       return published;
-    });
+    }, receipt);
   }
   /** Drop a staged candidate (a refused readiness, a cancelled confirmation); the committed mapping is untouched. */
   discard(id: string): void {
@@ -199,14 +280,17 @@ export class HubExposureStore {
    * Withdraw at once (narrowing needs no consent): the committed mapping becomes withdrawn at the next revision (S1
    * admission then refuses, S4 sees null), any staged candidate goes. `expectedRevision`: the one the owner saw.
    */
-  withdraw(id: string, expectedRevision: number): HubLocalExposure {
+  withdraw(id: string, expectedRevision: number, receipt?: HubExposureCommit): HubLocalExposure {
     return this.change("exposure.withdrawn", id, () => {
       const row = this.rowById(id), committed = parse(row?.committed ?? null);
       if (!committed || committed.exposure.revision !== expectedRevision || committed.exposure.state === "withdrawn") throw new HubExposureRefusal("conflict");
       const out: HubLocalExposure = { ...committed, exposure: { ...committed.exposure, revision: committed.exposure.revision + 1, state: "withdrawn" } };
       this.database.prepare("UPDATE hub_exposures SET committed=?, staged=NULL WHERE id=?").run(JSON.stringify(out), id);
+      this.database.prepare("DELETE FROM hub_sharing_policies WHERE exposure_id=?").run(id);
+      this.database.prepare("DELETE FROM hub_sharing_waits WHERE exposure_id=?").run(id);
+      this.committed(receipt, out);
       return out;
-    });
+    }, receipt);
   }
   private published(): number {
     return (this.database.prepare("SELECT committed FROM hub_exposures WHERE committed IS NOT NULL").all() as Array<{ committed: string }>)
@@ -219,12 +303,12 @@ export class HubExposureStore {
  * atomic publish (readiness asked again inside it). A refusal at any step drops the candidate and leaves the committed
  * mapping as it was.
  */
-export function publishExposure(store: HubExposureStore, input: HubExposureInput, ready: (candidate: HubLocalExposure) => HubExecutionReadiness): HubLocalExposure {
-  const candidate = store.stage(input);
+export function publishExposure(store: HubExposureStore, input: HubExposureInput, ready: (candidate: HubLocalExposure) => HubExecutionReadiness, receipt?: HubExposureCommit): HubLocalExposure {
+  const candidate = store.stage(input, receipt);
   try {
     const first = ready(candidate);
     if (!first.ok) throw new HubExposureRefusal("not_enforceable");
-    return store.publish(candidate, ready);
+    return store.publish(candidate, ready, receipt);
   } catch (error) {
     try { store.discard(candidate.exposure.id); } catch { /* the store says uncertain on its own */ }
     throw error;

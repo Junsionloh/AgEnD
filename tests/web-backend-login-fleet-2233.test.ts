@@ -34,7 +34,7 @@ function makeFleet(installed: string[]) {
 const chat = { adapter: {} as never, adapterId: "web", chatId: "web", userId: "web:x" };
 
 describe("#2233 FleetManager: a dashboard sign-in", () => {
-  it("a local admin session of the current token counts; read, guest, gateway, revoked and an older token do not", () => {
+  it("an admin session of the current token counts (M-3278: the public link's too); read, guest, revoked and an older token do not", () => {
     const { fm, sessions, token } = makeFleet([]);
     const make = (tier: "admin" | "read" | "guest", surface: "local" | "gateway" = "local", epoch = tokenEpoch("fleet-web-token")) =>
       sessions.create({ tier, surface, label: "x", tokenEpoch: epoch, ...(surface === "gateway" ? { exposureId: "e".repeat(32) } : {}), ...(tier === "guest" ? { owner: { adapterId: "discord", userId: "g" } } : {}) }).record.handle;
@@ -42,7 +42,8 @@ describe("#2233 FleetManager: a dashboard sign-in", () => {
     expect(fm.isLocalAdminSession(admin)).toBe(true);
     expect(fm.isLocalAdminSession(make("read"))).toBe(false);
     expect(fm.isLocalAdminSession(make("guest"))).toBe(false);
-    expect(fm.isLocalAdminSession(make("admin", "gateway"))).toBe(false);
+    expect(fm.isLocalAdminSession(make("admin", "gateway"))).toBe(true);    // M-3278: the public link's admin session counts too
+    expect(fm.isLocalAdminSession(make("read", "gateway"))).toBe(false);
     expect(fm.isLocalAdminSession(make("admin", "local", tokenEpoch("an-older-token")))).toBe(false);
     expect(fm.isLocalAdminSession("0".repeat(16))).toBe(false);
     sessions.revokeByHandle(admin);
@@ -109,6 +110,32 @@ describe("#2233 part 2: what the dashboard offers to sign in", () => {
     expect(rows(null)).toEqual([{ backend: "antigravity", state: "not_signed_in", signIn: false, hostCommand: "agy" }]);
     expect(rows("1.5.3", "not_installed")).toEqual([{ backend: "antigravity", state: "not_installed", signIn: false, hostCommand: "agy", install }]);
     expect(dashboardSignInSupported("antigravity")).toBe(false);
+  });
+
+  it("AGEND-274: a host that cannot read agy's version (no network namespace: Docker, some WSL, macOS) signs it in when the file itself has `acp --login`; a known old version still cannot, and neither can an agy that was not checked", () => {
+    const { fm } = makeFleet([]);
+    const rows = (over: object) => {
+      vi.spyOn(fm, "backendAvailabilityRows").mockReturnValue([{ backend: "antigravity", state: "not_signed_in", version: null, ...over }] as never);
+      return fm.backendSignInTargets()[0];
+    };
+    expect(rows({ structuredLogin: true })).toEqual({ backend: "antigravity", state: "not_signed_in", signIn: true });
+    expect(rows({ structuredLogin: false })).toEqual({ backend: "antigravity", state: "not_signed_in", signIn: false, hostCommand: "agy" });
+    expect(rows({ structuredLogin: null })).toMatchObject({ signIn: false, hostCommand: "agy" });
+    expect(rows({})).toMatchObject({ signIn: false, hostCommand: "agy" });
+    expect(rows({ version: "1.4.9", structuredLogin: true })).toMatchObject({ signIn: false, hostCommand: "agy", update: BACKEND_INSTALLATION_INFO.antigravity!.install });
+  });
+
+  it("AGEND-274: a named Antigravity account is signed in from the dashboard on the same host (version unknown, the file has the command)", () => {
+    const { fm } = makeFleet([]);
+    fm.fleetConfig = { defaults: {}, instances: { g: { working_directory: "/w", backend: "antigravity", backend_options: { antigravity: { credential_profile: "work" } } } } };
+    const named = (row: object) => {
+      vi.spyOn(fm, "backendAvailabilityRows").mockReturnValue([{ backend: "antigravity", state: "not_signed_in", version: null, ...row }] as never);
+      return fm.backendSignInTargets().find((t: { profile?: string }) => t.profile === "work")!.signIn;
+    };
+    expect(named({ structuredLogin: true })).toBe(true);
+    expect(named({ structuredLogin: false })).toBe(false);
+    expect(named({})).toBe(false);
+    expect(named({ state: "not_installed", structuredLogin: true })).toBe(false);
   });
 
 

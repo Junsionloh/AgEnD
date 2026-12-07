@@ -48,9 +48,9 @@ const mayLeave = (route, path, skip, next) => (!guard || guard === skip || guard
 /** Start following the address bar. An old /ui#instance=<name> link becomes /ui/chat/<name> before the first render. */
 export function startRouter(w = window) {
   win = w;
-  let legacy = legacyHashTarget(w.location.pathname, w.location.hash) || legacySettingsTarget(w.location.pathname);
+  let legacy = legacyHashTarget(w.location.pathname, w.location.hash) || legacySettingsTarget(w.location.pathname, w.location.search);
   // An old Settings address with a place of its own (/settings/web#guests) keeps it when its new one names none.
-  if (legacy && w.location.hash && !legacy.includes("#") && legacySettingsTarget(w.location.pathname)) legacy += w.location.hash;
+  if (legacy && w.location.hash && !legacy.includes("#") && legacySettingsTarget(w.location.pathname, w.location.search)) legacy += w.location.hash;
   if (legacy) w.history.replaceState(null, "", legacy);
   here = w.location.pathname + w.location.search;
   if (navigation) publish(target(new URL(w.location.href), "restore"));
@@ -68,7 +68,7 @@ export function startRouter(w = window) {
 export function navigate(path, opts = {}) {
   let url = new URL(path, win.location.href);
   // #2347: an old Settings address goes to its section's new one.
-  const moved = url.origin === win.location.origin ? legacySettingsTarget(url.pathname) : null;
+  const moved = url.origin === win.location.origin ? legacySettingsTarget(url.pathname, url.search) : null;
   if (moved) { const hash = url.hash; url = new URL(moved, win.location.href); if (!url.hash && hash) url.hash = hash; }
   const route = parseRoute(url.pathname);
   if (!route || url.origin !== win.location.origin) { win.location.assign(url.href); return; }
@@ -95,7 +95,11 @@ export function onLinkClick(e) {
   if ((a.getAttribute("href") || "").startsWith("#")) return;
   const url = new URL(a.getAttribute("href"), win.location.href);
   if (url.hash && url.pathname === win.location.pathname && url.search === win.location.search) return;
-  if (url.origin !== win.location.origin || !parseRoute(url.pathname)) return;
+  const route = url.origin === win.location.origin ? parseRoute(url.pathname) : null;
+  if (!route) return;
   e.preventDefault();
-  navigate(url.pathname + url.search + (navigation && (navStore.get().workspace || url.searchParams.has("compare")) ? url.hash : ""));
+  // M-3131: a place in Settings (/settings/access#webAuthority) keeps its hash — Settings reveals the tab that owns it
+  // (#2347), as it does for a typed or pasted address.
+  const keepHash = route.panel === "settings" || (navigation && (navStore.get().workspace || url.searchParams.has("compare")));
+  navigate(url.pathname + url.search + (keepHash ? url.hash : ""));
 }

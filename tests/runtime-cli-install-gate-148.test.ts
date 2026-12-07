@@ -53,7 +53,7 @@ function harness(o: { enrolled?: boolean; strict?: boolean } = {}) {
   stores.push(store); fleets.push({ fm });
   // The paired computer, as the Runtime handler sees it: what `cli.install` was asked and with whom as the actor; its answer is that computer's owner's own switch.
   const calls: Array<{ operation: string; payload: any }> = [];
-  let answer: () => Promise<unknown> = async () => ({ version: "0.167.0" });
+  let answer: () => Promise<unknown> = async () => ({ version: "0.174.0" });
   // AGEND-153: what the computer already has (its last inventory) — the route sends `cli.update` for the named exception's CLI when it is there.
   let inventory: unknown;
   const hub = {
@@ -79,7 +79,7 @@ function harness(o: { enrolled?: boolean; strict?: boolean } = {}) {
       if (auth.kind !== "ok") return null;
       const record = auth.session, sessions = any.webSessions, exposure = gatewayRequestContext(req);
       return { id: record.idHash, label: record.label, source: exposure ? "public_link" : "web_session", requester: { handle: record.handle, label: record.label },
-        localAdmin: () => record.tier === "admin" && record.surface === "local" && !exposure,
+        localAdmin: () => record.tier === "admin" && (!exposure || exposure.isCurrent()),   // M-3278: as FleetManager's principal
         current: () => sessions === any.webSessions && !!any.webToken && sessions.isCurrent(record, tokenEpoch(any.webToken)) && (!exposure || exposure.isCurrent()) };
     },
     baseline: async () => { const config = fm.fleetConfig; if (hold && ++looks > 1) await hold; return { config, classic: {}, fingerprint: settingsFingerprint(config) } as any; },
@@ -131,11 +131,11 @@ describe("the lenient default: an administrator's request is applied at once, th
 describe("AGEND-153: Antigravity's update to the vendor's latest goes through the same gate", () => {
   it("the held change says it goes to the LATEST release, not audited — alongside the pinned install it would be on a computer without it", async () => {
     const h = harness({ enrolled: true }), s = h.session("code", "lan");
-    h.has("antigravity", "1.5.3");
+    h.has("antigravity", "1.5.22");
     const r = await h.install(s, "antigravity", true);
     await vi.waitFor(() => expect(h.stateOf(r, s)).toBe("applied"));
     const text = h.store.get(r.body.pending_change.id, s.record.idHash)!.summary.join(" ");
-    expect(text).toMatch(/Install antigravity 1\.5\.3 on the paired Windows computer/);
+    expect(text).toMatch(/Install antigravity 1\.5\.25 on the paired Windows computer/);
     expect(text).toMatch(/If antigravity is already on the paired Windows computer .*updates it to the vendor's LATEST release \(not audited by AgEnD\)/);
     // a CLI whose update is the pinned install carries no such sentence
     const other = await h.install(s, "codex");
@@ -144,7 +144,7 @@ describe("AGEND-153: Antigravity's update to the vendor's latest goes through th
   });
   it("a strict admin off this computer: nothing is sent until their own digest-bound code; then exactly one `cli.update` with the CLI id and the opaque admin name", async () => {
     const h = harness({ enrolled: true, strict: true }), s = h.session("code", "lan");
-    h.has("antigravity", "1.5.3");
+    h.has("antigravity", "1.5.22");
     const r = await h.install(s, "antigravity", true);
     expect([r.status, r.body.pending_change.state, r.body.pending_change.totp]).toEqual([202, "pending", "ready"]);
     await h.settle();
@@ -160,7 +160,7 @@ describe("AGEND-153: Antigravity's update to the vendor's latest goes through th
   // the computer's inventory), but when it is confirmed the route refuses it: it is never run as the latest exception, and the one-shot admission is not spent.
   it("AGEND-154 fail-first: an older page's `{ cli }` for an Antigravity the computer already has is not run as the latest exception — nothing is sent to the computer; the same click from the current page (`acceptLatestUnaudited`) is", async () => {
     const h = harness({ enrolled: true }), s = h.session("code", "lan");
-    h.has("antigravity", "1.5.3");
+    h.has("antigravity", "1.5.22");
     const old = await h.install(s, "antigravity");
     await h.settle();
     expect(h.calls.filter(c => c.operation.startsWith("cli."))).toEqual([]);
@@ -170,10 +170,10 @@ describe("AGEND-153: Antigravity's update to the vendor's latest goes through th
     expect(h.updates()).toHaveLength(1);
     expect(h.installs()).toHaveLength(0);
   });
-  it("the public link and a guest start nothing; a hand-built POST is refused", async () => {
+  it("the public link's read session and a guest start nothing; a hand-built POST is refused (M-3278: the link's admin may)", async () => {
     const h = harness({ enrolled: true });
-    h.has("antigravity", "1.5.3");
-    expect((await h.install(h.session("code", "here", { gateway: true }), "antigravity")).body.error).toBeTruthy();
+    h.has("antigravity", "1.5.22");
+    expect((await h.install(h.session("read", "here", { gateway: true }), "antigravity")).body.error).toBeTruthy();
     expect((await h.install(h.session("guest", "here"), "antigravity")).body.error).toBeTruthy();
     expect((await h.send(h.session("code", "here"), "POST", INSTALL, { cli: "antigravity" }, "route")).body.error).toBe("install_confirmation_required");
     await h.settle();
@@ -230,10 +230,16 @@ describe("the PC owner's consent is the computer's own and stays separate", () =
 });
 
 describe("who may not, and what never becomes a held change", () => {
-  it("the public link: refused before anything is proposed", async () => {
+  it("M-3278: the public link's admin session proposes it as any admin off the AgEnD computer does (a held change)", async () => {
     const h = harness({ enrolled: true }), s = h.session("code", "here", { gateway: true });
     const r = await h.install(s);
-    expect([r.status, r.body.error]).toEqual([403, "install_not_over_public_link"]);
+    expect([r.status, r.body.result]).toEqual([202, "pending_confirmation"]);
+    expect(h.store.list(s.record.idHash)).toHaveLength(1);
+  });
+  it("the public link's read session: refused before anything is proposed", async () => {
+    const h = harness({ enrolled: true }), s = h.session("read", "here", { gateway: true });
+    const r = await h.install(s);
+    expect([r.status, r.body.error]).toEqual([403, "install_needs_a_local_admin"]);
     expect(h.store.list(s.record.idHash)).toEqual([]);
     expect(h.calls).toEqual([]);
   });

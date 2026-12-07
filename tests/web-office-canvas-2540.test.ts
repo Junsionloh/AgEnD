@@ -25,7 +25,8 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { openDisplay } from "./helpers/office-display.js";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
 import { fire, MiniElement } from "./helpers/mini-dom.js";
 
@@ -65,6 +66,9 @@ beforeAll(async () => {
 });
 afterAll(async () => { await p.unmount(); p.restore(); delete (globalThis as any).fetch; });   // unmounted first: no draw loop outlives the page
 beforeEach(async () => {
+  p.document.body.dataset.chatWorkspace = "1"; p.document.body.dataset.chatLayoutScope = "example-scope";
+  (globalThis as any).AgendAuth = { sessionEnded: () => false };
+  (p.window as any).open = vi.fn(() => ({ opener: null }));
   await p.unmount();
   p.storage.clear();
   offices = { rev: 0, offices: [] }; skins = { rev: "", packs: [] }; manifestAnswer = null;
@@ -387,7 +391,7 @@ describe("the Office canvas on the page", () => {
     await p.unmount(); await office();
     near(shown(), cover);
     expect(fill().getAttribute("aria-pressed")).toBe("true");
-    const style = p.root.querySelectorAll(".oo-bar select")[1];
+    await openDisplay(p.root); const style = p.root.querySelector(".oo-style");
     style.value = "pixel"; fire(style, "change"); await settle(6);
     expect(fill().getAttribute("aria-pressed")).toBe("false");
     // Off again: contain.
@@ -484,7 +488,8 @@ describe("the Office canvas on the page", () => {
     fire(cv, "click", { clientX: s.x - 300, clientY: s.y }); await settle(2);
     expect(p.root.querySelector(".oo-card")).toBeNull();                                      // off everyone: none
     fire(cv, "dblclick", { clientX: s.x, clientY: s.y }); await settle(2);
-    expect(location.pathname).toBe("/ui/chat/quill");                                         // a double-click: the chat, past the card
+    expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/quill?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");                                         // a double-click: the chat, past the card
     nav.navigate("/ui/fleet/org"); await settle(2);
     // The same logical point at the opening view's screen position is somewhere else now: nobody there.
     const old = CV.toScreen(V.fitScene(1280, 720, STAGE), seat.x, seat.y - 20);
@@ -529,7 +534,7 @@ describe("the Office canvas on the page", () => {
     await office();
     near(shown(), { k: 2, x: 480 - 640 * 2, y: 300 - 360 * 2 });
     // Desks: its own kept view; Studio's untouched.
-    const style = p.root.querySelectorAll(".oo-bar select")[1];
+    await openDisplay(p.root); const style = p.root.querySelector(".oo-style");
     style.value = "pixel"; fire(style, "change"); await settle(6);
     const d = shown();                                                   // centred on (10, 10): its corner would leave a gap
     expect([d.k, d.x]).toEqual([3, 0]);                                  // wider than the stage: no gap at the left
@@ -596,18 +601,18 @@ describe("the Office canvas on the page", () => {
       expect(last[0]).toBeCloseTo(V.stepK(0.75, 1, 1), 9);
     } finally { (globalThis as any).matchMedia = real; }
   });
-  it("a phone (390 CSS px wide at DPR 3): the canvas is the stage at the device's ratio, the scene opens whole (the exact fit: no level fits), the controls are there", async () => {
+  it("a phone (390 CSS px wide at DPR 3): the canvas is the stage at 2 px per CSS px (capped), the scene opens whole (the exact fit: no level fits), the controls are there", async () => {
     const realDpr = (globalThis as any).devicePixelRatio;
     Object.defineProperty(proto, "clientWidth", { configurable: true, get() { return this.className.includes("oo-stage") ? 390 : 0; } });
     (globalThis as any).devicePixelRatio = 3;
     try {
       studio(); await office();
       const cv = p.root.querySelector(".oo-canvas");
-      expect([cv.style.width, cv.style.height, cv.width, cv.height]).toEqual(["390px", "600px", 1170, 1800]);
+      expect([cv.style.width, cv.style.height, cv.width, cv.height]).toEqual(["390px", "600px", 780, 1200]);
       expect(shown().k).toBeCloseTo(390 / 1280, 9);                        // the whole width in view
       expect(p.root.querySelectorAll(".oo-zoom button")).toHaveLength(5);
       fire(cv, "keydown", { key: "+" }); await settle(2);
-      expect(shown().k * 3).toBeCloseTo(1, 9);                             // + goes onto 1 device px a unit
+      expect(shown().k).toBeCloseTo((390 / 1280) * 1.25, 9);              // under 1 bitmap px a unit: + is x1.25
     } finally { delete proto.clientWidth; (globalThis as any).devicePixelRatio = realDpr; }
   });
   it("the stylesheet: the Office fills the panel (no cap, no auto margins, no frame), the stage pans on touch, the overview leaves a phone", () => {
@@ -628,6 +633,33 @@ describe("the Office canvas on the page", () => {
     const phone = css.slice(css.indexOf(".oc-office > .oc-bar { padding: var(--s-2) var(--s-3); }"));
     expect(phone.slice(0, 600)).toContain(".oo-mini { display: none; }");
   });
+  // #4379 review: an open card hides the tags it covers; closed, they are drawn again by themselves — with reduced motion
+  // too (a still scene draws only on a change: the card's closing is one), never left out until something else happens.
+  it("reduced motion: the tags a card covers are left out while it is open, and drawn again when it closes", async () => {
+    const real = (globalThis as any).matchMedia, rect = proto.getBoundingClientRect;
+    (globalThis as any).matchMedia = (q: string) => ({ matches: /reduce/.test(q), addEventListener() {}, removeEventListener() {} });
+    // The card's box covers the whole stage (the canvas is at the page's 0, 0).
+    proto.getBoundingClientRect = function () { return this.classList?.contains("oo-card") ? { left: 0, top: 0, right: 960, bottom: 600, width: 960, height: 600 } : rect.call(this); };
+    try {
+      studio(); await office();
+      const cv = p.root.querySelector(".oo-canvas");
+      const names = () => { const c = cv._ctx.calls, f = c.slice(c.map(([k]: any) => k).lastIndexOf("clearRect"));
+        return f.filter((x: any) => x[0] === "fillText").map((x: any) => String(x[1][0])).filter((t: string) => ["atlas", "quill", "sage"].includes(t)); };
+      const before = names().sort();
+      expect(before.length, "no card: tags drawn").toBeGreaterThanOrEqual(2);
+      const v = shown(), nodes = [{ name: "atlas", state: "idle" }, { name: "quill", state: "working" }, { name: "sage", state: "paused" }].map((n) => ({ ...n, i: { name: n.name } }));
+      const seat = Z.zonesLayout(K.STUDIO_PACK, nodes).seats.get("quill"), s = CV.toScreen(v, seat.x, seat.y - 20);
+      fire(cv, "click", { clientX: s.x, clientY: s.y }); await settle(4);
+      expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("quill");
+      await new Promise((r) => setTimeout(r, 40)); await settle(2);
+      expect(names(), "open, over the whole stage: no tag drawn").toEqual([]);
+      fire(cv, "click", { clientX: s.x, clientY: s.y }); await settle(4);           // the same person again: closed
+      expect(p.root.querySelector(".oo-card")).toBeNull();
+      await new Promise((r) => setTimeout(r, 40)); await settle(2);
+      expect(names().sort(), "closed: every tag back, with nothing else happening").toEqual(before);
+    } finally { (globalThis as any).matchMedia = real; proto.getBoundingClientRect = rect; }
+  });
+
   it("draw order: a depth \"y\" item between the people by base y; the foreground after people, furniture and props, before the tags and bubbles", async () => {
     const real = (globalThis as any).matchMedia, was = (globalThis as any).Image;
     (globalThis as any).matchMedia = (q: string) => ({ matches: /reduce/.test(q), addEventListener() {}, removeEventListener() {} });
@@ -645,14 +677,16 @@ describe("the Office canvas on the page", () => {
       const c = p.root.querySelector(".oo-canvas")._ctx.calls, frame = c.slice(c.map(([k]: any) => k).lastIndexOf("clearRect"));
       const img = (id: string) => (call: any) => call[0] === "drawImage" && String(call[1][0]?.u).endsWith(`/img/${id}.png`);
       const at = (id: string) => frame.map((call: any, i: number) => (img(id)(call) ? i : -1)).filter((i: number) => i >= 0);
-      const fox = at("b".repeat(32)), [rug, pillar] = at("9".repeat(32)), [fg] = at("e".repeat(32));
+      // The foreground is painted once into a layer canvas; the frame draws that canvas.
+      const fgIn = (call: any) => call[0] === "drawImage" && (call[1][0]?._ctx?.calls || []).some(img("e".repeat(32)));
+      const fox = at("b".repeat(32)), [rug, pillar] = at("9".repeat(32)), [fg] = frame.map((call: any, i: number) => (fgIn(call) ? i : -1)).filter((i: number) => i >= 0);
       const foot = (i: number) => frame[i][1][6] + 44 * 2;                // its box's top + ay·scale: where its feet are
       expect(fox.map(foot).sort((a: number, b: number) => a - b)).toEqual([208, 240, 572]);
       expect(rug).toBeLessThan(Math.min(...fox));                          // a number under 1000: under everyone
       expect(fox.filter((i: number) => i < pillar).map(foot)).toEqual([208, 240]);
       expect(fox.filter((i: number) => i > pillar).map(foot)).toEqual([572]);
       expect(fg).toBeGreaterThan(Math.max(...fox, pillar));
-      expect(frame[fg][1].slice(1)).toEqual([0, 0, 1280, 720]);
+      expect(frame[fg][1][0]._ctx.calls.find(img("e".repeat(32)))[1].slice(1)).toEqual([0, 0, 1280, 720]);
       const words = frame.map((call: any, i: number) => (call[0] === "fillText" ? i : -1)).filter((i: number) => i >= 0);
       expect(words.length).toBeGreaterThan(0);                            // the name tags (and any bubble): all after it
       expect(Math.min(...words)).toBeGreaterThan(fg);
@@ -836,7 +870,8 @@ describe("the Office canvas on the page", () => {
       fsBtn().click(); await settle(4);
       p.root.querySelector('.oo-desk[data-name="atlas"]').click(); await settle(4);
       p.root.querySelector(".oo-card-chat").click(); await settle(4);                  // #2661: the desk opens the card; its Chat
-      expect(location.pathname).toContain("atlas");
+      expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/atlas?presentation=popout");
+      expect(location.pathname).toBe("/ui/fleet/org");
       expect(cls()).toBe("oo");
       expect(D().documentElement.classList.contains("oo-immersive")).toBe(false);
     });

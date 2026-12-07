@@ -17,6 +17,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { openDisplay } from "./helpers/office-display.js";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
 import { fire, MiniElement } from "./helpers/mini-dom.js";
 
@@ -63,6 +64,9 @@ beforeAll(async () => {
 });
 afterAll(async () => { await p.unmount(); p.restore(); delete (globalThis as any).fetch; });
 beforeEach(async () => {
+  p.document.body.dataset.chatWorkspace = "1"; p.document.body.dataset.chatLayoutScope = "example-scope";
+  (globalThis as any).AgendAuth = { sessionEnded: () => false };
+  (p.window as any).open = vi.fn(() => ({ opener: null }));
   await p.unmount();
   p.storage.clear();
   offices = { rev: 0, offices: [] }; skins = { rev: "", packs: [] }; manifestAnswer = null; trafficAnswer = null; fetched.length = 0;
@@ -212,6 +216,22 @@ describe("All offices on the page", () => {
   /** The overview's layout as the page makes it for `n` zones tiles (each 1280×720). */
   const zonesLay = (n: number) => O.tileLayout(zone(n), STAGE);
 
+  it("the home map: a tile entered (its label, or a click on it) is for this visit; Back returns; a switcher pick is kept", async () => {
+    offices = { rev: 2, offices: TWO };
+    await office();
+    const back = () => p.root.querySelector(".oo-back-all");
+    expect(back()).toBeNull();                                                   // on the map already
+    p.root.querySelectorAll(".oo-tile-label")[0].click(); await settle(6);
+    expect([sw().value, labels().length, localStorage.getItem("agend_org_office")]).toEqual(["front", 0, null]);
+    expect(back().textContent).toBe("← All offices");
+    back().click(); await settle(6);
+    expect([sw().value, labels().length, back()]).toEqual(["*all", 3, null]);
+    await p.unmount(); await office();
+    expect(sw().value).toBe("*all");
+    await choose("lab");                                                         // the switcher: kept, as before
+    await p.unmount(); await office();
+    expect([sw().value, !!back()]).toEqual(["lab", true]);
+  });
   it("the switcher: All offices only with two or more offices; picked, it is kept per device; with fewer it is the whole fleet", async () => {
     offices = { rev: 1, offices: [TWO[0]] };
     await office();
@@ -219,14 +239,16 @@ describe("All offices on the page", () => {
     await p.unmount();
     offices = { rev: 2, offices: TWO };
     await office();
-    expect(options()).toEqual([["auto", "Whole fleet"], ["*all", "All offices"], ["front", "Front desk"], ["lab", "Lab"]]);
-    expect(p.root.querySelectorAll(".oo-tile-label")).toHaveLength(0);
+    expect(options()).toEqual([["auto", "Whole fleet"], ["*all", "All offices"], ["*carousel", "Carousel…"], ["front", "Front desk"], ["lab", "Lab"]]);
+    // Never picked here: it opens on All offices (nothing is kept until a pick).
+    expect([sw().value, labels().length, localStorage.getItem("agend_org_office")]).toEqual(["*all", 3, null]);
     await choose("*all");
     expect([sw().value, localStorage.getItem("agend_org_office")]).toEqual(["*all", "*all"]);
     expect(labels()).toEqual(["Front desk (1)", "Lab (1)", "Lobby (2)"]);
     expect(p.root.querySelector(".oo-canvas").getAttribute("aria-label")).toContain("All offices");
-    // The whole fleet's own pickers (style, team, people) are not there; the lobby toggle is.
-    expect([p.root.querySelectorAll(".oo-bar select").length, p.root.querySelector(".oo-people"), !!p.root.querySelector(".oo-lobby-tile input")]).toEqual([1, null, true]);
+    // The whole fleet's own pickers (style, team, people) are not there; the lobby toggle is (in ⚙ Display options).
+    await openDisplay(p.root);
+    expect([[...p.root.querySelectorAll(".oo-bar select")].filter((s: any) => !s.classList.contains("oo-talk-mode")).length, p.root.querySelector(".oo-people"), !!p.root.querySelector(".oo-lobby-tile input")]).toEqual([1, null, true]);
     await p.unmount(); await office();
     expect([sw().value, labels().length]).toEqual(["*all", 3]);
     // An office deleted meanwhile, one left: the whole fleet (as an office gone is), All offices no longer offered.
@@ -435,7 +457,7 @@ describe("All offices on the page", () => {
     expect(p.root.querySelectorAll(".oo-desk").map((d: any) => d.getAttribute("data-name"))).toEqual(["atlas", "quill", "sage", "loner"]);
     expect(p.root.querySelectorAll(".oo-mini-room")).toHaveLength(3);
     expect(p.root.querySelector(".oo-mini").hasAttribute("data-whole")).toBe(false);   // #2737: All offices keeps it, all in view
-    fire(p.root.querySelector(".oo-lobby-tile input"), "change"); await settle(4);
+    await openDisplay(p.root); fire(p.root.querySelector(".oo-lobby-tile input"), "change"); await settle(4);
     expect([labels(), localStorage.getItem("agend_org_office_lobby")]).toEqual([["Front desk (1)", "Lab (1)"], "0"]);
     expect(p.root.querySelectorAll(".oo-desk").map((d: any) => d.getAttribute("data-name"))).toEqual(["atlas", "quill"]);
     await p.unmount(); await office();
@@ -463,9 +485,10 @@ describe("All offices on the page", () => {
     fire(cv, "click", { clientX: q.x, clientY: q.y }); await settle(2);
     expect(p.root.querySelector(".oo-card .oo-card-instance")?.textContent).toBe("quill");   // #2661: a click opens the card
     p.root.querySelector(".oo-card-chat").click(); await settle(2);                         // its Chat opens the chat
-    expect(location.pathname).toBe("/ui/chat/quill");
+    expect((p.window as any).open.mock.calls.at(-1)?.[0]).toBe("/ui/chat/quill?presentation=popout");
+    expect(location.pathname).toBe("/ui/fleet/org");
   });
-  it("a tile's label opens that office (kept as the pick); a double-click on a tile's empty floor too; the lobby opens nothing", async () => {
+  it("a tile's label opens that office (for this visit: the map stays the pick); a double-click on a tile's empty floor too; the lobby opens nothing", async () => {
     offices = { rev: 2, offices: TWO };
     localStorage.setItem("agend_org_office", "*all");
     localStorage.setItem("agend_org_office_skin", "pixel");                  // the whole fleet's style (the lobby tile's): Desks
@@ -479,7 +502,7 @@ describe("All offices on the page", () => {
     expect(parseFloat(lab.style.left)).toBeCloseTo(v.x + lay.tiles[1].x * v.k, 6);
     expect(parseFloat(lab.style.top)).toBeCloseTo(v.y + lay.tiles[1].y * v.k, 6);
     lab.click(); await settle(6);
-    expect([sw().value, localStorage.getItem("agend_org_office"), labels()]).toEqual(["lab", "lab", []]);
+    expect([sw().value, localStorage.getItem("agend_org_office"), labels()]).toEqual(["lab", "*all", []]);
     await choose("*all");
     const v2 = shown(), floor = CV.toScreen(v2, lay.tiles[0].x + 6, lay.tiles[0].y + 6);
     fire(p.root.querySelector(".oo-canvas"), "dblclick", { clientX: floor.x, clientY: floor.y }); await settle(6);
@@ -547,10 +570,10 @@ describe("All offices on the page", () => {
     await office();
     const vis = (id: string) => p.root.querySelector(`.oo-tile-label[data-office="${id}"]`).style.visibility;
     expect([vis("front"), vis("lab")]).toEqual(["visible", "hidden"]);
-    expect(p.root.querySelector(".oo-lobby-tile input").disabled).toBe(false);
+    await openDisplay(p.root); expect(p.root.querySelector(".oo-lobby-tile input").disabled).toBe(false);
     await p.unmount();
     offices = { rev: 3, offices: [...TWO, { id: "rest", name: "Rest", members: ["sage", "loner"] }] };
-    await office();
+    await office(); await openDisplay(p.root);
     const box = p.root.querySelector(".oo-lobby-tile input");
     expect([box.disabled, box.checked, p.root.querySelector(".oo-lobby-none")?.textContent, p.root.querySelector(".oo-lobby-tile").getAttribute("title")])
       .toEqual([true, false, "Everyone is in an office", "Everyone is in an office"]);

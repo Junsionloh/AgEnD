@@ -52,12 +52,13 @@ async function open(section: string, hash = "") {
 }
 
 describe("the real Settings forms across page tabs", () => {
-  it("alpha.6 feedback (#2): Access & security's related card points to Settings → Hub, and it goes there", async () => {
+  it("AGEND-288: the sign-in tab no longer repeats the tab bar as \"Other access settings\"; the Hub is reached from the Overview tile, and the AI accounts tile is gone", async () => {
     await open("access");
-    const hub = [...p.root.querySelectorAll(".s-access-related > button")].find((b: any) => b.querySelector("strong")?.textContent === "Hub") as any;
-    expect(hub, "the Hub entry").toBeDefined();
-    expect(hub.querySelector("small").textContent).toBe("Connect this fleet to a team Hub and choose which agents to share.");
-    fire(hub, "click"); await settle(6);
+    expect(p.root.querySelector(".s-access-related"), "no duplicate related-settings card").toBeNull();
+    expect(p.root.querySelector("#access-panel-login .s-access-stack")).not.toBeNull();
+    expect(p.root.querySelector('[data-ov-go="accounts"]'), "AI accounts is not an Access & security item").toBeNull();
+    expect([...p.root.querySelectorAll("[data-ov-go]")].map((b: any) => b.getAttribute("data-ov-go"))).toEqual(["hub", "runtimes"]);
+    fire(p.root.querySelector('[data-ov-go="hub"]'), "click"); await settle(6);
     expect([location.pathname, nav.navStore.get().route]).toEqual(["/settings/hub", { panel: "settings", section: "hub" }]);
   });
   it("keeps Access edits and the same fields while viewing other groups, without writing", async () => {
@@ -96,14 +97,16 @@ describe("the real Settings forms across page tabs", () => {
     expect(writes).toEqual([]);
   });
 
-  it("reveals a deep-linked Access field while keeping the public-link form disabled", async () => {
+  it("reveals a deep-linked Access field over the public link, the form editable for an admin (M-3278)", async () => {
     p.document.body.setAttribute("data-public-link", "1");
     await open("access", "#publicWebHostname");
     expect(byId("access-tab-sharing").getAttribute("aria-selected")).toBe("true");
-    expect(byId("publicWebHostname").closest("fieldset").disabled).toBe(true);
-    expect(byId("publicTunnelToken")).toBeNull();
-    expect(byId("vaEnabled")).toBeNull();
-    expect(byId("guestsEnabled")).toBeNull();
+    // M-3278 (decision 7933bf90): an admin edits the Web fields over the link as anywhere, and the fixed address's token too
+    // (part 4), outside the form's fields.
+    expect(byId("publicWebHostname").closest("fieldset").disabled).toBe(false);
+    expect(byId("publicTunnelToken")).not.toBeNull();
+    expect(byId("vaEnabled")).not.toBeNull();
+    expect(byId("guestsEnabled")).not.toBeNull();
     expect(writes).toEqual([]);
   });
 

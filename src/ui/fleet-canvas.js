@@ -20,21 +20,24 @@ import { modelSwitchText, modelName, observationLabel } from "/assets/model-obse
 //   #2182: routed around the cards and through the boxes' doors by libavoid in a worker (fleet-route-scene.js), each
 //   line from card to card; the lanes are the fallback.
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from "/assets/app-html.js";
-import { appStore } from "/assets/app-store.js";
+import { appStore, guestPage } from "/assets/app-store.js";
 import { t, register } from "/assets/app-i18n.js";
 import { chatPath } from "/assets/app-route.js";
 import { navigate } from "/assets/app-nav.js";
+import { openOfficeChatWindow } from "./chat-popout.js";
 import { Empty, Skeleton } from "/assets/ui-states.js";
 import { Icon } from "/assets/ui-icons.js";
 import { avatarOf, firstCharacter, namesOf } from "/assets/instance-nav.js";
 import { identityClasses, identityOf, paintIdentity, useIdentityColors } from "/assets/identity-color.js";
 import { buildOrgView, nodeText, OrgChart, OrgSummary } from "./fleet-org.js";
-import { Office } from "./fleet-office.js";
+import { Office, useOfficePhone } from "./fleet-office.js";
+import * as officeTalk from "./fleet-office-talk.js";
 import { OC, REST_KEY, SUM_LINE, canvasLayout, hits, needle, openingRegion, summaryRows } from "./fleet-canvas-layout.js";
 import { createTrafficStore, FAR_K, HEAD, POLL_MS, sendingBy, trafficEdges } from "./fleet-traffic.js";
 import { routeScene } from "./fleet-route-scene.js";
 import { K_MAX, K_MIN, fitView, gestureState, gestures, miniPoint, pinchView, wheelFactor, zoomAt, zoomKey } from "./fleet-canvas-view.js";
-import { createRouteClient } from "./fleet-route.js";
+import { createRouteClient, warmRouter } from "./fleet-route.js";
+import { TestRoomView, testRoomShown, testRoomName } from "./fleet-test-room.js";
 
 register("orgc", {
   en: {
@@ -54,7 +57,7 @@ register("orgc", {
     expand: "展開", collapse: "收合", members: "{0} 名成員", member: "1 名成員", inFolded: "找到 {0} 個 · 展開", noMembers: "沒有成員",
     openChat: "開啟聊天", minimap: "總覽：點一下移到那裡",
     live: "即時", liveOn: "隱藏即時往來", liveOff: "顯示即時往來", lgTask: "delegate_task", lgSend: "send_to_instance",
-    lgReport: "report_result", lgBroadcast: "broadcast", lgQueued: "排隊中", lgFading: "已送達", lgTeam: "team 之間", legend: "圖例",
+    lgReport: "report_result", lgBroadcast: "broadcast", lgQueued: "排隊中", lgFading: "已送達", lgTeam: "團隊之間", legend: "圖例",
     lgWork: "進行中（直到回報）", lgReturn: "完成（回報送回）", lgStale: "尚未回報",
   },
 });
@@ -72,7 +75,13 @@ export { K_MIN, K_MAX, fitView, pinchView, zoomAt };
 
 const MODE_KEY = "agend_org_mode", FOLD_KEY = "agend_org_folded", LIVE_KEY = "agend_org_live", KEY_KEY = "agend_org_key";
 const MODES = ["canvas", "list", "office"];
-function readMode() { try { const m = localStorage.getItem(MODE_KEY); return MODES.includes(m) ? m : "canvas"; } catch { return "canvas"; } }
+// The Test Room (#scene v1) is one more view: never on a guest page, a share link, or ?safe=1 (fleet-test-room.js testRoomShown).
+const modeOk = (m) => MODES.includes(m) || (m === "testroom" && testRoomShown());
+/** The org page's view: this device's choice, else the canvas — on a phone the list (M-3166, Argon 5: a phone opens on it). */
+function readMode() {
+  const phone = typeof matchMedia === "function" && matchMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)").matches, fallback = phone ? "list" : "canvas";
+  try { const m = localStorage.getItem(MODE_KEY); return modeOk(m) ? m : fallback; } catch { return fallback; }
+}
 function readLive() { try { return localStorage.getItem(LIVE_KEY) !== "0"; } catch { return true; } }
 function readFolded() {
   try { const a = JSON.parse(localStorage.getItem(FOLD_KEY) || "[]"); return new Set(Array.isArray(a) ? a.filter((x) => typeof x === "string").slice(0, 500) : []); } catch { return new Set(); }
@@ -454,7 +463,11 @@ export function OrgCanvas({ org, app, lease }) {
   useIdentityColors();
   const [mode, setMode] = useState(readMode);
   const [live, setLive] = useState(readLive);
+  // M-3253: on a phone the Office's tools (and Live) are one ⋯ sheet at the end of this bar: one row, Find keeps its width.
+  const phone = useOfficePhone(), [officeMore, setOfficeMore] = useState(false), officeSheet = phone && mode === "office";
   const traffic = useTraffic(lease, live);
+  // M-3328: Live on — the router's files are asked for now, together, not one by one at the first routed scene.
+  useEffect(() => { if (live && typeof Worker === "function") warmRouter(); }, [live]);
   const sending = useMemo(() => sendingBy(traffic), [traffic]);
   const [folded, setFolded] = useState(readFolded);
   const [query, setQuery] = useState("");
@@ -486,23 +499,28 @@ export function OrgCanvas({ org, app, lease }) {
   const [keyOpen, setKeyOpen] = useState(readKeyOpen);
   const toggleKey = () => setKeyOpen((v) => { save(KEY_KEY, v ? "0" : "1"); return !v; });
   const modeBtn = (m) => html`<button type="button" class=${`btn btn-sm${mode === m ? " btn-primary" : ""}`} aria-pressed=${mode === m ? "true" : "false"}
-    onClick=${() => setMode(m)}>${tc(m)}</button>`;
+    onClick=${() => setMode(m)}>${m === "testroom" ? testRoomName() : tc(m)}</button>`;
+  const testRoom = testRoomShown();
   return html`<div class=${`org oc oc-${mode}`}>
     <div class="list-head org-head oc-bar">
       <span>${view.total === 1 ? t("org.instance") : t("org.instances", view.total)}</span><${OrgSummary} counts=${view.counts} />
       <div class="oc-tools">
-        ${mode !== "list" ? html`<label class="s-search oc-find"><${Icon} name="search" size=${14} /><span class="sr-only">${tc("find")}</span>
+        ${mode !== "list" && mode !== "testroom" ? html`<label class="s-search oc-find"><${Icon} name="search" size=${14} /><span class="sr-only">${tc("find")}</span>
           <input type="search" value=${query} placeholder=${tc("findShort")} autocomplete="off" onInput=${(e) => setQuery(e.target.value)} onKeyDown=${onFind} />
           ${q ? html`<span class="oc-found" role="status">${found ? (found === 1 ? tc("foundOne") : tc("found", found)) : tc("noMatch")}</span>` : null}</label>` : null}
         ${mode === "canvas" && live ? html`<${KeyToggle} open=${keyOpen} onToggle=${toggleKey} />` : null}
-        <button type="button" class=${`btn btn-sm oc-live${live ? " on" : ""}`} aria-pressed=${live ? "true" : "false"} title=${live ? tc("liveOn") : tc("liveOff")}
-          onClick=${() => setLive((v) => !v)}><span class="oc-live-dot" aria-hidden="true"></span>${tc("live")}</button>
-        <div class="seg-inline" role="group" aria-label=${tc("view")}>${modeBtn("canvas")}${modeBtn("list")}${modeBtn("office")}</div>
+        ${officeSheet || mode === "testroom" ? null : html`<button type="button" class=${`btn btn-sm oc-live${live ? " on" : ""}`} aria-pressed=${live ? "true" : "false"} title=${live ? tc("liveOn") : tc("liveOff")}
+          onClick=${() => setLive((v) => !v)}><span class="oc-live-dot" aria-hidden="true"></span>${tc("live")}</button>`}
+        <div class="seg-inline" role="group" aria-label=${tc("view")}>${modeBtn("canvas")}${modeBtn("list")}${modeBtn("office")}${testRoom ? modeBtn("testroom") : null}</div>
+        ${officeSheet ? html`<button type="button" class="icon-btn oo-more-btn" aria-haspopup="dialog" aria-expanded=${officeMore ? "true" : "false"}
+          aria-label=${t("app.more")} title=${t("app.more")} onClick=${() => setOfficeMore(true)}><${Icon} name="more" /></button>` : null}
       </div>
     </div>
     ${mode === "canvas" && live && keyOpen ? html`<${Legend} />` : null}
-    ${mode === "list" ? html`<${OrgChart} org=${org} app=${app} bare=${true} sending=${sending} />`
-      : mode === "office" ? html`<${Office} view=${view} traffic=${live ? traffic : null} q=${q} lease=${lease} onOpen=${openChat} />`
+    ${mode === "testroom" ? html`<${TestRoomView} org=${org} app=${app} />`
+      : mode === "list" ? html`<${OrgChart} org=${org} app=${app} bare=${true} sending=${sending} />`
+      : mode === "office" ? html`<${Office} view=${view} traffic=${live ? traffic : null} q=${q} lease=${lease} onOpen=${guestPage() ? null : openOfficeChatWindow} chatUi=${guestPage() ? null : officeTalk}
+          more=${officeSheet && officeMore} onMore=${officeSheet ? setOfficeMore : null} live=${live} onLive=${setLive} />`
       : html`<${Canvas} view=${view} folded=${folded} onFold=${onFold} q=${q} jump=${jump} traffic=${live ? traffic : null} />`}
   </div>`;
 }

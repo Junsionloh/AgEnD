@@ -4,12 +4,13 @@
 // #2716: the whole-fleet office can be shared too ("auto", the default while it is the one shown); #2715: the link's
 // look — light or dark as this dashboard shows it now (the default, the device's when it follows the device), or the
 // viewer's device's.
-// GET / POST /ui/office-share, DELETE /ui/office-share/<id|all> (web-api.ts): an admin session on the dashboard reached
-// directly only; the public link never offers these.
+// GET / POST /ui/office-share, DELETE /ui/office-share/<id|all> (web-api.ts): an admin session, on the dashboard reached
+// directly or over the public link (#2636 follow-up); never a guest or a read-only session.
 import { html, useEffect, useState } from "/assets/app-html.js";
 import { t, register } from "/assets/app-i18n.js";
 import { Dialog } from "/assets/ui-dialog.js";
 import { toast } from "/assets/ui-toast.js";
+import { clockFormat } from "/assets/clock-text.js";
 
 register("oshare", {
   en: {
@@ -40,7 +41,7 @@ register("oshare", {
 const to = (k, ...v) => t(`oshare.${k}`, ...v);
 const DURATIONS = [["m15", 15], ["m30", 30], ["h1", 60], ["h2", 120], ["h4", 240], ["h8", 480], ["h24", 1440]];
 const JSON_HEADERS = { "Content-Type": "application/json" };
-const when = (ms) => { try { return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(ms)); } catch { return ""; } };
+const when = (ms) => { try { return clockFormat({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }, undefined).format(new Date(ms)); } catch { return ""; } };
 
 /** What a refusal says (the host's `error` and `reason`). */
 export function refusalText(d) {

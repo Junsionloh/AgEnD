@@ -32,6 +32,7 @@ import { gatewayRequestContext, isWebRequestCurrent } from "./web-request-contex
  * See `docs/design/web-unification-secure-login.zh-TW.md` §3.
  */
 import { sendPanelHtml } from "./web-host-guard.js";
+import { assetIntact, assetVersionMark, answerStaleAsset, versionCss, IMMUTABLE_PUBLIC } from "./web-asset-version.js";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,7 +73,10 @@ const MAX_LOGIN_BODY = 1024;
 /** #3486: what FleetManager.totpSignIn answers (the route turns each into one response; `wrong` is the one answer for every way of not getting in). */
 export type TotpSignInResult =
   /** `knownCookie`: the value of the browser's "known device" mark after this sign-in (web-signin-device.ts); a mark vouches for nothing by itself. */
-  | { kind: "ok"; session: { owner?: { adapterId: string; userId: string }; remote?: "totp" }; knownCookie: string; commit(record: SessionRecord, label: string): boolean }
+  | { kind: "ok"; session: { owner?: { adapterId: string; userId: string }; remote?: "totp" }; knownCookie: string; commit(record: SessionRecord, label: string): boolean;
+      /** M-3163: a chat admin's own General, so this browser becomes their returning device (#1570) and its sign-in page later offers
+       *  "Send me a new code" (a code DM'd to that admin only). Absent on a web-only fleet and over the outside link: there is no chat. */
+      returningOwner?: LoginCodeOwner }
   | { kind: "wrong" }
   | { kind: "paused"; retryAfterMs: number }
   | { kind: "closed" }
@@ -97,6 +101,13 @@ export interface AuthApiContext {
    * it is the host operator, authorized for its life (capped as every authorization). Anything else: nothing happens.
    */
   authorizeHostSession?(record: SessionRecord, peer: WebPeer): void;
+  /**
+   * M-3277 (decision 7933bf90): an admin session signed in with a code AgEnD delivered privately to its account starts
+   * verified (§3 judged there; a refusal leaves it unverified), and the account is told with Not me.
+   */
+  authorizeSignedInSession?(record: SessionRecord, peer: WebPeer, gateway: boolean): void;
+  /** M-3651: a guest session verified as its account (web-guest) now — until when; null when it is not. */
+  guestVerifiedUntil?(req: IncomingMessage, record: SessionRecord): number | null;
   /** #2910 D5: no Discord or Telegram connection at all — the sign-in page leads with `agend web --code`. */
   isWebOnlyFleet?(): boolean;
   /** S-117 story 1: web-only, or no chat connected yet — the sign-in page never says "send /web" then. */
@@ -152,6 +163,7 @@ export const CODE_REQUEST_REFUSED_MESSAGE = "A new code could not be sent. Ask f
 
 /** The only files `/assets/` will serve. A map, not a directory: nothing else can be named into it. */
 const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
+  "settings-connector.css": { file: "shared/settings-connector.css", type: "text/css; charset=utf-8" },
   "loading.css": { file: join("shared", "loading.css"), type: "text/css; charset=utf-8" },
   // #3822: the stale-tab prompt's own stylesheet (linked by stale-tab.js; a tab with an older app.css has no rule for it).
   "stale-tab.css": { file: join("shared", "stale-tab.css"), type: "text/css; charset=utf-8" },
@@ -161,11 +173,16 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
   "theme.js": { file: join("shared", "theme.js"), type: "text/javascript; charset=utf-8" },
   // #1408: the design tokens every panel shares, and the font they name (Inter, SIL OFL 1.1: shared/fonts/OFL.txt).
   "model-picker.css": { file: join("shared", "model-picker.css"), type: "text/css; charset=utf-8" },
+  "preview-popout.css": { file: join("shared", "preview-popout.css"), type: "text/css; charset=utf-8" },
+  "office-dialogue.css": { file: join("shared", "office-dialogue.css"), type: "text/css; charset=utf-8" },
+  "test-room.css": { file: join("shared", "test-room.css"), type: "text/css; charset=utf-8" },
   // M-2904: Stop in the chat's working bar (linked by panel-chat.js; an older app.css lacks it).
   "chat-work-bar.css": { file: join("shared", "chat-work-bar.css"), type: "text/css; charset=utf-8" },
   "host-install.css": { file: join("shared", "host-install.css"), type: "text/css; charset=utf-8" },
   "subagent-row.css": { file: join("shared", "subagent-row.css"), type: "text/css; charset=utf-8" },
   "tokens.css": { file: join("shared", "tokens.css"), type: "text/css; charset=utf-8" },
+  // Fixed AgEnD identity, unlike the owner-customizable /favicon.svg.
+  "agend-mark.svg": { file: join("icons", "favicon.svg"), type: "image/svg+xml" },
   "inter.woff2": { file: join("shared", "fonts", "inter.woff2"), type: "font/woff2" },
   // #2631: the Office's built-in Cozy style is drawn on this picture (static, no data, like the font).
   "office-cozy.png": { file: join("shared", "office", "cozy.png"), type: "image/png" },
@@ -176,10 +193,13 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
   // Preact + htm (shared/vendor/vendor.json, byte-checked). Static code with no data, like signin.js; the panels that
   // need a session stay behind the gate under /ui/js/ and are reached only by a dynamic import.
   ...Object.fromEntries([
-    "app.js", "app-html.js", "app-i18n.js", "app-route.js", "app-nav.js", "app-ctx.js", "app-stream.js", "app-store.js",
-    "model-observation.js", "app-shell.js", "app-session.js", "web-authorize.js", "device-roles.js", "app-needs.js", "app-swipe.js", "text-undo.js", "ui-confirm.js", "ui-dialog.js", "ui-menu.js", "ui-states.js", "ui-icons.js", "ui-toast.js",
+    "app.js", "app-html.js", "app-i18n.js", "clock-text.js", "app-route.js", "app-nav.js", "app-ctx.js", "app-stream.js", "app-store.js",
+    "model-observation.js", "app-shell.js", "app-session.js", "web-authorize.js", "device-roles.js", "app-needs.js", "app-install.js", "app-swipe.js", "text-undo.js", "composer-focus.js", "ui-confirm.js", "ui-dialog.js", "ui-menu.js", "ui-states.js", "ui-icons.js", "ui-toast.js",
     // #3822: the in-place "this tab is older than AgEnD — reload" prompt the Outlet and lazy panels show (static, no data).
     "stale-tab.js",
+    "module-warm.js",
+    // M-3328: a module's later stylesheets and pictures under the page's version (static, no data).
+    "asset-url.js",
     // #1408 step 2: View is public (an anonymous reader opens it under web.view_access: open), loaded on demand.
     "panel-view.js", "view-strings.js",
     // Claude history in the View: its renderer, loaded by View when a Claude agent's View is scrolled up (static code; the
@@ -191,18 +211,29 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     "instance-switch.js", "chat-workspace-model.js", "chat-workspace-memory.js", "pane-geometry.js",
     // #1523 N3: every page's header tools (text size, usage), the usage dialog they open, and the read stream it shares with View.
     "header-tools.js", "usage-dialog.js", "usage-meter.js", "read-stream.js",
+    // M-3443: the one info icon (ⓘ), used by the usage dialog and Settings.
+    "info-tip.js",
+    // M-4002: the usage rows' ⓘ that lists each login's agents (from the page's own status frame).
+    "usage-agents.js",
+    // M-3492/M-3493: 最新's fade after scrolling, one behaviour for the Fleet chat and the Hub's threads.
+    "jump-idle.js",
+    // M-3166: a phone's ⋯ sheet on an agent's pages (Chat, View, Log, Details) — static code, no data.
+    "agent-sheet.js",
     // #2585: the docked side panel in the usage rail's place (the shell's right-hand column).
     "side-panel.js",
     // #1665: the host-kept preferences and their browser cache.
     "app-prefs.js",
     // M-2738: the update line and its confirmation (static code; the update state is read behind the gate).
     "app-update.js",
+    // M-3770 1.4: the update card — its line, answers, pre-flight words and Settings controls (static code; the card is read behind the gate).
+    "update-card-ui.js",
     // #2726: the setup host's words and codes in both languages (static tables, no data), for the Setup wizard and Apply.
     "setup-host-text.js",
     // #1629 r4 §3: links the signed-in person's owner CSS (static code; the stylesheet itself is session-gated).
     "owner-css.js",
     // #1629: agents' themes on their own chat surfaces (static code; the themes are read behind the gate).
     "app-themes.js",
+    "theme-picker.js",
     // #1629 r4 §1: the identity card (Details, the chat header, and View — whose anonymous reader sees cards too).
     "identity-card.js", "card-strings.js",
     // #1629 r4-4: widgets drawn by the page's own components (static code; the widgets are read behind the gate).
@@ -213,12 +244,23 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     "identity-color.js",
     // #2936 / #2978 merge: Settings' content width (this device's), shared by the shell and the lazy Settings panel.
     "settings-width.js",
+    "connector-prompt.js",
     // The computer's display name, in a module of its own so a tab opened before an upgrade loads it fresh (Chat imports it).
     "machine-name.js",
     // Hub PR A (#3226): the chat's drawing, shared by the fleet's chat and the Hub's (static code; messages are read
     // behind each listener's own gate): the thread, its Markdown renderer and previews, times, the composer and WorkBar,
     // the right-hand rail's frame and a page head. Their old /ui/js/ paths re-export them for tabs opened before.
     "chat-thread.js", "chat-render.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-composer.js", "side-rail.js", "page-head.js",
+    // S-152: a message's menu (right-click, a phone's long press, swipe to reply), the Hub's rooms too. Its old /ui/js/ path
+    // re-exports it.
+    "chat-msg-actions.js",
+    // M-3311 (2): 「引用」 on a selected passage — the Fleet chat's and a Hub conversation's. Its old /ui/js/ path re-exports it.
+    "chat-quote.js",
+    // M-3326: a chat table's cells selected as a spreadsheet's (drag a column or a block, Ctrl/Cmd+C as TSV) — the Fleet
+    // chat's and a Hub conversation's.
+    "chat-table-select.js",
+    // M-3125 PR3: a chat picture full size, its zoom and 「標註」 — the Fleet chat's and a Hub room's (old /ui/js/ paths re-export).
+    "image-lightbox.js", "image-zoom.js", "image-annotate.js",
     // Hub E (#3226): the HTML side panel (versions, pages, Point at it). The fleet-only Files & changes and Share register
     // with it from the fleet's /ui/js/preview-panel.js; the Hub never loads those.
     "preview-panel.js", "preview-panel-actions.js", "preview-versions.js", "preview-pages.js",
@@ -238,15 +280,16 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
   "hub-chat.css": { file: join("shared", "hub-chat.css"), type: "text/css; charset=utf-8" },
   // #3226 C: the owner and admin pages' stylesheet (linked by hub-owner-strings.js; an older hub-chat.css lacks it).
   "hub-owner.css": { file: join("shared", "hub-owner.css"), type: "text/css; charset=utf-8" },
+  "hub-roles.css": { file: join("shared", "hub-roles.css"), type: "text/css; charset=utf-8" },
   "hub-teams.css": { file: join("shared", "hub-teams.css"), type: "text/css; charset=utf-8" },
-  "hub-grant-picker.css": { file: join("shared", "hub-grant-picker.css"), type: "text/css; charset=utf-8" },
-  "hub-sharing.css": { file: join("shared", "hub-sharing.css"), type: "text/css; charset=utf-8" },
+  "hub-ai-apps.css": { file: join("shared", "hub-ai-apps.css"), type: "text/css; charset=utf-8" },
   "hub-quota.css": { file: join("shared", "hub-quota.css"), type: "text/css; charset=utf-8" },
   // #3298 S-89: the welcome and group permissions pages (linked by hub-group-strings.js; an older hub-chat.css lacks them).
   "hub-groups.css": { file: join("shared", "hub-groups.css"), type: "text/css; charset=utf-8" },
   // Hub rooms, track U2: New room, Room settings, the members panel, invitations, Administration → Rooms (linked by hub-room-new-strings.js).
   "hub-rooms-u2.css": { file: join("shared", "hub-rooms-u2.css"), type: "text/css; charset=utf-8" },
   // #3153 P1: the Files & changes panel's own stylesheet (linked by its lazy module; an older app.css lacks it).
+  "reply-previews.css": { file: join("shared", "reply-previews.css"), type: "text/css; charset=utf-8" },
   "workspace.css": { file: join("shared", "workspace.css"), type: "text/css; charset=utf-8" },
   // #3212: the Accounts view's stylesheet (linked by accounts-view.js; an older app.css lacks it).
   "accounts.css": { file: join("shared", "accounts.css"), type: "text/css; charset=utf-8" },
@@ -271,6 +314,11 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
 /** True for a name `/assets/` serves. The public link's manifest asks this too: one list, not two. */
 export function isServedAsset(name: string): boolean {
   return Object.prototype.hasOwnProperty.call(ASSETS, name);
+}
+
+/** M-3314: every name `/assets/` serves, with its file under the ui directory (the module graph and the asset version read them). */
+export function servedAssets(): ReadonlyArray<readonly [string, string]> {
+  return Object.entries(ASSETS).map(([name, a]) => [name, a.file] as const);
 }
 
 export function isAuthPath(path: string): boolean {
@@ -405,9 +453,20 @@ export function handleAuthRequest(
   if (path.startsWith("/assets/")) {
     const asset = method === "GET" ? ASSETS[path.slice("/assets/".length)] : undefined;
     if (!asset) { json(res, 404, { error: "not found" }); return true; }
+    // M-3314: under a version (/assets/v-<V>/…, rewritten to this path before routing): this process's <V> is kept for
+    // good; an older tab's gets the stale-tab answer, never this version's file.
+    const mark = assetVersionMark(req);
+    if (mark && !mark.current) { answerStaleAsset(res, path); return true; }
     try {
-      const body = readFileSync(join(__dirname, "ui", asset.file));
-      res.writeHead(200, { "Content-Type": asset.type });
+      const raw = readFileSync(join(__dirname, "ui", asset.file));
+      // A file rewritten under this running process (an update or a rollback before its restart) is not what <V> named:
+      // never cached for good under it.
+      if (mark && !assetIntact(asset.file, raw)) { answerStaleAsset(res, path); return true; }
+      const body = mark && asset.type.startsWith("text/css") ? versionCss(raw.toString("utf-8"), mark.version) : raw;
+      // A versioned file is the same for everyone (it is served without a session): the public link's `Vary: Cookie` would
+      // only make a browser fetch it again once signing in sets the cookie.
+      if (mark) res.removeHeader("Vary");
+      res.writeHead(200, { "Content-Type": asset.type, ...(mark ? { "Cache-Control": IMMUTABLE_PUBLIC } : {}) });
       res.end(body);
     } catch {
       json(res, 404, { error: "not found" });
@@ -466,9 +525,14 @@ export function handleAuthRequest(
       try { admitted = result.commit(record, label) === true; } catch (err) { ctx.logger.debug({ err }, "authenticator sign-in not admitted"); }
       if (!admitted || !isWebRequestCurrent(req) || ctx.webToken !== token) { sessions.revokeById(sessionId); json(res, 503, { error: "unavailable" }, withCookies()); return; }
       const session = buildSessionCookie(sessionId, secure, (record.absoluteExpiry - record.created) / 1000, token);
+      // M-3163: as a code delivered privately to its owner does (#1570 above), a chat admin's authenticator sign-in makes this browser
+      // a returning device of that admin, so a later visit can ask for a new code by DM. It grants nothing by itself.
+      let device: string | null = null;
+      try { device = result.returningOwner ? ctx.rememberReturningDevice?.(result.returningOwner, { surface: record.surface, label }) ?? null : null; }
+      catch (err) { ctx.logger.debug({ err }, "returning device not recorded"); }
       // The session, and this browser's marks: its id (when new) and the "known device" mark for this admin (it grants nothing by itself).
       json(res, 200, { ok: true, csrf: csrfTokenFor(sessionId), tier: record.tier, expiresAt: record.absoluteExpiry },
-        { "Set-Cookie": [session, ...issued, buildSigninCookie("known", result.knownCookie, secure, token)] });
+        { "Set-Cookie": [session, ...issued, buildSigninCookie("known", result.knownCookie, secure, token), ...(device ? [buildDeviceCookie(device, secure, token)] : [])] });
     }).catch(() => { if (!res.destroyed && !res.headersSent) json(res, 500, { error: "sign-in failed" }); });
     return true;
   }
@@ -634,6 +698,16 @@ export function handleAuthRequest(
       if (record.host) {
         try { ctx.authorizeHostSession?.(record, classifyWebPeer(req)); } catch (err) { ctx.logger.debug({ err }, "host session not authorized"); }
       }
+      // M-3277: a code AgEnD delivered privately to this account (a DM, or Discord's ephemeral reply): no Confirm card —
+      // the session starts verified. Its peer as a Confirm would judge it: the link itself over the gateway (its own
+      // provenance: the named tunnel or the quick link), else what the TCP peer and Host say.
+      // M-3651: a guest's private code likewise — verified as its account (web-guest: who it is, never an admin's authority).
+      if (result.private && (record.tier === "admin" || record.tier === "guest") && record.owner) {
+        const peer: WebPeer = gateway ? (gateway.named === true ? "named_link" : "quick_link") : classifyWebPeer(req);
+        // Read again (activated over a link); one already gone (revoked meanwhile) is not verified, nor told about.
+        const live = sessions.authenticate(sessionId, tokenEpoch(token), { touch: false, surface: gateway?.surface, exposureId: gateway?.exposureId });
+        if (live) try { ctx.authorizeSignedInSession?.(live, peer, !!gateway); } catch (err) { ctx.logger.debug({ err }, "signed-in session not verified"); }
+      }
       try { if (!gateway) ctx.onWebLogin?.({ label, surface: record.surface, tier: record.tier, handle: record.handle, ...(record.owner ? { owner: record.owner } : {}) }); } catch (err) { ctx.logger.debug({ err }, "web sign-in notice failed"); }
       // #1570: a code delivered privately to its owner makes this browser a returning device (a separate cookie; the
       // session id above is unrelated to it). A code with no owner (`agend web --code`) does not.
@@ -760,6 +834,8 @@ export function handleAuthRequest(
         expiresAt: session.absoluteExpiry,
         idleExpiresAt: session.idleExpiry,
         idleMs: sessions.idleWindowMs(session.surface, session.tier),
+        // M-3651: the session menu's "Guest · Verified until …" (a guest never reads /ui/authorization).
+        ...(session.tier === "guest" ? { verifiedUntil: ctx.guestVerifiedUntil?.(req, session) ?? null } : {}),
       }, upgrade ? { "Set-Cookie": upgrade } : {});
       return true;
     }

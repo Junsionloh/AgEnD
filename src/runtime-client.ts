@@ -1,3 +1,4 @@
+import {NATIVE_EXEC_INPUT_CAPABILITY,validateNativeExecInputClaim,nativeExecInputRequestDigest,type NativeExecInputClaim} from "./native-exec-input.js";
 /** Standalone, outbound-only native runtime. Imports no Fleet, database, bot or Linux native dependency. */
 import WebSocket from "ws";
 import { readPaneSystemBootId, reusedRuntimeLockPid } from "./runtime-pane-boot.js";
@@ -5,15 +6,16 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { hostname } from "node:os";
 import type { ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { readFileSync } from "node:fs";
 import { WindowsCliBridge, nativeWindowsTransport, WINDOWS_CLI_INVENTORY_FILE, type WindowsCliProbe, type WindowsCliTask, type WindowsRunOptions } from "./windows-cli.js";
-import { refreshNativeModels, deleteWindowsCredential, probeCredentialIsolation, probeDefaultLogin, probeCredentialProfileStatus, validateNativeTask, validWindowsAgentId, type CredentialProfileAnswer, type NativeTaskInput } from "./windows-cli-worker.js";
+import { refreshNativeModels, deleteWindowsCredential, probeCredentialIsolation, probeDefaultLogin, probeCredentialProfileStatus, validateNativeTask, validWindowsDirectory, validWindowsAgentId, type CredentialProfileAnswer, type NativeTaskInput } from "./windows-cli-worker.js";
+import { PERSONAL_AGENT_PROFILE, PERSONAL_AGENT_ANSWER_ONLY_PROFILE, isPersonalProfile, type PersonalProfile, assertPersonalTask } from "./runtime-personal-protocol.js";
 import { validNativeSessionId, type NativeMcpConnection } from "./windows-cli-providers.js";
 import { RUNTIME_CREDENTIAL_CAPABILITY, credentialLoginRequired, credentialProfileReport, isCredentialProfileCli, listCredentialProfileNames, rememberCredentialStatus, requireCredentialProfile, credentialCacheStamp,
-  assertCredentialProfileName, assertCredentialProfileCli, type CredentialProfileCli, type CredentialProfileReport } from "./runtime-credential-profiles.js";
+  credentialProfileKey, assertCredentialProfileName, assertCredentialProfileCli, type CredentialProfileCli, type CredentialProfileReport } from "./runtime-credential-profiles.js";
 import { RuntimeClientStore, runtimeJobDigest, validateRuntimeServer, type RuntimeCredentials, type RuntimeStoredJob } from "./runtime-client-store.js";
-import { RUNTIME_ROTATE_PATH, RUNTIME_REINSTALL_CLOSE_PREFIX, runtimeClaimFingerprint, RUNTIME_ENROLL_HELLO_PATH, RUNTIME_ENROLL_PATH, RUNTIME_ENROLL_TOKEN_PATTERN, RUNTIME_SERVER_FINGERPRINT_PATTERN, RUNTIME_ENROLL_REFUSALS,
+import { RUNTIME_ROTATE_PATH, RUNTIME_REINSTALL_CLOSE_PREFIX, PERSONAL_AGENT_RETIRED, PERSONAL_AGENT_RETIRED_MESSAGE, runtimeClaimFingerprint, RUNTIME_ENROLL_HELLO_PATH, RUNTIME_ENROLL_PATH, RUNTIME_ENROLL_TOKEN_PATTERN, RUNTIME_SERVER_FINGERPRINT_PATTERN, RUNTIME_ENROLL_REFUSALS,
   runtimeEnrollHelloMessage, verifyRuntimeServerProof, runtimeEnrollTokenId, newRuntimeEnrollEphemeral, runtimeEnrollChannel, sealRuntimeEnroll, openRuntimeEnroll, type RuntimeEnrollRefusal } from "./runtime-protocol.js";
 import { readRuntimeInfo } from "./runtime-build-info.js";
 import { ProcessNotConfirmedEnded, RemoteAccounts, type RemoteAccountsDeps, type RemoteInstaller } from "./runtime-remote-accounts.js";
@@ -29,6 +31,7 @@ import { spawn as childSpawn } from "./child-process.js";
 import { RuntimeUpdateActivity, type RuntimeUpdateFence } from "./runtime-update-activity.js";
 import { parseRuntimeUpdateControl, RUNTIME_MANAGED_UPDATE_CAPABILITY, validRuntimeUpdateId, type RuntimeUpdateClientPhase, type RuntimeUpdateServerPhase } from "./runtime-update-protocol.js";
 import { parseRuntimeUpdateStatus, RUNTIME_UPDATE_STATUS_CAPABILITY, type RuntimeUpdateStatus } from "./runtime-update-status.js";
+import { REQUEST_CONTEXT_CALL_CAPABILITY, validateRequestContextCallStamp, type RequestContextCallStamp } from "./request-context-call-protocol.js";
 import { validatePaneMcpBody, type PaneMcpBody } from "./runtime-pane-mcp-protocol.js";
 import { validateRuntimePaneRequest, validateRuntimePaneShutdown } from "./runtime-pane-protocol.js";
 import type { PaneLinkOptions } from "./runtime-pane-link.js";
@@ -39,12 +42,13 @@ export { RUNTIME_PANE_MODULES } from "./runtime-pane-assets.js";
 
 /** The line the client reports each time AgEnD welcomes it; the background launcher waits for it to say "connected". */
 export const RUNTIME_CONNECTED_REPORT = "Connected to AgEnD.";
-export type RuntimeStopKind = "refused" | "revoked" | "replaced" | "rejected" | "incompatible" | "reinstall";
+export type RuntimeStopKind = "refused" | "revoked" | "replaced" | "rejected" | "incompatible" | "reinstall" | "retired";
 export interface RuntimeStopReason { kind: RuntimeStopKind; /** The close reason AgEnD gave, when it gave one. */ detail?: string }
 const REPAIR = "run .\\agend-runtime.cmd disconnect in this folder (add the same --profile if you used one), then double-click connect-agend.bat and enter a new pairing code, or paste a new one-time install command from AgEnD Settings -> Runtime -> Connect a computer (no pairing code needed).";
 /** Plain-language cause and next step for a stop AgEnD caused. AgEnD answers an unknown and a revoked credential with the same bare 401, so "refused" covers both. */
 export function describeRuntimeStop(reason: RuntimeStopReason): string {
   switch (reason.kind) {
+    case "retired": return PERSONAL_AGENT_RETIRED_MESSAGE;
     case "refused": return `${reason.detail === "HTTP 403" ? "The connection was refused with HTTP 403. If AgEnD's address goes through a proxy, check the proxy's settings too. " : ""}AgEnD did not accept this computer's saved connection, so the Runtime stopped. Open AgEnD Settings -> Runtime: if this computer is missing or revoked, or AgEnD's data was reset, it must be paired again; ${REPAIR} If the pairing was made against a different AgEnD address than this folder's, use the download that matches it.`;
     case "reinstall": return "AgEnD refused this Runtime because its version is not compatible with this AgEnD (it was installed from a different AgEnD release). Your pairing is kept. Re-run the install command shown in AgEnD Settings -> Runtime -> Connect a computer (Windows PowerShell tab) on this computer; it installs the matching Runtime next to this one and never deletes the version that is running. Then start it again with agend-runtime run (add the same --profile if you used one). If you installed from the ZIP, download the ZIP from the same page and double-click connect-agend.bat.";
     case "revoked": return `This computer was revoked in AgEnD Settings -> Runtime, so the Runtime stopped. To connect it again, ${REPAIR}`;
@@ -71,6 +75,8 @@ export interface RuntimeBridge {
 interface Command { v: 1; type: "request"; id: string; operation: string; payload: Record<string, unknown> }
 interface PendingTool { accept(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 export interface RuntimeClientOptions {
+  /** Local installer-owned binding. Never accepted from a server frame. */
+  personalAgent?: { folder: string };
   store: RuntimeClientStore;
   bridge?: RuntimeBridge;
   report?: (message: string) => void;
@@ -83,6 +89,7 @@ export interface RuntimeClientOptions {
   socketFactory?: (url: string, credential: string) => WebSocket;
   /** Offline transport acceptance supplies its own process factory, never a public configuration field. */
   openPaneLink?: (options: PaneLinkOptions) => Promise<RuntimePaneLink>;
+  requestContextProtocol?: 1;
   createPaneHost?: (options: RuntimePaneHostOptions) => RuntimePaneHost;
   /**
    * This Runtime's credential profile root (<runtime home>\credential-profiles). Absent: the Runtime does not offer profiles, says so in its
@@ -114,10 +121,11 @@ const MAX_FRAME = 256 * 1024;
 const MAX_TOOL = 64 * 1024;
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 function message(error: unknown): string { return error instanceof Error ? error.message.slice(0, 1000) : "Runtime operation failed"; }
-interface CheckedRun { task: NativeTaskInput; resumeSessionId?: string; context?: string; mcp?: { tools: string[] }; credentialProfile?: string }
+interface CheckedRun { execInput?:Readonly<NativeExecInputClaim>; task: NativeTaskInput; profile?: PersonalProfile; resumeSessionId?: string; context?: string; mcp?: { tools: string[] }; credentialProfile?: string }
 function checkedRun(value: unknown): CheckedRun {
-  if (!object(value) || Object.keys(value).some(key => !["task", "resumeSessionId", "context", "mcp", "credentialProfile"].includes(key))) throw new Error("Invalid runtime run payload");
+  if (!object(value) || Object.keys(value).some(key => !["task", "profile", "resumeSessionId", "context", "mcp", "credentialProfile", "execInput"].includes(key))) throw new Error("Invalid runtime run payload");
   const task = validateNativeTask(value.task);
+  if (value.profile !== undefined) { if (!isPersonalProfile(value.profile)) throw Error("Unsupported personal profile"); assertPersonalTask(task, value); }
   // A name and nothing else: a path, a drive letter or a control byte is not a profile name and is refused here, not "cleaned".
   if (value.credentialProfile !== undefined) { assertCredentialProfileName(value.credentialProfile); assertCredentialProfileCli(task.cli); }
   if (value.resumeSessionId !== undefined && !validNativeSessionId(task.cli, value.resumeSessionId)) throw new Error("Invalid native conversation ID");
@@ -125,8 +133,10 @@ function checkedRun(value: unknown): CheckedRun {
   if (value.mcp !== undefined && (!object(value.mcp) || Object.keys(value.mcp).some(key => key !== "tools")
     || !Array.isArray(value.mcp.tools) || !value.mcp.tools.length || value.mcp.tools.length > 64
     || value.mcp.tools.some(tool => typeof tool !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(tool)))) throw new Error("Invalid scoped MCP request");
-  return { task, resumeSessionId: value.resumeSessionId as string | undefined, context: value.context as string | undefined,
-    mcp: value.mcp as { tools: string[] } | undefined, ...(value.credentialProfile !== undefined ? { credentialProfile: value.credentialProfile as string } : {}) };
+  const execInput=value.execInput===undefined?undefined:validateNativeExecInputClaim(value.execInput);
+  if(execInput&&(value.profile!==undefined||execInput.requestId!==task.requestId||execInput.requestSha256!==nativeExecInputRequestDigest(task,value)))throw Error("Native exec input composition changed");
+  return { ...(execInput?{execInput}:{}),task, resumeSessionId: value.resumeSessionId as string | undefined, context: value.context as string | undefined,
+    mcp: value.mcp as { tools: string[] } | undefined, ...(value.credentialProfile !== undefined ? { credentialProfile: value.credentialProfile as string } : {}), ...(value.profile ? { profile: value.profile as PersonalProfile } : {}) };
 }
 function jsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((accept, reject) => {
@@ -216,6 +226,7 @@ export class RuntimeClient {
   private generation = 0;
   private updateProtocol = false;
   private updateStatusProtocol = false;
+  private requestContextProtocol = false;
   private updateStatus: RuntimeUpdateStatus | undefined;
   private preparingUpdate = false;
   private trialFence: RuntimeUpdateFence | undefined;
@@ -226,7 +237,9 @@ export class RuntimeClient {
   /** The socket this Runtime itself closed with 1008 because it could not read AgEnD's frame; that is not AgEnD refusing us. */
   private selfClosed: WebSocket | null = null;
   constructor(private readonly options: RuntimeClientOptions) {
-    this.managed = nativeInstallSupported() ? managedInstaller({ root: managedCliRoot(options.store.directory), ...(options.installRoot ? { installRoot: options.installRoot } : {}) }, () => this.installAbort.signal) : null;
+    if (options.personalAgent && (!validWindowsDirectory(options.personalAgent.folder) || options.managedUpdate || options.remoteAccounts || options.credentialProfilesRoot)) throw Error("Invalid personal Runtime binding");
+    if (options.personalAgent && process.platform !== "win32" && !options.bridge) throw Error("Personal Runtime requires Windows");
+    this.managed = !options.personalAgent && nativeInstallSupported() ? managedInstaller({ root: managedCliRoot(options.store.directory), ...(options.installRoot ? { installRoot: options.installRoot } : {}) }, () => this.installAbort.signal) : null;
     this.updateStatus = options.updateStatus === undefined ? undefined : parseRuntimeUpdateStatus(options.updateStatus);
     const info = readRuntimeInfo({ panes: process.platform === "win32" || !!options.createPaneHost || !!options.openPaneLink, install: !!options.remoteAccounts?.installer || nativeInstallSupported() });
     // Offered only when this client has a profile root to resolve names under; otherwise AgEnD must not ask for a profile.
@@ -235,7 +248,9 @@ export class RuntimeClient {
     // Remote account operations need the profile folder, and a way to run the Windows CLI (native Windows, or a test's own). `cli-install` also needs an installer.
     const remote = !!options.credentialProfilesRoot && (process.platform === "win32" || !!options.remoteAccounts);
     this.runtimeInfo = { ...this.runtimeInfo, capabilities: this.runtimeInfo.capabilities.filter(name => (name === REMOTE_SIGNIN_CAPABILITY || name === MODEL_REFRESH_CAPABILITY || runtimeSignInCapabilities().includes(name) || runtimeAccountsCapabilities().includes(name)) ? remote : (name === CLI_INSTALL_CAPABILITY || name === CLI_UPDATE_CAPABILITY) ? remote && !!(options.remoteAccounts?.installer || nativeInstallSupported()) : true) };
-    this.bridge = options.bridge ?? new WindowsCliBridge(nativeWindowsTransport, join(options.store.directory, WINDOWS_CLI_INVENTORY_FILE));
+    if (options.requestContextProtocol === 1 && !options.personalAgent) this.runtimeInfo = { ...this.runtimeInfo, capabilities: [...this.runtimeInfo.capabilities, REQUEST_CONTEXT_CALL_CAPABILITY, NATIVE_EXEC_INPUT_CAPABILITY] };
+    if (options.personalAgent) this.runtimeInfo = { ...info, capabilities: ["exec", PERSONAL_AGENT_PROFILE, PERSONAL_AGENT_ANSWER_ONLY_PROFILE] };
+    this.bridge = options.bridge ?? new WindowsCliBridge(nativeWindowsTransport, join(options.store.directory, WINDOWS_CLI_INVENTORY_FILE), undefined, !!options.personalAgent, options.personalAgent?.folder);
   }
   private report(text: string): void { this.options.report?.(text); }
   online(): boolean { return !this.trialFence && this.welcomed && this.socket?.readyState === WebSocket.OPEN; }
@@ -282,6 +297,16 @@ export class RuntimeClient {
       if (!this.trialFence) this.beginDiscovery();
     } catch (error) { this.stopped = true; this.unlock?.(); this.unlock = null; throw error; }
   }
+  private personalProfileIsPrivate(): boolean {
+    if (!this.options.personalAgent) return true;
+    try {
+      this.options.store.recheckPrivacy();
+      return true;
+    } catch (error) {
+      this.report(error instanceof Error ? error.message : "Runtime profile privacy could not be confirmed.");
+      return false;
+    }
+  }
   private connect(): void {
     if (this.stopped || !this.credentials) return;
     // A previous connection's positive check cannot vouch for this server generation.
@@ -291,12 +316,12 @@ export class RuntimeClient {
     const socket = this.socket = this.options.socketFactory?.(url.href, this.credentials.credential)
       ?? new WebSocket(url.href, { headers: { Authorization: `Bearer ${this.credentials.credential}` }, followRedirects: false,
         maxPayload: MAX_FRAME, handshakeTimeout: 15_000, perMessageDeflate: false });
-    this.welcomed = false; this.updateProtocol = false; this.updateStatusProtocol = false; this.paneEpoch = randomUUID();
+    this.welcomed = false; this.requestContextProtocol = false; this.updateProtocol = false; this.updateStatusProtocol = false; this.paneEpoch = randomUUID();
     socket.on("open", () => {
       if (this.stopped || this.socket !== socket) { socket.close(); return; }
       this.send({ v: 1, type: "hello", bootId: this.bootId, name: this.credentials!.name, platform: process.platform, runtimeInfo: this.runtimeInfo,
         ...(this.trialFence ? { updateTrialId: this.trialFence.id } : {}),
-        ...(process.platform === "win32" || this.options.createPaneHost || this.options.openPaneLink ? { paneProtocol: 1 } : {}),
+        ...(!this.options.personalAgent && (process.platform === "win32" || this.options.createPaneHost || this.options.openPaneLink) ? { paneProtocol: 1 } : {}),
         ...(this.inventory ? { inventory: this.inventory } : {}) });
     });
     socket.on("message", (bytes, binary) => {
@@ -325,7 +350,8 @@ export class RuntimeClient {
       if (code === 1008) {
         const why = reason.toString().replace(/[^ -~]/g, "?").slice(0, 120);
         this.report(this.selfClosed === socket ? "This Runtime could not read a message from AgEnD and closed the connection." : `AgEnD closed the connection (code 1008${why ? `: ${why}` : ""}).`);
-        this.stopReason = this.selfClosed === socket ? { kind: "incompatible" } : { kind: why === "Machine revoked" ? "revoked" : why === "Connection replaced" ? "replaced" : why.startsWith(RUNTIME_REINSTALL_CLOSE_PREFIX) ? "reinstall" : "rejected", ...(why ? { detail: why } : {}) };
+        if (this.selfClosed !== socket && why === PERSONAL_AGENT_RETIRED_MESSAGE) this.stopReason = { kind: "retired" };
+        else this.stopReason = this.selfClosed === socket ? { kind: "incompatible" } : { kind: why === "Machine revoked" ? "revoked" : why === "Connection replaced" ? "replaced" : why.startsWith(RUNTIME_REINSTALL_CLOSE_PREFIX) ? "reinstall" : "rejected", ...(why ? { detail: why } : {}) };
         void this.stop({retirePanes:why==="Machine revoked"}).catch(error => this.report(error instanceof Error ? error.message : "Runtime stop was not completed")); return;
       }
       this.report("Disconnected. Existing execution is not replayed; reconnecting…");
@@ -337,7 +363,15 @@ export class RuntimeClient {
       this.graceTimer.unref?.();
       const base = Math.min(30_000, 2000 * 2 ** Math.min(this.reconnectAttempt++, 4));
       const delay = this.options.reconnectMs ?? Math.min(30_000, Math.round(base * (0.75 + Math.random() * 0.5)));
-      this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, delay);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        if (!this.personalProfileIsPrivate()) {
+          this.stopReason = { kind: "refused" };
+          void this.stop().catch(error => this.report(error instanceof Error ? error.message : "Runtime stop was not completed"));
+          return;
+        }
+        this.connect();
+      }, delay);
       this.reconnectTimer.unref?.();
     });
   }
@@ -353,9 +387,11 @@ export class RuntimeClient {
     if (!object(value) || value.v !== 1 || typeof value.type !== "string") throw new Error("Unsupported runtime protocol");
     if (value.type === "welcome") {
       if (value.machineId !== this.credentials?.machineId || !Number.isSafeInteger(value.generation)) throw new Error("Runtime machine identity mismatch");
+      if (value.requestContextProtocol !== undefined && (value.requestContextProtocol !== 1 || this.options.requestContextProtocol !== 1 || this.options.personalAgent)) throw Error("Originating-call protocol not negotiated");
+      this.requestContextProtocol = value.requestContextProtocol === 1;
       this.welcomed = true;
-      this.generation = value.generation as number; this.updateProtocol = value.updateProtocol === 1;
-      this.updateStatusProtocol = value.updateStatusProtocol === 1;
+      this.generation = value.generation as number; this.updateProtocol = !this.options.personalAgent && value.updateProtocol === 1;
+      this.updateStatusProtocol = !this.options.personalAgent && value.updateStatusProtocol === 1;
       this.reconnectAttempt = 0;
       if (this.graceTimer) { clearTimeout(this.graceTimer); this.graceTimer = null; }
       this.report(RUNTIME_CONNECTED_REPORT);
@@ -364,6 +400,7 @@ export class RuntimeClient {
       this.options.managedUpdate?.authenticated?.({ bootId: this.bootId, generation: this.generation, ...(this.updateProtocol ? { updateProtocol: 1 } : {}), runtimeInfo: this.runtimeInfo });
       return;
     }
+    if (this.options.personalAgent && ["update.control", "account.request", "pane.request", "pane.tool.result", "tool.result"].includes(value.type)) throw Error("Operation is unavailable on a personal Runtime");
     if (value.type === "update.control") {
       const control = parseRuntimeUpdateControl(value, "server"), pending = this.updateWait;
       if (!pending || control.bootId !== this.bootId || control.generation !== this.generation || control.id !== pending.id || !pending.phases.includes(control.phase)) return;
@@ -399,6 +436,7 @@ export class RuntimeClient {
         || typeof value.id !== "string" || !validWindowsAgentId(value.id) || !Number.isInteger(value.maxAgents)
         || (value.maxAgents as number) < 1 || (value.maxAgents as number) > 16) throw Error("Invalid pane transport envelope");
       const request = validateRuntimePaneRequest(value.request);
+        if ((request.action === "input" && request.requestContext || request.action === "key" && request.cancelTurn) && !this.requestContextProtocol) throw Error("Originating-call protocol not negotiated");
       this.machinePaneLimit = value.maxAgents as number;
       const epoch = this.paneEpoch;
       let leave: (() => void) | undefined, opening: string | undefined, openingDefault: string | undefined;
@@ -413,8 +451,8 @@ export class RuntimeClient {
             openingDefault = request.launch.cli; this.openingDefaultPanes.set(openingDefault, (this.openingDefaultPanes.get(openingDefault) ?? 0) + 1);
           }
           if (profile !== undefined) {
-            if (this.remoteAccounts?.profileReserved(profile)) throw new Error(`Credential profile "${profile}" is being changed from AgEnD; try again in a moment`);
-            opening = profile.toLowerCase(); this.openingPanes.set(opening, (this.openingPanes.get(opening) ?? 0) + 1);
+            if (this.remoteAccounts?.profileReserved(request.launch.cli, profile)) throw new Error(`Credential profile "${profile}" is being changed from AgEnD; try again in a moment`);
+            opening = credentialProfileKey(request.launch.cli, profile); this.openingPanes.set(opening, (this.openingPanes.get(opening) ?? 0) + 1);
           }
         }
         const host = await this.panes();
@@ -477,22 +515,24 @@ export class RuntimeClient {
       else this.paneOpening = import("./runtime-pane-link.js").then(({ RuntimePaneLink }) => (this.options.openPaneLink ?? RuntimePaneLink.open.bind(RuntimePaneLink))({
         directory: this.options.store.directory, server: this.credentials!.server, machineId: this.credentials!.machineId,
         ...(this.options.credentialProfilesRoot ? { credentialRoot: this.options.credentialProfilesRoot } : {}),
-        online: () => !this.stopped && this.online(), maxAgents: () => this.machinePaneLimit, epoch: () => this.paneEpoch, output, mcp: (body, current) => this.paneMcp(body, current),
+        online: () => !this.stopped && this.online(), maxAgents: () => this.machinePaneLimit, epoch: () => this.paneEpoch, output, ...(this.requestContextProtocol ? { requestContextProtocol: 1 as const } : {}), mcp: (body, current, stamp) => this.paneMcp(body, current, stamp),
       })).then(host => this.paneHost = host);
       const opening = this.paneOpening;
       void opening.catch(() => { if (this.paneOpening === opening) this.paneOpening = null; });
     }
     return this.paneOpening;
   }
-  private paneMcp(raw: PaneMcpBody, current: () => boolean): Promise<unknown> { return this.activity.run(() => this.forwardPaneMcp(raw, current)); }
-  private forwardPaneMcp(raw: PaneMcpBody, current: () => boolean): Promise<unknown> {
+  private paneMcp(raw: PaneMcpBody, current: () => boolean, stamp?: RequestContextCallStamp): Promise<unknown> { return this.activity.run(() => this.forwardPaneMcp(raw, current, stamp)); }
+  private forwardPaneMcp(raw: PaneMcpBody, current: () => boolean, rawStamp?: RequestContextCallStamp): Promise<unknown> {
+    if (rawStamp && !this.requestContextProtocol || this.requestContextProtocol && !rawStamp) return Promise.reject(Error("Originating-call protocol not negotiated or stamp missing"));
+    const stamp = rawStamp ? validateRequestContextCallStamp(rawStamp) : undefined;
     const body = validatePaneMcpBody(raw), epoch = this.paneEpoch;
     if (!current() || !this.online() || this.pendingPaneTools.size >= 32) return Promise.reject(Error("Pane MCP transport is unavailable"));
     const id = randomUUID();
     return new Promise((accept, reject) => {
       const timer = setTimeout(() => { this.pendingPaneTools.delete(id); reject(Error("Pane MCP response is unconfirmed")); }, 85_000); timer.unref();
       this.pendingPaneTools.set(id, { timer, reject, accept: value => current() && this.online() && this.paneEpoch === epoch ? accept(value) : reject(Error("Pane MCP lease expired")) });
-      try { this.send({ v: 1, type: "pane.tool.request", id, body }); }
+      try { this.send({ v: 1, type: "pane.tool.request", id, body, ...(stamp ? { requestContext: stamp } : {}) }); }
       catch { this.pendingPaneTools.delete(id); clearTimeout(timer); reject(Error("Pane MCP response is unconfirmed")); }
     });
   }
@@ -578,12 +618,13 @@ export class RuntimeClient {
    * caller refuses with a message that says the state could not be confirmed. A Claude Code terminal that names no profile runs under this pairing's
    * default, which the ledger does not hold.
    */
-  private async profileInUse(name: string): Promise<"task" | "pane" | "unknown" | undefined> { await this.systemBoot(); return this.profileInUseNow(name); }
+  private async profileInUse(name: string, cli: CredentialProfileCli): Promise<"task" | "pane" | "unknown" | undefined> { await this.systemBoot(); return this.profileInUseNow(name, cli); }
   /** The same answer with no await, from the boot identity read earlier (before it is read, a row with a boot id is counted as running: the safe side). */
-  private profileInUseNow(name: string): "task" | "pane" | "unknown" | undefined {
+  private profileInUseNow(name: string, cli: CredentialProfileCli): "task" | "pane" | "unknown" | undefined {
     const same = (other: unknown): boolean => typeof other === "string" && other.toLowerCase() === name.toLowerCase();
-    for (const used of this.activeProfiles.values()) if (same(used)) return "task";
-    if (this.openingPanes.has(name.toLowerCase())) return "pane";
+    const key = credentialProfileKey(cli, name);
+    for (const used of this.activeProfiles.values()) if (used === key) return "task";
+    if (this.openingPanes.has(key)) return "pane";
     let fallback: string | undefined, fallbackReadable = true; try { fallback = this.options.store.credentialDefault(); } catch { fallbackReadable = false; }
     const boot = this.computerBootValue; let unknown = false;
     for (const file of paneLedgerFiles(this.options.store.directory)) {
@@ -593,8 +634,11 @@ export class RuntimeClient {
           const launch = object(row) && object(row.launch) ? row.launch : undefined, snapshot = object(row) && object(row.snapshot) ? row.snapshot : undefined;
           if (!launch || snapshot?.state === "exited") continue;
           if (typeof (row as { systemBootId?: unknown }).systemBootId === "string" && boot && boot !== (row as { systemBootId: string }).systemBootId) continue;
-          if (same(launch.credentialProfile)) return "pane";
-          if (launch.credentialProfile === undefined && launch.cli === "claude-code") { if (!fallbackReadable) unknown = true; else if (same(fallback)) return "pane"; }
+          if (same(launch.credentialProfile)) {
+            if (launch.cli === cli) return "pane";
+            if (!isCredentialProfileCli(launch.cli)) unknown = true;
+          }
+          if (cli === "claude-code" && launch.credentialProfile === undefined && launch.cli === cli) { if (!fallbackReadable) unknown = true; else if (same(fallback)) return "pane"; }
         }
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") unknown = true; }
     }
@@ -639,7 +683,7 @@ export class RuntimeClient {
       deleteCredential: extra?.deleteCredential ?? (name => deleteWindowsCredential(name, extra?.environment?.() ?? undefined)),
       // `store.blocked()` is the durable half: a run whose worker was lost with its end unconfirmed (`finishedAt` set, `outcomeConfirmed:false`, `uncertain:true`) leaves `active`/`defaultRuns` as soon as it is "finished", yet its native process may still hold the credential. It stays counted until a confirmed recovery, and it survives a Runtime restart because it is read from the journal.
       taskRunning: async () => { await this.systemBoot(); return this.active.size > 0 || this.defaultRuns.size > 0 || this.openingDefaultPanes.size > 0 || this.options.store.blocked() || this.cliTerminalRunning("antigravity"); },
-      inUse: name => this.profileInUse(name), inUseNow: name => this.profileInUseNow(name), report: text => this.report(text),
+      inUse: (name, cli) => this.profileInUse(name, cli), inUseNow: (name, cli) => this.profileInUseNow(name, cli), report: text => this.report(text),
       // Throws when `credential-default.json` cannot be read: an unreadable default is not "no default" (the remove then answers `unconfirmed`).
       defaultProfile: () => this.options.store.credentialDefault(),
       enter: () => this.activity.enter(),
@@ -668,7 +712,7 @@ export class RuntimeClient {
     still("before");
     const probed = await (authorized ? this.bridge.probe({ force }, authorized) : this.bridge.probe({ force })); still("during");
     const credentialProfiles = await this.credentialReport(force, authorized); still("during");
-    const inventory = credentialProfiles ? { ...probed, credentialProfiles } : probed;
+    const inventory = { ...probed, ...(credentialProfiles ? { credentialProfiles } : {}), ...(this.options.personalAgent ? { personalFolder: this.options.personalAgent.folder } : {}) };
     this.inventory = inventory;
     if (this.online()) this.send({ v: 1, type: "inventory", inventory });
     return inventory;
@@ -681,6 +725,7 @@ export class RuntimeClient {
       return this.refreshInventory(payload.force === true);
     }
     if (operation === "workspace") {
+      if (this.options.personalAgent) throw Error("Personal Runtime uses its locally selected folder");
       if (Object.keys(payload).some(key => key !== "agentId") || !validWindowsAgentId(payload.agentId)) throw new Error("Invalid workspace request");
       return { agentId: payload.agentId, cwd: await this.bridge.prepareWorkspace(payload.agentId) };
     }
@@ -719,6 +764,11 @@ export class RuntimeClient {
     }
     if (operation !== "run") throw new Error("Unknown runtime operation");
     const run = checkedRun(payload), task = run.task;
+    if(run.execInput&&!this.requestContextProtocol)throw Error("Native exec input protocol not negotiated");
+    if (this.options.personalAgent) {
+      if (!isPersonalProfile(run.profile) || win32.normalize(task.cwd).toLowerCase() !== win32.normalize(this.options.personalAgent.folder).toLowerCase()) throw Error("Personal task does not match the local folder binding");
+      if (!this.personalProfileIsPrivate()) throw Error("The Windows Runtime profile could not be verified. Check the Runtime log on that computer.");
+    } else if (run.profile) throw Error("This Runtime has no personal-agent binding");
     const digest = runtimeJobDigest(run);
     const accepted = this.options.store.accept({ id: task.requestId, cli: task.cli, cwd: task.cwd, sandbox: task.sandbox,
       ...(task.model ? { model: task.model } : {}), status: "starting", startedAt: Date.now(), output: "" }, digest);
@@ -729,8 +779,8 @@ export class RuntimeClient {
       const profile = this.credentialProfileFor(task.cli, run.credentialProfile);
       // Registered (or refused) in one synchronous step with the look at AgEnD's own change of that profile, so a sign-out or removal that has reserved the
       // profile is never raced by a task, and one that has not yet reserved it finds this task in `activeProfiles`.
-      if (profile && this.remoteAccounts?.profileReserved(profile)) throw new Error(`Credential profile "${profile}" is being changed from AgEnD; try again in a moment`);
-      if (profile) this.activeProfiles.set(task.requestId, profile);
+      if (profile && this.remoteAccounts?.profileReserved(task.cli, profile)) throw new Error(`Credential profile "${profile}" is being changed from AgEnD; try again in a moment`);
+      if (profile) this.activeProfiles.set(task.requestId, credentialProfileKey(task.cli, profile));
       // The same fence for the computer's own login: refused while a Disconnect holds it, and counted from this very step (not from `active`, which an `openMcp` wait comes before).
       else if (isRuntimeDefaultLoginCli(task.cli)) {
         if (this.remoteAccounts?.defaultReserved(task.cli)) throw new Error(`${task.cli}'s own sign-in on this computer is being changed from AgEnD; try again in a moment`);
@@ -741,8 +791,14 @@ export class RuntimeClient {
       if (this.stopped || !this.online()) throw new Error("Runtime disconnected before native execution started");
       this.active.add(task.requestId);
       const initial = this.bridge.start(task, () => !this.stopped && this.online(), {
+        ...(run.profile ? { personal: true as const, ...(run.profile === PERSONAL_AGENT_ANSWER_ONLY_PROFILE ? { answerOnly: true as const } : {}) } : {}),
         ...(payload.resumeSessionId ? { resumeSessionId: payload.resumeSessionId as string } : {}),
         ...(payload.context ? { context: payload.context as string } : {}), ...(mcp ? { mcp } : {}), ...(credentialHome ? { credentialHome } : {}),
+        ...(run.execInput?{execInput:run.execInput,onInputWritten:(proof:import("./native-exec-input.js").NativeExecInputProof)=>{
+          const current=this.bridge.get(task.requestId);
+          if(!current||current.id!==task.requestId)throw Error("Native exec input owner changed");
+          this.update({...current,execInputProof:proof});
+        }}:{}),
         onSettled: settled => this.update(settled),
       });
       this.update(initial); return this.options.store.get(task.requestId)!.task;
@@ -998,6 +1054,7 @@ export async function enrollRuntime(input: { server: string; token: string; fing
     if (error instanceof Error && /^Invalid runtime pairing response$|is too large$/.test(error.message)) return { status: 0, data: {} as Record<string, unknown> };
     throw error;
   });
+  if (hello.status === 410 && hello.data.code === PERSONAL_AGENT_RETIRED) throw new Error(PERSONAL_AGENT_RETIRED_MESSAGE);
   if (hello.status === 429) throw new Error("AgEnD is receiving too many requests from this address. Wait a minute, then run the same command again; the one-time token was NOT sent.");
   const ephemeral = hello.data.ephemeral;
   let helloMessage: Buffer | null = null; try { helloMessage = typeof ephemeral === "string" ? runtimeEnrollHelloMessage(nonce, ephemeral) : null; } catch { helloMessage = null; }
@@ -1009,6 +1066,7 @@ export async function enrollRuntime(input: { server: string; token: string; fing
   const request = sealRuntimeEnroll(channel.requestKey, channel.context, "request", Buffer.from(JSON.stringify({ token: input.token, fingerprint: input.fingerprint, name: input.name.trim(), platform: process.platform, hostname: hostname() }), "utf8"));
   const granted = await post(server, RUNTIME_ENROLL_PATH, { nonce, tid, clientKey: mine.publicKey, ...request }, input.signal);
   if (granted.status !== 201) {
+    if (granted.status === 410 && granted.data.code === PERSONAL_AGENT_RETIRED) throw new Error(PERSONAL_AGENT_RETIRED_MESSAGE);
     if ([400, 403, 409].includes(granted.status) && typeof granted.data.reason === "string") throw new Error(describeEnrollRefusal(granted.data.reason));
     throw new Error(granted.status === 429 ? "AgEnD is receiving too many requests from this address; wait a minute, then run the same command again." : `Joining AgEnD was refused (HTTP ${granted.status}). ${ENROLL_NEXT}`);
   }

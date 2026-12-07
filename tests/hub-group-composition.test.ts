@@ -1,6 +1,7 @@
 /** Sealed initializer → actual S5 factory → verified HTTPS and real S3/control/SQLite. Directory people/facts are inert. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { request } from "node:https";
+import { createServer as createNetServer } from "node:net";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,24 +12,35 @@ import { createHubInitializer } from "../src/hub/init/initializer.js";
 import { hubIdentityProvider } from "../src/hub/init/identity.js";
 import { hubTxDatabase } from "../src/hub/db.js";
 import { createHubServerFactory, type HubHttpDeps } from "../src/hub/compose/server.js";
+import * as factoryModule from "../src/hub/compose/server.js";
 import * as entry from "../src/hub/http/compose.js";
-import { freeHubPort } from "./helpers/hub-rig.js";
+import * as groupAuthorization from "../src/hub/group-policy/authorization.js";
+import { hubComposePorts } from "./helpers/hub-compose-ports.js";
 import { ADMIN, makeTestCerts } from "./support/hub-init-fixtures.js";
 import type { DirectoryPerson, HubDirectory } from "../src/hub/directory/types.js";
 import type { PolicyGroupFacts } from "../src/hub/directory/groups.js";
+import { HUB_ELIGIBILITY_REFRESH_MS } from "../src/hub/eligibility-refresh.js";
 import type { HubGroupPolicy } from "../src/hub/group-policy/model.js";
 import type { HubLinkContext } from "../src/hub/server.js";
 import { HubServer } from "../src/hub/server.js";
 
 const cleanups: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
+afterEach(async () => { try { for (const close of cleanups.splice(0).reverse()) await close(); } finally { vi.restoreAllMocks(); } });
 function gate<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
-async function rig(supported = true) {
+async function rig(supported = true, roles = false) {
   const home = mkdtempSync(join(tmpdir(), "agend-group-composition-")), certs = makeTestCerts(); chmodSync(home, 0o700);
   let service: Awaited<ReturnType<ReturnType<typeof createHubServerFactory>>> | undefined, db: Database.Database | undefined;
-  cleanups.push(async () => { db?.close(); await service?.close(); rmSync(home, { recursive: true, force: true }); rmSync(certs.dir, { recursive: true, force: true }); });
-  const memberPort = await freeHubPort(); let webPort = await freeHubPort();
-  while (webPort === memberPort) webPort = await freeHubPort();
+  let ports: Awaited<ReturnType<typeof hubComposePorts>> | undefined;
+  cleanups.push(async () => {
+    const errors: unknown[] = [];
+    for (const dispose of [() => { db?.close(); }, async () => { await service?.close(); }, async () => { await ports?.close(); },
+      () => rmSync(home, { recursive: true, force: true }), () => rmSync(certs.dir, { recursive: true, force: true })]) {
+      try { await dispose(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw new AggregateError(errors, "Group fixture cleanup failed");
+  });
+  ports = await hubComposePorts();
+  const { memberPort, webPort } = ports;
   const origin = `https://hub.example.test:${webPort}`, group = randomUUID(), outsider = randomUUID();
   const colleague: DirectoryPerson = { key: { realm: "corp", objectId: randomUUID() }, login: "morgan", displayName: "Morgan Example", dn: "CN=Morgan,DC=example,DC=test", groups: [] };
   const people = [ADMIN, colleague]; let known = true, adminEligible = true, live = true;
@@ -53,7 +65,7 @@ async function rig(supported = true) {
   const confirmation = await initializer.prepareConfirmation(plan, { bindPassword: "test-bind-not-an-account" }); await initializer.commit(plan, confirmation.reference);
   const cfg = (yaml.load(readFileSync(join(home, "fleet.yaml"), "utf8")) as { hub: Record<string, unknown> }).hub;
   let deps!: HubHttpDeps, http!: ReturnType<typeof entry.createHubHttp>; const marks = vi.fn(() => vi.fn());
-  const create = createHubServerFactory({ home, components: { http: async () => ({ migrations: entry.migrations, createHubHttp(value) {
+  const create = createHubServerFactory({ home, components: { http: async () => ({ ...(roles?{roleSettingsV1:true as const}:{}), migrations: entry.migrations, createHubHttp(value) {
     deps = value; http = entry.createHubHttp(value, hubTxDatabase); return http;
   } }) }, createDirectory: () => directory, report: () => {}, log: () => {}, groupPermissionsReady: marks });
   service = await create(cfg, () => live); await service.start(); db = new Database(join(home, "hub/hub.sqlite"));
@@ -78,6 +90,8 @@ async function rig(supported = true) {
   const auditCount = () => (db!.prepare("SELECT COUNT(*) n FROM hub_audit").get() as { n: number }).n;
   return { home, cfg, db, directory, read, group, outsider, colleague, deps, http, service, marks, admin, path, call, signIn, readPolicy, proposal, save, auditCount,
     eligible, setEligibility: (answer: typeof eligibilityAnswer) => { eligibilityAnswer = answer; },
+    /** M-4150: the Hub holds no directory answer for this person (as after a settings save): their next check reads it. */
+    forget: (key: DirectoryPerson["key"]) => { db!.prepare("UPDATE hub_people SET status='unknown' WHERE person=?").run(`${key.realm}/${key.objectId}`); },
     unknown: () => { known = false; }, known: () => { known = true; }, disableAdmin: () => { adminEligible = false; }, fence: () => { live = false; } };
 }
 
@@ -92,6 +106,55 @@ async function manualAttempt(r: Awaited<ReturnType<typeof rig>>) {
 }
 
 describe("the complete group control on the actual Hub HTTPS factory", () => {
+  it("M3923 the composed group version callback selects the checked scalar reader", async () => {
+    const create = groupAuthorization.createHubGroupAuthorization;
+    let version: (() => number) | undefined;
+    vi.spyOn(groupAuthorization, "createHubGroupAuthorization").mockImplementation(options => {
+      version = options.version; return create(options);
+    });
+    const r = await rig(true, true), expected = r.deps.store.readVersion().revocationVersion;
+    expect(typeof version).toBe("function");
+    const full = vi.spyOn(r.deps.store, "read"), scalar = vi.spyOn(r.deps.store, "readVersion");
+    try {
+      expect(version!()).toBe(expected);
+      expect(scalar).toHaveBeenCalledTimes(1); expect(full).not.toHaveBeenCalled();
+    } finally { full.mockRestore(); scalar.mockRestore(); }
+  });
+  it("holds both group fixture sockets until real TLS startup and releases them on service close", async () => {
+    const factory = factoryModule.createHubServerFactory;
+    const competitors: ReturnType<typeof createNetServer>[] = [], ports: number[] = [], results: string[] = [];
+    vi.spyOn(factoryModule, "createHubServerFactory").mockImplementation(options => {
+      const mount = factory(options);
+      return Object.assign(async (...args: Parameters<typeof mount>) => {
+        const service = await mount(...args), start = service.start.bind(service);
+        service.start = async () => {
+          for (const listener of [args[0].memberListen, args[0].webListen] as { port: number }[]) {
+            const competitor = createNetServer(); competitors.push(competitor); ports.push(listener.port);
+            results.push(await new Promise<string>(resolve => {
+              competitor.once("error", error => resolve((error as NodeJS.ErrnoException).code ?? "unknown"));
+              competitor.listen(listener.port, "127.0.0.1", () => resolve("bound"));
+            }));
+          }
+          expect(results).toEqual(["EADDRINUSE", "EADDRINUSE"]);
+          await start();
+        };
+        return service;
+      }, { drain: mount.drain });
+    });
+    try {
+      const r = await rig();
+      expect(new Set(ports).size).toBe(2);
+      expect((await r.readPolicy()).state).toBe("never-enabled");
+      await r.service!.close();
+      for (const port of ports) {
+        const probe = createNetServer();
+        try { await new Promise<void>((resolve, reject) => { probe.once("error", reject); probe.listen(port, "127.0.0.1", resolve); }); }
+        finally { if (probe.listening) await new Promise<void>(resolve => probe.close(() => resolve())); }
+      }
+    } finally {
+      for (const competitor of competitors) if (competitor.listening) await new Promise<void>(resolve => competitor.close(() => resolve()));
+    }
+  });
   it("starts off, exposes only the configured admin's editor, and keeps eligible no-action sign-in open", async () => {
     const refreshed = vi.spyOn(HubServer.prototype, "refreshAuthorization");
     const r = await rig(), other = await r.signIn(r.colleague.login);
@@ -221,22 +284,74 @@ describe("the complete group control on the actual Hub HTTPS factory", () => {
     r.setEligibility(refuse); await expect(attempt.claim()).rejects.toThrow();
     expect(r.deps.store.read().fleets).toEqual([]); expect(r.db!.prepare("SELECT * FROM hub_group_resources").all()).toEqual([]);
   });
-  it("holds directory outages without mutation and suspends an existing manual fleet after authoritative ineligibility", async () => {
+  it("holds directory outages without mutation; an owner the directory disables is denied, not suspended, and works again once re-enabled (M-4143)", async () => {
     const r = await rig(); await r.save(await r.proposal()); const attempt = await manualAttempt(r);
     expect((await attempt.approve()).status).toBe(200); await attempt.claim();
     const original = r.eligible;
     r.setEligibility(key => key.objectId === r.colleague.key.objectId
       ? Promise.resolve({ eligible: true, person: { ...r.colleague, key: ADMIN.key } }) : original(key));
+    r.forget(r.colleague.key); // M-4150: the owner check reads the kept answer; each step here is a fresh directory answer
     await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).rejects.toThrow();
     expect(r.deps.groups!.resourceState(attempt.resource)).toMatchObject({ state: "active" });
     let reason: "unavailable" | "disabled" = "unavailable";
     r.setEligibility(key => key.objectId === r.colleague.key.objectId
       ? Promise.resolve({ eligible: false as const, reason }) : original(key));
+    r.forget(r.colleague.key); // M-4150: the owner check reads the kept answer; each step here is a fresh directory answer
     await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).rejects.toThrow();
     expect(r.deps.groups!.resourceState(attempt.resource)).toMatchObject({ state: "active" });
     reason = "disabled";
+    r.forget(r.colleague.key); // M-4150: the owner check reads the kept answer; each step here is a fresh directory answer
     await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).rejects.toThrow();
-    expect(r.deps.groups!.resourceState(attempt.resource)).toMatchObject({ state: "suspended" });
+    // M-4143 (the user, 12-04; a deliberate change to the #3298 rule): the directory is the authority on the person, so
+    // a disabled owner is refused while disabled but leaves no standing suspension for an administrator to clear.
+    expect(r.deps.groups!.resourceState(attempt.resource)).toMatchObject({ state: "active" });
+    r.setEligibility(original);
+    r.forget(r.colleague.key); // M-4150: the owner check reads the kept answer; each step here is a fresh directory answer
+    await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).resolves.toBeTruthy();
+    expect(r.deps.groups!.resourceState(attempt.resource)).toMatchObject({ state: "active" });
+  });
+  it("M-4150 B: on the real factory, group checks read the kept AD group facts: one directory read, then none until the admin check", async () => {
+    const r = await rig(); await r.save(await r.proposal());
+    r.read.mockClear();
+    for (let i = 0; i < 3; i++) expect((await r.call(r.admin, "GET", "/hub/v1/me/welcome")).json).toMatchObject({ mode: "enabled", chat: { state: "allow" } });
+    expect(r.read).toHaveBeenCalledTimes(1);
+    expect((await r.call(r.admin, "POST", "/hub/v1/admin/people/check", { person: `${ADMIN.key.realm}/${ADMIN.key.objectId}` })).json).toEqual({ eligible: true, sessionsEnded: 0 });
+    expect(r.read).toHaveBeenCalledTimes(2);
+    expect((await r.call(r.admin, "GET", "/hub/v1/me/welcome")).json).toMatchObject({ chat: { state: "allow" } });
+    expect(r.read).toHaveBeenCalledTimes(2);
+  });
+  it("M-4150: management requests and a manual Fleet owner's checks read kept answers: no directory eligibility read", async () => {
+    const r = await rig(); await r.save(await r.proposal()); const attempt = await manualAttempt(r);
+    expect((await attempt.approve()).status).toBe(200); await attempt.claim();
+    const original = r.eligible; let calls = 0;
+    r.setEligibility(async key => { calls++; return original(key); });
+    for (const path of ["/hub/v1/admin/group-policy", "/hub/v1/admin/overview", "/hub/v1/admin/session-limits", "/hub/v1/admin/enrolment-codes"])
+      expect([path, (await r.call(r.admin, "GET", path)).status]).toEqual([path, 200]);
+    for (let i = 0; i < 3; i++) await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).resolves.toMatchObject({ source: "manual" });
+    expect(calls).toBe(0);
+    // Disabled in the directory: the kept answer stands until the Hub re-checks the owner; then denied, not suspended.
+    r.setEligibility(async key => { calls++; return key.objectId === r.colleague.key.objectId ? { eligible: false as const, reason: "disabled" as const } : original(key); });
+    await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).resolves.toMatchObject({ source: "manual" });
+    expect(calls).toBe(0);
+    await r.http.checkPerson!(r.colleague.key);
+    expect(calls).toBe(1);
+    await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).rejects.toThrow();
+    expect(r.deps.groups!.resourceState(attempt.resource)).toMatchObject({ state: "active" });
+    expect(calls).toBe(1);
+    // Fable R1 (#4802): asking a kept-disabled owner's agents again and again is no new directory answer. The row keeps its
+    // check time, so the 12-hour refresh still reads the owner, and once the directory re-enables them their agents work
+    // again with no sign-in and no administrator step.
+    const id = `${r.colleague.key.realm}/${r.colleague.key.objectId}`, due = Date.now() - HUB_ELIGIBILITY_REFRESH_MS - 1_000;
+    const row = () => r.db!.prepare("SELECT status, last_checked_at AS at FROM hub_people WHERE person=?").get(id) as { status: string; at: number };
+    r.db!.prepare("UPDATE hub_people SET last_checked_at=? WHERE person=?").run(due, id);
+    const reported = vi.spyOn(r.http, "recordIneligible");   // Prism (#4802): a kept refusal is reported by nobody
+    for (let i = 0; i < 3; i++) await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).rejects.toThrow();
+    expect([row(), calls, reported.mock.calls.length]).toEqual([{ status: "disabled", at: due }, 1, 0]);
+    r.setEligibility(async key => { calls++; return original(key); });
+    expect(await r.http.refreshEligibility!()).toBe(1);
+    expect([row().status, calls]).toEqual(["active", 2]);
+    await expect(r.deps.groups!.check(attempt.resource, { requestId: randomUUID(), current: () => true })).resolves.toMatchObject({ source: "manual" });
+    expect(calls).toBe(2);
   });
   it.each(["resolve", "reject"])("shares four physical manual eligibility slots across factory checks until %s settlement", async mode => {
     const r = await rig(); await r.save(await r.proposal()); const attempt = await manualAttempt(r);
@@ -244,7 +359,7 @@ describe("the complete group control on the actual Hub HTTPS factory", () => {
     const original = r.eligible, release = gate<boolean>(); let entered = 0, live = true;
     r.setEligibility(async key => { entered++; await release.promise;
       if (mode === "reject") throw Error("inert directory failure"); return original(key); });
-    r.read.mockClear();
+    r.read.mockClear(); r.forget(r.colleague.key); // M-4150: no kept answer, so each check reads the directory
     const before = r.auditCount(), check = (current = () => true) => r.deps.groups!.check(attempt.resource,
       { requestId: randomUUID(), current }).then(value => value.source, error => error);
     const work = Array.from({ length: 4 }, (_, i) => check(i === 0 ? () => live : () => true));
@@ -303,5 +418,71 @@ describe("the complete group control on the actual Hub HTTPS factory", () => {
     await r.service!.close();
     await expect(r.deps.groupHttp!.control.read({ requestId: randomUUID(), current: () => true,
       requireAdmin: async () => ({ kind: "directory", person: ADMIN.key, sessionId: "admin" }) })).rejects.toThrow("unavailable");
+  });
+});
+
+it.each(["group","team"] as const)("M3259 fresh role Hub root enables own %s over HTTPS and the member can join and quick-pair",async kind=>{
+ const r=await rig(true,true);expect(r.admin.view.features).toContain("role-settings-v1");
+ r.read.mockImplementation(async person=>({kind:"complete",person,groups:[r.group],observedAt:Date.now()}));
+ const next=await r.proposal();
+ if(kind==="team"){
+  const id=randomUUID(),root=`${ADMIN.key.realm}/${ADMIN.key.objectId}`,member=`${r.colleague.key.realm}/${r.colleague.key.objectId}`;
+  r.db!.prepare("INSERT INTO hub_teams VALUES(?,1,'Fixture','corp','','',?,0,0,0)").run(id,root);
+  for(const person of [root,member])r.db!.prepare("INSERT INTO hub_team_members VALUES(?,?,'Person','person','')").run(id,person);
+  next.groups=[];next.teams=[{teamId:id,name:"Fixture",allow:["pair_fleet"],maxFleets:2}];
+ }
+ await r.save(next); // Both preview and save must return 200, with fresh root-owned writer proofs.
+ const browser=await r.signIn(r.colleague.login),welcome=await r.call(browser,"GET","/hub/v1/me/welcome");
+ expect(welcome.status).toBe(200);expect(welcome.json).toMatchObject({mode:"enabled",connect:{state:"allow",maxFleets:2}});
+ // This is the same admission operation used by company joining, not a fabricated welcome label.
+ const permit=await r.deps.groups!.prepareEnrollment({kind:"fleet",id:randomUUID(),revision:1,owner:r.colleague.key},{requestId:randomUUID(),current:()=>true});
+ expect(permit.maxFleets).toBe(2);expect(()=>permit.assertCurrent()).not.toThrow();
+ expect((await r.call(browser,"POST","/hub/v1/quick-pairing",{label:"Synthetic laptop"})).status).toBe(200);
+});
+
+// S-300 (leader 12/5): what one person can do, and from where — read-only, admin-only, kept answers only.
+describe("S-300 one person's permissions on the actual Hub HTTPS factory", () => {
+  const PERMS = "/hub/v1/admin/people/permissions", id = (k: { realm: string; objectId: string }) => `${k.realm}/${k.objectId}`;
+  const state = (r: Awaited<ReturnType<typeof rig>>) => JSON.stringify(["hub_audit", "hub_sessions", "hub_people", "hub_people_groups", "hub_group_policy"]
+    .map(t => r.db!.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()));
+  it("names the allowed-list group behind each self-service ability, from the kept answer; an outsider gets none", async () => {
+    const r = await rig(); await r.save(await r.proposal());
+    expect((await r.call(r.admin, "GET", "/hub/v1/me/welcome")).json.chat.state).toBe("allow");   // keeps the admin's groups
+    const me = await r.call(r.admin, "POST", PERMS, { person: id(ADMIN.key) });
+    expect(me.status).toBe(200);
+    expect(me.json).toMatchObject({ ok: true, facts: "complete",
+      chat: { outcome: "allow", sources: [{ kind: "list-group", objectId: r.group, dn: "CN=Hub Members,DC=example,DC=test" }] },
+      share: { outcome: "allow" }, connect: { outcome: "allow", maxFleets: 2 } });
+    const other = await r.signIn(r.colleague.login);
+    expect((await r.call(other, "GET", "/hub/v1/me/welcome")).status).toBe(200);
+    const them = await r.call(r.admin, "POST", PERMS, { person: id(r.colleague.key) });
+    expect(them.json).toMatchObject({ facts: "complete", chat: { outcome: "deny", sources: [] }, connect: { outcome: "deny", sources: [] } });
+  });
+  it("no kept answer: can't tell (unknown), and it never reads the directory to find out", async () => {
+    const r = await rig(); await r.save(await r.proposal()); r.forget(r.colleague.key); r.read.mockClear();
+    const them = await r.call(r.admin, "POST", PERMS, { person: id(r.colleague.key) });
+    expect(them.json).toMatchObject({ facts: "unknown", chat: { outcome: "unknown", sources: [] } });
+    expect(r.read).not.toHaveBeenCalled();
+  });
+  it("never writes, signs anyone out or reads the directory (sessions, people, kept groups, audit and policy unchanged)", async () => {
+    const r = await rig(); await r.save(await r.proposal());
+    const other = await r.signIn(r.colleague.login); await r.call(r.admin, "GET", "/hub/v1/me/welcome"); await r.call(other, "GET", "/hub/v1/me/welcome");
+    let eligibility = 0; const original = r.eligible; r.setEligibility(async key => { eligibility++; return original(key); });
+    r.read.mockClear(); const before = state(r);
+    for (const who of [ADMIN.key, r.colleague.key, { realm: "corp", objectId: randomUUID() }])
+      expect((await r.call(r.admin, "POST", PERMS, { person: id(who) })).status).toBe(200);
+    expect(state(r)).toBe(before);
+    expect(r.read).not.toHaveBeenCalled(); expect(eligibility).toBe(0);
+    expect((await r.call(other, "GET", "/hub/v1/session")).json.signedIn).toBe(true);
+  });
+  it("refuses a member, a signed-out caller, a wrong CSRF token, another origin, GET and a malformed body", async () => {
+    const r = await rig(), other = await r.signIn(r.colleague.login), body = { person: id(ADMIN.key) };
+    expect((await r.call(other, "POST", PERMS, body)).status).toBe(403);
+    expect((await r.call(null, "POST", PERMS, body)).status).toBe(401);
+    expect((await r.call(r.admin, "POST", PERMS, body, { "X-AgEnD-Hub-CSRF": "wrong" })).status).toBe(403);
+    expect((await r.call(r.admin, "POST", PERMS, body, { Origin: "https://other.example.test" })).status).toBe(403);
+    expect((await r.call(r.admin, "GET", PERMS)).status).toBe(405);
+    for (const bad of [{}, { person: 1 }, { person: id(ADMIN.key), extra: 1 }, { person: "not-a-person" }])
+      expect((await r.call(r.admin, "POST", PERMS, bad)).status).toBe(400);
   });
 });

@@ -274,3 +274,284 @@ The binaries were 2.1.319 (sha256 `dabafec82ca1319fa43d8be36a10fc61b1d11821cb98a
   - The answer was one-shot, so the scan never sent it again. It then read the menu's own `❯` row as ready, and the runtime scanner skipped the claimed prompt too: deliveries stayed blocked, but the agent sat on the prompt until a person pressed Escape.
   - The fix: the answer is `retrySafe` (Escape is the prompt's own "resume" or "dismiss", and both keep the conversation). It is sent again while the same exact prompt is still up, at most 3 sends in all and each at least 1 s after the last. No answered dialog still on screen passes the startup ready check. Fixed, `live.mts` passed 8 of 8 launches of the focus case (four each on 2.1.322 and 2.1.319); the pass test now accepts one to three Escapes and checks that the prompt is gone.
   - Fixtures `tests/fixtures/claude-2.1.322-cold-resume-live-*.pane.txt`, held by `tests/claude-cold-resume-retry-2322.test.ts`.
+
+## 2.1.323 → 2.1.325: no detector change (2026-11-14, M-3113)
+
+The binaries were 2.1.323 (sha256 `604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e`) and 2.1.325 (sha256 `0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf`). Both are byte-identical to the host's `~/.local/share/claude/versions` copies; the host had already self-updated to 2.1.325. The daily precheck said MAJOR (hard=1).
+
+- **Passes:** `OLD=323 NEW=325 PORT=18325`, pass1 and extra–extra6. Host tmux sessions were unchanged before and after. All 62 captures and the error frames are read the same by the production predicates, except `132-danger-fast`.
+- **`132-danger-fast`** is the known instant Down+Enter race. I repeated it six times per version (`rep-danger.sh`, not committed): both versions keep the cursor on **No** and drop the Enter (12/12). The production "confirm No" entry's follow-up Enter then answers it on both, and the command does not run (4/4).
+- **The precheck's hard hit is changelog prose.** "a wait chosen in the usage limit menu silently moving to a later reset…" is a 2.1.325 changelog line. The other new strings are changelog lines or internal schema descriptions.
+- **The "gone" strings:**
+  - "Yes, and manually approve edits" and "resume the wrong conversation" were 2.1.323 changelog lines.
+  - "Resume this session with" is still printed on exit. It is now part of a template string the precheck's prompt extraction does not split out. AgEnD does not read it.
+- **`Enter to confirm` 3 → 1:**
+  - In both versions the live footers are composed from parts, so the literal appears only in a bun helper string and in changelog prose.
+  - The composed footers on AgEnD's path still read the same: the resume picker, the confirm dialogs and the cold-resume prompt (below).
+- **Literals** (`predlits.py`, 325 checked, 90 in the binaries): 14 counts moved, all in embedded changelog lines or generic words. That includes "Background work is running" 3 → 2 and "launch after" 3 → 2, whose live dialog strings are unchanged.
+- **Visible but not on a detector:**
+  - The bypass footer gains "· ← for agents".
+  - The `/effort` line shows on more frames; it is matched by shape in `CLAUDE_LIVE_TAIL`.
+  - The OAuth URL asks one more scope (`user:privacy_consents:write`).
+- **Cold-resume prompt, live** (`cold-resume/live.mts`, 325 cases added): `325-lookup`, `325-summary-lookup` and `325-summary-newfocus` PASS 3/3. The prompt was seen, Escape was sent, history was kept and the prompt was gone.
+- **Fixtures:** `tests/fixtures/claude-2.1.325-*.pane.txt`, held by `tests/claude-2.1.325-surfaces.test.ts` (27 tests). They are the 33 screens of the 2.1.322 set, each from the same capture of this pass, plus the two live cold-resume frames.
+  - The file-send card fixtures are not re-made. That card cannot be reached offline (see `scripts/manual/claude-2317-file-send/README.md`), and its literals are unchanged.
+
+## 2.1.325 → 2.1.326: the resume menu and the retry row (2026-11-17)
+
+The binaries were 2.1.325 (sha256 `0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf`) and 2.1.326 (sha256 `b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37`, byte-identical to the host's `~/.local/share/claude/versions/2.1.326`). The host had already self-updated to 2.1.326. The daily precheck said MAJOR (hard=18). This first PR covers the two changes that broke AgEnD on the live fleet; the sign-in screens and the full fixture set follow in a second one.
+
+- **Passes:** `OLD=325 NEW=326 PORT=18326`, pass1 and extra–extra6. The host's tmux server kept its one session throughout.
+- **The resume-from-summary menu's third row is now "Don't ask again"** (was "Don't ask me again"). `claudeResumeMenuState` then saw an unknown row under the menu, so the menu read as no menu at all: not answered, not held, and the startup scan reported ready with it still up.
+  - The menu is server-gated (`tengu_gleaming_fair`, a session at least 70 minutes old with at least 100k tokens), so pass1–extra6 never show it.
+  - `cold-resume/resume-menu.mts` (new) runs AgEnD's real startup scan against it. It uses the cold-resume rig (`rig.sh up 326`), the production launch with `--continue`, a backdated 180k-token session and the flag served by the rig's proxy.
+  - Before the fix: `325-menu` PASS; `326-menu` FAIL (ready, no key, the menu still up).
+  - After the fix: `325-menu`, `326-menu` and `326-menu-80` PASS. Each time the menu was seen, Down and Enter were sent, the full session was kept and nothing was compacted.
+  - **Fail-safe:** any other numbered third row is now still read as the menu, held for a person (no key, delivery blocked) and never answered.
+- **The API-retry row is lower-case:** `✻ 429 … · retrying in 4s · attempt 5/10` (was "Retrying in"). It reads `· retrying… · attempt n/m` when the renderer's wait is zero (`b===0`).
+  - The busy pattern was case-sensitive, so a retrying turn could look idle. The 429/5xx/401/403 notices use `/i` and still matched the "in Ns" form.
+  - The no-wait form never showed in 350 frames sampled every 0.2 s (`retry-fast.sh`, not committed): the row moves on within the tick. Its fixture is the real 429 frame with only the wait replaced.
+- **Fixtures:** `tests/fixtures/claude-2.1.326-*.pane.txt`: the menu at 160 and 80 columns, the screen after Down and Enter, the 429/401/500 and generic-attempt retry rows (production launch), and the no-wait row. They are held by `tests/claude-2.1.326-surfaces.test.ts`. Paths in the frames are normalised to `/tmp/agend-audit/…`.
+
+## 2.1.325 → 2.1.326, part 2: sign-in screens, the queue marker and the full set (2026-11-17)
+
+Part 1 (the resume menu and the retry row) is its own section. Same binaries and the same passes.
+
+- **Classification:** all 62 captures, the gateway pair and the error frames now read alike under the production predicates, except the two known timing races:
+  - `123-mcp-enter-fast`: 2.1.326 took the instant Enter on the trust dialog as `No, exit`, while 2.1.325 dropped it. AgEnD never sends a bare Enter there; its trust entries move and check the cursor first, and production pre-trusts the folder.
+  - `132-danger-fast`: the instant Down+Enter race; this time 2.1.326 kept the menu on No.
+
+  Before the fixes below, `03-oauth-url` also differed: 2.1.326's sign-in screen read as nothing.
+- **The OAuth sign-in screen was redrawn.** "Browser didn't open? Use the URL below to sign in" (was "url"). The paste prompt is a label, `Paste code here if prompted`, over a boxed input, with `Esc to go back` as the last row. It was `Paste code here if prompted >`, which `claudeLoginScreenActive` anchored on.
+  - Now both shapes are recognised: the footer, then only the box and blank rows up to the label, and the URL above it.
+  - The plain-terminal `claude auth login` still prints `Paste code here if prompted > `, so the dashboard and Runtime sign-ins are unaffected.
+- **Cloud gateway** (user settings `forceLoginMethod: "gateway"` + a loopback `forceLoginGatewayUrl`, then `/login`; `gw.sh`, not committed):
+  - The URL screen's footer is composed from key hints: `Enter to connect · Esc to go back` (was `Press Enter to connect · Esc for other login methods`).
+  - The login-method menu that Esc returns to now ends with `Esc to cancel` under its options.
+  - Both are recognised now, along with the older footers.
+- **The native queue's marker** is a `⎿` row: `  ⎿  Queued · ctrl+x ctrl+s to send now` (was `  ctrl+x ctrl+s to send now`). The queue walk skipped it as a tip row, so `InputBox.queued` was lost.
+  - Delivery still proved itself by its unique id or its text on screen.
+  - The marker is now checked before the tip skip.
+- **`esc to interrupt` under the statusline:** 2.1.326 shows it in a running turn's footer even with AgEnD's statusline. The busy test is the spinner's slot, not the footer (#1239), so nothing changes.
+- **Cold-resume prompt, live** (`cold-resume/live.mts`, 326 cases added): `326-lookup`, `326-summary-lookup` and `326-summary-newfocus` all PASS. Each time the prompt was seen, Escape was sent, the history was kept and the prompt was gone.
+- **Fixtures:** `tests/fixtures/claude-2.1.326-*.pane.txt`, held by `tests/claude-2.1.326-screens.test.ts` (32 tests).
+  - The 33 screens of the 2.1.325 set, each from the same capture of this pass (`bypass-dialog-cursor-accept` from capture 92), the two live cold-resume frames, and the gateway URL screen and login-method menu.
+  - The queued-transcript fixture is not re-made: the transcript record types are unchanged.
+  - Paths are normalised to `/tmp/agend-audit/…`.
+- **Mutation checks:** reverting the OAuth shape, the gateway footer, the login-menu footer or the queue marker each turns the screens test red.
+
+## 2.1.326 → 2.1.327: no detector change (2026-11-18, M-3336)
+
+The binaries were 2.1.326 (sha256 `b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37`) and 2.1.327 (sha256 `343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9`, byte-identical to the host's `~/.local/share/claude/versions/2.1.327`). The host had already self-updated to 2.1.327. The daily precheck said MAJOR (hard=9, hinted=0).
+
+- **Passes:** `OLD=326 NEW=327 PORT=18327`, pass1 and extra–extra7. The host's tmux server was never used (private sockets only).
+- **Classification:** all 72 captures (62 from pass1–extra6, 8 from extra7, the gateway pair) and the 30 error frames read alike under the production predicates, except `132-danger-fast`. That is the known timing race, and `danger-probe.sh` (new) shows it is the same on both versions:
+  - Down+Enter in one burst the instant the menu paints: the cursor moves to No and the Enter is dropped, 4/4 on 2.1.326 and 4/4 on 2.1.327 (this run's pass happened to catch 2.1.326 taking it).
+  - AgEnD's cadence (Down, 200 ms, Enter): declined, 4/4 on each. After a 0.5 s or 1 s wait: 8/8 on each.
+  - A menu left on No is confirmed by AgEnD's next poll with Enter (`confirm No`), never Down again.
+- **The precheck's new prompt strings are not AgEnD screens:**
+  - `No, keep connecting` is the IDE auto-connect toggle (`/config`, `--ide`).
+  - `No, keep the limit` and `Press Enter to confirm again.` are the spend-limit menu (`/rate-limit-options`).
+  - `No, keep plan` and `No, keep running` are "Stop ultraplan?".
+  - `Retrying in 0s` and `Yes, and switch to default (ask each time) for this session` occur only in the embedded changelog prose.
+  - `Usage limit reset. Re-running` left the binary only because the workflow pause notice became a template (`` `${…?"Continuing on this login":"Usage limit reset"}. Re-running ${n} waiting …` ``). The `Usage limit reset · Continuing automatically` note that `Daemon.USAGE_LIMIT_RESET` reads is unchanged.
+- **The resume footer count (`Enter to confirm`, 1 → 3)** is the spend-limit menu's two new strings, not the resume menu. The menu is unchanged and live-tested below.
+- **Arrow keys "stop at No instead of wrapping"** (2.1.327 changelog). `extra7.sh` (new) presses past both ends of the Bash permission prompt and the "Switch model?" confirmation. Both versions behave alike: on the permission prompt, Up from `1. Yes` lands on `4. No` and Down past No stays on it. On the switch confirmation, two Downs and then two Ups each leave the cursor on `1. Yes` on both versions. AgEnD's own `/model` answer presses Up only from a verified `2.` and re-reads the screen after each key (`Daemon.answerOwnSwitchDialog`).
+  - AgEnD never relies on a wrap. Its automatic keys are Down from a verified cursor (trust, Bypass, the dangerous-command menu, the resume menu), and a remote card walks one verified step at a time, never past a list's ends (`remote-card-answer.ts`). No AgEnD path types a number into a prompt.
+- **"Switch model?" (#1690)** shows `Enter to confirm · Esc to cancel` under its options on both versions. `claudeSwitchDialog` allows up to three rows under the pair, so it reads the screen as before (kind, target, cursor), and the runtime table holds it.
+- **Indentation:** 2.1.327 draws dialog bodies two columns in (2.1.326: three). Every predicate already allows any leading whitespace.
+- **Cold-resume prompt, live** (`cold-resume/live.mts`, 327 cases added): `327-lookup`, `327-summary-lookup`, `327-summary-newfocus` and `327-summary-newfocus-80` all PASS, as do `326-lookup` and `326-summary-newfocus` on the same rig (`rig.sh up 327`). Each time the prompt was seen, Escape was sent, the history was kept and the prompt was gone. `327-summary-newfocus` needed the retrySafe second Escape (#3589).
+- **Resume-from-summary menu, live** (`cold-resume/resume-menu.mts`, 327 cases added): `326-menu`, `327-menu` and `327-menu-80` PASS. Each time the menu was seen, Down and Enter were sent, the full session was kept and nothing was compacted.
+- **Fixtures:** `tests/fixtures/claude-2.1.327-*.pane.txt`, held by `tests/claude-2.1.327-screens.test.ts` (40 tests):
+  - the screens of the 2.1.326 set, each from the same capture of this pass (`bypass-dialog-cursor-accept` from capture 92);
+  - the live cold-resume and resume-menu frames;
+  - the retry rows (the generic first-attempt row from 0.2 s frames, `retry-fast.sh`, not committed; the no-wait row is the real 429 frame with only the wait replaced, as for 2.1.326);
+  - the gateway pair (`gw.sh`, not committed);
+  - new: `switch-model-opus` and `bash-permission-down-past-end`.
+  - Paths are normalised to `/tmp/agend-audit/…`, including the project key in "Earlier messages are saved in …".
+- **Shipped ledger:** `src/cli-audited.ts` lists 2.1.326 and 2.1.327, so the dashboard's Update for Claude goes to 2.1.327. The ledger test requires the Windows Runtime pin to be the newest audited release, so `src/runtime-cli-install.ts` moves to 2.1.327 too. Each integrity there is the registry's (`npm view … dist.integrity`), and each matches a tarball downloaded with `npm pack` (sha512). The same two packages as 2.1.325, no dependencies, and `claude.exe` at the same path. The signer is still verified at install.
+
+## 2.1.328 → 2.1.329: no detector change (2026-11-20, M-3477)
+
+The binaries were 2.1.328 (sha256 `a982d38030b97e750848add2cbb2df6d9a70d5544a22ca9b216a349ba25865e8`) and 2.1.329 (sha256 `30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d`), both byte-identical to the host's `~/.local/share/claude/versions/`. The host had already self-updated to 2.1.329. The daily precheck said MAJOR (hard=10, hinted=0).
+
+- **Passes:** `OLD=328 NEW=329 PORT=18329`, pass1, extra–extra7, `danger-probe.sh` and `trust-hooks.sh` (new). The host's tmux server was never used (private sockets only).
+  - Keep `AUDIT_DIR` out of any folder whose `package.json` says `"type": "module"`: the generated `statusline.js` is CommonJS, and under such a folder it fails, so every capture loses its statusline row. A `{"type":"commonjs"}` `package.json` in `AUDIT_DIR` avoids it.
+- **Classification:** all 72 captures read alike under the production predicates on both versions, except `132-danger-fast`, the known timing race. `danger-probe.sh` shows it is the same on both: Down+Enter in one burst leaves the cursor on No, 4/4 on each; AgEnD's cadence (Down, 200 ms, Enter) declines, 4/4 on each; 8/8 after a 0.5 s or 1 s wait.
+- **The precheck's new prompt strings are not AgEnD screens:**
+  - `Press Enter to open the sign-in page in your browser, or Ctrl+C to cancel.` is a new step of the organization gateway's identity-provider sign-in (`[gateway-idp]`, `hybrid_gateway_idp_sign_in`), shown only under enterprise managed hybrid settings. A person finishes that sign-in. No startup or runtime table answers it (`Press Enter to continue` is gated by `claudeSecurityNotesActive`).
+  - `continue the conversation here. Start a new conversation.`, `resume this conversation, …`, `resume the session that created …` and `resume the session from a URL …` are multi-organization refusals (a session that ran under another organization, or a URL resume under an organization sign-in). They are messages, not prompts.
+  - `continue this conversation here. To send/teleport a new conversation, …` is `/send-to-project`'s refusal text.
+  - `retrying in ~60s` is an auth debug-log line (proactive token refresh).
+- **Literal counts (`predlits.py`):** 333 checked, 90 in the binaries, 15 counts changed. `Start a new conversation` (2 → 6) and `Cloud gateway` (97 → 101) are the strings above. `claude auth login`, `auth token` and `Not logged in` are new sign-in and gateway help. `to navigate` (18 → 19) is a question dialog's `Tab/Arrow keys to navigate`. `fresh machine` (0 → 1) is embedded changelog prose. No predicate text disappeared.
+- **Trust dialog (2.1.329 changelog: it names where a folder's hooks are declared):** `trust-hooks.sh` (new) opens a folder whose `.claude/settings.json` declares a SessionStart hook. 2.1.329 adds one line, `⚠ This folder configures hooks that can run commands without asking, declared in .claude/settings.json`. At 160 and 80 columns it is read and answered exactly as the plain trust dialog (cursor on `No, exit`: Down). The hook never ran (the folder was never trusted).
+- **Cold-resume prompt, live** (`cold-resume/live.mts`, 328 and 329 cases added): `328-lookup`, `329-lookup`, `329-summary-lookup`, `328-summary-newfocus`, `329-summary-newfocus` and `329-summary-newfocus-80` all PASS. Each time the prompt was seen, Escape was sent, the history was kept and the prompt was gone.
+- **Resume-from-summary menu:** not reached on 2.1.328 or 2.1.329. From 2.1.328 its gate is `tengu_gleaming_fair_reuse` alone, and it opens only when a precomputed summary exists (otherwise `skipped_no_summary`). The rig has none, so the backdated session resumed straight away with the history kept and nothing compacted (`resume-menu.mts`, 328 and 329 cases). `327-menu` on the same rig still PASSes. The menu's literals are unchanged, and 2.1.327's fixtures keep pinning its screen.
+- **Cloud gateway URL step:** the rig did not reach it on either version (a `gatewayUrl` in the user settings no longer opens it from `/login`). Its predicate literals are unchanged, and 2.1.327's fixtures keep pinning it.
+- **Fixtures:** `tests/fixtures/claude-2.1.329-*.pane.txt`, held by `tests/claude-2.1.329-screens.test.ts` (36 tests):
+  - the screens of the 2.1.327 set, each from the same capture of this pass, except the gateway pair, the resume-summary menu and the generic first-attempt retry row (above);
+  - `mcp-approval` from the first run of this audit, because the clean rerun's fixed 4 s wait missed the dialog on both versions;
+  - new: `trust-hooks` and `trust-hooks-80`.
+  - Paths are normalised to `/tmp/agend-audit/…`.
+- **Mutation check:** a trust accept row that no longer matches turns the trust tests red, including the new hooks one.
+- **Shipped ledger (dev):** `src/cli-audited.ts` adds 2.1.328 (on the maintainer's ledger, not shipped until now) and 2.1.329, so the dashboard's Update for Claude goes to 2.1.329. The Windows Runtime pin (`src/runtime-cli-install.ts`) moves to 2.1.329: the same two packages, no dependencies, `claude.exe` at the same path; each integrity is the registry's and was checked against its downloaded tarball. The same change catches up the other shipped lag: Antigravity 1.5.12 and 1.5.13 (pin 1.5.13 from the windows_amd64 manifest, the 236040344-byte file checked against its sha512) and OpenCode 1.19.6 (its three packages' integrities checked the same way). Main has no shipped ledger.
+
+## 2.1.329 → 2.1.330: the file-send lead row and the usage-limit note (2026-11-21, M-3501)
+
+The binaries were 2.1.329 (sha256 `30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d`) and 2.1.330 (sha256 `f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb`), both byte-identical to the host's `~/.local/share/claude/versions/`. The host had already self-updated to 2.1.330. The daily precheck said MAJOR (hard=3).
+
+- **Passes:** `OLD=329 NEW=330 PORT=18330`, pass1, extra–extra7, `danger-probe.sh` and `trust-hooks.sh`, in an `AUDIT_DIR` with a `{"type":"commonjs"}` `package.json`. The host's tmux server was never used.
+- **Classification:** all 72 captures read alike under the production predicates on both versions, except `132-danger-fast`, the known race. `danger-probe.sh` gives the same outcome on both: 4/4 cursor on No for a burst, 4/4 declined at AgEnD's cadence, 8/8 after a wait.
+- **Detector change 1, the file-send card.** 2.1.330 rewrote the card's description. The lead row "This call sends <N> file(s) from this computer" / "to <connector>, which decides where to store …" is now "Allowing this sends a copy of 1 file" (or "a copy of <name>", or "copies of <N> files"), with an optional "(… outside this session's folders)", then "through Anthropic" / "to <connector>, a third-party app. Its terms and privacy policy apply.". That lead row is the only mark an ordinary file name gives the card (2.1.322's Gap A). Without it, a plain card was read as the dangerous-command prompt and answered No. `FILE_SEND_MARK` now also accepts a row that starts "Allowing this sends a copy of" or "Allowing this sends copies of <N> files". The 2.1.319–2.1.329 wording is still read. The live card needs a claude.ai connector, so the 2.1.330 fixtures are the 2.1.322 plain cards with the two lead rows rewritten from the 2.1.330 bundle (`tests/claude-file-send-card-2330.test.ts`).
+- **Detector change 2, the usage-limit note.** The transcript's informational note is now "Usage limit reached · set to continue automatically {when}" (and "Usage limit reached again · …"), with no " · esc to cancel" tail. To 2.1.329 it was "· continuing automatically {when} · esc to cancel". `CLAUDE_USAGE_LIMIT_PAUSE` reads both, with `{when}` still group 1, so the daemon's pause notice and `quotaPaused()` work again (`tests/claude-transcript-limits-2834.test.ts`). "Usage limit reset" (the end of a pause) is unchanged.
+- **The precheck's other hits are not AgEnD screens:**
+  - `Press Enter to try again, or ^C to stop. If that fails too, run …` and `press Enter to try now, or ^C to stop …` are the claude.ai connector check of `claude mcp`.
+  - `could not continue the previous session (…). Run claude --resume …` is the `--continue` exit message; only its neighbour changed.
+  - `resume the session that started it (…)` is tool-result text about a background MCP task.
+  - `… Run AGAIN …` is the watch skill's.
+- **OAuth screen:** 2.1.330 prints a short `https://claude.ai/oauth/authorize?<token>` and a "Hold Shift while selecting…" hint between the URL and the paste label. `claudeLoginScreenActive` still reads it as the sign-in (it looks for `oauth/authorize` within 13 rows of the paste label), and no AgEnD code parses the old URL's shape.
+- **Cold-resume prompt, live:** `329-lookup`, `330-lookup`, `330-summary-lookup`, `329-summary-newfocus`, `330-summary-newfocus` and `330-summary-newfocus-80` all PASS.
+- **MCP approval:** not re-captured. The pre-onboarded home now runs in auto mode, where neither version shows it. 2.1.329's fixture pins it.
+- **Fixtures:** `tests/fixtures/claude-2.1.330-*.pane.txt`, held by `tests/claude-2.1.330-screens.test.ts`, plus the two file-send cards above. The 2.1.330 busy-queued capture is registered in `tests/claude-queued-input-1169.test.ts`.
+- **Precheck manifest:** rebuilt, so the watch now also reads "Allowing this sends" and "set to continue".
+- **Shipped ledger (dev):** `src/cli-audited.ts` adds 2.1.330, and the Windows Runtime pin moves to 2.1.330: the same two packages, no dependencies, `claude.exe` at the same path, each integrity the registry's and checked against its downloaded tarball. Main has no shipped ledger.
+
+## 2.1.330 → 2.1.331: the cold-resume prompt loses its summary row (2026-11-24, M-3652)
+
+The binaries were 2.1.330 (sha256 `f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb`) and 2.1.331 (sha256 `4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1`), both byte-identical to the host's `~/.local/share/claude/versions/`. The host had already self-updated to 2.1.331. The daily precheck said MAJOR (hard=1): the cold-resume summary description, 2 → 0.
+
+- **Passes:** `OLD=330 NEW=331 PORT=18331`, pass1, extra–extra7, `danger-probe.sh` and `trust-hooks.sh`. The host's tmux server was never used.
+- **Classification:** all 70 captures read alike under the production predicates on both versions, except `122-danger-fast` and `132-danger-fast`, the instant-key races (a trust dialog that took the keys on 2.1.330's 122; the dangerous-command menu left on No on 2.1.331's 132). `danger-probe.sh` gives the same outcome on both: 4/4 cursor on No for a burst (confirmed by the next Enter), 4/4 declined at AgEnD's cadence, 8/8 after a 0.5 s or 1 s wait.
+- **The hard finding is a removed option, not a rewording.** The cold-resume component no longer takes `offersSummary`: the "Resume from summary" row and its description ("Claude writes a summary now, and you continue from it") are gone, with its compact refusal. Title, body, footer, the Resume and "Start a new conversation" rows and Escape (resume; dismiss on the idle trigger) are byte-identical. `coldResumeOptionsExact` already accepts the two-option prompt, so no detector change: live, `331-lookup` and `331-nolookup` PASS (Escape, one session, nothing compacted, history kept). `330-summary-lookup` and `330-summary-newfocus` still PASS, so the three-option grammar stays for hosts on 2.1.319–2.1.330. `sources.json` marks `COLD_RESUME_SUMMARY_DESCRIPTION` retired after 2.1.330, so the precheck lists it as expected-missing.
+- **The behaviour change behind a server flag.** Under `tengu_eager_brooks` (the flag that used to add the summary row), 2.1.331 compacts a cold `--continue` by itself before any prompt shows: `if (flag) { action: "compact"; resumeFromSummary() }`, gated on an expired cache, `autoCompactEnabled` and `idleCompaction`. AgEnD has nothing to answer and the agent comes back on a summary (`331-summary-lookup`, `-newfocus`, `-newfocus-80`: no prompt, `Conversation compacted`, keys []). With the user setting `idleCompaction: false` the prompt comes back and AgEnD's Escape keeps the context (`331-summary-noidle`: PASS).
+  - On 2026-11-24 no Claude profile on the host had the flag cached, and `tengu_amber_tally` was `{}`, so neither the prompt nor the auto-compact could fire.
+  - Decision (leader, M-3652): no settings change now. `claude-flag-watch.py` (next to `precheck.py`) runs in the daily watch and prints one WARN line per profile where the flag turns up; then AgEnD passes `idleCompaction: false` to Claude instances (decision B). The script is read-only and prints only the profile, the flag's name and whether it is on.
+- **The precheck's other hits are not AgEnD screens:**
+  - The `--resume` summary menu ("Resume from summary (instant, recommended)" / "Resume full session as-is" / "Don't ask again") is unchanged; the count 4 → 2 is the removed cold-resume row.
+  - `could not continue the previous session (…). Run claude --resume …` is byte-identical; only its neighbour changed.
+  - "Allow Claude in Chrome to …" was already in 2.1.330. "continue from your phone" is a new busy-only notification ("still working · /remote-control to continue from your phone", shown only while a turn runs); the busy test reads the spinner, never the footer. "resume this agent rather than launch it again" and the gone "Resume this session (above), then run" are model-facing text.
+- **MCP approval and file-send cards:** not re-captured (as 2.1.330). The file-send card's 2.1.330 wording is unchanged in the 2.1.331 bundle.
+- **Fixtures:** `tests/fixtures/claude-2.1.331-*.pane.txt` (the 2.1.330 set, each from its 2.1.331 capture, plus the live cold-resume lookup, nolookup, after-Escape and flag auto-compact frames), held by `tests/claude-2.1.331-screens.test.ts`. The busy-queued capture is registered in `tests/claude-queued-input-1169.test.ts`. Paths are rewritten to `/tmp/agend-audit`.
+- **Shipped ledger (dev):** `src/cli-audited.ts` adds 2.1.331, and the Windows Runtime pin moves to 2.1.331: the same two packages, no dependencies, `claude.exe` at the same path, each integrity the registry's and checked against its downloaded tarball. Main has no shipped ledger.
+
+## 2.1.331 → 2.1.332: no detector change (2026-11-25, M-3753)
+
+The binaries were 2.1.331 (sha256 `4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1`) and 2.1.332 (sha256 `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026`), both byte-identical to the host's `~/.local/share/claude/versions/`. The host had already self-updated to 2.1.332. The daily precheck said MAJOR (hard=3, hinted=2): no detector literal missing, 10 counts changed, and new prompt-like strings beside known literals.
+
+- **Passes:** `OLD=331 NEW=332 PORT=18332`, pass1, extra–extra7, `trust-hooks.sh` and `danger-probe.sh`. The host's tmux server was never used.
+- **Classification:** all 70 captures read alike under the production predicates on both versions, except `132-danger-fast`, the instant-key race. `danger-probe.sh` gives the same outcome on both: 4/4 cursor on No for a burst, 4/4 declined at AgEnD's cadence, 8/8 after a 0.5 s or 1 s wait. `predlits.py`: 92 of 355 predicate literals are in the binaries, none missing, 7 counts moved, all in prose.
+- **The one visible change on a captured screen:** the project MCP approval's footer reads `Enter to confirm · Esc to reject` (it was `… · Esc to cancel`). No AgEnD entry answers or holds that dialog (unanswered by design, default `Continue without using this MCP server`), and `CLAUDE_CONFIRM_FOOTER` is only used for the trust and Bypass dialogs, which still say `Esc to cancel`. The test pins the new footer.
+- **Cold-resume prompt:** unchanged. Live, `332-lookup`, `332-nolookup` and `332-summary-noidle` PASS (Escape, one session, nothing compacted, history kept). `332-summary-lookup` auto-compacts under `tengu_eager_brooks` with no prompt, as 2.1.331 did (the flag watch covers it).
+- **The precheck's hits are not AgEnD screens:**
+  - "Press Enter to check again / try now, or ^C to stop" (and "Press Enter to try again …"): the claude.ai connector wait, only capitalised (`press` → `Press`). AgEnD never adds connectors and matches none of it.
+  - `Claude Code exited: could not continue the previous session (…). Run claude --resume to pick a session, or start a new one.`: the exit line of a failed `--continue`, reworded around the same parts. No AgEnD pattern matches this text (`git grep` finds none).
+  - "I hit my usage limit while you were working, but it has reset now. Please continue from where you left off.": a list of texts Claude treats as automatic continuations (beside "My computer went to sleep …"), not a message the terminal sends. AgEnD reads usage-limit pauses from the transcript's records (#2834), never this text.
+  - "Press Esc to stop Claude while it's working. Turn computer use on or off …" and "… or type help and press Enter to go on without it.": computer use and the self-hosted runner wizard, not on AgEnD's path.
+- **Changelog items checked against AgEnD:**
+  - "Always deliver" on the prompt for held messages from other sessions, and the footer line while a flagged message has the session on another model: Claude's own messaging between its sessions, which AgEnD does not use (AgEnD delivers by typing into the pane). If that prompt ever showed, it is a selection card AgEnD holds for a person.
+  - The `PreSkillShellCommand` startup dialog: only on 2.1.331 and older, and only when a settings file names that hook event. AgEnD's `writeConfig` does not.
+  - MCP skills as `server:skill` in the `/` menu: AgEnD's MCP server offers no skills, and the slash commands AgEnD types (`/compact`, `/model`, …) are unchanged.
+- **Fixtures:** `tests/fixtures/claude-2.1.332-*.pane.txt` (the 2.1.331 set, each from its 2.1.332 capture, the live cold-resume frames, and the MCP approval), held by `tests/claude-2.1.332-screens.test.ts`. The busy-queued capture is registered in `tests/claude-queued-input-1169.test.ts`. Paths are rewritten to `/tmp/agend-audit` and `/tmp/cr332`.
+- **Shipped ledger (dev):** `src/cli-audited.ts` adds 2.1.332, and the Windows Runtime pin moves to 2.1.332: the same two packages, no dependencies, `claude.exe` at the same path, each integrity the registry's and checked against its downloaded tarball. Main has no shipped ledger.
+
+## 2.1.332 → 2.1.333: no detector change; the new sign-in refusal was not reached in the rig (2026-12-01, M-4043)
+
+The binaries were 2.1.332 (sha256 `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026`) and 2.1.333 (sha256 `d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b`), both byte-identical to the host's `~/.local/share/claude/versions/`. The host had already self-updated to 2.1.333. The daily precheck said MAJOR (hard=2, hinted=0): no detector literal missing, 13 counts changed, and 2 new prompt-like strings beside known literals.
+
+- **Passes:** `OLD=332 NEW=333 PORT=18333`, pass1, extra–extra7, `trust-hooks.sh` and `danger-probe.sh`. The host's tmux server was never used.
+- **Classification:** all 72 captures read alike under the production predicates on both versions, except `132-danger-fast`, the instant-key race (this time 2.1.333 kept the menu with the cursor on `No`, which AgEnD's next poll confirms). `danger-probe.sh` gives the same outcome on both: 4/4 cursor on No for a burst, 4/4 declined at AgEnD's cadence, 8/8 after a 0.5 s or 1 s wait. The screen diffs are spinner verbs, the mock's reply counter, paths, the auto-deny countdown and the footer hints (` · ← for agents`, `◐ medium · /effort`). `predlits.py`: 95 of 362 predicate literals are in the binaries, none missing, 13 counts moved (prose, reordered help, renamed code).
+- **Cold-resume prompt:** unchanged. Live, `333-lookup`, `333-nolookup` and `333-summary-noidle` PASS (Escape, one session, nothing compacted, history kept). `333-summary-lookup` auto-compacts under `tengu_eager_brooks` with no prompt, as 2.1.331 and 2.1.332 did.
+- **The precheck's two hits:**
+  - "resume the chat": release-note prose ("the Screen Recording permission prompt can now restart Claude Code and resume the chat", computer use).
+  - "…To continue this session, change ANTHROPIC_PROFILE or the workload identity. To keep your current sign-in, start a new session": one of new `StoredLoginHeldBackError` texts ("Nothing was sent: this session can't continue on your current sign-in …", reasons `session_owner_profile`, `_login`, `_marked`, `_fixed`, `_fixed_marked`, beside 2.1.332's `session_owner`). It is not a dialog: a send is refused and the turn ends with that text. Claude compares the transcript's `session-owner` record (account and organization; already written by 2.1.331) with the current sign-in, behind the server flag `tengu_calm_fern` (`true` = copy, `"no_copy"`).
+  - **Static reading (not observed):** the comparison takes the current identity from a pinned sign-in: `ANTHROPIC_PROFILE`, a workload identity, or `CLAUDE_CODE_OAUTH_TOKEN` (with `CLAUDE_CODE_ORGANIZATION_UUID`). It is also gated by two conditions that could not be identified in the minified bundle. AgEnD launches with `CLAUDE_CODE_OAUTH_TOKEN` for a managed setup-token credential (`claude-credential-launch.ts`), so that pin is on AgEnD's path.
+- **Profile switch with conversation carry-over (#1753, `claude-carry.ts`), observed in the rig:** `cold-resume/cross-org.sh` (new) copies the rig's session into a fresh case directory signed in to a second fake organization, as the carry does. It serves the flag through the flag proxy (also seeded into the CLI's cached flags) and sends one message with a unique marker. A case passes only when the mock received that marker, exactly one transcript holds the marker once and a mock reply descends from that row (its `parentUuid` chain) before the next independent prompt (a user row that is not only tool results), no row in that turn and no screen text after the marker records a refusal, and (print mode) that run's own exit status, in a file named after its case directory, is 0. Hand-made transcripts check the verdict: the marker in one transcript with an old reply in another, a reply outside the marker's chain, an old reply before it, and the marker in two transcripts, and a reply to a later prompt all fail; a refusal row in the turn fails; a reply after a tool-result continuation passes. Labels are validated and reserved names refused before anything is touched (a scratch control: `h1-aged-backup`, `../x`, `case-x`, an empty or spaced label all exit 2, and the seeded backup's hash is unchanged).
+
+  | case | sign-in | flag | organization | result |
+  |---|---|---|---|---|
+  | co-on | file (claude.ai login) | `true` | other | answered |
+  | co-nocopy | file | `"no_copy"` | other | answered |
+  | co-off | file | none | other | answered |
+  | same-org | file | `true` | same, other account | answered |
+  | co-print (`-p`) | file | `true` | other | answered, exit 0 |
+  | tok-on | `CLAUDE_CODE_OAUTH_TOKEN` + organization | `true` | other | answered |
+  | tok-nocopy | token | `"no_copy"` | other | answered |
+  | tok-off | token | none | other | answered |
+  | tok-same | token | `true` | same | answered |
+  | tok-print (`-p`) | token | `true` | other | answered, exit 0 |
+
+  A negative control (`tok-on` run expecting `refused`) fails, so the verdict is not green by default. The token cases show `Claude API` in the banner (the env token in use, not the file login). The sign-ins and tokens are fake: no refusal was observed, but a real token-pinned account moved across organizations was not tried, and the server decides the flag for a real account. A read-only check of the live fleet's 35 transcripts written that day (four profiles, all file-backed logins, every carried session in one organization) found no refusal either.
+- **Fixtures:** `tests/fixtures/claude-2.1.333-*.pane.txt` (the 2.1.332 set, each from its 2.1.333 capture, and the live cold-resume frames), held by `tests/claude-2.1.333-screens.test.ts`. `error-429-retrying-no-wait` is the real attempt-5 frame with its wait replaced by `…`, as through 2.1.331 (the 2.1.332 copy kept `in 4s`). The busy-queued capture is registered in `tests/claude-queued-input-1169.test.ts`. Paths are rewritten to `/tmp/agend-audit` and `/tmp/cr333`.
+- **Shipped ledger (dev):** `src/cli-audited.ts` adds 2.1.333, and the Windows Runtime pin moves to 2.1.333: the same two packages, no dependencies, `claude.exe` at the same path, each integrity the registry's and checked against its downloaded tarball.
+
+## 2.1.333 → 2.1.334: the trust dialog for a whole repository is held for a person; nothing else changes (2026-12-02, M-4089)
+
+The binaries were 2.1.333 (sha256 `d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b`) and 2.1.334 (sha256 `38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05`), the second byte-identical to the host's `~/.local/share/claude/versions/2.1.334`. The host had already self-updated to it. The daily precheck said MAJOR with three hard hits: the trust dialog, "Accept this plan?" and "Esc to go back".
+
+- **Passes:** `OLD=333 NEW=334 PORT=18334`, pass1, extra–extra7, `trust-hooks.sh`, `trust-repo.sh` (new) and `danger-probe.sh`. The host's tmux server was never used.
+- **Classification:** all 77 captures read alike under the production predicates on both versions, except three instant-key races: `123-mcp-enter-fast`, `124-mcp-enter-fast` and `132-danger-fast`. `danger-probe.sh` gives the same outcome on both versions, 4/4 in each mode. `predlits.py`: 99 of 367 predicate literals are in the binaries, none missing, 17 counts moved. The new ones are the repository trust text (below); the rest are prose, help text and renamed code (`Exit and stop tasks` 3 → 2 is one changelog line; the dialog's own label is unchanged).
+- **The trust dialog (the one detector change, shipped first in #4735 and #4738):** launched in a subfolder of a git repository whose root is not the launch folder (flag `tengu_quiet_zebra`, on by default), the dialog adds "This folder is part of the repository at: <root> / Saying yes trusts that whole repository, including anything added there later, and its settings can run commands." The accept row reads "Yes, I trust this folder and its repository" when that fits the width, and keeps the short label on a narrow pane. AgEnD now recognises it at both widths and holds it for a person, with a notice that says to choose in the agent's pane. A plain folder is still trusted automatically. `trust-repo.sh` also shows that a launch folder or repository root already trusted in `.claude.json` (what AgEnD's `preTrust()` writes) gets no dialog at all, on both versions. Its fixtures and tests: `tests/claude-2.1.334-trust-repo.test.ts`.
+- **The other two hits:** "Accept this plan?" appears only in the embedded release notes. "Esc to go back" is the mod/plugin pane's footer; the login detector cannot match it.
+- **Cold-resume prompt:** unchanged. Live, `334-lookup`, `334-nolookup` and `334-summary-noidle` PASS (Escape, one session, nothing compacted, history kept). `334-summary-lookup` auto-compacts under `tengu_eager_brooks` with no prompt, as 2.1.331 to 2.1.333 did.
+- **Carry to another organization (2.1.333's new refusal):** `cold-resume/cross-org.sh` on 2.1.334: `co-on`, `co-off`, `same-org`, `co-print`, `tok-on` and `tok-print` were all answered (6/6). No refusal was observed, with the same limits as on 2.1.333 (fake sign-ins; the server decides the flag for a real account).
+- **setup-token:** the code step is the same boxed field. Offline, both 2.1.333 and 2.1.334 print the short `authorize?<43-character id>` link form, which AgEnD reads as the link (`tests/claude-setup-token-boxed-code-m4057.test.ts`).
+- **Fixtures:** `tests/fixtures/claude-2.1.334-*.pane.txt` (the 2.1.333 set, each from its 2.1.334 capture, the live cold-resume frames, and the setup-token screen with a synthetic link id), held by `tests/claude-2.1.334-screens.test.ts`. `error-429-retrying-no-wait` is the real attempt-5 frame with its wait replaced by `…`. The busy-queued capture is registered in `tests/claude-queued-input-1169.test.ts`. Paths are rewritten to `/tmp/agend-audit` and `/tmp/cr334`.
+- **Shipped ledger (dev):** `src/cli-audited.ts` adds 2.1.334, and the Windows Runtime pin moves to 2.1.334: the same two packages, no dependencies, `claude.exe` at the same path, each integrity the registry's and checked against its downloaded tarball.
+
+## 2.1.334: the auto-mode screens and a cut MCP option row (2026-12-03, M-4101)
+
+`auto-mode-screens.sh` (`OLD=333 NEW=334`, mockapi.py on `$PORT`) runs 2.1.334 at AgEnD's 120×36 window with three fresh homes:
+- **nudge** (settings `permissions.defaultMode: "default"`): the start-up nudge "Make auto mode your default permission mode?" (`❯ Yes, set auto mode …` / `No, keep manual mode`). Then Down, then Enter. Answering it records `hasSeenAutoDefaultNudge: true`, and the agent stays in manual mode.
+- **start** (no `defaultMode`): 2.1.334 starts in Auto mode, with a banner and the composer. Asking for a tool (`MCPART go`) through `ANTHROPIC_BASE_URL` shows "Auto mode can't check actions in this session" (footer: Enter / shift+Tab / Esc).
+- **mcpcut** (a long launch folder): the 3-option MCP tool prompt with row 2 (`… commands in <cwd>`) cut with `…`. Then Down, then Escape.
+
+The captures are `tests/fixtures/claude-2.1.334-auto-*.pane.txt` and `…-mcp-permission-3opt-cut*.pane.txt`. Rig paths are rewritten to `/scratch/rig-m4101-audits`, which has the same length, so the cut lands where it did. `tests/claude-auto-mode-screens-4101.test.ts` holds them. The nudge's footer ("Not answered yet · ↑/↓ to choose · Esc to cancel") was seen only after a wait in M-4100's rig, so the test derives it.
+
+## 2.1.335: manual approvals start in manual mode; the classifier-billing notice (2026-12-03, M-4111)
+
+`permission-mode-default.sh` (`OLD=334 NEW=335`, mockapi.py on `$PORT`) runs four fresh homes at 120×36, with no `defaultMode` in any settings file:
+- **noflag** (no `--permission-mode`, the launch before M-4111): 2.1.335 starts in Auto mode. There is no nudge, only the banner "Auto mode is now Claude Code's default permission mode." `MCPART go` then shows the classifier-billing notice ("We're changing auto mode to no longer charge for classifier requests …", footer "Enter to continue · Esc to cancel"). Esc interrupts the turn. A second home (**noflag2**) answers Enter: the tool call goes on, and Claude records `autoModeClassifierBillingNoticeAcknowledgedAt` in `.claude.json`. Claude asks again a day later.
+- **default** (`--permission-mode default`, what AgEnD now passes for `skipPermissions: false`) and **manual** (`--permission-mode manual`, a 2.1.333+ alias): manual mode, with the normal MCP "Do you want to proceed?" prompt.
+
+2.1.334 behaves the same at launch (`NEW=334`): no flag means Auto mode, and either flag means manual mode.
+
+**Which Auto-mode screen appears depends on the environment.** The script launches the way a fleet does, without lib.sh's `DISABLE_*` / `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, with a dead `HTTPS_PROXY`/`HTTP_PROXY` and `NO_PROXY` set to loopback. With those variables set, the same tool call shows "Auto mode can't check actions in this session" (M-4101) instead.
+
+The 2.1.335 binary has three wordings of the notice:
+- the gateway host is named, as in the capture;
+- no host, for a direct-API session ("However, this session isn't eligible." … "If this keeps happening, contact support …");
+- a desktop-managed gateway, titled "Auto mode switched to its built-in safety check for this session".
+
+`tests/claude-2.1.335-auto-default-4111.test.ts` uses web-claude's capture from a real fleet (`claude-2.1.335-classifier-billing-gateway.pane.txt`) and this rig's capture (`…-rig.pane.txt`). It derives the other two wordings from the first.
+
+## 2.1.335: a manual-family defaultMode in the person's settings is kept (2026-12-03, M-4112)
+
+`settings-default-mode.sh` launches the real 2.1.335 (fresh homes, a fleet-like environment, the start screen only) with
+`permissions.defaultMode` in one or more settings files, with and without `--permission-mode`, and reads the footer:
+
+- Files read: `<cwd>/.claude/settings.local.json` over `<cwd>/.claude/settings.json` over the config dir's `settings.json`;
+  a `--settings` file beats all three. A parent folder's `.claude/settings.json` (the git root, cwd one level below) is
+  not read. `manual` is the alias of `default` ("manual mode on").
+- `--permission-mode` overrides every settings file (project `plan` + `--permission-mode default` → manual mode).
+- A defaultMode in the user settings (not the project's) brings up the auto-mode nudge, even with `--permission-mode`
+  given. Its No row names that mode: "No, keep manual mode", "No, keep plan mode", "No, keep accept edits". Answering No
+  keeps the launched mode (user `plan` + `--permission-mode default` → No → manual mode).
+- `CLAUDE_CODE_MANAGED_SETTINGS_PATH` pointing at a user-owned file is not honoured, so managed policy could not be
+  tested without root; AgEnD does not read it for the launch mode.
+
+AgEnD now passes the first manual-family mode it finds in those three files (`default`/`manual`, `acceptEdits`, `plan`)
+and `default` otherwise, and answers all three No rows of the nudge.
+
+## 2.1.336 → 2.1.337: the `∷` notice mark and the borderless paste-code field (2026-12-05, M-4172)
+
+The binaries were 2.1.336 (sha256 `5d3404165dbce2799e52375361a3704151c927cdb1c7d2b42ec7847aa21f26da`) and 2.1.337 (sha256 `e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282`), both byte-identical to the host's `~/.local/share/claude/versions/`. The host had already self-updated to 2.1.337. The daily precheck said MAJOR (hard=5): no detector literal missing, 19 counts changed, and 5 new prompt-like strings beside known literals.
+
+- **Passes:** `OLD=336 NEW=337 PORT=18337`, pass1, extra–extra7, `trust-hooks.sh`, `trust-repo.sh` and `danger-probe.sh`, then `errors-final.sh` (new, `PORT=18338`) and `signin-screens.sh` (new). The host's tmux server was never used.
+- **Classification:** 77 of the 79 captures read alike under the production predicates on both versions. The two others are `132-danger-fast` (the instant-key race; 2.1.337 kept the menu with the cursor on `No`, which the next poll confirms) and `03-oauth-url` (below). `danger-probe.sh` gives the same outcome on both versions, 4/4 in each mode. The trust, Bypass, Bash permission, dangerous-rm (`Esc to cancel · Tab to amend`) and MCP approval screens are unchanged; the Bash permission prompt lost its "Tip: auto mode handles these prompts …" line. `predlits.py`: 111 of 461 predicate literals are in the binaries, none missing, 9 counts moved.
+- **The precheck's count drops:** `to cancel` (78 → 75) is the "Press <key> again to cancel" hint of a pending key (6 → 3); `Syntax highlighting` (8 → 4) is the theme screen's syntax line, now composed from one template (`Syntax highlighting enabled/disabled`, still read by `THEME_BELOW_ROW`; the theme screen classifies alike); `Bash command` (82 → 80) is code. The live footers are unchanged.
+- **The precheck's new prompts are not AgEnD screens:** "Allow more with --max-cost" and "Press Ctrl+C again to stop at once and lose what isn't scored yet" are `/code-review eval` runner output. "Continue this session as <account>?" is a new confirm step (with its twin "Copy this session to …?") inside the session-owner question ("This session belongs to another account", Started as / Logged in as), which 2.1.336 already had with the same counts. AgEnD has no reader for that question; `cold-resume/cross-org.sh` has never reached it.
+- **Change 1, the `∷` mark (detector change):** "Changed most warnings, errors and notices in the conversation to start with a ∷ mark". Every final API error row now reads `∷ API Error: …` (`errors-final.sh`: 429, 529, 500, 401 and the model-minimum 400, each run to its last row in a fresh session). Three AgEnD patterns were anchored to `●`: the exhausted 429's failover, the exhausted 529's notice and `CLAUDE_MINIMUM_ERROR`. They now take `CLAUDE_MESSAGE_MARK` (`[●⏺∷]`; `⏺` is the macOS bullet). The retry rows (`✻ … attempt N/10`) are unchanged, and the 401's `Please run /login` is read without an anchor.
+- **Change 2, the borderless paste-code field (detector change):** "Changed dialogs to take fewer lines: text fields have no border". The OAuth screen's "Paste code here if prompted" is followed by a bare `>` row instead of a `╭│╰` box. `claudeLoginScreenActive` no longer held a pane parked there (it read idle), and the setup-token transport (Get a token for me) read the code step as a bare link with no code field (`signin-screens.sh` records the raw stream; `structuredSignInPrompt` gave `authorization`). Both now take the bare field. `claude auth login --claudeai` still prints the one-line `Paste code here if prompted >`.
+- **Cold-resume prompt:** live, `337-lookup`, `337-nolookup`, `337-summary-lookup` and `337-summary-noidle` PASS (Escape, one session, nothing compacted, history kept). Under `tengu_eager_brooks`, 2.1.337 shows the prompt again instead of compacting on its own (2.1.331 to 2.1.334 compacted).
+- **Fixtures:** `tests/fixtures/claude-2.1.337-*.pane.txt` (the 2.1.334 set, each from its 2.1.337 capture, the live cold-resume frames, the final error rows and the setup-token stream with a synthetic link id), held by `tests/claude-2.1.337-screens.test.ts`. The two changes are pinned in both shapes by `tests/claude-2.1.337-notice-mark-m4172.test.ts`, with `tests/fixtures/claude-2.1.336-{final-e429,final-e529,final-e400min,onboarding-oauth-url,setup-token-code}.pane.txt`. `error-429-retrying-no-wait` is the real attempt-5 frame with its wait replaced by `…`. The busy-queued capture is registered in `tests/claude-queued-input-1169.test.ts`. Paths are rewritten to `/tmp/agend-audit` and `/tmp/cr337`.
+- **Shipped ledger:** not in this PR; 2.1.337 is marked audited after the merge (M-4174).

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSessionStore, tokenEpoch, csrfTokenFor } from "../src/web-session.js";
 import { bindGatewayRequest } from "../src/web-request-context.js";
-import { isPublicWebRoute } from "../src/public-web-gateway.js";
+import { createPublicWebGateway, isPublicWebRoute } from "../src/public-web-gateway.js";
 import { handleWebRequest, serveAppShell } from "../src/web-api.js";
 import { handleViewRequest } from "../src/view-api.js";
 import { isPassiveWebRead } from "../src/web-auth.js";
@@ -67,7 +67,7 @@ describe("the registry: each key validated on its own, unknown keys refused", ()
     ...Object.fromEntries(["fx.sidebar", "fx.header", "fx.page", "fx.box", "fx.cursor"].map(k => [k, "a".repeat(32)])),
     "nav.order": [{ item_type: "group", item_name: "Ops", sort_index: 0, group_name: null }, { item_type: "instance", item_name: "alpha", sort_index: 0, group_name: "Ops" }],
     "nav.collapsed": ["Ops"], "nav.filter": { q: "rev", status: ["working"], cli: ["claude-code"] }, "nav.sort": { mode: "recent", favs: "fixed" },
-    "nav.favorites": ["alpha"], "preview.optIn": true, "names.primary": "instance", "fx.show": false,
+    "nav.favorites": ["alpha"], "preview.optIn": true, "names.primary": "instance", "nav.density": "compact", "nav.densityPhone": "detailed", "nav.compactName": "nickname", "fx.show": false,
     "card.size": "l", "card.sizeByInstance": { alpha: "s", __proto__x: "m" }, "theme.pageByInstance": { alpha: "page", beta: "chat" },
     "color.show": ["name", "ring"], "color.off": true, "usage.compact": true,
     "widget.sidebar": { spec: { v: 1, title: "Fleet", items: [{ type: "stat", label: "Idle", bind: "fleet.idle" }] }, data: {} },
@@ -84,6 +84,9 @@ describe("the registry: each key validated on its own, unknown keys refused", ()
     "nav.filter": [{ q: "", status: [] }, { q: "x".repeat(201), status: [], cli: [] }, { q: "", status: ["busy"], cli: [] }, { q: "", status: [], cli: ["Bad Name"] }, []],
     "nav.favorites": [["alpha", "alpha"], "alpha", [""]],
     "preview.optIn": ["true", 1],
+    "nav.density": ["small", "", true, ["compact"]],
+    "nav.densityPhone": ["small", "", true, ["compact"]],
+    "nav.compactName": ["both", "", true, ["instance"]],
     "names.primary": ["display", "", true, ["instance"]],
     "fx.show": ["off", 0, "false"],
     "card.size": ["xl", "M", 1],
@@ -224,21 +227,30 @@ describe("/ui/prefs", () => {
     await flush();
     expect([w.status(), t.emitSseEvent.mock.calls.length]).toEqual([200, 0]);
   });
-  it("the public link can read but can never write — any key, the preview opt-in included — and the manifest does not offer the write", async () => {
+  // M-3278 (decision 7933bf90): an admin session writes its preferences over the public link as here; a read-only one there cannot.
+  it("the public link reads, and an admin's session writes there too (M-3278) — any key, the preview opt-in included; a read-only session there cannot", async () => {
     const outcomes: unknown[] = [];
     for (const set of [{ theme: "dark" }, { "preview.optIn": true }, { lang: "en" }, { "nav.order": [] }]) {
       const t = setup({ publicLink: true });
       const w = t.write({ set });
       await flush();
-      outcomes.push([w.status(), w.json().error, t.prefs.read().values, t.emitSseEvent.mock.calls.length]);
+      outcomes.push([w.status(), t.prefs.read().values, t.emitSseEvent.mock.calls.length > 0]);
     }
-    expect(outcomes).toEqual(Array(4).fill([403, "prefs_not_over_public_link", {}, 0]));
-    // It reads what is in force.
+    expect(outcomes).toEqual([[200, { theme: "dark" }, true], [200, { "preview.optIn": true }, true], [200, { lang: "en" }, true], [200, { "nav.order": [] }, true]]);
+    const ro = setup({ publicLink: true, tier: "read" });
+    const rw = ro.write({ set: { theme: "dark" } });
+    await flush();
+    expect([rw.status(), rw.json().error, ro.prefs.read().values]).toEqual([403, "prefs_read_only", {}]);
+    // Fable on #4107 (N1): the read session over the link keeps the scope-less view, as before (no person scope).
+    ro.prefs.write(OPERATOR, new Map([["theme", "dark"]]));
+    expect(ro.read().json().ownerScope).toBe("none");
+    // It reads what is in force — M-3278 (decision 7933bf90): in the admin session's own person scope, as on the local
+    // dashboard (here the operator's), no longer the scope-less view.
     const t = setup({ publicLink: true });
     t.prefs.write(OPERATOR, new Map([["theme", "dark"]]));
     const r = t.read();
-    expect([r.status(), r.json()]).toEqual([200, { values: { theme: "dark" }, rev: 1, ownerScope: "none", ownerEpoch: null }]);
-    expect([isPublicWebRoute("GET", "/ui/prefs"), isPublicWebRoute("POST", "/ui/prefs")]).toEqual([true, false]);
+    expect([r.status(), r.json()]).toEqual([200, { values: { theme: "dark" }, rev: 1, ownerScope: "operator", ownerEpoch: expect.stringMatching(/^[0-9a-f]{16}$/) }]);
+    expect([isPublicWebRoute("GET", "/ui/prefs"), isPublicWebRoute("POST", "/ui/prefs")]).toEqual([true, true]);
   });
   it("a read-only session cannot write", async () => {
     const t = setup({ tier: "read" });
@@ -367,7 +379,7 @@ describe("#2855: a guest's own preferences in the store", () => {
 });
 
 describe("#2855: a guest saves its own preferences over the public link too (only its own bucket is written)", () => {
-  it("a guest session on the gateway: POST /ui/prefs → its bucket; an admin session there is still refused", async () => {
+  it("a guest session on the gateway: POST /ui/prefs → its bucket; an admin session there writes the host's (M-3278)", async () => {
     const sessions = new WebSessionStore(), prefs = new WebPrefsStore(tmp(), { exists: (n) => n === "alpha" });
     const owner = { adapterId: "discord", userId: "42" };
     const ctx = { webToken: token, webSessions: sessions, webPrefs: prefs, logger: { info() {}, debug() {}, error() {}, warn() {} },
@@ -386,6 +398,38 @@ describe("#2855: a guest saves its own preferences over the public link too (onl
     expect([g.status(), g.json().values]).toEqual([200, { theme: "dark", "nav.favorites": ["alpha"] }]);
     expect([prefs.read(`person:discord:42`).values, prefs.read(OPERATOR).values]).toEqual([{ theme: "dark", "nav.favorites": ["alpha"] }, {}]);
     const a = post("admin", { set: { theme: "dark" } }); await flush();
-    expect([a.status(), a.json().error]).toEqual([403, "prefs_not_over_public_link"]);
+    expect([a.status(), prefs.read(OPERATOR).values]).toEqual([200, { theme: "dark" }]);
+  });
+  it("#4084: through the public link's own listener — a guest's star is kept (it was refused before the handler, and vanished)", async () => {
+    const sessions = new WebSessionStore(), prefs = new WebPrefsStore(tmp(), { exists: (n) => n === "alpha-one" || n === "beta" });
+    const owner = { adapterId: "discord", userId: "42" }, host = "sample.trycloudflare.com";
+    const ctx = { webToken: token, webSessions: sessions, webPrefs: prefs, logger: { info() {}, debug() {}, error() {}, warn() {} },
+      sseClients: new Set(), getUiStatus: () => ({ instances: [] }), emitSseEvent: vi.fn() } as any;
+    let callback!: (req: unknown, res: unknown) => void;
+    const server = Object.assign(new EventEmitter(), { close: vi.fn(), closeAllConnections: vi.fn(), setTimeout: vi.fn() });
+    // The fleet's gate binds a guest's request (its scope) before the shared handlers, as FleetManager does.
+    const gateway = createPublicWebGateway({ exposureId, isCurrent: () => true, isOpen: () => true,
+      dispatch: (req, res) => {
+        if (guestSessions.has(String(req.headers.cookie))) bindGuestRequest(req, { owner, scope: () => new Set(["alpha-one", "beta"]), current: () => true });
+        handleWebRequest(req as never, res as never, new URL(req.url ?? "/", local), ctx);
+      },
+      create: ((handler: typeof callback) => { callback = handler; return server; }) as never });
+    gateway.setHost(host);
+    const guestSessions = new Set<string>();
+    const post = (tier: "guest" | "admin", body: unknown) => {
+      const s = sessions.create({ tier, surface: "gateway", label: "t", tokenEpoch: tokenEpoch(token), exposureId, ...(tier === "guest" ? { owner } : {}) });
+      const cookie = `__Host-agend_session=${s.sessionId}`;
+      if (tier === "guest") guestSessions.add(cookie);
+      const h = request("/ui/prefs", "POST", { cookie, origin: `https://${host}`, "sec-fetch-site": "same-origin", "x-agend-csrf": csrfTokenFor(s.sessionId), "content-type": "application/json" }, host);
+      callback(h.req, h.res);
+      h.feed(body);
+      return h;
+    };
+    const g = post("guest", { set: { "nav.favorites": ["beta", "alpha-one"] } }); await flush();
+    expect([g.status(), g.json().values?.["nav.favorites"]]).toEqual([200, ["beta", "alpha-one"]]);
+    expect([prefs.read("person:discord:42").values, prefs.read(OPERATOR).values]).toEqual([{ "nav.favorites": ["beta", "alpha-one"] }, {}]);
+    // M-3278 (decision 7933bf90): an admin's session over the link writes the host's preferences.
+    const a = post("admin", { set: { theme: "dark" } }); await flush();
+    expect([a.status(), prefs.read(OPERATOR).values]).toEqual([200, { theme: "dark" }]);
   });
 });

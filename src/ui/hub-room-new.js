@@ -1,3 +1,4 @@
+import {RoomPurposeField,purposeCount} from "./hub-room-purpose.js";
 // Hub rooms, the New room dialog (docs/design/hub-rooms-ux.md section 6), opened from the list's 「＋ 新房間」 row (shown
 // only to people who may start rooms). Name (required, at most 60 characters), members (people, teams, AD groups; I am
 // always in, as the manager), agents (mine join at once; someone else's are invited and join when their owner agrees;
@@ -7,8 +8,11 @@
 import { html, useEffect, useRef, useState } from "/assets/app-html.js";
 import { Dialog } from "/assets/ui-dialog.js";
 import { hubClient } from "./hub-client.js";
+import { hrq } from "./hub-room-owner-requests-strings.js";
 import { hroom } from "./hub-room-strings.js";
 import { hn, linkRoomsU2Css } from "./hub-room-new-strings.js";
+import { PeoplePaste, pasteText } from "./hub-people-paste.js";
+import { choiceText, roomPeopleKinds, roomPeopleText } from "./hub-people-choices.js";   // M-4147: its own module and words (Prism #4796: retained modules)
 
 linkRoomsU2Css();
 
@@ -32,12 +36,17 @@ const keyOf = (item) => `${item.kind}:${item.id}`;
  * A picked AD group is read first (client.roomGroup): its tag shows its head count, and a group the directory cannot
  * read whole is not added — the other picks stay.
  */
-export function RoomPicker({ client, kinds, picked, onChange, placeholder, label, id, exclude = [], fixed = null, note = "" } = {}) {
+export function RoomPicker({ client, kinds, picked, onChange, placeholder, label, id, exclude = [], fixed = null, note = "", searchHelp = null, alreadyLabel, paste = true } = {}) {
   const [q, setQ] = useState(""), [results, setResults] = useState(null), [failed, setFailed] = useState(false), [groupNote, setGroupNote] = useState("");
   const asked = useRef(0), timer = useRef(null), latest = useRef(picked), live = useRef(true);
   latest.current = picked;
   const agents = kinds.includes("agent");
   useEffect(() => { live.current = true; return () => { live.current = false; clearTimeout(timer.current); }; }, []);
+  const leave = (event) => {
+    // Null is ambiguous on touch/Safari; retain in-field pointer selection.
+    if (!event.relatedTarget || event.currentTarget.contains(event.relatedTarget)) return;
+    clearTimeout(timer.current); ++asked.current; setResults(null);
+  };
   const search = (text) => {
     setQ(text); clearTimeout(timer.current);
     const mine = ++asked.current;
@@ -62,24 +71,35 @@ export function RoomPicker({ client, kinds, picked, onChange, placeholder, label
     if (!r?.ok) { setGroupNote(hn("groupUnavailable", item.name)); return; }
     onChange([...latest.current, { ...item, ...(typeof r.name === "string" && r.name ? { name: r.name } : {}), ...(Number.isSafeInteger(r.people) ? { people: r.people } : {}) }]);
   };
-  return html`<div class="field hub-room-picker">
+  return html`<div class="field hub-room-picker" onFocusOut=${leave}>
     <label for=${id}><span>${label}</span></label>
     <ul class="hub-room-tags">
       ${fixed}
-      ${picked.map(item => html`<li class="tag" key=${keyOf(item)}>${pickLabel(item)}${agents && item.kind === "agent" && !item.mine || item.kind === "team-agents" ? html` · ${hroom("invitePending")}` : null}
+      ${picked.map(item => html`<li class="tag" key=${keyOf(item)}>${pickLabel(item)}${item.kind === "group" ? html` <small class="note hub-kind-tag"><strong>${choiceText("adGroupTag")}</strong></small>` : null}${agents && item.kind === "agent" && !item.mine || item.kind === "team-agents" ? html` · ${hroom("invitePending")}` : null}
         <button type="button" class="chip-btn" aria-label=${hn("remove", pickLabel(item))} onClick=${() => onChange(picked.filter(x => keyOf(x) !== keyOf(item)))}>×</button></li>`)}
     </ul>
     <input id=${id} type="search" autocomplete="off" placeholder=${placeholder} value=${q} onInput=${(e) => search(e.target.value)} />
     ${failed ? html`<p class="note" role="alert">${hn("searchFailed")}</p>` : null}
     ${groupNote || note ? html`<p class="note hub-room-picker-note" role="alert">${groupNote || note}</p>` : null}
     ${results && !failed ? offer.length ? html`<ul class="hub-room-results" role="listbox" aria-label=${label}>${offer.map(c => html`<li key=${keyOf(c)}>
-        <button type="button" role="option" class="hub-room-result" onClick=${() => { void pick(c); }}>${pickLabel(c)}${c.owner?.name && c.kind === "agent" ? html` <small class="note">${c.owner.name}</small>` : null}${c.kind === "agent" && !c.mine ? html` <small class="note">${hroom("invitePending")}</small>` : null}</button></li>`)}</ul>`
+        <button type="button" role="option" class=${`hub-room-result${c.kind === "agent" ? " hub-room-result-agent" : ""}`} aria-label=${c.kind === "person" ? `${c.name}${c.detail ? `, ${c.detail}` : ""}` : c.kind === "agent" && !c.mine ? hrq("askOwnerLabel", c.owner?.name || "", c.name) : undefined} onClick=${() => { void pick(c); }}>${c.kind === "person" ? html`<span class="hub-room-person-label"><span class="hub-room-person-name" title=${c.name}>${c.name}</span>${c.detail ? html`<small class="note hub-room-person-detail" title=${c.detail}>${c.detail}</small>` : null}</span>` : c.kind === "agent" ? html`<span class="hub-room-agent-label"><span class="hub-room-agent-title">${c.name}${c.owner?.name ? html` <small class="note">${c.owner.name}</small>` : null}</span>${c.intro ? html`<small class="note hub-room-agent-intro" title=${c.intro}>${c.intro}</small>` : null}</span> ${!c.mine ? html`<span class="btn btn-sm hub-room-agent-action">${hrq("askOwner", c.owner?.name || "")}</span>` : null}` : c.kind === "group" ? html`<span class="hub-room-group-label" title=${c.name}>${pickLabel(c)} <small class="note hub-kind-tag"><strong>${choiceText("adGroupTag")}</strong></small></span>` : pickLabel(c)}${c.kind !== "agent" && c.intro ? html` <small class="note">${c.intro}</small>` : null}</button></li>`)}</ul>`
       : html`<p class="note">${hn("noMatch")}</p>` : null}
+    ${q.trim() ? searchHelp : null}
+    ${/* M-3975: a pasted list of people, resolved by POST /hub/v1/rooms/candidates; the picked people join the tags like a search pick. */ ""}
+    ${paste && kinds.includes("person") && typeof client.roomResolve === "function" ? html`<${PeoplePaste} resolve=${(entries) => client.roomResolve(entries)}
+      view=${(c) => ({ id: c?.id || "", name: c?.name || "", detail: c?.detail || "" })}
+      already=${(c) => taken.has(keyOf(c)) ? (alreadyLabel || true) : null} addWord="join"
+      onAdd=${async (rows) => {
+        // A place that writes at once (room settings, room creators) answers with what wasn't added; false means none was.
+        const have = new Set([...exclude, ...latest.current.map(keyOf)]), fresh = rows.filter(r => !have.has(keyOf(r)));
+        const out = await onChange([...latest.current, ...fresh]);
+        return out === false ? { notAdded: fresh.map(r => ({ id: r.id, reason: pasteText("refusedRow") })) } : out; }} />` : null}
   </div>`;
 }
 
 /** Props: client, onClose(), onOpenRoom(roomId), assistant (whether the Hub offers the room assistant; read from the list when not given). */
-export function NewRoomDialog({ client = hubClient(), onClose, onOpenRoom, assistant } = {}) {
+export function NewRoomDialog({ client = hubClient(), onClose, onOpenRoom, assistant, purposeSupported=false } = {}) {
+  const [purpose,setPurpose]=useState("");
   const [name, setName] = useState(""), [people, setPeople] = useState([]), [agents, setAgents] = useState([]), [withAssistant, setWithAssistant] = useState(false);
   const [offered, setOffered] = useState(assistant === true), [busy, setBusy] = useState(false), [error, setError] = useState(""), [peopleNote, setPeopleNote] = useState("");
   const nameRef = useRef(null), sent = useRef(false);
@@ -90,13 +110,13 @@ export function NewRoomDialog({ client = hubClient(), onClose, onOpenRoom, assis
     return () => { live = false; };
   }, [client, assistant]);
   const create = async () => {
-    if (sent.current) return;
+    if (sent.current || purposeSupported&&purposeCount(purpose)>200) return;
     const title = name.trim();
     if (!title) { setError(hroom("nameRequired")); nameRef.current?.focus(); return; }
     if ([...title].length > NAME_MAX) { setError(hn("nameTooLong")); nameRef.current?.focus(); return; }
     sent.current = true; setBusy(true); setError(""); setPeopleNote("");
     const ids = (kind, from = people) => from.filter(x => x.kind === kind).map(x => x.id);
-    const r = await client.createRoom({ name: title, people: ids("person"), teams: ids("team"), groups: ids("group"),
+    const r = await client.createRoom({ name: title, ...(purposeSupported?{purpose}:{}), people: ids("person"), teams: ids("team"), groups: ids("group"),
       agents: agents.filter(x => x.kind === "agent" && x.mine).map(x => x.id), assistant: offered && withAssistant });
     const roomId = r?.ok ? r.room?.id : null;
     if (!roomId) {
@@ -104,7 +124,7 @@ export function NewRoomDialog({ client = hubClient(), onClose, onOpenRoom, assis
       // Nothing was created. Too many people: say how many, keep every pick. A group the directory could not read:
       // drop that group only.
       const group = r?.status === 503 && r.code === "group-unavailable" ? people.find(x => x.kind === "group" && x.id === r.group) : null;
-      if (r?.status === 409 && r.code === "people-limit" && Number.isSafeInteger(r.people)) setPeopleNote(hn("peopleLimit", r.people, r.limit ?? 100));
+      if (r?.status === 409 && r.code === "people-limit" && Number.isSafeInteger(r.people)) setPeopleNote(roomPeopleText(client).limit(r.people, r.limit ?? 100));
       else if (group) { setPeople(people.filter(x => x !== group)); setPeopleNote(hn("groupUnavailable", group.name)); }
       else setError(hn("createFailed"));
       return;
@@ -118,13 +138,14 @@ export function NewRoomDialog({ client = hubClient(), onClose, onOpenRoom, assis
   const me = html`<li class="tag hub-room-me">${hroom("roleYou")} · ${hroom("roleManager")}</li>`;
   return html`<${Dialog} title=${hroom("newRoomTitle")} onClose=${() => onClose?.()} busy=${busy} cls="hub-room-new"
     actions=${html`<button type="button" class="btn" disabled=${busy} onClick=${() => onClose?.()}>${hroom("cancel")}</button>
-      <button type="button" class="btn btn-primary" disabled=${busy} onClick=${() => { void create(); }}>${hroom("create")}</button>`}>
+      <button type="button" class="btn btn-primary" disabled=${busy||purposeSupported&&purposeCount(purpose)>200} onClick=${() => { void create(); }}>${hroom("create")}</button>`}>
     <form class="form" onSubmit=${(e) => { e.preventDefault(); void create(); }}>
       <label class="field"><span>${hroom("name")}</span>
         <input id="hubRoomName" ref=${nameRef} maxlength=${NAME_MAX} autocomplete="off" placeholder=${hroom("namePlaceholder")} value=${name}
           aria-invalid=${error === hroom("nameRequired") || error === hn("nameTooLong") ? "true" : "false"} onInput=${(e) => { setName(e.target.value); if (error) setError(""); }} /></label>
+      ${purposeSupported?html`<${RoomPurposeField} value=${purpose} onValue=${setPurpose} disabled=${busy} />`:null}
       ${error ? html`<p class="note hub-room-new-error" role="alert">${error}</p>` : null}
-      <${RoomPicker} client=${client} id="hubRoomPeople" kinds=${["person", "team", "group"]} label=${hroom("members")} placeholder=${hroom("addPeople")}
+      <${RoomPicker} client=${client} id="hubRoomPeople" alreadyLabel=${pasteText("alreadyListed")} kinds=${roomPeopleKinds(client)} label=${hroom("members")} placeholder=${roomPeopleText(client).placeholder}
         picked=${people} onChange=${(next) => { setPeople(next); setPeopleNote(""); }} fixed=${me} note=${peopleNote} />
       <${RoomPicker} client=${client} id="hubRoomAgents" kinds=${["agent", "team"]} label=${hn("agents")} placeholder=${hroom("addAgents")}
         picked=${agents} onChange=${setAgents} />

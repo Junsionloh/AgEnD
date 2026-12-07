@@ -13,7 +13,7 @@ import { AcpRunner, permissionQuestion } from "../src/adapters/acp/acp-runner.js
 import { AGY_PROFILE } from "../src/adapters/acp/profiles.js";
 import { IpcClient } from "../src/channel/ipc-bridge.js";
 import { FleetManager } from "../src/fleet-manager.js";
-import { setLocale } from "../src/locale.js";
+import { setLocale, t } from "../src/locale.js";
 import { remoteCardPrompt } from "../src/remote-card-prompt.js";
 import type { InstanceConfig } from "../src/types.js";
 
@@ -190,7 +190,7 @@ describe("the card's text", () => {
   });
   it("a terminal card keeps its own closing line", () => {
     const card = { kind: "question", identity: "i", title: "Q", question: "q", page: "options", options: [{ n: 1, title: "Yes", recommended: false, description: null }], freeText: false, cursor: null, typed: null, rowWidth: 0, noSkip: true } as any;
-    expect(remoteCardPrompt("w", card).message).toContain("keyed into the agent's terminal");
+    expect(remoteCardPrompt("w", card).message).toContain(t("card.selection_hint"));
     expect(remoteCardPrompt("w", { ...card, acpPermission: true }).message).not.toContain("terminal");
   });
 });

@@ -94,9 +94,9 @@ describe("the app's tokens and markup", () => {
   });
 
   it("the type is Inter, bundled from this origin, with the system fonts behind it — no web font from anywhere else", () => {
-    expect(dark["--font-ui"]).toMatch(/^Inter, /);
+    expect(dark["--font-ui"]).toMatch(/^"AgEnD Emoji", Inter, /);   // M-3796: the colour emoji face first, for emoji only
     expect(dark["--font-ui"]).toContain("system-ui, -apple-system");
-    expect(dark["--font-mono"]).toMatch(/^ui-monospace/);
+    expect(dark["--font-mono"]).toMatch(/^"AgEnD Emoji", ui-monospace/);
     expect(TOKENS).toContain('src: url("/assets/inter.woff2")');
     for (const css of [TOKENS, APP_CSS, APP]) expect(css).not.toMatch(/DM Sans|Outfit|IBM Plex|fonts\.googleapis|fonts\.gstatic/);
   });
@@ -185,7 +185,7 @@ describe("phones and assistive tech (segment 3)", () => {
   it("on a phone the composer's text is 16px (smaller, and iOS zooms the page on focus) — through the shared #1611 rule", () => {
     // The composer is sized from --fs-md, which tokens.css makes 16px on every text field on a phone (#1611).
     expect(readFileSync(join(process.cwd(), "src", "ui", "shared", "app.css"), "utf8")).toMatch(/\.composer textarea \{[^}]*font-size: var\(--fs-md\)/);
-    expect(readFileSync(join(process.cwd(), "src", "ui", "shared", "tokens.css"), "utf8")).toMatch(/@media \(pointer: coarse\), \(max-width: 899px\) \{\s*input, select, textarea \{ --fs-xs: 16px; --fs-sm: 16px; --fs-md: 16px; \}/);
+    expect(readFileSync(join(process.cwd(), "src", "ui", "shared", "tokens.css"), "utf8")).toMatch(/@media \(pointer: coarse\), \(max-width: 899px\) \{\s*input, select, textarea \{ --fs-3xs: 16px; --fs-2xs: 16px; --fs-xs: 16px; --fs-sm: 16px; --fs-md: 16px; \}/);
   });
 
   it("the conversation is a log that is not read out message by message; one polite status line carries the coarse events", () => {
@@ -205,7 +205,8 @@ describe("phones and assistive tech (segment 3)", () => {
     // (#1664: the row's <li> carries a class for the star beside the link.)
     // #1958: the row also carries its identity colour's classes and a ref that paints it (still a real link).
     // #2179: the row's classes and ref grew (the reply highlight); it is still one <a href> per row, inside its <li>.
-    expect(NAV).toMatch(/<li key=\$\{name\} data-agent-row=\$\{name\} class=\$\{`v-li[^`]*`\}><a class=\$\{`inst v-inst\$\{on \? " active" : ""\}[^`]*\$\{identityClasses\(id\)\}`\}\s+ref=\$\{\(el\) => \{[^}]*\}\} href=\$\{rowPath\(name\)\}/);
+    // M-3485: context handlers live on the li; the navigation remains a native link.
+    expect(NAV).toMatch(/<li key=\$\{name\} data-agent-row=\$\{name\} class=\$\{`v-li[^`]*`\} \.\.\.\$\{contextEvents\(name\)\}><a class=\$\{`inst v-inst\$\{on \? " active" : ""\}[^`]*\$\{identityClasses\(id\)\}`\}\s+ref=\$\{\(el\) => \{[^}]*\}\} href=\$\{rowPath\(name\)\}/);
     for (const src of [APP_SHELL, NAV]) expect(src).not.toMatch(/role="button"|data-act=/);
   });
 });

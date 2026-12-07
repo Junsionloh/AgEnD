@@ -90,7 +90,7 @@ describe("1. Retry is a real new attempt", () => {
     const src = readFileSync(new URL("../src/ui/shared/app.js", import.meta.url), "utf8");
     expect(src).toMatch(/const loadChat = retryable\(\(a\) => import\(retryUrl\("\/ui\/js\/panel-chat\.js", a\)\)/);
     expect(src).toMatch(/panels\.set\("chat", \{ load: \(\) => \(chatLoads\+\+ === 0 \? chatBoot : loadChat\(\)\)\.then/);
-    expect(src).toMatch(/attempt \? `\$\{path\}\?retry=\$\{attempt\}` : path/);
+    expect(src).toMatch(/attempt \? `\$\{path\}\?retry=\$\{attempt\}` : \(warmModules\(path\), path\)/);   // M-3314: the first try warms its graph
   });
 });
 
@@ -241,25 +241,25 @@ describe("3a. one answer per card at a time", () => {
   });
 });
 
-describe("3c. the public link shows the board and changes nothing (the server refuses it too)", () => {
-  afterEach(() => { (globalThis as any).document.body.removeAttribute("data-public-link"); });
+// M-3278 (decision 7933bf90): the public link's admin works the board as here (the host refuses a read-only session).
+describe("3c. over the public link an admin session's board is writable as here (M-3278)", () => {
+  afterEach(() => { for (const a of ["data-public-link", "data-link-media"]) (globalThis as any).document.body.removeAttribute(a); });
 
-  it("a read-only note; no Confirm or Send back, no New project; on a project, no New main task and no dragging", async () => {
+  it("no read-only note; Confirm and Send back, New project; on a project, its Main task button and dragging", async () => {
     (globalThis as any).document.body.dataset.publicLink = "1";
+    (globalThis as any).document.body.dataset.linkMedia = "1";   // the page marks an admin session over the link
     const open = { ...REVIEW_CARD, id: "M-2", uuid: "u2", status: "open", needsReview: false };
     handler = (path) => (path === "/ui/tasks/board" ? { ...BOARD, cards: [REVIEW_CARD, open] } : {});
     await p.mount(h(fleet.FleetPanel, { route: { panel: "fleet", tab: "tasks" }, navKey: "fleet:tasks|link|en" }));
     await settle(6);
-    expect(p.root.querySelector(".tb-readonly")?.textContent).toContain("read-only");
+    expect(p.root.querySelector(".tb-readonly")).toBeNull();
     expect(p.root.querySelector(".tb-wait-row")).not.toBeNull();                 // the waiting card is listed…
-    expect(p.root.querySelectorAll(".tb-wait-row .btn")).toHaveLength(0);         // …with nothing to answer it with
-    expect(p.root.querySelector(".list-head .btn-primary")).toBeNull();                 // no New project (Instances is a read)
+    expect(p.root.querySelectorAll(".tb-wait-row .btn").length).toBeGreaterThan(0);   // …with its answers
+    expect(p.root.querySelector(".list-head .btn-primary")).not.toBeNull();             // New project
     p.root.querySelector(".tb-project-open").click(); await settle(6);
     expect(p.root.querySelectorAll(".tb-tile")).toHaveLength(2);
-    expect([...p.root.querySelectorAll(".tb-tile")].map((el: any) => el.getAttribute("draggable"))).toEqual(["false", "false"]);
-    expect([...p.root.querySelectorAll(".btn")].some((b: any) => b.textContent.includes("New main task"))).toBe(false);
-    fire(p.root.querySelector(".tb-tile-title"), "keydown", { key: "ArrowRight", altKey: true }); await settle(4);
-    expect(requests.filter(r => r.startsWith("POST"))).toEqual([]);
+    expect([...p.root.querySelectorAll(".tb-tile")].map((el: any) => el.getAttribute("draggable"))).toEqual(["true", "true"]);
+    expect([...p.root.querySelectorAll(".btn")].some((b: any) => b.textContent.includes("Main task"))).toBe(true);
   });
 });
 
@@ -329,7 +329,7 @@ describe("3e. a send-back that meets an agent's write keeps what the person type
   });
 });
 
-describe("3f. confirming work that is not wrapped up asks first", () => {
+describe("3f. confirming a card with unticked checklist items asks first (S-310: the count, never 'no result')", () => {
   const RAW = { ...REVIEW_CARD, result: "", acceptance: [{ text: "resets Monday", done: false }] };
   const posts = () => requests.filter(r => r.startsWith("POST"));
   beforeEach(() => {
@@ -340,10 +340,10 @@ describe("3f. confirming work that is not wrapped up asks first", () => {
     };
   });
 
-  it("the waiting row says what is missing; Confirm asks, backing out sends nothing, Confirm anyway sends the note", async () => {
+  it("the waiting row shows the checklist count; Confirm asks, backing out sends nothing, Confirm anyway sends the note", async () => {
     await p.mount(h(fleet.FleetPanel, { route: { panel: "fleet", tab: "tasks" }, navKey: "fleet:tasks|wrap|en" }));
     await settle(6);
-    expect(p.root.querySelector(".tb-wait-reason.wrapup").textContent).toBe("Not wrapped up yet: 1 checklist item unchecked, no result");
+    expect(p.root.querySelector(".tb-wait-reason.wrapup").textContent).toBe("0 of 1 checklist items ticked");
     p.root.querySelector(".tb-wait-row .btn-primary").click(); await settle(4);
     expect(p.root.querySelector("dialog .dlg-title, dialog h2")?.textContent ?? p.root.querySelector("dialog").textContent).toContain("Confirm M-1?");
     [...p.root.querySelectorAll("dialog .btn")].find((b: any) => b.textContent === "Cancel")!.click(); await settle(6);
@@ -356,7 +356,7 @@ describe("3f. confirming work that is not wrapped up asks first", () => {
     expect(posts()).toEqual(['POST /ui/tasks/cards/M-1/move {"to":"done","reason":"fine for now","version":3}']);
   });
 
-  it("its tile says To fill in; a wrapped-up card is confirmed without a question", async () => {
+  it("its tile shows the count under Waiting for you; a fully ticked card is confirmed without a question", async () => {
     handler = (path, init) => {
       if (path === "/ui/tasks/board") return { projects: [PROJECT], cards: [{ ...REVIEW_CARD }, { ...RAW, id: "M-2", uuid: "u2" }] };
       if (init.method === "POST") return { card: { ...REVIEW_CARD, status: "done" }, notes: [] };
@@ -365,12 +365,48 @@ describe("3f. confirming work that is not wrapped up asks first", () => {
     await p.mount(h(fleet.FleetPanel, { route: { panel: "fleet", tab: "tasks" }, navKey: "fleet:tasks|wrap2|en" }));
     await settle(6);
     p.root.querySelector(".tb-project-open").click(); await settle(6);
-    expect(p.root.querySelector('[data-tile="M-1"] .tb-tag.wrapup')).toBeNull();
-    expect(p.root.querySelector('[data-tile="M-2"] .tb-tag.wrapup').textContent).toBe("To fill in");
+    expect(p.root.querySelector('[data-tile="M-1"] .tb-tile-note.wrapup')).toBeNull();
+    expect(p.root.querySelector('[data-tile="M-2"] .tb-tile-note.wrapup').textContent).toBe("0 of 1 checklist items ticked");
+    // The sentence replaces the compact fraction on that tile (no "0/1" beside it).
+    expect(p.root.querySelector('[data-tile="M-2"] .tb-tile-foot').textContent).not.toContain("0/1");
     p.root.querySelector(".tb-bar-head .btn-ghost").click(); await settle(6);
     p.root.querySelector(".tb-wait-row .btn-primary").click(); await settle(8);      // M-1 is first: wrapped up
     expect(p.root.querySelector("dialog")).toBeNull();
     expect(posts()).toEqual(['POST /ui/tasks/cards/M-1/move {"to":"done","version":3}']);
+  });
+
+  it("every item ticked but no result: no tag, no line, and Confirm asks nothing (a missing result is the agent's gap)", async () => {
+    const TICKED = { ...RAW, id: "M-2", uuid: "u2", acceptance: [{ text: "resets Monday", done: true }], result: "" };
+    handler = (path, init) => {
+      if (path === "/ui/tasks/board") return { projects: [PROJECT], cards: [TICKED] };
+      if (init.method === "POST") return { card: { ...TICKED, status: "done" }, notes: [] };
+      return {};
+    };
+    await p.mount(h(fleet.FleetPanel, { route: { panel: "fleet", tab: "tasks" }, navKey: "fleet:tasks|wrap3|en" }));
+    await settle(6);
+    expect(p.root.querySelector(".tb-wait-reason.wrapup")).toBeNull();
+    // The tile, before any write: mounted in review, no checklist line, and its compact fraction kept.
+    p.root.querySelector(".tb-project-open").click(); await settle(6);
+    const tile = p.root.querySelector('[data-tile="M-2"]');
+    expect(tile).not.toBeNull();
+    expect(tile.querySelector(".tb-tile-waits")).not.toBeNull();
+    expect(tile.querySelector(".tb-tile-note.wrapup")).toBeNull();
+    expect(tile.querySelector(".tb-tile-foot").textContent).toContain("1/1");
+    p.root.querySelector(".tb-bar-head .btn-ghost").click(); await settle(6);
+    p.root.querySelector(".tb-wait-row .btn-primary").click(); await settle(8);
+    expect(p.root.querySelector("dialog")).toBeNull();
+    expect(posts()).toEqual(['POST /ui/tasks/cards/M-2/move {"to":"done","version":3}']);
+  });
+
+  it("the count in both languages, only while items are unticked; the old gap words are gone", async () => {
+    const C = await import("/ui/js/fleet-task-common.js") as any, I = await import("/assets/app-i18n.js") as any;
+    const items = (...done: boolean[]) => ({ acceptance: done.map((d, i) => ({ text: `item ${i}`, done: d })) });
+    expect([C.checklistText(items(true, false, false)), C.checklistText(items(true, true)), C.checklistText(items()), C.checklistText({})]).toEqual(["1 of 3 checklist items ticked", "", "", ""]);
+    I.setLang("zh-TW", { store: false });
+    try { expect([C.checklistText(items(true, false, false)), C.checklistText(items(false))]).toEqual(["清單已勾 1/3 項", "清單已勾 0/1 項"]); }
+    finally { I.setLang("en", { store: false }); }
+    expect(C.wrapUpText).toBeUndefined();
+    for (const gone of ["tasks.wrapTag", "tasks.wrapLine", "tasks.gapUnchecked", "tasks.gapUncheckedOne", "tasks.gapNoResult"]) expect(I.t(gone)).toBe(gone);
   });
 });
 
@@ -394,20 +430,23 @@ describe("3g. a main task's tile says who works on it now, not only who owns it"
   it("the sub task in progress and its worker; else a blocked one; else the next one that can start", async () => {
     let t = await tile(board("claimed", [{ status: "claimed", assignee: "beta" }, { status: "open", assignee: "alpha" }]), "now1");
     expect(t.querySelector(".tb-tile-now").textContent).toBe("Working onS-1Review the API");
-    expect(t.querySelector(".tb-tile-foot .tb-who").textContent).toBe("beta");
-    expect(t.querySelector(".tb-tile-foot .tb-person").getAttribute("title")).toBe("Main task owner: alpha");
+    // The foot's avatar is the card's own assignee (what the picker changes); who works on it now follows it.
+    expect(t.querySelector(".tb-tile-foot .tb-owner .tb-who").textContent).toBe("alpha");
+    expect(t.querySelector(".tb-tile-foot .tb-people .tb-who").textContent).toBe("beta");
     t = await tile(board("blocked", [{ status: "blocked", assignee: "beta" }]), "now2");
     expect(t.querySelector(".tb-now-label").textContent).toBe("Blocked");
     t = await tile(board("open", [{ status: "open", assignee: null, unmetDeps: [] }, { status: "open", assignee: "beta", unmetDeps: ["S-1"] }]), "now3");
     expect(t.querySelector(".tb-tile-now").textContent).toBe("NextS-1Review the API");
-    expect(t.querySelector(".tb-tile-foot .tb-who").textContent).toBe("Unassigned");
+    expect(t.querySelector(".tb-tile-foot .tb-owner .tb-who").textContent).toBe("alpha");
+    expect(t.querySelector(".tb-tile-foot .tb-people"), "the next sub task has nobody: nobody is added").toBeNull();
     t = await tile(board("review", [{ status: "done", assignee: "beta" }]), "now4");
     expect(t.querySelector(".tb-tile-now")).toBeNull();
-    expect(t.querySelector(".tb-tile-foot .tb-who").textContent).toBe("Waiting for you");
+    expect(t.querySelector(".tb-tile-status .tb-tile-waits").textContent, "whom it waits for is the status row's").toBe("Waiting for you");
+    expect(t.querySelector(".tb-tile-foot .tb-owner .tb-who").textContent, "…and the foot keeps the owner").toBe("alpha");
   });
 });
 
-describe("3h. taskhall's looks: the card opens as a drawer; a tile's people have a round initial", () => {
+describe("3h. taskhall's looks: the card opens as a page; a tile's people have a round initial", () => {
   it("the initial takes an instance's identity colour; a person, or nobody, has none", async () => {
     const person = { ...REVIEW_CARD, id: "M-2", uuid: "u2", status: "open", assignee: "Ann" };
     const nobody = { ...REVIEW_CARD, id: "M-3", uuid: "u3", status: "open", assignee: null };
@@ -425,7 +464,7 @@ describe("3h. taskhall's looks: the card opens as a drawer; a tile's people have
     expect(foot("M-3").querySelector(".tb-person.none .tb-who").textContent).toBe("Unassigned");
   });
 
-  it("a tile's title opens the card in a drawer (a phone keeps the sheet: the stylesheet's), its assignee with the initial", async () => {
+  it("a tile's title opens the card as a page of its own (no dialog), its assignee with the initial; Back returns to the board", async () => {
     handler = (path, init) => {
       if (path === "/ui/tasks/board") return BOARD;
       if (path === "/ui/tasks/cards/M-1" && (init.method ?? "GET") === "GET") return { card: REVIEW_CARD, parent: null, children: [], comments: [], logs: [], history: [] };
@@ -435,11 +474,14 @@ describe("3h. taskhall's looks: the card opens as a drawer; a tile's people have
     await settle(6);
     p.root.querySelector(".tb-project-open").click(); await settle(6);
     p.root.querySelector('[data-tile="M-1"] .tb-tile-title').click(); await settle(8);
-    const d = p.root.querySelector("dialog");
-    expect(d.className).toBe("dlg dlg-wide dlg-drawer");
-    expect(d.querySelector(".tc-meta .tb-person .tb-av").textContent).toBe("A");
-    d.querySelector(".dlg-x").click(); await settle(4);                     // closed: ?card= leaves the address
+    const page = p.root.querySelector(".tp");
+    expect(page.getAttribute("data-card")).toBe("M-1");
     expect(p.root.querySelector("dialog")).toBeNull();
+    expect(page.querySelector(".tp-props .tb-person .tb-av").textContent).toBe("A");
+    expect(p.root.querySelector(".tb-columns"), "the page takes the board's place").toBeNull();
+    page.querySelector(".tp-back").click(); await settle(4);               // closed: ?card= leaves the address
+    expect(p.root.querySelector(".tp")).toBeNull();
+    expect(p.root.querySelector(".tb-columns")).toBeTruthy();
   });
 });
 
@@ -476,9 +518,8 @@ describe("3i. who works on what: the board's Instance drawer (taskhall's)", () =
       ["Can start", "S-4", "nobody's: can be taken", false], ["Waiting on", "S-5", "waits for S-4", false],
     ]);
     insts[0].querySelector(".tw-line").click(); await settle(8);
-    const open = [...p.root.querySelectorAll("dialog")];
-    expect(open.map((x: any) => x.getAttribute("aria-label"))).toEqual(["S-2 Card S-2"]);                  // the drawer gave way to the card
-    open[0].querySelector(".dlg-x").click(); await settle(4);
+    expect([...p.root.querySelectorAll("dialog")], "the drawer gave way").toEqual([]);
+    expect(p.root.querySelector(".tp").getAttribute("data-card")).toBe("S-2");                              // to the card's page
     app.appStore.set((st: any) => ({ ...st, exec: {} }));
   });
 });

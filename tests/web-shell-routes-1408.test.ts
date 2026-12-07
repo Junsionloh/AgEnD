@@ -224,14 +224,16 @@ describe("served: one page for every route", () => {
       const unknown = await raw(h.port, "GET", "/ui/chat/nobody-here", { cookie: h.cookie, accept: "text/html" });
       expect(known.status).toBe(200);
       expect(String(known.headers["content-type"])).toContain("text/html");
-      expect(known.body).toContain('<script type="module" src="/assets/app.js"></script>');
+      expect(known.body).toMatch(/<script type="module" src="\/assets\/v-[0-9a-f]{12}\/app\.js"><\/script>/)  // M-3314: under its version;
       expect(known.body).toMatch(/<body data-mode="full" /);
       expect(maskNonce(unknown.body)).toBe(maskNonce(known.body));
       expect(maskNonce(String(unknown.headers["content-security-policy"]))).toBe(maskNonce(String(known.headers["content-security-policy"])));
       for (const p of ["/ui", "/ui/fleet", "/ui/fleet/config", "/ui/chat/%E4%B8%AD", "/settings", "/settings/general", "/settings/advanced"]) {
         const r = await raw(h.port, "GET", p, { cookie: h.cookie, accept: "text/html" });
         expect(r.status, p).toBe(200);
-        expect(maskNonce(r.body), p).toBe(maskNonce(known.body));
+        // M-3314: the modules preloaded follow the route's panel (the page is otherwise the same shell).
+        const noPreload = (b: string) => maskNonce(b).replace(/<link rel="modulepreload" href="[^"]+">\n/g, "");
+        expect(noPreload(r.body), p).toBe(noPreload(known.body));
       }
       // The CSP is the panels' policy: nothing inline beyond this response's nonce, no 'unsafe-*'.
       const csp = String(known.headers["content-security-policy"]);
@@ -312,16 +314,16 @@ describe("the public link (#1367)", () => {
     const res = Object.assign(new EventEmitter(), { headersSent: false, setHeader(k: string, v: string) { headers[k.toLowerCase()] = v; }, writeHead(c: number) { status = c; }, end(t = "") { body = String(t); }, write() { return true; } });
     const previewForUi = vi.fn(() => ({ dashboardOrigin: pub, previewOrigin: "https://x.example", reason: null, boot: "b".repeat(16) }));
     handleWebRequest(req as never, res as never, new URL(path, pub), { webToken: token, webSessions: store, previewForUi, logger: { info() {}, debug() {}, error() {}, warn() {} } } as never);
-    return { status: () => status, body: () => body, headers, previewForUi };
+    return { status: () => status, body: () => body, headers, previewForUi, origin: pub };
   }
-  it("the shell polls (no stream on this link) and has no previews, on every entry", () => {
+  it("the shell polls, has no HTML preview runtime, and permits only its admin file frame", () => {
     for (const p of ["/ui", "/ui/chat/web-dev", "/ui/fleet/teams"]) {
       const r = gatewayGet(p);
       expect(r.status(), p).toBe(200);
       const tag = /<body[^>]*>/.exec(r.body())![0];
       expect(tag, p).toContain('data-web-transport="poll"');
       expect(tag, p).toContain('data-preview-origin=""');
-      expect(r.headers["content-security-policy"], p).not.toContain("frame-src");
+      expect(r.headers["content-security-policy"].split(";").map(s => s.trim()).find(s => s.startsWith("frame-src ")), p).toBe(`frame-src ${r.origin}/ui/reply-preview`);
       expect(r.previewForUi, p).not.toHaveBeenCalled();
     }
   });

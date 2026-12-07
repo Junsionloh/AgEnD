@@ -1,17 +1,21 @@
 /** Pure confirmation projection. Facts must be freshly acquired by the server control; this returns no action permit. */
+import { z } from "zod";
 import type { PersonKey } from "../types.js";
 import { personKeyString } from "../identity.js";
 import { person, validated } from "../validation.js";
-import type { PolicyGroupFacts } from "../directory/groups.js";
-import { evaluateGroupPolicy, GROUP_CAPABILITIES, parseGroupPolicy, type GroupCapability, type HubGroupDecision, type HubGroupPolicy } from "./model.js";
+import { evaluateGroupPolicy, GROUP_CAPABILITIES, parseGroupPolicy, type GroupPersonFacts, type GroupCapability, type HubGroupDecision, type HubGroupPolicy } from "./model.js";
 import { parseHubGroupResource, type HubGroupResource, type HubGroupResourceView } from "./resources.js";
 import { HubGroupPolicyError } from "./store.js";
+import { parseRolePolicy, type HubRolePolicy } from "../roles/model.js";
+import { evaluateRolePolicy, type RoleDecision } from "../roles/evaluate.js";
 import type { GroupImpact, GroupImpactPerson, GroupImpactResource } from "./admin-dto.js";
+
+const grantGroup = person.extend({ includeNested: z.boolean().optional() });
 
 export interface HubGroupImpactPerson {
   readonly key: PersonKey; readonly name: string | null; readonly login: string | null; readonly hasAskGrant: boolean;
   /** Candidate immutable group subjects, evaluated only against this preview's fresh known-person facts. */
-  readonly askGroups?: readonly PersonKey[];
+  readonly askGroups?: readonly (PersonKey & { includeNested?: boolean })[];
 }
 export interface HubGroupImpactResource {
   readonly resource: HubGroupResource; readonly display: GroupImpactResource;
@@ -19,26 +23,42 @@ export interface HubGroupImpactResource {
 }
 export interface HubGroupHeldImpact extends GroupImpactPerson { readonly reason: "membership-unknown"; readonly capabilities: readonly GroupCapability[] }
 const capability = (r: HubGroupResource): GroupCapability => r.kind === "fleet" ? "pair_fleet" : r.kind === "exposure" ? "publish_agents" : "ask_agents";
-const denied = (p: HubGroupPolicy, key: PersonKey, cap: GroupCapability) => p.state !== "never-enabled"
+const denied = (p: Pick<HubGroupPolicy,"state" | "denies">, key: PersonKey, cap: GroupCapability) => p.state !== "never-enabled"
   && p.denies.some(d => personKeyString(d.person) === personKeyString(key) && d.deny.includes(cap));
 /** Explicit narrowing is confirmed independently of an uncertain directory observation. */
-function decision(p: HubGroupPolicy, key: PersonKey, cap: GroupCapability, facts: PolicyGroupFacts): HubGroupDecision {
+function decision(p: HubGroupPolicy, key: PersonKey, cap: GroupCapability, facts: GroupPersonFacts, teams: readonly string[] = []): HubGroupDecision {
   if (denied(p, key, cap)) return { outcome: "deny", reason: "person-denied", authoritative: true, groups: [], maxFleets: 0 };
-  return evaluateGroupPolicy(p, key, cap, facts);
+  return evaluateGroupPolicy(p, key, cap, facts, teams);
 }
-export function buildHubGroupImpact(input: {
-  before: HubGroupPolicy; next: HubGroupPolicy; administrator: PersonKey;
+interface ImpactInput<P> {
+  before: P; next: P; administrator: PersonKey;
   people: readonly HubGroupImpactPerson[]; resources: readonly HubGroupImpactResource[];
-  facts: ReadonlyMap<string, PolicyGroupFacts>;
-}) {
-  const before = parseGroupPolicy(input.before), next = parseGroupPolicy(input.next), administrator = validated(person, input.administrator);
+  facts: ReadonlyMap<string, GroupPersonFacts>;
+  teamMemberships?: ReadonlyMap<string, readonly string[]>;
+  teamMembers?: number;
+}
+type ImpactPolicy = HubGroupPolicy | HubRolePolicy;
+type Decide = (policy: ImpactPolicy, key: PersonKey, cap: GroupCapability, facts: GroupPersonFacts) => HubGroupDecision | RoleDecision;
+export function buildHubGroupImpact(input: ImpactInput<HubGroupPolicy>) {
+  return buildImpact({...input,before:parseGroupPolicy(input.before),next:parseGroupPolicy(input.next)},
+    (p,key,cap,facts) => decision(p as HubGroupPolicy,key,cap,facts,input.teamMemberships?.get(personKeyString(key))));
+}
+/** Same resource/provenance rules, evaluated on the complete role graph without flattening scopes or per-cap quotas. */
+export function buildHubRoleImpact(input: ImpactInput<HubRolePolicy> & { at: number }) {
+  return buildImpact({...input,before:parseRolePolicy(input.before),next:parseRolePolicy(input.next)}, (p,key,cap,facts) => {
+    if (denied(p,key,cap)) return {outcome:"deny",reason:"person-denied",authoritative:true,via:[],maxFleets:0,nextExpiry:null};
+    return evaluateRolePolicy(p,key,cap,null,{subject:facts,teams:input.teamMemberships?.get(personKeyString(key))},input.at,input.administrator);
+  });
+}
+function buildImpact(input: ImpactInput<ImpactPolicy>, decide: Decide) {
+  const {before,next} = input, administrator = validated(person,input.administrator);
   if (next.realm !== before.realm || next.generation !== before.generation || next.revision !== before.revision || administrator.realm !== before.realm) throw new HubGroupPolicyError("invalid");
   if ((before.state !== "never-enabled" && next.state === "never-enabled") || (before.state === "never-enabled" && next.state === "suspended")) throw new HubGroupPolicyError("invalid");
   const people = new Map<string, HubGroupImpactPerson>(), owners = new Set<string>();
   const add = (value: HubGroupImpactPerson) => {
     const key = validated(person, value.key), id = personKeyString(key);
     if (key.realm !== before.realm || people.has(id)) throw new HubGroupPolicyError("invalid");
-    const askGroups = value.askGroups?.map(g => validated(person, g));
+    const askGroups = value.askGroups?.map(g => validated(grantGroup, g));
     if (askGroups?.some(g => g.realm !== before.realm)) throw new HubGroupPolicyError("invalid");
     people.set(id, { key, name: value.name, login: value.login, hasAskGrant: value.hasAskGrant, ...(askGroups?.length ? { askGroups } : {}) });
   };
@@ -56,10 +76,11 @@ export function buildHubGroupImpact(input: {
   for (const [id, p] of [...people].sort(([a], [b]) => a.localeCompare(b))) {
     const facts = input.facts.get(id) ?? { kind: "unknown" as const }, losing: GroupCapability[] = [], uncertain: GroupCapability[] = [];
     const groupGrant = !p.askGroups?.length ? false : facts.kind === "unknown" ? undefined
-      : facts.kind === "complete" && personKeyString(facts.person) === id ? p.askGroups.some(g => facts.groups.includes(g.objectId))
+      : facts.kind === "complete" && personKeyString(facts.person) === id ? p.askGroups.some(g => (g.includeNested ? facts.nestedGroups : facts.groups)?.includes(g.objectId))
+        || (p.askGroups.some(g => g.includeNested) && !facts.nestedGroups ? undefined : false)
       : facts.kind === "ineligible" && personKeyString(facts.person) === id ? false : undefined;
     for (const cap of GROUP_CAPABILITIES) {
-      const current = decision(before, p.key, cap, facts), after = decision(next, p.key, cap, facts);
+      const current = decide(before, p.key, cap, facts), after = decide(next, p.key, cap, facts);
       if (after.outcome === "unknown") uncertain.push(cap);
       else if (after.outcome === "deny") {
         const grantOrAdmin = p.hasAskGrant || groupGrant === true || id === personKeyString(administrator);
@@ -71,7 +92,7 @@ export function buildHubGroupImpact(input: {
     const display = { personId: id, name: p.name, login: p.login };
     if (losing.length) losingActions.push({ ...display, capabilities: losing });
     if (uncertain.length) held.push({ ...display, capabilities: uncertain, reason: "membership-unknown" });
-    if (owners.has(id) && decision(next, p.key, "publish_agents", facts).outcome === "deny") losingPublication.push(display);
+    if (owners.has(id) && decide(next, p.key, "publish_agents", facts).outcome === "deny") losingPublication.push(display);
   }
   const capture: HubGroupResource[] = [], suspend: HubGroupResource[] = [], grandfathered: GroupImpactResource[] = [], suspendedOnSave: GroupImpactResource[] = [];
   for (const row of resources) {
@@ -79,16 +100,17 @@ export function buildHubGroupImpact(input: {
     if (firstEnable && row.lifecycle?.source === "group") throw new HubGroupPolicyError("conflict");
     const manual = row.lifecycle?.source === "manual" || row.lifecycle?.source === "code" || firstEnable, active = row.lifecycle?.state !== "suspended";
     if (firstEnable && !row.lifecycle) capture.push(r);
-    const after = decision(next, r.owner, capability(r), input.facts.get(personKeyString(r.owner)) ?? { kind: "unknown" });
+    const after = decide(next, r.owner, capability(r), input.facts.get(personKeyString(r.owner)) ?? { kind: "unknown" });
     const narrowing = row.lifecycle?.source === "code"
       ? next.denies.some(d => personKeyString(d.person) === personKeyString(r.owner) && d.deny.includes(capability(r)))
       : manual ? denied(next, r.owner, capability(r)) : row.lifecycle?.source === "group" && after.outcome === "deny" && after.authoritative;
     if (active && narrowing) { suspend.push(r); suspendedOnSave.push(row.display); }
     else if (active && manual) grandfathered.push(row.display);
   }
-  const adminAfter = decision(next, administrator, "ask_agents", input.facts.get(personKeyString(administrator)) ?? { kind: "unknown" });
+  const adminAfter = decide(next, administrator, "ask_agents", input.facts.get(personKeyString(administrator)) ?? { kind: "unknown" });
   const impact: GroupImpact & { readonly held: readonly HubGroupHeldImpact[] } = {
     losingActions, losingPublication, grandfathered, suspendedOnSave, adminLosesChat: adminAfter.outcome === "deny", held,
+    ...(input.teamMembers !== undefined ? { teamMembers: input.teamMembers } : {}),
   };
   return { impact, capture, suspend };
 }

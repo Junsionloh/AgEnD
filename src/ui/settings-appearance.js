@@ -9,6 +9,7 @@ import { appStore, useStore } from "/assets/app-store.js";
 import { DEFAULT_SETTINGS_CONTENT_WIDTH, SETTINGS_CONTENT_WIDTHS, settingsContentWidthStore, setSettingsContentWidth } from "/assets/settings-width.js";
 import { ModsCard } from "./settings-mods.js";
 import { Icon } from "/assets/ui-icons.js";
+import { ThemePicker, paletteName } from "/assets/theme-picker.js";
 import { toast } from "/assets/ui-toast.js";
 import { ownerCssOffHere, ownerCssTrial, safeMode, setOwnerCssActive, setOwnerCssOffHere, startOwnerCssTrial } from "/assets/owner-css.js";
 import { setThemesShown, themesStore } from "/assets/app-themes.js";
@@ -21,6 +22,7 @@ import { ownChoiceImpact } from "./settings-model.js";
 import { confirmDialog } from "/assets/ui-confirm.js";
 import { colorsOff, defaultPlaces, identityClasses, identityOf, PLACEMENTS, paintIdentity, setColorsOff, setDefaultPlaces, useIdentityColors } from "/assets/identity-color.js";
 import { CardTitle } from "./settings-learn.js";
+import { dateTimeText } from "/assets/clock-text.js";
 import "./settings-strings.js";
 
 const tn = (k, ...v) => t(`settings.${k}`, ...v);
@@ -77,15 +79,13 @@ function refusal(body) {
  */
 export function AppearanceSection(props = {}) {
   const part = props.part || "look";
-  const publicLink = typeof document !== "undefined" && document.body && document.body.dataset.publicLink === "1";
   // #2347 regrouping: Look (the person's own), this device's switches (in Preferences) and the host-wide cards (in Web
-  // dashboard) are drawn where each belongs. Public Look keeps the existing browser-only theme choice; customization stays unavailable there.
-  if (publicLink) return part === "look" ? html`<div class="s-look-workspace s-look-public"><div class="s-look-main">
-    <${ThemeModeCard} publicLink=${true} />
-    <section class="card s-appearance"><h3>${tn("cssTitle")}</h3><p class="sub">${tn("cssPublicLink")}</p></section>
-  </div></div>` : null;
+  // dashboard) are drawn where each belongs. M-3278 (decision 7933bf90): the public link's page draws the full Look, as the
+  // local dashboard does (it had only the theme choice and a note); its admin session's changes are answered as locally.
   if (part === "device") return html`<${MotionCard} ...${props} /><${DeviceCard} ...${props} />`;
-  if (part === "dashboard") return html`<${AppIconCard} /><details class="s-look-disclosure s-dashboard-limits"><summary><${Icon} name="sliders" size=${17} /><span>${tn("cardLimitsTitle")}</span><${Icon} name="chevron" size=${16} /></summary><div class="s-look-disclosure-body"><${CardLimitsCard} /></div></details>`;
+  // The card upload limits (Settings → Appearance's fleet setting) are not changed over the public link: the server refuses it.
+  const overLink = typeof document !== "undefined" && document.body && document.body.dataset.publicLink === "1";
+  if (part === "dashboard") return overLink ? html`<${AppIconCard} />` : html`<${AppIconCard} /><details class="s-look-disclosure s-dashboard-limits"><summary><${Icon} name="sliders" size=${17} /><span>${tn("cardLimitsTitle")}</span><${Icon} name="chevron" size=${16} /></summary><div class="s-look-disclosure-body"><${CardLimitsCard} /></div></details>`;
   return html`<div class="s-look-workspace">
     <div class="s-look-basics">
     <div class="s-look-main">
@@ -108,10 +108,11 @@ export function AppearanceSection(props = {}) {
   </div>`;
 }
 
-/** Theme remains a normal personal preference, including the public dashboard's existing browser-only choice. */
-function ThemeModeCard({ publicLink = false }) {
+/** Theme remains a normal personal preference. */
+function ThemeModeCard() {
   const [theme, setTheme] = useState(typeof AgendTheme !== "undefined" ? AgendTheme.get() : "system");
-  useEffect(() => (typeof AgendTheme !== "undefined" && typeof AgendTheme.onChange === "function" ? AgendTheme.onChange(setTheme) : undefined), []);
+  const [coloursOpen, setColoursOpen] = useState(false), [palette, setPalette] = useState(globalThis.AgendTheme?.getPalette?.() || "");
+  useEffect(() => globalThis.AgendTheme?.onChange?.(value => { setTheme(value); setPalette(globalThis.AgendTheme.getPalette?.() || ""); }), []);
   const choose = (value) => { setTheme(value); if (typeof AgendTheme !== "undefined") AgendTheme.set(value); savePref("theme", value); };
   return html`<section class="card s-appearance s-look-display"><h3>${tn("lookDisplayGroup")}</h3>
     <fieldset id="pref-theme" class="s-theme-picker"><legend>${t("app.theme")}</legend><div class="s-theme-options">
@@ -121,8 +122,10 @@ function ThemeModeCard({ publicLink = false }) {
         <span class="s-theme-choice-label">${t(`app.${key}`)}</span>
       </label>`)}
     </div></fieldset>
+    <div class="s-row s-theme-colours-row"><div class="grow"><span>${t("app.colours")}</span><small class="note">${paletteName(palette)}</small></div>
+      <button type="button" class="btn s-theme-colours" onClick=${() => setColoursOpen(true)}>${t("app.themeChoose")}</button></div>
+    ${coloursOpen ? html`<${ThemePicker} onClose=${() => { setColoursOpen(false); setPalette(globalThis.AgendTheme?.getPalette?.() || ""); }} />` : null}
     <${SettingsContentWidth} />
-    ${publicLink ? html`<p class="sub">${tn("syncedPublicLink")}</p>` : null}
   </section>`;
 }
 
@@ -585,7 +588,7 @@ function OwnerCssCard() {
     </div>
     ${state.versions.length ? html`<details class="s-css-versions"><summary>${tn("cssVersions", state.versions.length)}</summary>
       <ul class="s-css-list">${state.versions.map((v) => html`<li key=${v.sha}>
-        <code>${short(v.sha)}</code><span class="muted">${new Date(v.at).toLocaleString()} · ${kib(v.bytes)}</span>
+        <code>${short(v.sha)}</code><span class="muted">${dateTimeText(v.at)} · ${kib(v.bytes)}</span>
         ${v.sha === state.active ? html`<span class="pill">${tn("cssCurrent")}</span>`
           : html`<button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => restore(v.sha)}>${tn("cssRestore")}</button>`}
       </li>`)}</ul></details>` : null}

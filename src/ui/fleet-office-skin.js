@@ -24,19 +24,21 @@
 // @property {(ctx, room, env) => void} drawRoom          desks: a room's floor, wall and name (room: autoLayout's)
 // @property {(ctx, desk, look, env) => void} drawDeskBack    desks: behind the character — chair, desk top, screen, lamp
 // @property {(ctx, desk, look, env) => void} drawDeskFront   desks: in front — the desk's front, its sign, folders, name tag
-// @property {(ctx, L, env) => void} [drawBackground]     zones: the whole 1280×720 background, areas and their names
+// @property {(ctx, L, env) => void} [drawBackground]     zones: the whole canvas's background (1280×720, or a pack's own), areas and their names
 // @property {(ctx, item, active, ms, env) => void} [drawFurniture]   zones: one furniture item (active: activeWhen holds)
-// @property {(ctx, L, env) => void} [drawForeground]     zones: a pack's foreground over the whole 1280×720 scene, above
+// @property {(ctx, L, env) => void} [drawForeground]     zones: a pack's foreground over the whole scene (its canvas), above
 //   the people, furniture and items in the air, below the crowd counts, name tags and bubbles
 // @property {(ctx, x, y, look, env, compact?) => void} [drawTag]   zones: a name tag under feet at (x, y) (compact: #2860)
 // @property {(ctx, area, n, env) => void} [drawCrowd]    zones: an area's "+n" (who found no spot in it)
+// @property {(ctx, area, env) => {x,y,w,h}} [areaTitleBox] zones (M-3539): where an area's name is written; name tags keep clear of it
+// @property {(ctx, area, env) => void} [drawAreaTitle]  zones (M-3539): the name written again over the people standing on it
 // @property {(ctx, desk, look, ms, env) => void} drawCharacter   the occupant in its pose at time `ms` (0: still); in
 //   zones `desk` is the character's box at its current position (its feet at desk.seat); walking, `look.heading` is
 //   the current step's { dx, dy }
 // @property {(look, at) => {x, y, w, h}} [charBox]   zones: the box drawCharacter covers with the feet at `at`
 //   ({ x, y, walking, heading }): what hover and click hit (fleet-office-zones.js personAt)
 // @property {(ctx, prop, ms, env) => void} drawProp      a traffic item in the air: { kind, hue, x, y, t }
-// @property {(ctx, x, y, text, env, lift?) => void} drawBubble  a speech bubble whose tail points at (x, y), its box `lift` px higher
+// @property {(ctx, x, y, text, env, lift?, flip?, fit?) => void} drawBubble  a speech bubble whose tail points at (x, y), its box `lift` px higher (`flip`: on the tail's left)
 // @property {(env) => string} matte   #2540: the colour around the scene (the Office fills the panel; the scene is 16:9)
 // @property {object|null} [backdrop]  a pack's loaded background picture (the page samples its edges for the matte)
 // The desks layout's back and front layers change only when the fleet (or the zoom) does: the renderer keeps them as
@@ -45,8 +47,10 @@
 // among them by base y), then the foreground, then the crowd counts, tags and bubbles.
 import { t } from "/assets/app-i18n.js";
 import { frameAt, nameHash } from "./fleet-office-model.js";
-import { CHAR_DEPTH, LOGICAL, checkSkinPack, own, packPortraitImages, packSceneImages, poseStrip, stripBox, walkStrip } from "./fleet-office-pack.js";
+import { CHAR_DEPTH, LOGICAL, canvasOf, checkSkinPack, own, packPortraitImages, packSceneImages, poseStrip, stripBox, stripCell, stripFrameAt, stripImages, walkStrip } from "./fleet-office-pack.js";
+import { facing } from "./fleet-office-vehicles.js";
 import { tierColours } from "./fleet-office-levels.js";
+import { assetUrl } from "/assets/asset-url.js";
 
 export { nameHash };
 
@@ -54,7 +58,7 @@ export { nameHash };
 
 /** @typedef {{ bg, surface, surface2, border, text, text2, text3, ok, warn, danger, focus, accent, accentDim, okBg, warnBg, dangerBg, fx: { task, send, report, broadcast } }} OfficePalette */
 export const DEFAULT_PAL = {
-  bg: "#212121", surface: "#2f2f2f", surface2: "#3a3a3a", border: "#3d3d3d", text: "#ececec", text2: "#b4b4b4", text3: "#a3a3a3",
+  bg: "#212121", surface: "#2f2f2f", surface2: "#3a3a3a", border: "#3d3d3d", text: "#ececec", text2: "#cfcfcf", text3: "#bbbbbb",
   ok: "#4cc38a", warn: "#e3b341", danger: "#ff8a80", focus: "#7ab7ff", fx: { task: "#b794f6", send: "#2dd4bf", report: "#f472b6", broadcast: "#fb923c" },
   // #2661: the level badges' tiers (the status tokens and their tints).
   accent: "#7ab7ff", accentDim: "rgba(122, 183, 255, 0.14)", okBg: "rgba(76, 195, 138, 0.14)", warnBg: "rgba(227, 179, 65, 0.14)", dangerBg: "rgba(255, 138, 128, 0.14)",
@@ -82,12 +86,45 @@ const px = (ctx, x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(Math.round(
 const art = (ctx, d, c, r, w, h, color, dy = 0) => px(ctx, d.x + CX - 5 * P + c * P, d.y + TOP + dy + r * P, w * P, h * P, color);
 
 /** Text shortened to `max` px with an ellipsis (canvas measures; a grapheme cluster is not split). */
-export function fitText(ctx, s, max) {
+export function fitText(ctx, s, max, fit = null) {
   const str = String(s);
   if (!ctx.measureText || ctx.measureText(str).width <= max) return str;
+  const kept = fit && ownedTail(str, fit.owner) ? fitOwned(ctx, str, fit.owner, max) : null;
+  if (kept) return kept;
+  // A shorter word for the same one, when the whole label does not fit (the room assistant's "Assistant").
+  if (fit && typeof fit.short === "string" && fit.short && ctx.measureText(fit.short).width <= max) return fit.short;
   const chars = Array.from(str);
   while (chars.length && ctx.measureText(`${chars.join("")}…`).width > max) chars.pop();
   return `${chars.join("")}…`;
+}
+
+/**
+ * A Hub room's agent told apart by its owner (hub-room-office.js named: `fit.owner` = [open, owner, close], the label's end).
+ * Too long for its tag, the owner part stays and the name is cut — the owner is what tells two agents of one name apart
+ * (#4379 review). Still too long: the owner's first word, then its first character. Never wider than `max`.
+ */
+const ownedTail = (str, tail) => Array.isArray(tail) && tail.length === 3 && tail.every((t) => typeof t === "string") && !!tail[1].trim()
+  && str.length > tail.join("").length && str.endsWith(tail.join(""));
+function fitOwned(ctx, str, [open, owner, close], max) {
+  const base = str.slice(0, str.length - `${open}${owner}${close}`.length);
+  const w = (t) => ctx.measureText(t).width, name = Array.from(base);
+  const parts = [owner.trim(), owner.trim().split(/\s+/)[0], Array.from(owner.trim())[0]].filter((v, i, a) => v && a.indexOf(v) === i);
+  const cut = (tail, least) => {
+    const c = [...name];
+    while (c.length > least && w(`${c.join("")}…${tail}`) > max) c.pop();
+    return c.length >= least && w(`${c.join("")}…${tail}`) <= max ? `${c.join("")}…${tail}` : null;
+  };
+  const [full, first = full, initial = first] = parts, tail = (p) => `${open}${p}${close}`;
+  // The owner is what tells them apart: the whole owner with the name cut comes before the owner's first word (two
+  // owners may share it: "Alex A", "Alex B"), the first word before its initial, which comes only when nothing else fits.
+  const tries = [() => (w(`${base}${tail(full)}`) <= max ? `${base}${tail(full)}` : null), () => cut(tail(full), 2),
+    () => (w(`${base}${tail(first)}`) <= max ? `${base}${tail(first)}` : null), () => cut(tail(first), 2), () => cut(tail(first), 1),
+    () => { const o = Array.from(first);                                                        // the whole name, the owner's word cut
+      for (let n = o.length - 1; n >= 3; n--) { const t = `${base}${tail(`${o.slice(0, n).join("")}…`)}`; if (w(t) <= max) return t; }
+      return null; },
+    () => (w(`${base}${tail(initial)}`) <= max ? `${base}${tail(initial)}` : null), () => cut(tail(initial), 2), () => cut(tail(initial), 1)];
+  for (const t of tries) { const r = t(); if (r) return r; }
+  return null;
 }
 
 // ── The built-in pixel skin ──
@@ -153,8 +190,15 @@ function drawDeskBack(ctx, d, look) {
   ctx.restore();
 }
 
+/** M-3445 (#4267): default lifted/dangling motion when a character is dragged without a custom `dragged` strip (zero sway when ms <= 0). */
+export function draggedMotion(ms) {
+  if (!(ms > 0)) return { lift: 10, tilt: 0 };
+  return { lift: 10 + Math.sin(ms * 0.011) * 1.5, tilt: Math.sin(ms * 0.009) * 0.14 };
+}
+
 function drawCharacter(ctx, d, look, ms, env) {
   if (look.pose === "away") return;
+  if (look.pose === "stand") look = { ...look, pose: "idle" };   // the card's still avatar: the pixel figure has only idle
   const h = nameHash(look.name), skin = SKIN_TONES[h % SKIN_TONES.length], hair = HAIR[(h >>> 3) % HAIR.length];
   const coat = look.coat, shirt = "#f4f1ea", eye = "#1d1d22";
   const f = frameAt(ms, FRAMES[look.pose] || 1, FPS);
@@ -167,6 +211,31 @@ function drawCharacter(ctx, d, look, ms, env) {
     art(ctx, d, 2.6, 4.6, 0.7, 0.5, "rgba(255, 120, 120, 0.45)", dy); art(ctx, d, 6.7, 4.6, 0.7, 0.5, "rgba(255, 120, 120, 0.45)", dy);
   };
   const body = (dy) => { art(ctx, d, 1, 6, 8, 5, coat, dy); art(ctx, d, 4, 6, 2, 2, shirt, dy); };
+  if (look.pose === "dragged") {
+    // M-3445 (#4267): lifted off the ground shadow, swaying gently with flailing arms and kicking legs (still when ms <= 0).
+    const sx = d.seat ? d.seat.x : d.x + CX, sy = d.seat ? d.seat.y : d.y + 53;
+    ctx.save();
+    ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+    ctx.beginPath(); ctx.ellipse(sx, sy, 12, 4.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    const { lift, tilt } = draggedMotion(ms);
+    const px0 = d.x + CX, py0 = d.y + TOP + 4 - lift;
+    ctx.translate(px0, py0);
+    if (tilt) ctx.rotate(tilt);
+    ctx.translate(-px0, -py0 - lift);
+    head(0, false); body(0);
+    // Surprised tiny "o" mouth & arms raised/flailing alternately.
+    art(ctx, d, 4.6, 4.7, 0.8, 0.7, eye);
+    const alt = ms > 0 && (f % 2 === 1);
+    art(ctx, d, 0, alt ? 4.5 : 6, 1, 3, coat); art(ctx, d, -0.4, alt ? 3.8 : 5.3, 1.2, 1, skin);
+    art(ctx, d, 9, alt ? 6 : 4.5, 1, 3, coat); art(ctx, d, 9.2, alt ? 5.3 : 3.8, 1.2, 1, skin);
+    // Dangling kicking legs.
+    const legs = "#3a3f4b";
+    art(ctx, d, alt ? 2.1 : 2.7, 11, 2, alt ? 2.2 : 1.7, legs);
+    art(ctx, d, alt ? 5.3 : 5.9, 11, 2, alt ? 1.7 : 2.2, legs);
+    ctx.restore();
+    return;
+  }
   if (look.pose === "working") {
     head(0, false); body(0);
     // Typing: the hands take turns on the keyboard; the screen's lines change.
@@ -267,32 +336,60 @@ function drawProp(ctx, it, ms, env) {
 }
 
 /** Frames per pose and the loop's speed (the built-in strips). */
-export const FRAMES = { working: 4, idle: 4, paused: 3, needs: 2, walk: 2 };
+export const FRAMES = { working: 4, idle: 4, paused: 3, needs: 2, walk: 2, dragged: 4 };
 export const FPS = 4;
 
 const BUBBLE_FONT = "600 11px system-ui, sans-serif";
 /**
  * The box a speech bubble with its tail at (x, y) takes for `text` (its tail excluded): what drawBubble draws, and what
  * the Office places so no two overlap (#2431: two neighbours' bubbles covered each other on a phone).
+ * M-3743: `fit` { l, r, t, b } (the part of the scene on screen, in its units) keeps the box on screen, as a reply's is
+ * (#4406): slid along between l and r, still over its speaker (the tail's foot slides along its edge; the tail still points at the speaker);
+ * lowered (a shorter tail) when its top would pass t; under the head (`below`: its tail up) only when even that does not fit.
+ * Also returns `foot` (where the tail leaves the box: its left foot, the right one 5 px on) and `tail`, the box its tail
+ * covers from that foot to the speaker (#4474 review: a slid foot's tail is not the old strip under the speaker) — what the
+ * Office keeps clear of other bubbles and writes an area's name again over. Without `fit` both are as before.
  */
-export function bubbleBox(ctx, x, y, text, lift = 0) {
+export function bubbleBox(ctx, x, y, text, lift = 0, flip = false, fit = null) {
   ctx.save();
   ctx.font = BUBBLE_FONT;
   const t = fitText(ctx, text, 150), w = Math.ceil((ctx.measureText ? ctx.measureText(t).width : t.length * 6) + 14), h = 19;
   ctx.restore();
-  const bx = Math.round(x - 10), by = Math.round(y - h - 6 - lift);
-  return { x: bx, y: by, w, h, text: t };
+  // M-3722: `flip` puts the box on the tail's left (its tail still under it), for a call whose usual place covers a name.
+  let bx = flip ? x - w + 14 : x - 10, by = y - h - 6 - lift, below = false;
+  if (fit) {
+    // Slid along, but always over its speaker's x (the tail's foot then slides along its edge, `foot`): a speaker
+    // in the margin or off screen keeps its bubble with it rather than one pinned to the edge.
+    if (Number.isFinite(fit.l) && Number.isFinite(fit.r)) bx = Math.max(x - w + 1, Math.min(x - 1, Math.max(fit.l, Math.min(bx, fit.r - w))));
+    if (Number.isFinite(fit.t) && by < fit.t) {
+      const lowest = y - h - 3, under = y + 6 + lift;            // over the head with a 3 px tail; under it
+      if (fit.t <= lowest) by = fit.t;
+      else if (!Number.isFinite(fit.b) || under + h <= fit.b) { by = under; below = true; }
+    }
+  }
+  const box = { x: Math.round(bx), y: Math.round(by), w, h };
+  // The tail's foot: under the speaker, else as near as the box's corners allow; its box spans foot … foot + 5 and the speaker.
+  const foot = fit ? Math.max(box.x + 4, Math.min(x + 1, box.x + w - 9)) : x + 1;
+  const lo = Math.min(foot, x) - 1, hi = Math.max(foot + 5, x) + 2, top = below ? y : box.y + h, bottom = below ? box.y : y;
+  return { ...box, text: t, ...(below ? { below: true } : {}), foot, tail: { x: lo, y: top, w: hi - lo, h: Math.max(0, bottom - top) } };
 }
 
-/** A speech bubble, its tail at (x, y): short words on light paper in either theme; `lift` raises the box (its tail longer). */
-function drawBubble(ctx, x, y, text, env, lift = 0) {
+/**
+ * A speech bubble, its tail at (x, y): short words on light paper in either theme; `lift` raises the box (its tail
+ * longer); `flip` (M-3722) draws the box on the tail's left; `fit` (M-3743, bubbleBox) keeps it on screen — under the
+ * head, its tail up, when there is no room over it.
+ */
+function drawBubble(ctx, x, y, text, env, lift = 0, flip = false, fit = null) {
   if (!text) return;
-  const { x: bx, y: by, w, h, text: t } = bubbleBox(ctx, x, y, text, lift);
+  const { x: bx, y: by, w, h, text: t, below, foot: f } = bubbleBox(ctx, x, y, text, lift, flip, fit);
   ctx.save();
   ctx.font = BUBBLE_FONT;
   ctx.fillStyle = "#fffdf6"; ctx.strokeStyle = env.mode === "light" ? "rgba(0, 0, 0, 0.35)" : "rgba(0, 0, 0, 0.6)"; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(bx + 4, by); ctx.lineTo(bx + w - 4, by); ctx.lineTo(bx + w, by + 4); ctx.lineTo(bx + w, by + h - 4); ctx.lineTo(bx + w - 4, by + h);
-  ctx.lineTo(x + 6, by + h); ctx.lineTo(x, y); ctx.lineTo(x + 1, by + h); ctx.lineTo(bx + 4, by + h); ctx.lineTo(bx, by + h - 4); ctx.lineTo(bx, by + 4); ctx.closePath();
+  ctx.beginPath(); ctx.moveTo(bx + 4, by);
+  if (below) { ctx.lineTo(f, by); ctx.lineTo(x, y); ctx.lineTo(f + 5, by); }
+  ctx.lineTo(bx + w - 4, by); ctx.lineTo(bx + w, by + 4); ctx.lineTo(bx + w, by + h - 4); ctx.lineTo(bx + w - 4, by + h);
+  if (!below) { ctx.lineTo(f + 5, by + h); ctx.lineTo(x, y); ctx.lineTo(f, by + h); }
+  ctx.lineTo(bx + 4, by + h); ctx.lineTo(bx, by + h - 4); ctx.lineTo(bx, by + 4); ctx.closePath();
   ctx.fill(); ctx.stroke();
   ctx.fillStyle = "#1d1d22"; ctx.textBaseline = "middle"; ctx.textAlign = "left";
   ctx.fillText(t, bx + 7, by + h / 2 + 0.5);
@@ -309,19 +406,26 @@ const TAG_FONT = "600 10px system-ui, sans-serif";
 const COMPACT = { font: "500 9px system-ui, sans-serif", textW: 48, pad: 6, top: 2, h: 11 };
 const NORMAL = { font: TAG_FONT, textW: TAG_TEXT_W, pad: 10, top: 3, h: 14 };
 /** The box a name tag under feet at (x, y) takes (what drawTag draws; bubbles keep clear of it, #2513). */
-export function tagBox(ctx, x, y, label, compact = false) {
-  const k = compact ? COMPACT : NORMAL;
-  ctx.save();
-  ctx.font = k.font;
-  const t = fitText(ctx, label, k.textW), w = Math.ceil((ctx.measureText ? ctx.measureText(t).width : t.length * 6) + k.pad);
-  ctx.restore();
-  return { x: Math.round(x - w / 2), y: y + k.top, w, h: k.h, text: t };
+const tagSizes = new Map();
+export function tagBox(ctx, x, y, label, compact = false, fit = null) {
+  const k = compact ? COMPACT : NORMAL, key = `${compact ? 1 : 0}${label}`, keep = !!ctx.measureText && !fit;   // a fit of its own: measured each time
+  let m = keep ? tagSizes.get(key) : null;
+  if (!m) {
+    ctx.save();
+    ctx.font = k.font;
+    const t = fitText(ctx, label, k.textW, fit);
+    m = { t, w: Math.ceil((ctx.measureText ? ctx.measureText(t).width : t.length * 6) + k.pad) };
+    ctx.restore();
+    if (keep) { if (tagSizes.size > 500) tagSizes.clear(); tagSizes.set(key, m); }
+  }
+  return { x: Math.round(x - m.w / 2), y: y + k.top, w: m.w, h: k.h, text: m.t };
 }
-/** #2860: what a tag covers with its level badge: on a full tag's top-left corner (half outside); left of a compact one. */
+/** #2860: what a tag covers with its level badge: on a full tag's top-left corner (clear of the first letter); left of a compact one. */
 export function tagFootprint(ctx, box, badge, compact = false) {
   if (!badge) return box;
   if (compact) { const w = badgeWidth(ctx, badge) + 1; return { x: box.x - w, y: box.y, w: box.w + w, h: box.h }; }
-  return { x: box.x - 10, y: box.y - 7, w: box.w + 10, h: box.h + 7 };
+  const left = badge.mark ? 6 : Math.max(10, badgeWidth(ctx, badge) - 3);
+  return { x: box.x - left, y: box.y - 7, w: box.w + left, h: box.h + 7 };
 }
 function badgeWidth(ctx, badge) {
   if (badge.mark) return 8;
@@ -338,13 +442,12 @@ function badgeWidth(ctx, badge) {
  */
 export function drawBadge(ctx, x, y, badge, pal, inline = false) {
   if (!badge) return;
-  // #2860 inline (a compact tag): (x, y) is the tag's left edge and middle; the badge sits just left of it, whole.
-  if (inline) { const w = badgeWidth(ctx, badge); x = x - 1 - w + (badge.mark ? w / 2 : w / 2 - 3); y = y + (badge.mark ? 0 : 1); }
   const c = tierColours(badge.tier, pal);
   ctx.save();
   ctx.globalAlpha = 1;
   if (badge.mark) {
-    ctx.translate(x, y); ctx.rotate(Math.PI / 4);
+    const mx = inline ? x - 1 - 4 : x;
+    ctx.translate(mx, y); ctx.rotate(Math.PI / 4);
     ctx.fillStyle = pal.surface; ctx.fillRect(-4, -4, 8, 8);
     ctx.fillStyle = c.bg; ctx.fillRect(-4, -4, 8, 8);
     ctx.strokeStyle = c.line; ctx.lineWidth = 1; ctx.strokeRect(-3.5, -3.5, 7, 7);
@@ -353,7 +456,9 @@ export function drawBadge(ctx, x, y, badge, pal, inline = false) {
   }
   ctx.font = BADGE_FONT;
   const w = Math.max(12, Math.ceil((ctx.measureText ? ctx.measureText(badge.text).width : badge.text.length * 5) + 6)), h = 11;
-  const bx = Math.round(x - w / 2 + 3), by = Math.round(y - h / 2 - 1);
+  // Normal tag: badge overlaps only the left border corner (right edge at x + 3), leaving the first letter at x + 5 unobstructed.
+  const bx = inline ? Math.round(x - 1 - w) : Math.round(x - w + 3);
+  const by = inline ? Math.round(y - h / 2) : Math.round(y - h / 2 - 1);
   // An opaque surface first, so a tint reads the same over any picture.
   ctx.fillStyle = pal.surface; ctx.fillRect(bx, by, w, h);
   ctx.fillStyle = c.bg; ctx.fillRect(bx, by, w, h);
@@ -366,7 +471,7 @@ const BADGE_FONT = "700 8px system-ui, sans-serif";
 /** Zones: a name tag under someone's feet at (x, y); `compact` (#2860): the smaller one a crowded area keeps on. */
 function drawTag(ctx, x, y, look, env, compact = false) {
   const { pal } = env;
-  const b = tagBox(ctx, x, y, look.label, compact);
+  const b = tagBox(ctx, x, y, look.label, compact, look.fit);
   ctx.save();
   if (look.dim) ctx.globalAlpha = 0.35;
   ctx.font = compact ? COMPACT.font : TAG_FONT;
@@ -456,17 +561,50 @@ const ZONE_FLOOR = {
 };
 function drawBackground(ctx, L, env) {
   const { pal } = env, F = ZONE_FLOOR[env.mode], T = 24;
-  px(ctx, 0, 0, LOGICAL.w, LOGICAL.h, F.hall);
+  px(ctx, 0, 0, L.width || LOGICAL.w, L.height || LOGICAL.h, F.hall);   // #4405: the whole canvas, a pack's own too (its picture not loaded)
   for (const a of Object.values(L.areas)) {
     const [c1, c2] = F[a.name] || F.desks, r = a.rect;
     px(ctx, r.x, r.y, r.w, r.h, c1);
     for (let y = r.y; y < r.y + r.h; y += T) for (let x = r.x + (((y - r.y) / T) % 2) * T; x < r.x + r.w; x += 2 * T) px(ctx, x, y, Math.min(T, r.x + r.w - x), Math.min(T, r.y + r.h - y), c2);
     ctx.save();
     ctx.strokeStyle = pal.border; ctx.lineWidth = 2; ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
-    ctx.fillStyle = pal.text; ctx.font = "600 16px system-ui, sans-serif"; ctx.textBaseline = "top"; ctx.textAlign = "left";
-    ctx.fillText(fitText(ctx, env.labels.areas[a.name] || a.name, r.w - 60), r.x + 12, r.y + 10);
     ctx.restore();
+    writeAreaTitle(ctx, a, env);
   }
+}
+/** The studio's area name font: written at the top left of its area, under the people (drawBackground). */
+const AREA_TITLE_FONT = "600 16px system-ui, sans-serif";
+/**
+ * M-3539: the box an area's name takes, in logical units: { x, y, w, h, text } — what drawBackground writes, the space
+ * the name tags keep clear of, and where drawAreaTitle writes it again over the people when one stands on it.
+ */
+export function areaTitleBox(ctx, area, env) {
+  const r = area.rect;
+  ctx.save();
+  ctx.font = AREA_TITLE_FONT;
+  const text = fitText(ctx, env.labels.areas[area.name] || area.name, r.w - 60);
+  const w = Math.ceil(ctx.measureText ? ctx.measureText(text).width : text.length * 9);
+  ctx.restore();
+  return { x: r.x + 12, y: r.y + 10, w, h: 18, text };
+}
+function writeAreaTitle(ctx, area, env) {
+  const b = areaTitleBox(ctx, area, env);
+  ctx.save();
+  ctx.fillStyle = env.pal.text; ctx.font = AREA_TITLE_FONT; ctx.textBaseline = "top"; ctx.textAlign = "left";
+  ctx.fillText(b.text, b.x, b.y);
+  ctx.restore();
+}
+/**
+ * M-3539: an area's name written again over the people, on a plate of the page's surface (a person standing at the top
+ * of a crowded area covered 休息區): called by the scene only for a name a figure stands on.
+ */
+function drawAreaTitle(ctx, area, env) {
+  const b = areaTitleBox(ctx, area, env);
+  ctx.save();
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = env.pal.surface; ctx.fillRect(b.x - 4, b.y - 2, b.w + 8, b.h + 2);
+  ctx.restore();
+  writeAreaTitle(ctx, area, env);
 }
 function drawFurniture(ctx, f, active, ms, env) {
   const x = f.x, y = f.y;
@@ -515,9 +653,54 @@ function drawFurniture(ctx, f, active, ms, env) {
 /** @type {OfficeSkin} */
 /** #2540: the studio's matte is its hall floor (the scene's edge), so the panel around the scene reads as more of it. */
 const studioMatte = (env) => (ZONE_FLOOR[env.mode] || ZONE_FLOOR.dark).hall;
-export const studioSkin = { ...pixelSkin, id: "studio", pack: STUDIO_PACK, drawBackground, drawFurniture, matte: studioMatte };
+export const studioSkin = { ...pixelSkin, id: "studio", pack: STUDIO_PACK, drawBackground, drawFurniture, areaTitleBox, drawAreaTitle, matte: studioMatte };
+
+// ── M-3533 R1b: the studio for a large Hub room — the same canvas, desks and spacing; a big room runs out of seats to
+// rest in, not desks (most agents are idle most of the time), so its lounge is as large as the work area beside it, a
+// 6×5 grid a full name tag apart (TAG_TEXT_W + its padding: 94), and help and nap a strip below both. Drawn
+// procedurally like the studio; the lounge keeps no furniture of its own, so nothing sits against its seats. ──
+const STUDIO_LARGE_AREAS = {
+  desks: { name: "desks", rect: { x: 24, y: 64, w: 632, h: 448 }, seats: grid([104, 248, 392, 536], [190, 320, 450]) },
+  lounge: { name: "lounge", rect: { x: 696, y: 64, w: 560, h: 448 }, seats: grid([739, 833, 927, 1021, 1115, 1209], [146, 232, 318, 404, 490]) },
+  alert: { name: "alert", rect: { x: 24, y: 532, w: 632, h: 172 }, seats: grid([96, 216, 336, 456, 576], [606, 680]).slice(0, 9) },
+  nap: { name: "nap", rect: { x: 696, y: 532, w: 560, h: 172 }, seats: grid([800, 976, 1152], [606, 680]) },
+};
+const STUDIO_LARGE_FURNITURE = [
+  { id: "board", shape: "board", x: 340, y: 100, depth: 5 },
+  { id: "rack-work", shape: "rack", tone: "ok", x: 610, y: 160, depth: 6, activeWhen: ["working"] },
+  ...STUDIO_LARGE_AREAS.desks.seats.map((s, i) => ({ id: `desk-${i}`, shape: "desk", x: s.x, y: s.y, depth: 1100 })),
+  { id: "rack-alert", shape: "rack", tone: "danger", x: 630, y: 620, depth: 900, activeWhen: ["needs", "stuck", "crashed"] },
+  ...STUDIO_LARGE_AREAS.nap.seats.map((s, i) => ({ id: `bag-${i}`, shape: "beanbag", x: s.x, y: s.y + 4, depth: 990 })),
+].sort((a, b) => a.depth - b.depth);
+export const STUDIO_LARGE_PACK = {
+  ...STUDIO_PACK, id: "studio-large", areas: STUDIO_LARGE_AREAS, furniture: STUDIO_LARGE_FURNITURE, ...studioGraph(STUDIO_LARGE_AREAS),
+};
+export const studioLargeSkin = { ...studioSkin, id: "studio-large", pack: STUDIO_LARGE_PACK };
+/**
+ * A built-in style's seats, from its layout (never typed): `total` every seat, `rest` the seats of the area its idle
+ * people go to (its pack's stateZones.idle) — what a large room runs out of. null for a style that has no areas.
+ */
+export function styleSeats(id) {
+  const pack = SKINS.get(id)?.pack;
+  if (!pack || !pack.areas) return null;
+  const areas = Object.values(pack.areas), idle = pack.stateZones?.idle;
+  return { total: areas.reduce((n, a) => n + a.seats.length, 0), rest: (pack.areas[idle]?.seats || []).length };
+}
 
 // ── Skin packs ──
+
+/**
+ * A whole-scene picture (`im`, drawn `w` logical units wide): unsmoothed at 1 device px per picture px or more (pixel
+ * art), smoothed (high) when shrunk below that — nearest-neighbour there drops most of its thin lines and keeps others
+ * in uneven clusters (a big pack's fit on a phone). Read from the canvas's transform (none: unsmoothed, as before).
+ */
+export function sceneSmoothing(ctx, im, w) {
+  const t = typeof ctx.getTransform === "function" ? ctx.getTransform() : null;
+  const shrunk = !!t && !!im.width && Math.hypot(t.a, t.b) * w < im.width;
+  ctx.imageSmoothingEnabled = shrunk;
+  if (shrunk) ctx.imageSmoothingQuality = "high";
+  return shrunk;
+}
 
 /**
  * An OfficeSkin from a checked pack (fleet-office-pack.js checkSkinPack) and its loaded pictures (`images`: src → a
@@ -525,23 +708,59 @@ export const studioSkin = { ...pixelSkin, id: "studio", pack: STUDIO_PACK, drawB
  */
 export function spriteSkin(pack, images, base = pixelSkin) {
   const img = (src) => (src && images.get(src)) || null;
+  const ready = (st) => !!st && (Array.isArray(st.sheets) ? stripImages(st).every((s) => !!img(s)) : !!img(st.src));
+  const clipMs = (env, key, st, ms) => (ms > 0 && env && typeof env.clock === "function" ? env.clock(key, st, ms) : ms);
   // A strip's frame at its displayed size (dw × dh, unsmoothed), its anchor on (x, y); mirrored about the anchor.
   const strip = (ctx, st, ms, x, y, frame = null, mirror = false) => {
-    const im = img(st && st.src);
+    if (!ready(st)) return false;
+    const f = frame ?? stripFrameAt(st, ms), cell = stripCell(st, f), im = img(cell.src);
     if (!im) return false;
-    const f = frame ?? frameAt(ms, st.frames, st.fps), b = stripBox(st, x, y, mirror);
+    const b = stripBox(st, x, y, mirror);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
-    if (mirror) { ctx.translate(b.x + b.w, b.y); ctx.scale(-1, 1); ctx.drawImage(im, f * st.w, 0, st.w, st.h, 0, 0, b.w, b.h); }
-    else ctx.drawImage(im, f * st.w, 0, st.w, st.h, b.x, b.y, b.w, b.h);
+    if (mirror) { ctx.translate(b.x + b.w, b.y); ctx.scale(-1, 1); ctx.drawImage(im, cell.col * st.w, (cell.row || 0) * st.h, st.w, st.h, 0, 0, b.w, b.h); }
+    else ctx.drawImage(im, cell.col * st.w, (cell.row || 0) * st.h, st.w, st.h, b.x, b.y, b.w, b.h);
     ctx.restore();
     return true;
   };
   const setOf = (look) => own(pack.characters, own(pack.byInstance, look.name)) || own(pack.characters, "default");
-  /** The strip a look shows (its pose; walking, by its heading), when its picture is loaded. */
+  /** M-3432 (#4255): eating strip for `name` (their set's `eat`, else `default.eat`, else null). */
+  const eatStripOf = (name) => {
+    const st = own(setOf({ name }) || {}, "eat") || own(own(pack.characters, "default") || {}, "eat") || null;
+    return st && ready(st) ? st : null;
+  };
+  /** M-3445 (#4267): dragged strip for `name` (their set's `dragged`, else `default.dragged`, else null). */
+  const draggedStripOf = (name) => {
+    const st = own(setOf({ name }) || {}, "dragged") || own(own(pack.characters, "default") || {}, "dragged") || null;
+    return st && ready(st) ? st : null;
+  };
+  /** Pat strip for `name` (their set's `pat`, else `default.pat`, else null): shown while a pat's hearts show. */
+  const patStripOf = (name) => {
+    const st = own(setOf({ name }) || {}, "pat") || own(own(pack.characters, "default") || {}, "pat") || null;
+    return st && ready(st) ? st : null;
+  };
+  /** The strip a look shows (its pose; walking, by its heading), when all its pictures are loaded. */
   const shown = (look, walking = look.pose === "walk") => {
+    if (!walking && look.pose === "dragged") {
+      const dragSt = draggedStripOf(look.name);
+      if (dragSt) return { strip: dragSt, mirror: false, customDragged: true };
+      const fallback = poseStrip(setOf(look), look.basePose || "idle", look.heading);
+      return fallback && ready(fallback.strip) ? { ...fallback, customDragged: false } : null;
+    }
+    if (!walking && look.pose === "pat") {
+      const patSt = patStripOf(look.name);
+      if (patSt) return { strip: patSt, mirror: false };
+      const fallback = poseStrip(setOf(look), look.basePose || "idle", look.heading);
+      return fallback && ready(fallback.strip) ? fallback : null;
+    }
+    if (!walking && look.pose === "eat") {
+      const eatSt = eatStripOf(look.name);
+      if (eatSt) return { strip: eatSt, mirror: false };
+      const fallback = poseStrip(setOf(look), look.basePose || "idle", look.heading);
+      return fallback && ready(fallback.strip) ? fallback : null;
+    }
     const ps = poseStrip(setOf(look), walking ? "walk" : look.pose, look.heading);
-    return ps && img(ps.strip.src) ? ps : null;
+    return ps && ready(ps.strip) ? ps : null;
   };
   return {
     ...base,
@@ -574,21 +793,35 @@ export function spriteSkin(pack, images, base = pixelSkin) {
     drawBackground(ctx, L, env) {
       const im = img(pack.background);
       if (!im) { drawBackground(ctx, L, env); return; }
-      ctx.save(); ctx.imageSmoothingEnabled = false; ctx.drawImage(im, 0, 0, LOGICAL.w, LOGICAL.h); ctx.restore();
+      ctx.save(); sceneSmoothing(ctx, im, canvasOf(pack).w); ctx.drawImage(im, 0, 0, canvasOf(pack).w, canvasOf(pack).h); ctx.restore();
     },
     drawForeground(ctx, L, env) {
       const im = img(pack.foreground);
       if (!im) return;
-      ctx.save(); ctx.imageSmoothingEnabled = false; ctx.drawImage(im, 0, 0, LOGICAL.w, LOGICAL.h); ctx.restore();
+      ctx.save(); sceneSmoothing(ctx, im, canvasOf(pack).w); ctx.drawImage(im, 0, 0, canvasOf(pack).w, canvasOf(pack).h); ctx.restore();
+    },
+    /** A pack's vehicle where it is (`at`, fleet-office-vehicles.js vehicleAt): its picture for the way it faces
+     * (`sprites` by heading; else `sprite`, mirrored going left), playing while it moves, its first frame at a stop. */
+    drawVehicle(ctx, v, at, ms, env) {
+      const dir = facing(at.heading), by = v.sprites || {};
+      const st = by[dir] || (dir === "left" && by.right) || v.sprite || by.right || by.left || by.down || by.up;
+      if (!st) return;
+      const mirror = !by[dir] && dir === "left";
+      strip(ctx, st, at.stop === null ? clipMs(env, `v:${v.id}`, st, ms) : 0, at.x, at.y, at.stop === null ? null : 0, mirror);
+    },
+    /** Its front edge (`fronts` for the way it faces; going left, `right`'s mirrored), over the riders. */
+    drawVehicleFront(ctx, v, at, ms, env) {
+      const dir = facing(at.heading), by = v.fronts || {}, st = by[dir] || (dir === "left" && by.right) || null;
+      if (st) strip(ctx, st, 0, at.x, at.y, 0, !by[dir] && dir === "left");
     },
     drawFurniture(ctx, f, active, ms, env) {
       if (f.shape) { drawFurniture(ctx, f, active, ms, env); return; }
       // An NPC walking (#2596): its walk strip for its heading (walkSide mirrored going left), when its picture is loaded.
       const ws = walkStrip(f);
-      if (ws && strip(ctx, ws.strip, ms, f.x, f.y, null, ws.mirror)) return;
+      if (ws && ready(ws.strip) && strip(ctx, ws.strip, clipMs(env, `fw:${f.id}`, ws.strip, ms), f.x, f.y, null, ws.mirror)) return;
       // Active: its activeSprite (or its strip) plays; otherwise its strip loops ("loop", #2570) or its first frame holds.
-      if (active) strip(ctx, f.activeSprite || f.sprite, ms, f.x, f.y);
-      else if (f.loop) strip(ctx, f.sprite, ms, f.x, f.y);
+      if (active) { const st = f.activeSprite || f.sprite; strip(ctx, st, clipMs(env, `fa:${f.id}`, st, ms), f.x, f.y); }
+      else if (f.loop) strip(ctx, f.sprite, clipMs(env, `fl:${f.id}`, f.sprite, ms), f.x, f.y);
       else strip(ctx, f.sprite, 0, f.x, f.y, 0);
     },
     drawCharacter(ctx, d, look, ms, env) {
@@ -596,9 +829,58 @@ export function spriteSkin(pack, images, base = pixelSkin) {
       const ps = shown(look);
       ctx.save();
       if (look.dim) ctx.globalAlpha = 0.35;
-      const done = !!ps && strip(ctx, ps.strip, ms, d.seat.x, d.seat.y, null, ps.mirror);
+      const cms = ps ? clipMs(env, `c:${look.name || (d && d.key) || ""}${look.clip || ""}`, ps.strip, ms) : ms;
+      let done = false;
+      if (ps && look.pose === "dragged") {
+        // M-3445 (#4267): ground shadow under feet; custom `dragged` strip plays as authored, otherwise built-in lifted dangle.
+        ctx.save();
+        ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+        ctx.beginPath(); ctx.ellipse(d.seat.x, d.seat.y, Math.max(10, Math.round(ps.strip.dw * 0.24)), 4.5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        if (ps.customDragged) {
+          done = strip(ctx, ps.strip, cms, d.seat.x, d.seat.y, null, ps.mirror);
+        } else {
+          const { lift, tilt } = draggedMotion(ms);
+          const b = stripBox(ps.strip, d.seat.x, d.seat.y);
+          const px0 = d.seat.x, py0 = b.y + Math.min(10, b.h * 0.22) - lift;
+          ctx.translate(px0, py0);
+          if (tilt) ctx.rotate(tilt);
+          ctx.scale(0.96, 1.04);
+          ctx.translate(-px0, -py0 - lift);
+          done = strip(ctx, ps.strip, cms, d.seat.x, d.seat.y, null, ps.mirror);
+        }
+      } else {
+        done = !!ps && strip(ctx, ps.strip, cms, d.seat.x, d.seat.y, null, ps.mirror);
+      }
       ctx.restore();
-      if (!done) base.drawCharacter(ctx, d, look, ms, env);
+      if (!done) base.drawCharacter(ctx, d, look.pose === "eat" || look.pose === "pat" ? { ...look, pose: look.basePose || "idle" } : look.pose === "stand" ? { ...look, pose: "idle" } : look, ms, env);
+    },
+    /** M-3432 (#4255): character's eating strip (set.eat → default.eat → null) when loaded. */
+    eatStrip: eatStripOf,
+    /** M-3445 (#4267): character's dragged strip (set.dragged → default.dragged → null) when loaded. */
+    draggedStrip: draggedStripOf,
+    /** Character's pat strip (set.pat → default.pat → null) when loaded. */
+    patStrip: patStripOf,
+    /** M-3432 (#4255): draw a snack strip (placed on floor or eat overlay) at logical (x, y). */
+    drawSnack(ctx, st, ms, x, y, env, clipKey = null) {
+      if (!st || !ready(st)) return false;
+      const sms = clipKey ? clipMs(env, clipKey, st, ms) : ms;
+      return strip(ctx, st, sms, x, y);
+    },
+    /** M-3432 (#4255): draw frame 0 of a snack strip fitted cleanly inside a square tray/ghost icon canvas. */
+    drawSnackIcon(ctx, st, size) {
+      if (!st || !ready(st)) return false;
+      const cell = stripCell(st, 0), im = img(cell.src);
+      if (!im) return false;
+      const pad = 2, avail = Math.max(1, size - pad * 2);
+      const scale = Math.min(avail / st.w, avail / st.h);
+      const dw = Math.max(1, Math.round(st.w * scale)), dh = Math.max(1, Math.round(st.h * scale));
+      const dx = Math.round((size - dw) / 2), dy = Math.round((size - dh) / 2);
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(im, cell.col * st.w, (cell.row || 0) * st.h, st.w, st.h, dx, dy, dw, dh);
+      ctx.restore();
+      return true;
     },
     charBox(look, at) {
       const ps = shown({ ...look, heading: at.heading }, !!at.walking);
@@ -607,7 +889,9 @@ export function spriteSkin(pack, images, base = pixelSkin) {
     // An item in the air: its sender's own (their set's "prop", #2562), else the pack's for its kind, else the built-in one.
     drawProp(ctx, it, ms, env) {
       const mine = it.from ? own(setOf({ name: it.from }) || {}, "prop") : null;
-      if (!strip(ctx, mine || own(pack.props, it.hue), ms, it.x, it.y)) base.drawProp(ctx, it, ms, env);
+      const st = mine || own(pack.props, it.hue);
+      const pms = st && it.id ? clipMs(env, `p:${it.id}`, st, ms) : ms;
+      if (!strip(ctx, st, pms, it.x, it.y)) base.drawProp(ctx, it, ms, env);
     },
   };
 }
@@ -615,7 +899,7 @@ export function spriteSkin(pack, images, base = pixelSkin) {
 // ── The built-in cozy (#2631): the zones layout on a warm pixel-art office drawn as one picture, the built-in people ──
 
 /** Its picture, shipped with the page (src/ui/shared/office/cozy.png, auth-api.ts ASSETS: public static, as the font). */
-export const COZY_BACKGROUND = "/assets/office-cozy.png";
+export const COZY_BACKGROUND = assetUrl("/assets/office-cozy.png");
 const pts = (...xy) => xy.map(([x, y]) => ({ x, y }));
 // The seats are feet points on the picture: chairs in front of the desks, the sofa, the coffee table and machine, the
 // beanbags (a sleeper's bottom), in front of the whiteboard. The rects put a crowd's first extra spots (fleet-office-zones.js
@@ -662,7 +946,7 @@ const wps = (list) => list.map(([id, x, y]) => ({ id, x, y }));
 // alert corner bottom-right, one straight aisle up the middle from a bottom-centre door ──
 
 /** The guild: a fantasy adventurers' guild hall (src/ui/shared/office/guild.png). */
-export const GUILD_BACKGROUND = "/assets/office-guild.png";
+export const GUILD_BACKGROUND = assetUrl("/assets/office-guild.png");
 // Seats: the chairs at the six map desks, the tavern bench, the stools round the table, the bar; the inn beds (a sleeper's
 // middle); in front of the quest board.
 const GUILD_AREAS = {
@@ -696,7 +980,7 @@ export const GUILD_PACK = {
 };
 
 /** The school: a classroom (src/ui/shared/office/school.png). */
-export const SCHOOL_BACKGROUND = "/assets/office-school.png";
+export const SCHOOL_BACKGROUND = assetUrl("/assets/office-school.png");
 // Seats: the chairs at the six student desks; the sofa, the two stools, the vending machine; the nurse's beds; in front
 // of the chalkboard.
 const SCHOOL_AREAS = {
@@ -738,8 +1022,11 @@ const PICTURES = new Map([COZY_PACK, GUILD_PACK, SCHOOL_PACK].map((pack) => [pac
 export const PICTURE_SKINS = [...PICTURES.keys()];
 
 /** The skins built into this page; an uploaded pack is loaded by loadPackSkin. */
-export const SKINS = new Map([["pixel", pixelSkin], ["studio", studioSkin], ...[...PICTURES].map(([id, p]) => [id, p.bare])]);
+export const SKINS = new Map([["pixel", pixelSkin], ["studio", studioSkin], ["studio-large", studioLargeSkin], ...[...PICTURES].map(([id, p]) => [id, p.bare])]);
+/** The styles the Fleet's own office offers (M-3533: "studio-large" is a Hub room's, drawable here, not offered there). */
 export const BUILT_IN_SKINS = ["pixel", "studio", ...PICTURE_SKINS];
+/** M-3533 R1b: the styles a Hub room's office offers, largest first (the zones styles: no desks-per-team layout). */
+export const ROOM_STYLES = ["studio-large", "studio", ...PICTURE_SKINS];
 /**
  * #2631/#2947: a picture-backed built-in's picture, loaded once; the skin drawn from it then takes the bare one's place
  * in SKINS (skinFor). The skin, or null while it cannot load (the bare one stays; tried again next time); null for an id
@@ -758,6 +1045,22 @@ export function loadBuiltInSkin(id, { image = defaultImage } = {}) {
   }, () => { p.job = null; return null; });
   return p.job;
 }
+/**
+ * M-3533 R2c: a style with some people drawn in their own characters (a Hub room office: each agent's set from its owner's
+ * pack, hub-character-plan.ts). `sets`: name → { pose: strip } (strips as a checked pack's, each a single sheet);
+ * `images`: src → a loaded picture. Only the drawing of people changes — the style's scene, desks, tags and words are its
+ * own. Someone without a set, or whose set is not wholly loaded, is the style's figure. Set ids are made here, so a name
+ * (even "default") never becomes everyone's fallback.
+ */
+export function withCharacters(base, sets, images) {
+  const names = sets ? Object.keys(sets) : [];
+  if (!names.length) return base;
+  const characters = Object.create(null), byInstance = Object.create(null);
+  names.forEach((name, i) => { characters[`set${i}`] = sets[name]; byInstance[name] = `set${i}`; });
+  const sk = spriteSkin({ id: base.id, characters, byInstance, props: {}, room: {}, desk: {} }, images, base);
+  // `ownCharacters`: the scene keeps their speech bubbles inside their area (a taller character's would rise above it).
+  return { ...base, drawCharacter: sk.drawCharacter, charBox: sk.charBox, ownCharacters: true };
+}
 /** #2631: the cozy's picture (loadBuiltInSkin for "cozy"). */
 export const loadCozySkin = (opts = {}) => loadBuiltInSkin("cozy", opts);
 /** A skin by id: a built-in one, else a pack loaded here (`packs`: id → skin), else the default (pixel). */
@@ -769,7 +1072,12 @@ const MAX_LOADED = 24;
 const defaultImage = (url) => new Promise((resolve) => {
   if (typeof Image !== "function") { resolve(null); return; }
   const im = new Image();
-  im.onload = () => resolve(im);
+  im.onload = () => {
+    // M-3394 (#4231): pre-decode each sheet before handing the skin to the renderer so multi-sheet
+    // boundaries never trigger a synchronous decode hitch on desktop or phone.
+    if (typeof im.decode === "function") im.decode().then(() => resolve(im), () => resolve(im));
+    else resolve(im);
+  };
   im.onerror = () => resolve(null);
   im.src = url;
 });

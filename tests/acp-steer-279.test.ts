@@ -17,6 +17,7 @@ import { TopicCommands } from "../src/topic-commands.js";
 import { outboundHandlers } from "../src/outbound-handlers.js";
 import type { InboundMessage } from "../src/channel/types.js";
 import type { InstanceConfig } from "../src/types.js";
+import { t } from "../src/locale.js";
 
 const FAKE = join(import.meta.dirname, "fixtures", "acp", "fake-acp-agent.mjs");
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
@@ -602,7 +603,7 @@ describe("/steer in a chat, for an ACP instance", () => {
     const agy = setup("antigravity", false);
     await agy.commands.handleInstanceCommand(inbound("/steer do it"), "worker");
     expect(agy.send).not.toHaveBeenCalled();
-    expect(String(agy.sendText.mock.calls[0][1])).toContain("not supported");
+    expect(String(agy.sendText.mock.calls[0][1])).toContain(t("steer.unsupported", "antigravity"));
   });
 });
 

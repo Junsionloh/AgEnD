@@ -1,20 +1,21 @@
-// #3298 S-89: the signed-in welcome on a Hub with group permissions — two large entries, "Chat with an agent" and "Connect your
-// fleet", shaped by what this person may do now (no actions / ask only / full). It is a DISPLAY of the server's welcome
-// projection (GET /hub/v1/me/welcome): it grants nothing, and every chat, pairing or sharing action asks the server again.
-// An answer the directory couldn't give is "can't be checked right now" with Retry, never a cached yes. Shared components:
-// a lead line, card, btn, tag, note, Skeleton/ErrorState; the two cards sit in .hub-welcome (hub.css: a two-up grid, one column
-// on a phone).
+// The New chat welcome shows what this signed-in person can do, using the Hub’s welcome projection.
 import { html, useEffect, useRef, useState } from "/assets/app-html.js";
-import { ErrorState, Skeleton } from "/assets/ui-states.js";
-import { navigate } from "/assets/app-nav.js";
-import { hubClient, hubName } from "./hub-client.js";
+import { register, t } from "/assets/app-i18n.js";
+import { Icon } from "/assets/ui-icons.js";
+import { hubClient } from "./hub-client.js";
 import { hg } from "./hub-group-strings.js";
 import { hr } from "./hub-read-strings.js";
-import { OwnedFleetRevoke, QuickPairingGuide } from "./hub-quick-pairing.js";
-import { joinSentence, otherWaysLabel } from "./hub-join-steps.js";
-import { CompanyJoinAdminCard } from "./hub-company-join.js";
 
-const FLEET_STATUS = { active: "fleetActive", suspended: "fleetPaused", revoked: "fleetRevoked", unknown: "fleetUnknown" };
+register("hubWelcome", {
+  en: { shareHow: "Want to share agents from your own AgEnD? Use {0}.", sharePath: "Fleet Settings → Hub" },
+  "zh-TW": { shareHow: "想從自己的 AgEnD 分享 Agent？請到 {0}。", sharePath: "Fleet 的「設定 → Hub」" },
+});
+
+register("hubChatAccess", {
+  en: { missing: "Your permissions do not include Chat with agents. " },
+  "zh-TW": { missing: "你的權限未包含「和 Agent 聊天」。" },
+});
+
 
 /** Why an entry is unavailable, in the person's words. */
 export function reasonText(entry, fallback) {
@@ -24,100 +25,84 @@ export function reasonText(entry, fallback) {
   return hg(r === "person-denied" ? "deniedPerson" : r === "ineligible" ? "ineligible" : r === "suspended" ? "suspended" : fallback);
 }
 
-/**
- * `onChats` opens the chat list (the caller's own navigation). `askable` is how many agents are shared with this person
- * (the catalog's own count), so a new owner with nothing shared reads "No agents have been shared with you yet".
- */
-export function HubWelcome({ name, quick = false, onChats = () => navigate("/ui/hub?chats=1"), admin = false, features = [] }) {
+/** The welcome projection, read on mount and optionally polled while visible: { w, error ("busy" | "unknown" | null), load, refresh }. Backpressure retries itself. */
+export function useWelcome(pollMs = 0) {
   const c = hubClient();
-  const [w, setW] = useState(null), [askable, setAskable] = useState(null), [error, setError] = useState(null);
+  const [w, setW] = useState(null), [error, setError] = useState(null);
   const live = useRef(true), generation = useRef(0), retry = useRef(null);
-  const load = async () => {
+  const reading = useRef(false);
+  const load = async (background = false) => {
     if (!live.current) return;
     clearTimeout(retry.current); retry.current = null;
     const mine = ++generation.current;
     const current = () => live.current && mine === generation.current;
-    const failed = (r, reason = "unknown") => {
+    const failed = (r) => {
       if (!current()) return;
-      setError(r.code === "backpressure" ? "busy" : reason);
+      setW(null);
+      setError(r.code === "backpressure" ? "busy" : "unknown");
       if (r.code === "backpressure") {
         const seconds = Number(r.retryAfter);
         retry.current = setTimeout(() => { if (current()) void load(); },
           (Number.isFinite(seconds) && seconds > 0 ? Math.max(1, Math.min(300, seconds)) : 10) * 1000);
       }
     };
-    setError(null); setW(null); setAskable(null);
+    reading.current = true;
+    if (background !== true) { setError(null); setW(null); }
     try {
-      const [r, cat] = await Promise.all([c.welcome(), typeof c.catalog === "function" ? c.catalog() : Promise.resolve(null)]);
+      const r = await c.welcome();
       if (!current()) return;
       if (!r.ok) { failed(r); return; }
-      if (cat && !cat.ok && (r.mode === "legacy" || r.chat?.state === "allow")) { failed(cat, "catalogUnavailable"); return; }
-      setW(r); setAskable(cat && Array.isArray(cat.askable) ? cat.askable.length : null);
+      setError(null); setW(r);
     } catch { failed({ code: "unreachable" }); }
+    finally { if (current()) reading.current = false; }
   };
-  useEffect(() => { live.current = true; void load(); return () => {
-    live.current = false; generation.current++; clearTimeout(retry.current);
-  }; }, []);
-  const refresh = async () => { const r = await c.welcome(); if (live.current && r.ok) setW(r); };
-  // Hub UX U2 (spec 1.2): an administrator, while no Fleet is connected to this Hub, sees 「讓同仁加入」 here — never the
-  // "your Hub admin pairs fleets for you" line. An older panel passes no `admin`: the person view, as before.
-  const companyJoin = Array.isArray(features) && features.includes("company-join-v1");
-  const [hubEmpty, setHubEmpty] = useState(false);
-  // #3698 r1 (Fable): the session's company-join-v1 says joining is composed, not that it is switched on. The sentence follows the
-  // switch as a Fleet sees it — the public metadata's features — and until that says on (or on an older client), the earlier line.
-  const [joinOn, setJoinOn] = useState(false);
   useEffect(() => {
-    if (!companyJoin || typeof c.joinMetadata !== "function") return;
-    c.joinMetadata().then((r) => { if (live.current) setJoinOn(!!r && r.ok === true && Array.isArray(r.features) && r.features.includes("company-join-v1")); }, () => {});
-  }, [companyJoin]);
+    live.current = true;
+    void load();
+    const timer = pollMs && setInterval(() => {
+      if (!document.hidden && !reading.current && retry.current === null) void load(true);
+    }, pollMs);
+    return () => { live.current = false; generation.current++; clearTimeout(retry.current); if (timer) clearInterval(timer); };
+  }, [pollMs]);
+  const refresh = async () => { const r = await c.welcome(); if (live.current && r.ok) setW(r); };
+  return { w, error, load, refresh };
+}
+
+const DISMISS_KEY = "agend_hub_ready_dismissed";
+const dismissedReady = () => { try { return globalThis.localStorage?.getItem(DISMISS_KEY) === "1"; } catch { return false; } };
+
+/**
+ * M-3190: the launcher's frame on a Hub with group permissions — above the agent rows, the administrator's one-line "Hub ready"
+ * (only while no Fleet is connected to this Hub; dismissible) and a note when chatting isn't available now; below them, the Fleet
+ * status line (desktop only: hub-chat.css). The rows are the caller's (`children`).
+ */
+export function ChatLauncherFrame({ admin = false, features = [], children = null, rows = children, emptyState = null, roomActions = null, pollMs = 0 }) {
+  const c = hubClient(), { w, error, load } = useWelcome(pollMs);
+  const companyJoin = Array.isArray(features) && features.includes("company-join-v1");
+  const [fresh, setFresh] = useState(false), [dismissed, setDismissed] = useState(dismissedReady);
   useEffect(() => {
     if (!admin || !companyJoin || typeof c.adminOverview !== "function") return;
-    c.adminOverview().then((r) => { if (live.current && r && r.ok) setHubEmpty(!(r.fleets || []).some((f) => f.status === "active")); }, () => {});
+    let live = true;
+    c.adminOverview().then((r) => { if (live && r && r.ok) setFresh(!(r.fleets || []).some((f) => f.status === "active")); }, () => {});
+    return () => { live = false; };
   }, [admin, companyJoin]);
-  // The chats' panel header already names the page ("Chats"): the welcome greets in its lead, not with a second title
-  // stacked under the first (Argon #7). The Hub's name stays beside the greeting.
-  const head = html`<p class="s-page-lead hub-page-lead hub-welcome-lead"><strong>${hg("welcomeTitle", name || "")}</strong>${hubName() ? html` <span class="s-scope">${hubName()}</span>` : null}<br />${hg("welcomeLead")}</p>`;
-  if (error) return html`<div class="col hub-welcome-page">${head}${error === "busy"
-    ? html`<p class="note" role="status" data-welcome="busy">${hr("busy")}</p>`
-    : html`<${ErrorState} message=${error === "catalogUnavailable" ? hr(error) : hg(error)} onRetry=${load} />`}</div>`;
-  if (!w) return html`<div class="col hub-welcome-page">${head}<div class="hub-welcome"><section class="card"><${Skeleton} variant="rows" lines=${3} /></section><section class="card"><${Skeleton} variant="rows" lines=${3} /></section></div></div>`;
-  const legacy = w.mode === "legacy";
-  const chat = w.chat || {}, connect = w.connect || {};
-  const chatOk = legacy || chat.state === "allow", connectOk = !legacy && connect.state === "allow";
-  const fleets = Array.isArray(connect.fleets) ? connect.fleets : [], max = Number(connect.maxFleets) || 0;
-  const quickOn = quick && c.quickPairingV1;
-  const used = fleets.filter((f) => f.status !== "revoked").length;
-  const atLimit = connectOk && max > 0 && used >= max;
-  const noActions = !legacy && chat.state !== "allow" && connect.state !== "allow" && chat.state !== "unknown" && connect.state !== "unknown";
-  const unknown = !legacy && (chat.state === "unknown" || connect.state === "unknown");
-  return html`<div class="col hub-welcome-page">${head}
-    ${noActions ? html`<p class="note" role="status" data-welcome="no-actions">${hg("noActions")} ${hg("contactAdmin")}</p>` : null}
-    ${unknown ? html`<p class="note" role="status" data-welcome="unknown">${hg("unknown")} <button type="button" class="btn btn-sm" onClick=${load}>${hg("retry")}</button></p>` : null}
-    <div class="hub-welcome">
-      <section class=${`card hub-welcome-card${chatOk ? "" : " is-off"}`} data-entry="chat" aria-disabled=${chatOk ? "false" : "true"}>
-        <h3>${hg("chatTitle")}</h3><p class="note">${hg("chatHint")}</p>
-        ${chatOk ? (askable === 0
-            // Nothing shared with this person yet: say so — no button that opens an empty list (Argon #6).
-            ? html`<p class="note" data-welcome="nothing-shared">${hg("chatNone")}</p>`
-            : html`<div class="hub-welcome-actions"><button type="button" class="btn btn-primary" onClick=${onChats}>${hg("chatGo")}</button></div>`)
-          : html`<p class="note">${reasonText(chat, "contactAdmin")}</p>`}
-      </section>
-      <section class=${`card hub-welcome-card${connectOk ? "" : " is-off"}`} data-entry="connect" aria-disabled=${connectOk ? "false" : "true"}>
-        <h3>${hg("connectTitle")}</h3><p class="note">${hg("connectHint")}</p>
-        ${connectOk && max > 0 ? html`<p class="note" data-welcome="fleets">${hg("connectFleets", used, max)}</p>` : null}
-        ${fleets.length ? html`<ul class="hub-welcome-fleets">${fleets.map((f) => html`<li key=${f.id}><span class="hub-fp-full">${f.label || f.id}</span> <span class=${`tag${f.status === "active" ? " ok" : f.status === "suspended" || f.status === "unknown" ? " warn" : ""}`} data-fleet-status=${f.status}>${hg(FLEET_STATUS[f.status] || "fleetUnknown")}</span>
-          ${quickOn ? html`<${OwnedFleetRevoke} fleet=${f} onRevoked=${load} />` : null}</li>`)}</ul>` : null}
-        ${!legacy && !connectOk ? html`<p class="note">${chat.state === "allow" && connect.reason === "no-group" ? hg("connectNotIncluded") : reasonText(connect, "contactAdmin")}</p>`
-          : atLimit ? html`<p class="note" data-welcome="limit">${hg("connectLimit")}</p>`
-          // Spec 1.2: the primary text is step 3's sentence (company join on this Hub); without it, the pairing-code line as before —
-          // never to an administrator.
-          : companyJoin && joinOn && joinSentence(location.origin) ? html`<p class="note hub-join-sentence" data-welcome="sentence">${joinSentence(location.origin)}</p>`
-          : !admin && (legacy || !quickOn) ? html`<p class="note">${hg("connectManual")}</p>` : null}
-        ${quickOn ? html`<details class="s-ui-disclosure hub-welcome-other"><summary>${otherWaysLabel()}</summary><div class="s-disclosure-body">
-          <${QuickPairingGuide} allowed=${connectOk && !atLimit} publishAllowed=${w.publish?.state === "allow"} onConnected=${refresh} /></div></details>` : null}
-      </section>
-    </div>
-    ${!legacy && w.publish && w.publish.state !== "allow" && connectOk ? html`<p class="note" data-welcome="publish">${hg("publishNot")}</p>` : null}
-    ${admin && companyJoin && hubEmpty ? html`<div class="hub-welcome-admin"><${CompanyJoinAdminCard} entry=${true} groups=${true} /></div>` : null}
-  </div>`;
+  const dismiss = () => { setDismissed(true); try { globalThis.localStorage?.setItem(DISMISS_KEY, "1"); } catch { /* this tab only */ } };
+  const legacy = w?.mode === "legacy", chat = w?.chat || {}, connect = w?.connect || {};
+  const noActions = !!w && !legacy && chat.state !== "allow" && connect.state !== "allow" && chat.state !== "unknown" && connect.state !== "unknown";
+  const fleets = Array.isArray(connect.fleets) ? connect.fleets.filter((f) => f.status !== "revoked") : [];
+  const [shareLead, shareEnd] = t("hubWelcome.shareHow", "\u0000").split("\u0000");
+  const shareHint = html`${shareLead}<span class="hub-welcome-settings-path">${t("hubWelcome.sharePath")}</span>${shareEnd}`;
+  return html`${admin && fresh && !dismissed ? html`<div class="hub-launch-banner" role="status" data-welcome="ready"><${Icon} name="info" size=${16} />
+      <span>${hg("readyBanner")} <a href="/ui/hub/admin?view=people">${hg("readyGo")}</a></span>
+      <button type="button" class="icon-btn" aria-label=${hg("readyDismiss")} title=${hg("readyDismiss")} onClick=${dismiss}><${Icon} name="close" size=${16} /></button></div>` : null}
+    ${error === "busy" ? html`<p class="note" role="status" data-welcome="busy">${hr("busy")}</p>` : null}
+    ${error === "unknown" || chat.state === "unknown" ? html`<p class="note" role="status" data-welcome="unknown">${hg("unknown")} <button type="button" class="btn btn-sm" onClick=${load}>${hg("retry")}</button></p>` : null}
+    ${chat.state === "deny" && chat.reason === "no-group" ? html`<p class="note" role="status" data-welcome="chat-off">${t("hubChatAccess.missing")}<span class="hub-chat-access-contact">${hg("contactAdmin")}</span></p>`
+      : noActions ? html`<p class="note" role="status" data-welcome="no-actions">${hg("noActions")} ${hg("contactAdmin")}</p>`
+      : w && !legacy && chat.state !== "allow" && chat.state !== "unknown" ? html`<p class="note" role="status" data-welcome="chat-off">${reasonText(chat, "contactAdmin")}</p>` : null}
+    ${rows}
+    ${w && (legacy || chat.state === "allow") ? emptyState : roomActions}
+    ${w && !legacy && connect.state === "allow" ? html`<p class="hub-launch-foot" data-welcome="fleets">${fleets.length
+      ? html`<span class="hub-launch-ok" aria-hidden="true">●</span> ${hg("footFleets", fleets.length, fleets.map((f) => f.label || f.id).join(hg("listSep")))} · ${shareHint}`
+      : html`${shareHint}`}</p>` : null}`;
 }

@@ -26,12 +26,15 @@ var LOCK = ".agend-install.lock";
 var MARKER = "update-in-progress.json";
 var fleetServiceOwner = require("./fleet-service-owner.cjs");
 var ensurePrivateHome = require("./private-home.cjs").ensurePrivateHome;
+var allowScripts = require("./npm-allow-scripts.cjs");
+var npmGlobal = require("./npm-global-prefix.cjs");   // M-3806
+var ensureStableAgendPath = require("./stable-agend-path.cjs").ensureStableAgendPath;
 
 function defaultDeps() {
   return {
     run: function (cmd, args, opts) {
       var o = opts || {};
-      var r = childProcess.spawnSync(cmd, args, { encoding: "utf8", stdio: o.inherit ? "inherit" : ["ignore", "pipe", "pipe"], env: o.env || process.env, timeout: o.timeoutMs });
+      var r = childProcess.spawnSync(cmd, args, { encoding: "utf8", stdio: o.inherit ? "inherit" : ["ignore", "pipe", "pipe"], env: o.env || process.env, timeout: o.timeoutMs, cwd: o.cwd });
       return { status: r.status, signal: r.signal, stdout: r.stdout || "", stderr: r.stderr || "", error: r.error ? String(r.error.code || r.error.message) : null };
     },
     log: function (line) { process.stdout.write(line + "\n"); },
@@ -106,7 +109,7 @@ var NPM_BOOLEAN_FLAGS = /^(?:-g|-y|-f|-s|-q|-d|-dd|-ddd|-S|-D|-O|-E|-B|-P|-l|-a|
  * (src/update-npm-env.ts). They are for this install's npm only: what restarts or starts the fleet gets the environment
  * without them, so the long-running fleet follows the person's own npm settings again.
  */
-var UPDATE_NPM_KEYS = ["fetch-timeout", "fetch-retries", "fetch-retry-mintimeout", "fetch-retry-maxtimeout"];
+var UPDATE_NPM_KEYS = ["fetch-timeout", "fetch-retries", "fetch-retry-mintimeout", "fetch-retry-maxtimeout", "allow-scripts"];   // M-3805: allow-scripts too
 function withoutUpdateNpmBounds(env) {
   var copy = Object.assign({}, env);
   var ours = String(copy.AGEND_UPDATE_NPM_BOUNDS || "").split(",");
@@ -141,21 +144,60 @@ function npmCommands(args) {
   var all = readings(at + 1, false);
   return all.length ? all : ["?"];
 }
-function npmIdleFromProcessList(output, ownPid) {
+/** The rows of the process list whose npm may change packages; null when the list cannot be read (see npmIdleFromProcessList). */
+function npmChangingFromProcessList(output, ownPid) {
   var rows = String(output).trim().split("\n").map(function (line) {
     var m = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
     return m ? { pid: Number(m[1]), parent: Number(m[2]), args: m[3] } : null;
   });
-  if (!rows.length || rows.some(function (row) { return !row; })) return false;
-  if (!rows.some(function (row) { return row.pid === ownPid; })) return false;
-  return !rows.some(function (row) {
+  if (!rows.length || rows.some(function (row) { return !row; })) return null;
+  if (!rows.some(function (row) { return row.pid === ownPid; })) return null;
+  return rows.filter(function (row) {
     var commands = npmCommands(row.args);
     return commands !== null && !commands.every(function (c) { return NPM_READS.test(c); });
   });
 }
-function npmIdle(deps) {
+function npmIdleFromProcessList(output, ownPid) {
+  var changing = npmChangingFromProcessList(output, ownPid);
+  return changing !== null && changing.length === 0;
+}
+function npmChanging(deps) {
   var r = deps.run("ps", ["-A", "-o", "pid=,ppid=,args="], { timeoutMs: 5000 });
-  return r.status === 0 && npmIdleFromProcessList(r.stdout, deps.pid);
+  return r.status === 0 ? npmChangingFromProcessList(r.stdout, deps.pid) : null;
+}
+function npmIdle(deps) {
+  var changing = npmChanging(deps);
+  return changing !== null && changing.length === 0;
+}
+
+/** M-3302 (#4146): how long the installer waits for another npm that is changing packages on this host. */
+var OTHER_NPM_WAIT_MS = 3 * 60 * 1000;
+/**
+ * M-3302 (#4146): wait, bounded, while another npm on this host is changing packages — typically a backend CLI updating
+ * itself (Claude Code's auto-updater runs `npm install -g @anthropic-ai/claude-code` in the same global prefix). Called
+ * before this installer's own `npm install -g`, and again before the fleet is restarted: a restart stops every CLI, and a
+ * CLI's npm stopped half-way leaves its package half-installed (its binary gone or a placeholder) and the fleet without it.
+ * Says once what it waits for and how it ended; after OTHER_NPM_WAIT_MS it goes on. A process list that cannot be read is
+ * not waited on (repair() already treats it as busy for what it touches).
+ */
+function waitForOtherNpm(deps, log, before) {
+  var changing = npmChanging(deps);
+  if (!changing || !changing.length) return "idle";
+  // AGEND_INSTALL_OTHER_NPM_WAIT_MS: a shorter bound, for a test that runs a real npm beside a fake foreign one.
+  var fromEnv = Number((deps.env || {}).AGEND_INSTALL_OTHER_NPM_WAIT_MS);
+  var clock = clockOf(deps), sleep = sleepOf(deps);
+  var waitMs = deps.otherNpmWaitMs !== undefined ? deps.otherNpmWaitMs : (isFinite(fromEnv) && fromEnv >= 0 && String((deps.env || {}).AGEND_INSTALL_OTHER_NPM_WAIT_MS).trim() !== "" ? Math.min(fromEnv, OTHER_NPM_WAIT_MS) : OTHER_NPM_WAIT_MS);
+  // Only the pid and npm's command word: `ps -A` is every user's processes, and an npm argv can carry a registry URL with credentials in it.
+  var describe = function (rows) { return rows.map(function (row) { var c = npmCommands(row.args) || ["?"]; return "pid " + row.pid + ": npm " + c[0]; }).join("; "); };
+  log("  … another npm is changing packages on this host (" + describe(changing) + "); waiting up to " + Math.round(waitMs / 60000) + " min for it to finish before " + before);
+  var start = clock();
+  while (clock() - start < waitMs) {
+    sleep(2000);
+    changing = npmChanging(deps);
+    if (changing && !changing.length) { log("  ✓ the other npm finished"); return "finished"; }
+  }
+  log("  ⚠ the other npm is still running after " + Math.round(waitMs / 60000) + " min (" + describe(changing || []) + "); going on");
+  return "timeout";
 }
 
 /** Move a leftover into `<prefix>/.agend-quarantine/<time>-<pid>/` — kept as evidence, never deleted here. */
@@ -675,6 +717,8 @@ function main(argv, injected) {
   var deps = injected || defaultDeps();
   var args = argv || [];
   var upgrade = args.indexOf("--upgrade") >= 0;
+  // M-3770 2.5 D1 (Fable): the update transaction's install hand. See installOnlyUnderUpdate.
+  var installOnly = args.indexOf("--install-only") >= 0;
   var specAt = args.indexOf("--spec");
   var targetAt = args.indexOf("--target");
   // Where the previous version is reinstalled from when the new one does not prove itself (tests and mirrors).
@@ -704,15 +748,21 @@ function main(argv, injected) {
   try { ensurePrivateHome(home, { log: log }); }
   catch (error) { return fail("install", error.message); }
 
-  log("  AgEnD installer v" + version + (upgrade ? " (upgrade)" : ""));
-  var ownerRefusal = fleetServiceOwner.updateRefusal(home, { env: deps.env, uid: deps.uid, run: deps.run });
+  log("  AgEnD installer v" + version + (installOnly ? " (install only)" : upgrade ? " (upgrade)" : ""));
+  // The transaction proved the install's ownership and holds the service: the owner check is its, not this mode's.
+  var ownerRefusal = installOnly ? null : fleetServiceOwner.updateRefusal(home, { env: deps.env, uid: deps.uid, run: deps.run });
   if (ownerRefusal) return fail("install", ownerRefusal);
-  var root = last(deps.run("npm", ["root", "-g"], { timeoutMs: 30000 }).stdout);
-  var prefix = last(deps.run("npm", ["prefix", "-g"], { timeoutMs: 30000 }).stdout);
+  // M-3806: npm 11/12 print `***` for a UUID in the path; then the prefix is asked the way npm tells a child.
+  var rootOut = deps.run("npm", ["root", "-g"], { timeoutMs: 30000 }).stdout;
+  var where = npmGlobal.resolve(deps.run("npm", ["prefix", "-g"], { timeoutMs: 30000 }).stdout, rootOut,
+    function () { return deps.run("npm", npmGlobal.ASK, { timeoutMs: 30000, cwd: npmGlobal.neutralCwd() }).stdout; });
+  var root = where.root;
+  var prefix = where.prefix;
   if (!root || !prefix) {
-    claimed = claimMarker(home, deps, { ownOnly: true });
+    if (!installOnly) claimed = claimMarker(home, deps, { ownOnly: true });
     return fail("install", "npm did not say where it installs global packages (npm root -g / npm prefix -g)");
   }
+  if (installOnly) return installOnlyUnderUpdate(root, prefix, spec, version, deps);
   var admitted = admit(prefix, deps, { spec: spec, home: home });
   admitted.notes && admitted.notes.forEach(function (n) { log("  ↺ " + n); });
   if (admitted.refuse) {
@@ -749,7 +799,9 @@ function main(argv, injected) {
     // #2286 review: the lock's token, for a release from before #2264 (its postinstall refuses any other install).
     var npmEnv = Object.assign({}, deps.env);
     npmEnv[lockReaders.TOKEN_ENV] = admitted.token;
-    var install = function () { return deps.run("npm", ["install", "-g", spec], { inherit: true, env: npmEnv }); };
+    // M-3805: npm 12 runs this package's postinstall (the bundled Node's proof) only when told to allow it.
+    var install = function () { return deps.run("npm", ["install", "-g", spec, allowScripts.flagFor(spec)], { inherit: true, env: npmEnv }); };
+    waitForOtherNpm(deps, log, "installing AgEnD");
     var done = install();
     if (done.status !== 0) {
       // npm itself can leave its sibling behind (a failure inside its own move): once more, only if repairing moved one.
@@ -767,7 +819,8 @@ function main(argv, injected) {
       if (running && done.status !== 0) return fail("install", why + "; v" + running + " is still installed and runs — nothing was changed");
       if (previous && previous !== version) {
         repair(root, prefix, deps);
-        var back = deps.run("npm", ["install", "-g", previousAt >= 0 ? args[previousAt + 1] : "@songsid/agend@" + previous], { inherit: true, env: npmEnv });
+        var backSpec = previousAt >= 0 ? args[previousAt + 1] : "@songsid/agend@" + previous;
+        var back = deps.run("npm", ["install", "-g", backSpec, allowScripts.flagFor(backSpec)], { inherit: true, env: npmEnv });
         if (back.status === 0 && versionOf(bin, deps) === previous) return fail("install", why + "; v" + previous + " was reinstalled and runs");
       }
       return fail("install", why + (previous ? "; v" + previous + " could not be put back — run the installer again" : ""));
@@ -779,6 +832,8 @@ function main(argv, injected) {
         deps.run("ln", ["-sf", pair[1], "/usr/local/bin/" + pair[0]], {});
       });
     }
+    var shortcut = ensureStableAgendPath(deps.env.HOME || os.homedir(), path.join(root, "@songsid", "agend"), deps.uid, process.platform);
+    if (shortcut === "obstructed") log("  ⚠ Could not set up ~/.local/bin/agend. Check for an existing entry or a directory that other users can write.");
     setStage(home, claimed, "installed", { version: version }, deps);
 
     // A fresh install (no fleet set up, not an upgrade): the next step is the setup wizard.
@@ -813,7 +868,7 @@ function main(argv, injected) {
         if (!stopped.known || !stopped.stopped) { keepPreimage = true; return fail(stage, why + ". " + name + " could not be stopped (" + (stopped.known ? stopped.state : "its state cannot be told") + "), so nothing was rolled back" + kept); }
       }
       var notBack = restorePreimage(root, prefix, preimage);
-      if (notBack) { keepPreimage = true; return fail(stage, why + ". " + notBack + " — reinstall it: npm install -g @songsid/agend@" + preimage.version); }
+      if (notBack) { keepPreimage = true; return fail(stage, why + ". " + notBack + " — reinstall it: " + allowScripts.installCommand("@songsid/agend@" + preimage.version)); }
       var restored = [];
       if (definition !== null && readText(svc.file) !== definition) {
         try { fs.writeFileSync(svc.file, definition); } catch (e) { return fail(stage, why + ". v" + preimage.version + " is back, but " + svc.file + " could not be restored (" + (e && e.code ? e.code : String(e)) + ") — run `agend install --no-activate`, then `agend start`"); }
@@ -844,6 +899,7 @@ function main(argv, injected) {
     }
     var env = Object.assign({}, withoutUpdateNpmBounds(deps.env), { AGEND_RESTART_ORIGIN: upgrade ? "agend-update" : "agend-install" });
     if (fleetRunning(home, deps) && (kind || upgrade)) {
+      waitForOtherNpm(deps, log, "restarting the fleet");
       var restarted = deps.run(bin, ["restart", "--yes"], { inherit: true, env: env });
       // 75: the restart job is still running (systemd goes on with it); the new fleet settles the marker.
       if (restarted.status !== 0 && restarted.status !== 75) return rollBack("stopping", "the fleet did not restart onto v" + version + " (exit " + restarted.status + ")", "run `agend restart`");
@@ -870,5 +926,53 @@ function main(argv, injected) {
   }
 }
 
-module.exports = { main: main, repair: repair, admit: admit, openedBy: openedBy, setStage: setStage, claimMarker: claimMarker, npmIdleFromProcessList: npmIdleFromProcessList, npmCommands: npmCommands, withoutUpdateNpmBounds: withoutUpdateNpmBounds, LOCK: LOCK };
+/**
+ * M-3770 2.5 D1 (design update-wiring-m3770.md §3, §10.1; Fable): `--install-only`, the update transaction's install
+ * hand. It runs under the `agend update` that holds the prefix lock — this installer never takes the lock: it must be
+ * handed that lock's own token (AGEND_INSTALL_TOKEN), which must be the live lock's — and it does npm, the version
+ * check and the package's own runtime files (npm's postinstall) only:
+ *   - no unit or plist write and no service-manager call (no `agend install`, no daemon-reload, no restart or start):
+ *     the transaction took the unit's preimage and wrote its route; a regenerated unit would bypass both;
+ *   - no update marker (the transaction owns progress), no preimage and no reinstall of the previous version: a version
+ *     that doesn't prove itself is the transaction's to roll back, from its own snapshot;
+ *   - no host-wide links (root under nvm): nothing outside the prefix the transaction snapshotted.
+ * Exit 0: this exact version is installed and runs. 1: it isn't (npm's own rollback may have left the previous one).
+ * 75: not admitted (no or a wrong token, or the lock's holder isn't live).
+ */
+function installOnlyUnderUpdate(root, prefix, spec, version, deps) {
+  var log = deps.log;
+  var token = deps.env[lockReaders.TOKEN_ENV];
+  if (typeof token !== "string" || !/^[0-9a-f]{32,}$/.test(token)) { log("  ✗ install-only runs under the update that holds the prefix lock (no install token was handed over) — nothing was changed"); return 75; }
+  var real = prefix;
+  try { real = fs.realpathSync(prefix); } catch (e) { /* the read below says */ }
+  var r = deps.lockReaders || lockReaders;
+  var held = r.parse(readText(path.join(real, LOCK)) || "");
+  if (!held || held.token !== token || r.holderState(held, r) !== "live") {
+    log("  ✗ install-only: " + path.join(real, LOCK) + " isn't held by the update that started this installer — nothing was changed");
+    return 75;
+  }
+  var fixed = repair(root, prefix, deps);
+  fixed.notes.forEach(function (n) { log("  ↺ " + n); });
+  var npmEnv = Object.assign({}, deps.env);
+  npmEnv[lockReaders.TOKEN_ENV] = token;
+  var install = function () { return deps.run("npm", ["install", "-g", spec, allowScripts.flagFor(spec)], { inherit: true, env: npmEnv }); };
+  waitForOtherNpm(deps, log, "installing AgEnD");
+  var done = install();
+  if (done.status !== 0) {
+    var again = repair(root, prefix, deps);
+    again.notes.forEach(function (n) { log("  ↺ " + n); });
+    if (again.changed) done = install();
+  }
+  var bin = path.join(prefix, "bin", "agend");
+  var got = done.status === 0 ? versionOf(bin, deps) : null;
+  if (got !== version) {
+    log("  ✗ " + (done.status !== 0 ? "npm install -g " + spec + " failed (exit " + (done.status === null ? done.signal : done.status) + ")"
+      : "after npm install, " + bin + " reports " + (got || "nothing") + ", not v" + version) + " — the update rolls back");
+    return 1;
+  }
+  log("  ✓ AgEnD v" + version + " is installed (" + bin + "); the update starts it");
+  return 0;
+}
+
+module.exports = { main: main, installOnlyUnderUpdate: installOnlyUnderUpdate, defaultDeps: defaultDeps, repair: repair, admit: admit, openedBy: openedBy, setStage: setStage, claimMarker: claimMarker, npmIdleFromProcessList: npmIdleFromProcessList, npmChangingFromProcessList: npmChangingFromProcessList, waitForOtherNpm: waitForOtherNpm, OTHER_NPM_WAIT_MS: OTHER_NPM_WAIT_MS, npmCommands: npmCommands, withoutUpdateNpmBounds: withoutUpdateNpmBounds, LOCK: LOCK };
 if (require.main === module) process.exit(main(process.argv.slice(2)));

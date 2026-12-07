@@ -4,6 +4,12 @@ import { runInNewContext } from "node:vm";
 import { getLocale, setLocale, t } from "../src/locale.js";
 // @ts-expect-error — browser JS dictionary
 import { hostText } from "../src/ui/shared/setup-host-text.js";
+// M-3770: an update launch proves the machine's pre-flight first (#4480 §4); here the machine is one that may update
+// itself, and no probe (npm, systemctl) runs.
+vi.mock("../src/update-readiness.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../src/update-readiness.js")>();
+  return { ...real, runUpdatePreflight: vi.fn(async () => real.summarize([{ id: "P1", ok: true }, { id: "P2", ok: true }, { id: "P3", ok: true }, { id: "P4", ok: true }, { id: "P8", ok: true }, { id: "P9", ok: true }], Date.now())) };
+});
 
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 const present = (path: string) => existsSync(new URL(`../src/${path}`, import.meta.url));
@@ -38,7 +44,7 @@ describe("#3326 D1 batch B: truthful recovery copy on its current surface", () =
     }
     expect(t("update.available_stable", "next", "current")).toContain("/update");
     expect(t("delivery.outbox_abi")).toMatch(/replacing the database will not fix|替換資料庫也無法解決/);
-    expect(t("eventlog.abi")).toMatch(/left untouched|原封不動/);
+    expect(t("eventlog.abi")).toMatch(/kept as it is|保持原樣/);
     expect(catalogue("ui/shared/web-authorize.js")[lang]!.reason_no_account).toMatch(/General/);
     expect(catalogue("ui/shared/web-authorize.js")[lang]!.reason_host_sign_in).not.toMatch(/General|owner|operator|擁有者/);
   });

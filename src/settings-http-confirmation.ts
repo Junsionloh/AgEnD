@@ -8,6 +8,8 @@ import { SettingsConfirmationStore, SettingsConfirmationError, type SettingsPend
 import { SettingsExecution, settingsFingerprint } from "./settings-transaction.js";
 import { gatewayRequestContext } from "./web-request-context.js";
 import {basename} from "node:path";
+import { prepareRequestContextControlReplay, type RequestContextControlHost } from "./request-context-control-api.js";
+import { REQUEST_CONTEXT_BLOCKED } from "./settings-confirmation.js";
 import {sanitizeInstanceName} from "./instance-names.js";
 
 export interface SettingsPrincipal {
@@ -45,7 +47,14 @@ export class SettingsHttpConfirmation {
   private passed = new WeakSet<object>();
   constructor(readonly store: SettingsConfirmationStore, private readonly options: {
     principal(req: IncomingMessage): SettingsPrincipal | null;
+    /** Installed control host only; absence preserves the ordinary 404 route. */
+    requestContextControl?(): RequestContextControlHost | undefined;
     baseline(): Promise<SettingsBaseline>;
+    /**
+     * M-4183 S-324: a held change to this Fleet's shared agents names its team grants and extends by what the Hub
+     * confirms now (never a short id or the page's text). Resolved before the summary is built; a refusal refuses the proposal.
+     */
+    hubOwnerLabels?(body: unknown): Promise<Readonly<Record<string, string | { name: string; login: string }>>>;
     snapshot(): unknown;
     job?(id: string): Promise<boolean>;
     applied?(path: string, result: unknown, execution: SettingsExecution): void | Promise<void>;
@@ -80,8 +89,9 @@ export class SettingsHttpConfirmation {
       json(res, result === null ? 404 : 200, result === null ? { error: "not_found" } : Array.isArray(result) ? result.map(mine) : mine(result)); return true;
     }
     // #2868: "Apply now" — the requester's own pending change, confirmed by this browser exactly as its save would have
-    // been (#2170): web-verified now, an admin of its effect owners, never over the public link, a General told. Anything
-    // else: 403, and the change keeps waiting for General or the host.
+    // been (#2170): web-verified now, an admin of its effect owners, a General told. Over a link the settings role decides
+    // (settingsSelfConfirmation: its link option; M-3278). Anything else: 403, and the change keeps waiting for General or
+    // the host.
     const self = path.match(/^\/api\/settings\/pending\/([0-9a-f]{32})\/confirm$/);
     if (self && method === "POST") {
       const principal = this.options.principal(req);
@@ -122,21 +132,20 @@ export class SettingsHttpConfirmation {
       return true;
     }
     if (!isSettingsMutation(method, path)) return false;
-    if (isCliInstallPath(path) && gatewayRequestContext(req)) { json(res, 403, { error: "install_not_over_public_link" }); return true; }
+    if (path === "/api/settings/request-context") {
+      const host = this.options.requestContextControl?.();
+      if (!host) return false;
+      if (url.searchParams.size) { json(res,400,{error:"invalid-request"}); return true; }
+      if (!host.permitContinuation(req, res)) return true;
+    }
+    // M-3278 (decision 7933bf90): an install (and update) is proposed over the public link too, by its admin session (the
+    // principal's localAdmin below; the same confirmation policy as anywhere off the AgEnD computer).
     const installPrincipal = isCliInstallPath(path) ? this.options.principal(req) : undefined;
     if (isCliInstallPath(path) && !installPrincipal?.current()) { json(res, 401, { error: "session_required" }); return true; }
-    // #1620: the web settings (sessions, the browser terminal, the public link itself) are never changed over the
-    // temporary public link — the same rule as tokens and secrets: refused before anything is proposed.
-    if ((path === "/api/settings/fleet/web" || path.startsWith("/api/settings/public-tunnel-token/")) && gatewayRequestContext(req)) { json(res, 403, { error: "web_settings_not_over_public_link" }); return true; }
-    // #1629 r4.1 Q3 (b): the card's upload limits too (absent from the public link's manifest as well).
-    if (path === "/api/settings/fleet/appearance" && gatewayRequestContext(req)) { json(res, 403, { error: "appearance_settings_not_over_public_link" }); return true; }
-    // M-2255: Settings → Runtime's switches and limit (who may run agents where) — refused before anything is proposed.
-    if (path === "/api/settings/fleet/runtimes" && gatewayRequestContext(req)) { json(res, 403, { error: "runtime_settings_not_over_public_link" }); return true; }
-    if (path.startsWith("/api/settings/hub/") && gatewayRequestContext(req)) { json(res, 403, { error: "hub_settings_not_over_public_link" }); return true; }
-    // AGEND-144: an install on the AgEnD computer is never asked for over the public link (refused before anything is proposed, as before it was a held change).
-    if (path.startsWith("/api/hub/member/") && gatewayRequestContext(req)) { json(res, 403, { error: "hub_member_not_over_public_link" }); return true; }
-    if (path === "/api/hub/member/exposures" && gatewayRequestContext(req)) { json(res, 403, { error: "hub_member_not_over_public_link" }); return true; }
-    if (path === "/api/settings/general-location" && gatewayRequestContext(req)) { json(res, 403, { error: "runtime_settings_not_over_public_link" }); return true; }
+    // M-3278 (decision 7933bf90): the web settings, the appearance limits, the fixed link's Cloudflare token, Settings →
+    // Runtime (M-2255), the Hub's settings and membership and General's location are proposed over the public link too, by
+    // its admin session — the handlers ask for an admin as anywhere else; what may be confirmed there is the settings
+    // role's (the leader's (a): a change that opens a link too, by Apply now or the code).
     void this.prepare(req, res, url, next, installPrincipal).catch(err => json(res, err instanceof SettingsConfirmationError ? err.status : 409,
       { error: err instanceof SettingsConfirmationError ? err.code : "settings_confirmation_unavailable" }));
     return true;
@@ -149,13 +158,24 @@ export class SettingsHttpConfirmation {
     const companyStart = this.options.directCompanyJoin === true && method === "POST"
       && (url.pathname === "/api/hub/member/company-join/start" || url.pathname === "/api/hub/member/company-join/reconnect");
     const principal = this.options.principal(req);
+    const control = url.pathname === "/api/settings/request-context" ? this.options.requestContextControl?.() : undefined;
+    let bindControlReplay: ReturnType<typeof prepareRequestContextControlReplay> | undefined;
+    if (control && (body as {action?:unknown})?.action !== "check") {
+      try { bindControlReplay = prepareRequestContextControlReplay(req, url, control); }
+      catch { throw new SettingsConfirmationError(403, "verification-required"); }
+    }
     if (installPrincipal && (!installPrincipal.current() || !principal?.current())) throw new SettingsConfirmationError(401, "session_required");
     if (installPrincipal && (principal!.id !== installPrincipal.id || principal!.requester?.handle !== installPrincipal.requester?.handle))
       throw new SettingsConfirmationError(409, "install_session_changed");
     const localAdmin = principal?.localAdmin ? () => principal.current() && principal.localAdmin?.() === true : undefined;
-    // AGEND-144 / #3542: only a signed-in local administrator proposes a host CLI install (a guest, a read session or a header token never even holds one for another admin to confirm).
-    if (isCliInstallPath(url.pathname) && (!principal?.requester || principal.source !== "web_session" || localAdmin?.() !== true))
+    // AGEND-144 / #3542: only a signed-in administrator proposes a host CLI install (a guest, a read session or a header token never even holds one for another admin to confirm).
+    // M-3278 (decision 7933bf90): the public link's admin session too (its source is "public_link"); it is confirmed as any admin off the AgEnD computer is.
+    if (isCliInstallPath(url.pathname) && (!principal?.requester || (principal.source !== "web_session" && principal.source !== "public_link") || localAdmin?.() !== true))
       throw new SettingsConfirmationError(403, "install_needs_a_local_admin");
+    // M-4183 S-322 (G1): only an administrator proposes a change to who may ask this Fleet's shared agents — no summary
+    // (it names this Fleet's agents) and no pending change for anyone else, before the route's own replay check.
+    if (url.pathname === "/api/hub/member/agents/changes" && (!principal?.current() || localAdmin?.() !== true))
+      throw new SettingsConfirmationError(403, "admin_required");
     if (companyStart && (principal?.source !== "web_session" || localAdmin?.() !== true || !principal.localSession?.current()))
       throw new SettingsConfirmationError(403, "private_session_required");
     const key = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"]
@@ -165,8 +185,18 @@ export class SettingsHttpConfirmation {
       const prior = this.store.findRequest(principal.id, key, requestFingerprint);
       if (prior) { json(res, 202, { ok: true, result: "pending_confirmation", pending_change: companyStart ? this.forPage(req, prior, false) : prior }); return; }
     }
-    const baseline = await this.options.baseline();
+    let baseline = await this.options.baseline();
     if (res.destroyed || req.aborted) return;
+    if (method === "POST" && url.pathname === "/api/hub/member/agents/changes" && this.options.hubOwnerLabels && baseline.hubOwnerChanges) {
+      let labels: Readonly<Record<string, string | { name: string; login: string }>>;
+      try { labels = await this.options.hubOwnerLabels(body); } catch (err) {
+        const code = String((err as { code?: string }).code ?? "conflict");
+        throw new SettingsConfirmationError(code === "hub_member_unavailable" ? 404 : code === "invalid" ? 400 : 409, code === "hub-too-old" ? "hub_too_old" : code);
+      }
+      if (res.destroyed || req.aborted) return;
+      const preview = baseline.hubOwnerChanges.bind(baseline);
+      baseline = { ...baseline, hubOwnerChanges: (input: unknown) => preview(input, labels) };
+    }
     const classifiedSnapshot = settingsFingerprint(this.options.snapshot());
     const effect = prepareSettingsEffect(method, url.pathname, body, baseline, requestSessionBinding(req), key);
     if (!effect.diff) {
@@ -191,6 +221,7 @@ export class SettingsHttpConfirmation {
         // Recheck after replay/body/queue awaits in the real handler and actual job.
         execution.assert();
         const replay = createSettingsReplay({ ...payload, confirmedCurrent }, execution);
+        if (bindControlReplay) bindControlReplay(replay, confirmedCurrent ?? (() => false));
         const response = await new Promise<{ status: number; body: any }>((yes, no) => {
           const collector = new Response(replay);
           collector.end = ((chunk: any) => {
@@ -207,6 +238,10 @@ export class SettingsHttpConfirmation {
           throw new Error(why ? `apply_rejected: ${why}` : "apply_rejected");
         }
         if (response.body.job_id && (!this.options.job || !await this.options.job(response.body.job_id))) throw new Error("apply_job_failed");
+        // M-3864 R4: a turn-on of request-based approvals that ended waiting (blocked) did not turn anything on: it is not
+        // "Change applied". The section in Settings says what it waits for.
+        if (control && (body as { action?: unknown })?.action === "enable" && response.body?.enabled !== true && response.body?.phase === "blocked")
+          throw new Error(REQUEST_CONTEXT_BLOCKED);
         await this.options.applied?.(url.pathname, response.body, execution);
         return response.body;
       }, discard: () => { payload.body.fill(0); effect.proof?.discard(); },
@@ -230,10 +265,14 @@ export class SettingsHttpConfirmation {
     // digest-bound code instead.
     const policy = (): boolean => this.options.directCreationPolicy?.(req) !== false;
     const ordinaryInstall = this.options.directHostInstall === true && method === "POST" && isCliInstallPath(url.pathname);
+    // M-3278 (decision 7933bf90): no public-link term — the link's admin session follows the same policy (an admin off the
+    // AgEnD computer whose own code switch is on, or "Only this computer can authorize", takes the held change).
     const direct = (this.options.directAgentCreation === true && ordinaryCreate || ordinaryInstall) && principal.source === "web_session"
-      && !gatewayRequestContext(req) && localAdmin?.() === true && policy();
+      && localAdmin?.() === true && policy();
     const companyPolicy = (): boolean => this.options.companyJoinPolicy?.(req) === true;
-    const companyDirect = companyStart && principal.source === "web_session" && !gatewayRequestContext(req)
+    // M-3278: no public-link term here either; a company join still needs the local company session (principal.localSession),
+    // which is bound to this Fleet's own browser origin (authority/company-join.ts) and so is never held over the link.
+    const companyDirect = companyStart && principal.source === "web_session"
       && localAdmin?.() === true && principal.localSession?.current() === true && companyPolicy();
     const self = result.reused ? null : direct || companyDirect
       ? { label: principal.label, current: () => localAdmin?.() === true && (!direct || policy()) && (!companyDirect || companyPolicy() && principal.localSession?.current() === true) }

@@ -10,6 +10,11 @@ One AgEnD fleet normally shares one login per backend. A **credential profile**
 is a named, separate login for the same backend, so two agents can run on two
 subscriptions at once.
 
+Bare `/login` offers the AI tools by display name. Telegram shows two buttons
+per row; Discord keeps at most five per row. Installed and next-step details
+are in the message above the buttons. Choosing a display name still uses the
+same backend identifier, such as `claude-code` or `kiro-cli`.
+
 `kiro-cli`, `codex` and `claude-code` have profiles today, and `antigravity` has
 named accounts (told its folder by an argument, `agy --app_data_dir <folder>`).
 An Antigravity account is **made and connected from the dashboard only** (Settings
@@ -25,6 +30,12 @@ switching leaves the history where it is and both subscriptions see it. Claude
 Code behaves like Kiro: the profile is its whole config directory, conversations
 included, so switching is a new conversation. Say which one you are talking
 about.
+
+If Claude refuses a resumed session because it belongs to another AI account,
+Needs you shows the refusal. Start a fresh session on the current account or
+switch back to the account that started the conversation, then resend the
+original message from chat. If you switched accounts inside Claude’s terminal,
+restart the agent before resending.
 
 ## Is a profile already set up?
 
@@ -69,6 +80,12 @@ CLAUDE_CONFIG_DIR="${AGEND_HOME:-$HOME/.agend}/credential-profiles/claude-code/<
 A Claude Code profile keeps its own login, trust and conversations, and a
 `settings.json` that starts as a copy of the user's; the user's `CLAUDE.md`,
 agents, commands, skills, output styles and plugins are shared with it.
+A switch also merges the agent's own MCP servers (user scope, and local scope
+for its folder) into the new profile, never overwriting one it already has. If
+an agent still starts without some it had, it is told which, and Needs you
+lists them until they are back: re-add with `claude mcp add -s local …` in the
+new profile. Acknowledge there only dismisses the item; it does not restore
+anything.
 
 **When a switch was refused, relay the command from the refusal, character for
 character** — never one you assembled from the templates above. It carries the
@@ -118,7 +135,7 @@ is not started: the reply says `restarted: false`, and the switch applies at its
 next start.
 
 Set `credential_profile` with `update_instance_config` or web Settings: the
-agent's **Account** field, or **Settings → Agents → AI accounts and API keys →
+agent's **Account** field, or **Settings → AI accounts & keys →
 Accounts** (**Move agents here…**, and each CLI's **Fleet default**). Settings
 refuses a signed-out profile and names its login command.
 Never hand-edit `fleet.yaml`.
@@ -237,24 +254,33 @@ option on the same instance alone.
 
 ## Move an agent back to the default login
 
-A merge cannot remove a key, so send `null` for it:
+For an agent or ClassicBot room on the Fleet host, use `"default"` to select
+the CLI's shared sign-in explicitly:
 
 ```
 update_instance_config(
   name: "research-a",
-  config: { backend_options: { "kiro-cli": { "credential_profile": null } } },
+  config: { backend_options: { "kiro-cli": { "credential_profile": "default" } } },
 )
 ```
 
-The agent goes back to the login the host uses with no profile set, and is
-restarted for the same reason as any other switch.
+Use the same value under `backend_options.<backend>` with `create_instance`.
+With `update_instance_config`, `null` removes the override and inherits the
+fleet's choice, which can be a named account. The agent restarts when the
+configuration changes.
 
 ## Answer "which subscription is this agent on?"
 
-Read it from the instance config (`get_fleet_config` or `describe_instance`):
-`backend_options["kiro-cli"].credential_profile`. **No profile means the shared
-login** — the one `kiro-cli login` uses on the host with no environment set.
-Say "the default login", not "no subscription".
+`list_instances` and `describe_instance` return `credential_profile` for every
+agent and ClassicBot room: the profile's name, `"default"` for the shared login,
+`"invalid"` for a configured name that isn't a valid profile name, or null for a
+backend without profiles. `list_instances({ credential_profile: "work" })` lists
+who uses one profile, and the admin `/status` shows the same in its Profile
+column. The setting itself is `backend_options.<backend>.credential_profile`
+(`get_fleet_config`). **`"default"` selects the shared login**, even when the
+fleet has chosen a named profile. On the Fleet host, an instance with no
+override inherits the fleet's choice. Say "the default login" for the shared
+account.
 
 ## Answer "how much is left on each subscription?"
 
@@ -339,3 +365,20 @@ and log it in, so report it as such rather than as a missing subscription.
   `conversation_carried_over` is true — relay the actual reply.
 - Do not use a profile name with slashes or spaces — it becomes a directory
   name and is rejected.
+
+### Q Developer Pro usage
+
+A Kiro IAM Identity Center (Q Developer Pro) seat is not unlimited. Usage shows
+“Not measurable · monthly limit 10,000 requests”: its remaining monthly balance is
+not available through the Builder-ID credit endpoint. Do not infer a remaining
+percentage or available capacity from the seat login. AWS calls the quota
+10,000 agentic inference requests per month (IDE and CLI combined); a chat may
+make multiple requests. No local chat count is a vendor balance.
+Source: https://docs.aws.amazon.com/general/latest/gr/amazonqdev.html
+
+### Codex asks to sign in again after an account switch
+
+A running Codex agent can keep the previous sign-in in memory even though the current login file is valid.
+If **Needs you** says **Codex needs a restart**, open that agent and restart it to load the current sign-in.
+Only sign in again if Codex asks after restarting. AgEnD blocks further delivery and reports the affected agent;
+this warning does not mean every agent using that account is signed out. It is separate from **Keep sign-in alive**.

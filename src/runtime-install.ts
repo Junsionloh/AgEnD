@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRuntimeBundle, RUNTIME_MAX_ARCHIVE_BYTES, type RuntimeBundle } from "./runtime-bundle.js";
 import { remoteRuntimeEnabled } from "./runtime-switches.js";
@@ -50,11 +51,27 @@ function defaultTemplate(): string {
   if (bytes.length > RUNTIME_INSTALL_MAX_SCRIPT_BYTES) throw new Error("Runtime installer script is too large");
   return bytes.toString("utf8");
 }
+function personalPrivacyPayload(): string {
+  const script = readFileSync(new URL("../templates/runtime-assets/runtime-pane-private.ps1", import.meta.url), "utf8");
+  // Keep the audited payload within the installer cap and the served PowerShell ASCII-only.
+  const next = [
+    "Choose a new, dedicated folder on a local NTFS drive. Replace the example path, run this line in PowerShell, then get a fresh install command.",
+    "請選擇本機 NTFS 磁碟上的新專用資料夾。請將範例路徑換成你的路徑，在 PowerShell 執行這一行，再取得新的安裝指令。",
+    "$env:AGEND_PERSONAL_RUNTIME_INSTALL_DIR = 'D:\\agend-runtime'",
+  ].join("\n");
+  return gzipSync(JSON.stringify({
+    script,
+    refused: "Windows account \"{0}\" has permissions that prevent a private Runtime installation.\nWindows 帳號「{0}」的權限使 Runtime 無法安裝到私人位置。\n" + next,
+  })).toString("base64");
+}
 /** Stamps the validated version and bundle hash into the template; an unvalidated value never reaches the script. */
-export function renderRuntimeInstallScript(template: string, bundle: Pick<RuntimeBundle, "version" | "sha256">): string {
+export function renderRuntimeInstallScript(template: string, bundle: Pick<RuntimeBundle, "version" | "sha256">, personal = false): string {
   if (!VERSION.test(bundle.version) || !SHA256.test(bundle.sha256)) throw new Error("Invalid runtime bundle identity");
   if (!template.includes(RUNTIME_INSTALL_VERSION_TOKEN) || !template.includes(RUNTIME_INSTALL_SHA256_TOKEN)) throw new Error("Runtime installer template has no placeholders");
-  const script = template.replaceAll(RUNTIME_INSTALL_VERSION_TOKEN, bundle.version).replaceAll(RUNTIME_INSTALL_SHA256_TOKEN, bundle.sha256);
+  if(personal&&!template.includes("@@AGEND_RUNTIME_PERSONAL@@"))throw new Error("Personal Runtime installer template has no mode placeholder");
+  if (personal && !template.includes("@@AGEND_RUNTIME_PRIVACY@@")) throw new Error("Personal Runtime installer template has no privacy placeholder");
+  const script = template.replaceAll("@@AGEND_RUNTIME_PRIVACY@@", personal ? personalPrivacyPayload() : "")
+    .replaceAll(RUNTIME_INSTALL_VERSION_TOKEN, bundle.version).replaceAll(RUNTIME_INSTALL_SHA256_TOKEN, bundle.sha256).replaceAll("@@AGEND_RUNTIME_PERSONAL@@", personal ? "$true" : "$false");
   if (/@@AGEND_RUNTIME_/.test(script) || Buffer.byteLength(script) > RUNTIME_INSTALL_MAX_SCRIPT_BYTES) throw new Error("Runtime installer script is invalid");
   return script;
 }
@@ -69,6 +86,10 @@ function answer(res: ServerResponse, status: number, body: unknown, headers: Rec
 }
 
 export interface RuntimeInstallOptions {
+  /** A separate Hub mount owns its opt-in; omitted preserves the Fleet's existing remote Runtime switch. */
+  enabled?: () => boolean;
+  /** Static dedicated Hub installer; never inferred from caller input. */
+  personal?: boolean;
   /** Tests substitute fixtures; production builds the real bundle from this installation's compiled modules. */
   bundle?: () => RuntimeBundle;
   template?: () => string;
@@ -83,6 +104,7 @@ export class RuntimeInstallService {
   private readonly buckets = new Map<string, { tokens: number; at: number; burst: number; perMs: number }>();
   private files: RuntimeInstallFiles | undefined;
   constructor(private readonly options: RuntimeInstallOptions = {}) {}
+  private enabled(): boolean { try { return this.options.enabled ? this.options.enabled() === true : remoteRuntimeEnabled(); } catch { return false; } }
   /** Tokens a bucket holds right now. One nobody has used holds its whole burst, and holds no table row. */
   private tokens(key: string, limit: { burst: number }, now: number): number {
     const row = this.buckets.get(key);
@@ -116,7 +138,7 @@ export class RuntimeInstallService {
     if (this.files) return this.files;
     const bundle = (this.options.bundle ?? createRuntimeBundle)();
     if (!bundle.bytes.length || bundle.bytes.length > RUNTIME_MAX_ARCHIVE_BYTES) throw new Error("Runtime bundle exceeded its archive size limit");
-    const script = Buffer.from(renderRuntimeInstallScript((this.options.template ?? defaultTemplate)(), bundle), "utf8");
+    const script = Buffer.from(renderRuntimeInstallScript((this.options.template ?? defaultTemplate)(), bundle, this.options.personal), "utf8");
     const metadata = Buffer.from(JSON.stringify({ version: bundle.version, sha256: bundle.sha256, bytes: bundle.bytes.length }) + "\n");
     return this.files = { bundle, metadata, script, scriptSha256: sha256(script), etag: `"${bundle.version}-${bundle.sha256}"` };
   }
@@ -132,7 +154,7 @@ export class RuntimeInstallService {
     if (!isScript && !isMetadata && url.pathname !== RUNTIME_BUNDLE_PATH) return false;
     // Off, or reached through a public gateway link: these routes do not exist there. 404 is the same answer as any
     // unknown route, and it does not reveal whether remote runtimes are configured. No bundle is built for it.
-    if (!remoteRuntimeEnabled() || gatewayRequestContext(req)) { answer(res, 404, { error: "Not found" }); return true; }
+    if (!this.enabled() || gatewayRequestContext(req)) { answer(res, 404, { error: "Not found" }); return true; }
     const method = req.method ?? "GET";
     if (method !== "GET" && method !== "HEAD") { answer(res, 405, { error: "Runtime installer files are read-only" }, { Allow: "GET, HEAD" }); return true; }
     if (url.search) { answer(res, 400, { error: "Runtime installer files do not accept options" }); return true; }

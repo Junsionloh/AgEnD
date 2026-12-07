@@ -11,13 +11,14 @@
 //   mountActivity(node, …)     a Preact island in a node of the chat's keyed DOM thread (chat-thread.js), updated in place
 //                              — the same node for a live turn and for the reply it becomes (no remount, state kept).
 //
-// Nothing here runs unless this is an admin session on the local dashboard (<body data-chat-activity="1">; the server
+// Nothing here runs unless this is an admin session (M-3278: on any listener, the public link too) (<body data-chat-activity="1">; the server
 // refuses anyone else), the agent's tool_progress is not off (the answer's `level`), and this browser has Show activity on
 // (the ⋯ menu). The server decides what a step holds (tool_progress) and who gets thinking (an admin, switch on).
 import { html, render, useEffect, useState } from "/assets/app-html.js";
 import { register, t } from "/assets/app-i18n.js";
 import { createStore } from "/assets/app-store.js";
 import { Icon } from "/assets/ui-icons.js";
+import { unitText } from "/assets/clock-text.js";
 import { CAT_ICON, KIND_ICON, LogRow, collapse, mergeSteps, stepLine, tl } from "./log-row.js";
 import { composeRows, groupSteps } from "./chat-activity-groups.js";
 
@@ -100,7 +101,7 @@ export const activityPrefs = createStore({ on: !off(ACT_KEY), thinking: !off(THI
 export const setActivityOn = (on) => { keep(ACT_KEY, on); activityPrefs.set((s) => ({ ...s, on })); };
 export const setActivityThinking = (on) => { keep(THINK_KEY, on); activityPrefs.set((s) => ({ ...s, thinking: on })); };
 /**
- * The page may ask for the block when this is an admin session on the local dashboard (the server says so in the body, and
+ * The page may ask for the block when this is an admin session (M-3278: the public link's too) (the server says so in the body, and
  * refuses everyone else); each agent's tool_progress then decides whether it has one (its answer's `level`). Thinking is
  * asked for only when `web.log_thinking` is on (the server still checks who asks).
  */
@@ -112,7 +113,7 @@ const thinkingOffered = () => globalThis.document?.body?.dataset?.logThinking ==
 function elapsed(ms) {
   if (!(ms >= 1000)) return "";
   const s = Math.round(ms / 1000);
-  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} m ${s % 60} s`;
+  return s < 60 ? unitText(s, "s") : `${unitText(Math.floor(s / 60), "m")} ${unitText(s % 60, "s")}`;
 }
 const countOf = (rows) => rows.reduce((n, x) => n + (x.repeat || 1), 0);
 /** Tool calls in `rows` (a repeated call counts each time): thinking and "said" lines are steps, not tools. */
@@ -223,6 +224,23 @@ export const activityInfoStore = createStore({ v: 0 });
 /** What the last answer for `name` said (level, cwd, home, whether thinking is sent, backend), or null: none read yet. */
 export const activityInfo = (name) => memory.get(name)?.info ?? null;
 /**
+ * What a block of `name` needs to draw: its paths to shorten, and whether thinking is shown (the reader asked for it AND
+ * the server sends it). The chat's blocks and a task card's draw with the same.
+ */
+export const activityDrawCtx = (name) => {
+  const info = activityInfo(name);
+  return { instance: name, paths: info ? { cwd: info.cwd, home: info.home } : null, thinking: activityPrefs.get().thinking && !!info && info.thinking === true };
+};
+/**
+ * What `name`'s feed holds now, read-only — for a task card's page, which draws a group of these steps beside
+ * the card: { steps (in file order), info (the last answer's level, backend…), dead (the server offers nothing for good),
+ * phase (grok's), complete (the steps reach back to the transcript's start) }, or null when nothing was read yet.
+ */
+export function activitySnapshot(name) {
+  const s = memory.get(name);
+  return s ? { steps: s.steps, info: s.info, dead: s.dead, phase: s.phase || null, complete: s.complete } : null;
+}
+/**
  * The thread's rows with each turn's group put in, from what this page already knows of `name` — also for a chat shown
  * again from memory, before its feed reads anything. No steps (or a server that does not offer them): the rows as they are.
  */
@@ -247,7 +265,9 @@ export function composeActivity(name, rows, now = Date.now(), opts = {}) {
 function statusRows(rows, since, statusOnly, phase) {
   let from = Number.isFinite(since) ? since : 0;
   if (!from) { for (let i = rows.length - 1; i >= 0; i--) if (rows[i].role === "user") { const t = Date.parse(rows[i].ts); if (Number.isFinite(t)) from = t; break; } }
-  const live = { key: "act:status", turn: "status", n: 0, level: "live", rowKey: null, items: [], trailing: [], ts: from, from, to: 0, ended: false, turnEnded: false, busy: true, ...(statusOnly ? { statusOnly: true } : {}), ...(phase ? { phase } : {}) };
+  // atEnd: the "Working…" line stays under the newest row (#3756 moves a turn's live group above a reply that came
+  // before its steps; this line never becomes a reply's block, and the agent may still be working after a reply)
+  const live = { key: "act:status", turn: "status", n: 0, level: "live", rowKey: null, items: [], trailing: [], ts: from, from, to: 0, ended: false, turnEnded: false, busy: true, atEnd: true, ...(statusOnly ? { statusOnly: true } : {}), ...(phase ? { phase } : {}) };
   return composeRows(rows, { groups: [], live });
 }
 

@@ -48,11 +48,11 @@ describe("the features and their tools", () => {
     expect(DASHBOARD_FEATURE_TOOLS.appearance.every((t) => worker.has(t)) && worker.has("task")).toBe(true);
   });
 
-  it("only false switches a feature off (office: anything but true, #2578); the refusal names it and says not to retry", () => {
-    expect(dashboardFeaturesOff(undefined)).toEqual(["office", "office_packs"]);
-    expect(dashboardFeaturesOff({ appearance: true, task_board: false, web_settings: null, office: true, office_packs: true })).toEqual(["task_board"]);
+  it("only false switches a feature off (appearance, office: anything but true, M-2133, #2578); the refusal names it and says not to retry", () => {
+    expect(dashboardFeaturesOff(undefined)).toEqual(["appearance", "office", "office_packs", "scene"]);
+    expect(dashboardFeaturesOff({ appearance: true, task_board: false, web_settings: null, office: true, office_packs: true, scene: true })).toEqual(["task_board"]);
     expect(dashboardRefusal({ task_board: false }, "task")).toMatch(/task is not available.*"task_board".*dashboard\.task_board: false.*Do not retry/);
-    expect(dashboardRefusal({ task_board: false }, "set_web_theme")).toBeNull();
+    expect(dashboardRefusal({ task_board: false }, "set_web_theme")).toMatch(/"appearance" is off until the person switches it on \(dashboard\.appearance: true\)/);   // M-2133
     expect(dashboardRefusal({ appearance: true }, "set_web_theme")).toBeNull();
     expect(dashboardRefusal(undefined, "set_web_settings")).toBeNull();
   });
@@ -70,7 +70,7 @@ describe("fleet.yaml: a mapping of known features to booleans; defaults and an i
   it("the validator refuses an unknown feature, a non-boolean and a non-mapping, in defaults and instances", () => {
     expect(dashboardAccessProblem({ appearance: false })).toBeNull();
     const errors = (cfg: unknown) => validateFleetConfig(cfg).errors.filter((e) => e.path.includes("dashboard")).map((e) => `${e.path}: ${e.message}`);
-    expect(errors({ defaults: { dashboard: { apperance: false } }, instances: {} })).toEqual(['defaults.dashboard: unknown feature "apperance" (known: appearance, task_board, web_settings, office, office_packs)']);
+    expect(errors({ defaults: { dashboard: { apperance: false } }, instances: {} })).toEqual(['defaults.dashboard: unknown feature "apperance" (known: appearance, task_board, web_settings, office, office_packs, scene)']);
     expect(errors({ defaults: {}, instances: { a: { dashboard: { task_board: "no" } } } })).toEqual(["instances.a.dashboard: task_board must be true or false"]);
     expect(errors({ defaults: {}, instances: { a: { dashboard: "off" } } }).join()).toMatch(/must be a mapping/);
     expect(errors({ defaults: { dashboard: { web_settings: false } }, instances: { a: { dashboard: { appearance: false } } } })).toEqual([]);
@@ -82,7 +82,7 @@ describe("fleet.yaml: a mapping of known features to booleans; defaults and an i
     writeFileSync(file, "defaults:\n  dashboard: { appearance: false, web_settings: false }\ninstances:\n  dev:\n    working_directory: " + d + "\n    dashboard: { appearance: true, task_board: false }\n  plain:\n    working_directory: " + d + "\n");
     const cfg = loadFleetConfig(file);
     expect(cfg.instances.dev!.dashboard).toEqual({ appearance: true, web_settings: false, task_board: false });
-    expect(dashboardFeaturesOff(cfg.instances.plain!.dashboard)).toEqual(["appearance", "web_settings", "office", "office_packs"]);
+    expect(dashboardFeaturesOff(cfg.instances.plain!.dashboard)).toEqual(["appearance", "web_settings", "office", "office_packs", "scene"]);
   });
 });
 
@@ -95,6 +95,8 @@ describe("enforced at the fleet's sinks, as configured now", () => {
     const check = (FleetManager.prototype as any).checkToolPermission.bind(fm);
     expect(check("ipc-outbound", "dev", "task")).toEqual({ allowed: false, message: dashboardRefusal({ task_board: false }, "task") });
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ sink: "ipc-outbound", tool: "task", dashboard: true }), expect.stringContaining("refused"));
+    expect(check("ipc-outbound", "dev", "set_web_theme").allowed).toBe(false);                               // M-2133: off unless set
+    fm.fleetConfig.instances.dev.dashboard = { task_board: false, appearance: true } as typeof fm.fleetConfig.instances.dev.dashboard;
     expect(check("ipc-outbound", "dev", "set_web_theme").allowed).toBe(true);
     expect(check("ipc-outbound", "dev", "create_instance").message).toMatch(/create_instance is not available/);   // the profile's
     fm.fleetConfig.instances.dev.dashboard = { task_board: true };                                              // read at each call
@@ -177,9 +179,10 @@ describe("Settings: one feature at a time; switching off applies directly, switc
   });
 
   it("the page: the agent dialog's three choices and the defaults' ticks", () => {
-    expect(dashboardForm({ dashboard: { appearance: false, task_board: true } })).toEqual({ appearance: "off", task_board: "on", web_settings: "inherit", office: "inherit", office_packs: "inherit" });
+    expect(dashboardForm({ dashboard: { appearance: false, task_board: true } })).toEqual({ appearance: "off", task_board: "on", web_settings: "inherit", office: "inherit", office_packs: "inherit", scene: "inherit" });
     expect(dashboardDefault({ dashboard: { web_settings: false } }, "web_settings")).toBe(false);
-    expect(dashboardDefault({}, "appearance")).toBe(true);
+    expect(dashboardDefault({}, "appearance")).toBe(false);                                        // M-2133: off unless set
+    expect(dashboardDefault({}, "task_board")).toBe(true);
     const inst = { working_directory: "/w", dashboard: { appearance: false } };
     const form = agentForm(inst, {});
     expect(agentPatch(form, inst, {}, null, null)).toEqual({});                                   // nothing touched, nothing sent

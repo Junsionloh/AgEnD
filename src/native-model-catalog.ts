@@ -64,7 +64,7 @@ export async function refreshNativeModelCatalog(req:IncomingMessage,url:URL,ctx:
   return refreshNative(ctx,input,target,actor,authorized,bridge);
 }
 /**
- * AGEND-276: the one `models.refresh` a paired computer's sign-in earns, made for the administrator who finished it (`actor`,
+ * The one `models.refresh` a paired computer's sign-in earns, made for the administrator who finished it (`actor`,
  * `admin:<handle>` — the name that computer's audit log records) and only while `stillAdmin` holds. It refreshes what a page would
  * read next: each Windows agent of that computer on that CLI and account, and the instance-less list a create dialog reads.
  * Quiet by design: a Runtime without the capability, an account whose refresh is unavailable, a computer gone offline or any

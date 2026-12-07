@@ -84,7 +84,7 @@ function acts(opts: { offices?: ReturnType<typeof offices>; clock?: { t: number 
 describe("the `office` feature: off unless set true", () => {
   it("a feature with its two tools, in the profiles a worker's appearance tools are in; the page lists it too", () => {
     expect(DASHBOARD_FEATURES).toContain("office");
-    expect([...OFF_UNLESS_ON]).toEqual(["office", "office_packs"]);                     // #2692: office_packs too
+    expect([...OFF_UNLESS_ON]).toEqual(["appearance", "office", "office_packs", "scene"]);       // #2692: office_packs too; M-2133: appearance; #4657: scene
     expect(DASHBOARD_FEATURE_TOOLS.office).toEqual(["office_view", "office_set"]);
     const names = TOOLS.map(t => t.name);
     for (const t of ["office_view", "office_set"]) {
@@ -99,15 +99,16 @@ describe("the `office` feature: off unless set true", () => {
 
   it("unset (or null, or false) is off, true is on; the refusal says how it is switched on", () => {
     // #2692: office_packs is off unless set true too (its own switch).
-    expect(dashboardFeaturesOff(undefined)).toEqual(["office", "office_packs"]);
-    expect(dashboardFeaturesOff({ office: null, office_packs: true })).toEqual(["office"]);
-    expect(dashboardFeaturesOff({ office: false, task_board: false, office_packs: true })).toEqual(["task_board", "office"]);
-    expect(dashboardFeaturesOff({ office: true, office_packs: true })).toEqual([]);
+    // M-2133: appearance is off unless set true as well.
+    expect(dashboardFeaturesOff(undefined)).toEqual(["appearance", "office", "office_packs", "scene"]);
+    expect(dashboardFeaturesOff({ office: null, office_packs: true, scene: true })).toEqual(["appearance", "office"]);
+    expect(dashboardFeaturesOff({ office: false, task_board: false, office_packs: true, scene: true })).toEqual(["appearance", "task_board", "office"]);
+    expect(dashboardFeaturesOff({ appearance: true, office: true, office_packs: true, scene: true })).toEqual([]);
     expect(dashboardRefusal({}, "office_set")).toMatch(/office_set is not available.*"office" is off until the person switches it on \(office_access: true\).*Do not retry/);
     expect(dashboardRefusal({ office: true }, "office_view")).toBeNull();
     // Its own switch, else the default's.
-    const fleet = { defaults: { dashboard: { office: true }, office_pack_access: true }, instances: { a: { dashboard: { office: false } }, b: {} } };
-    expect([dashboardFeaturesOffIn(fleet, "a"), dashboardFeaturesOffIn(fleet, "b"), dashboardFeaturesOffIn({ instances: {} }, "c")]).toEqual([["office"], [], ["office", "office_packs"]]);
+    const fleet = { defaults: { dashboard: { appearance: true, office: true }, office_pack_access: true, scene_access: true }, instances: { a: { dashboard: { office: false } }, b: {} } };
+    expect([dashboardFeaturesOffIn(fleet, "a"), dashboardFeaturesOffIn(fleet, "b"), dashboardFeaturesOffIn({ instances: {} }, "c")]).toEqual([["office"], [], ["appearance", "office", "office_packs", "scene"]]);
   });
 
   it("left out of the tool menu while off", () => {
@@ -137,7 +138,7 @@ describe("the `office` feature: off unless set true", () => {
   }, 30_000);
 
   it("Settings: the page's default is off; switching it on is confirmed, off is direct", () => {
-    expect([dashboardDefault({}, "office"), dashboardDefault({ dashboard: { office: true } }, "office"), dashboardDefault({}, "appearance")]).toEqual([false, true, true]);
+    expect([dashboardDefault({}, "office"), dashboardDefault({ dashboard: { office: true } }, "office"), dashboardDefault({}, "appearance")]).toEqual([false, true, false]);   // M-2133: appearance off unless set
     const config = () => ({ defaults: { backend: "claude-code" } as Record<string, any>,
       channels: [{ id: "main", type: "telegram", mode: "topic", group_id: "-1001", bot_token_env: "BOT", access: { mode: "locked", allowed_users: ["1"] } }],
       instances: { dev: { working_directory: "/tmp/dev" } as Record<string, any> } });
@@ -167,8 +168,9 @@ describe("office_view", () => {
       waypoints: [{ id: "hall", x: 650, y: 610 }, { id: "nook", x: 300, y: 500 }],
       npcs: [{ id: "rack", label: "Rack", x: 1000, y: 150 }, { id: "plant", label: null, x: 50, y: 50 }],
       door: { x: 600, y: 710 },
+      vehicles: [],
     });
-    expect(officeSpots(lab!, null)).toEqual({ seats: [], waypoints: [], npcs: [], door: null });
+    expect(officeSpots(lab!, null)).toEqual({ seats: [], waypoints: [], npcs: [], door: null, vehicles: [] });
   });
 
   it("the offices it is in, its act and cooldown; one office by id; not one of its own refused", () => {
@@ -178,7 +180,7 @@ describe("office_view", () => {
       offices: [
         { id: "ops", name: "Ops", skin: "snug", walks: true, members: [{ name: "alpha", display_name: "Alpha Fox", state: "working" }, { name: "beta", state: "idle" }, { name: "gamma", state: "needs" }],
           spots: officeSpots(offices()[0]!, PACK) },
-        { id: "lab", name: "Lab", skin: "pixel", walks: false, members: [{ name: "beta", state: "idle" }], spots: { seats: [], waypoints: [], npcs: [], door: null } },
+        { id: "lab", name: "Lab", skin: "pixel", walks: false, members: [{ name: "beta", state: "idle" }], spots: { seats: [], waypoints: [], npcs: [], door: null, vehicles: [] } },
       ],
       act: null, cooldown_ms: 0,
     });
@@ -215,7 +217,7 @@ describe("office_set", () => {
     ["say blank", { say: "   " }, "say"],
     ["say with a control character", { say: "a\nb" }, "say"],
     ["seconds under 5", { say: "hi", seconds: 4 }, "invalid"],
-    ["seconds over 120", { say: "hi", seconds: 121 }, "invalid"],
+    ["seconds over 120", { say: "hi", seconds: 121 }, "seconds"],               // the schema allows a ride's 28800; an act's own check refuses
     ["nothing to do", {}, "nothing"],
     ["only seconds", { seconds: 30 }, "nothing"],
     ["two go targets", { go: { seat: "desks:0", waypoint: "hall" } }, "go"],
@@ -242,7 +244,7 @@ describe("office_set", () => {
     const list = (() => { const r = checkOffices([{ id: "den", name: "Den", skin: "flat", members: ["alpha"] }], id => (id === "flat" ? DESKS : null)); if (!r.ok) throw new Error(r.detail); return r.offices; })();
     const b = new OfficeActs({ offices: () => list, pack: id => (id === "flat" ? DESKS : null), chart: () => CHART,
       people: () => ({ stateOf: () => "idle", displayName: () => undefined }), changed: () => {} }, { limiter: new OfficeActLimiter(() => 0) });
-    expect(b.view("alpha", {})).toMatchObject({ offices: [{ id: "den", walks: false, spots: { seats: [], waypoints: [], npcs: [], door: null } }] });
+    expect(b.view("alpha", {})).toMatchObject({ offices: [{ id: "den", walks: false, spots: { seats: [], waypoints: [], npcs: [], door: null, vehicles: [] } }] });
     expect(b.set("alpha", { go: { seat: "desks:0" } })).toMatchObject({ error: "go" });
     expect(b.set("alpha", { say: "Here" })).toMatchObject({ act: { office: "den", say: "Here" } });
   });

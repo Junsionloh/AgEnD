@@ -2,7 +2,7 @@
  * S3c PR B (S-55): the member's "Connect to a Hub" backend — thin, local-admin wrappers over S1's pairing client
  * (pairing-client.ts beginHubPairing / claimHubPairing, profile.ts HubMemberProfileStore), as Sentinel specified:
  * - The projection says only what is known: paired (from the profile: the Hub key's spkiSha256, its origins; no stored
- *   name; the link from S5's client lifecycle, else offline), pending (the transcript fingerprint and expiry; the Hub
+ *   name in that profile; an optional cosmetic cache supplies its label; the link from S5's lifecycle, else offline), pending (the transcript fingerprint and expiry; the Hub
  *   owner's and administrator's confirmations are the Hub's and unknown here: null), held (a local fact), unpaired.
  *   Never key_changed or revoked inferred from an I/O failure; missing or malformed private state holds, never reads as
  *   unpaired.
@@ -23,6 +23,7 @@ import { ensurePrivateDirectory, privatePath, readPrivateFile } from "../private
 import { beginHubPairing as realBegin, claimHubPairing as realClaim } from "../pairing-client.js";
 import { HubMemberProfileStore, type HubMemberProfile } from "../profile.js";
 import { HubMemberWebOriginStore } from "../web-origin.js";
+import { readHubDisplayName } from "../display-name.js";
 import { HubMemberRelocationStore, knownMemberOrigins } from "../member-origin.js";
 /** #3429 B: the member address this Fleet dials now (its confirmed relocations' end); pairing.json's own otherwise. */
 const memberAnchor = (home: string, p: HubMemberProfile, digest: string | null): string => {
@@ -35,7 +36,7 @@ import { companyBindingSettled, type CompanyBindingMarker } from "../join/local-
 export { httpsOrigin, pairingSummary } from "../../hub-pairing-summary.js";
 
 export type { HubConnectError, HubPairingHold, HubPairingView } from "../../hub-pairing-summary.js";
-interface MemberState { hubId?: string; companyJoin?: CompanyBindingMarker; localConfirmed?: { digest: string; at: number }; held?: HubPairingHold; disconnected?: { at: number };
+interface MemberState { retryReconnect?: { hubId: string; profile: string; identity: string }; hubId?: string; companyJoin?: CompanyBindingMarker; localConfirmed?: { digest: string; at: number }; held?: HubPairingHold; disconnected?: { at: number };
   /** Bindings disconnected and started over: never reconnected automatically (their profiles are kept: S1 has no revoke). */
   retired?: Array<{ hubId: string; profile: string | null }> }
 
@@ -46,9 +47,11 @@ const CODE = /^[a-f0-9]{12}$/;
 
 export interface HubMemberPairingDeps {
   home: string;
-  notices?(): import("../types.js").HubPairingNotice[];
+  notices?(): import("./pairing-notices.js").HubPairingNoticeController | null;
   /** S5's client lifecycle (absent: offline). */
   link?(profileDigest?: string | null): "online" | "offline";
+  /** M-3887 S3: the Hub's restart notice for this binding while it is still due; null otherwise. */
+  hubRestart?(profileDigest?: string | null): { version: string; expectedBy: number } | null;
   /** A composition hold (S5), if any. */
   hold?(profileDigest?: string | null): HubPairingHold | null;
   /** S5: stop and fence the member client now (synchronous). */
@@ -136,8 +139,12 @@ export function createHubMemberPairingApi(deps: HubMemberPairingDeps) {
         if (held) return { state: "held", hold: held, memberOrigin: origin, hubId: s.hubId, binding };
         // M-2901: the Hub's current web address when it told this Fleet (verified against the pinned issuer key), else the
         // one it paired with — every link this Fleet's pages build to the Hub (open, who may ask, the switcher) follows it.
-        return { state: "paired", binding, hub: { hubId: p.hub.hubId, name: null, memberOrigin: memberAnchor(deps.home, p, store.profileDigest()), webOrigin: new HubMemberWebOriginStore(deps.home, s.hubId).effective(p, knownMemberOrigins(deps.home, p, store.profileDigest())), fingerprint: { kind: "hub-key", digest: p.hub.spkiSha256 } },
-          link: deps.link?.(store.profileDigest()) === "online" ? "online" : "offline" };
+        return { state: "paired", binding, hub: { hubId: p.hub.hubId, name: readHubDisplayName(deps.home, p), memberOrigin: memberAnchor(deps.home, p, store.profileDigest()), webOrigin: new HubMemberWebOriginStore(deps.home, s.hubId).effective(p, knownMemberOrigins(deps.home, p, store.profileDigest())), fingerprint: { kind: "hub-key", digest: p.hub.spkiSha256 } },
+          ...(() => {
+            const link = deps.link?.(store.profileDigest()) === "online" ? "online" as const : "offline" as const;
+            const restart = link === "offline" ? deps.hubRestart?.(store.profileDigest()) ?? null : null;
+            return { link, ...(restart ? { hubRestart: { version: restart.version, expectedBy: restart.expectedBy } } : {}) };
+          })() };
       }
       if (f.pending) {
         const p = store.readPending();
@@ -187,7 +194,18 @@ export function createHubMemberPairingApi(deps: HubMemberPairingDeps) {
 
   return {
     view,
-    notices: () => deps.notices?.() ?? [],
+    notices: () => deps.notices?.()?.list() ?? [],
+    noticeReviewAvailable: () => !!deps.notices?.(),
+    reviewNotice(input: { id: string; binding: unknown; hubId: unknown }, current: () => boolean): void {
+      const controller = deps.notices?.();
+      const matches = () => {
+        const shown = view();
+        return current() && deps.notices?.() === controller && shown.state === "paired" &&
+          shown.binding === input.binding && shown.hub.hubId === input.hubId;
+      };
+      if (!controller || !matches()) throw Error("Hub notice binding changed");
+      controller.markReviewed(input.id, matches);
+    },
     /** Start pairing (a confirmed Settings replay's continuation): S1 persists the pending claim at once. */
     async connect(input: { address: unknown; code: unknown }, current: () => boolean): Promise<{ ok: true; pairing: HubPairingView } | { ok: false; error: HubConnectError }> {
       const origin = typeof input.address === "string" ? httpsOrigin(input.address) : null;
@@ -220,7 +238,7 @@ export function createHubMemberPairingApi(deps: HubMemberPairingDeps) {
       return { ok: true, pairing: view() };
     },
     /** Withdraw the local pending request (or clear an expired/refused hold): the in-flight generation first. */
-    cancel(): HubPairingView {
+    cancel(reconnectIdentity?: string): HubPairingView {
       generation++;
       let s: MemberState;
       try { s = read(); } catch { return view(); }
@@ -228,7 +246,8 @@ export function createHubMemberPairingApi(deps: HubMemberPairingDeps) {
       if (s.disconnected && s.hubId) {
         let digest: string | null = null;
         try { digest = profiles(deps.home, s.hubId).profileDigest(); } catch { return view(); }
-        write({ retired: [...(s.retired ?? []).filter((r) => r.hubId !== s.hubId), { hubId: s.hubId, profile: digest }] });
+        write({ retired: [...(s.retired ?? []).filter((r) => r.hubId !== s.hubId), { hubId: s.hubId, profile: digest }],
+          ...(reconnectIdentity && digest ? { retryReconnect: { hubId: s.hubId, profile: digest, identity: reconnectIdentity } } : {}) });
         changed();
         return view();
       }

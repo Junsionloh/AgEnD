@@ -13,7 +13,7 @@ async function chat(options: { now?: () => number } = {}) {
   await rig.http.receive(rig.frame("exposure.snapshot", { revision: 1, exposures: [{ id: exposureId, fleetId: link.fleetId, owner,
     displayName: "Reload agent", revision: 1, state: "published", dataViewId: "agent", allowedTools: [], policyDigest: "b".repeat(64) }] }, link) as never, link);
   const o = await rig.signIn("owner"), a = await rig.signIn("asker");
-  const grant = (await rig.call(o, "POST", "/hub/v1/grants", { exposureId, exposureRevision: 1, login: "asker", days: 7 })).json.grant;
+  const grant = (await rig.fixtureGrant(o, { exposureId, exposureRevision: 1, login: "asker", days: 7 })).json.grant;
   const roomId = (await rig.call(a, "POST", "/hub/v1/rooms", { exposureId, grantId: grant.id })).json.room.id;
   const path = `/hub/v1/rooms/${roomId}/messages`;
   expect((await rig.call(a, "POST", path, { idempotencyKey: randomUUID(), text: "History survives an immediate reload" })).status).toBe(200);
@@ -30,16 +30,16 @@ it("an immediate same-session reload returns the actual chat instead of429", asy
 it("rechecks the grant on an immediate reload, without a cached allow", async () => {
   const { a, o, path, grant } = await chat();
   expect((await rig!.call(a, "GET", path)).status).toBe(200);
-  expect((await rig!.call(o, "DELETE", `/hub/v1/grants/${grant.id}?revision=1`)).status).toBe(200);
+  expect((await rig!.fixtureRevokeGrant(o, grant.id, 1)).status).toBe(200);
   const revoked = await rig!.call(a, "GET", path);
   expect(revoked.status).toBe(403);expect(revoked.text).not.toContain("History survives");
 });
 it("rechecks owner eligibility and the exact session before disclosing a reload", async () => {
   const { a, path } = await chat();
   expect((await rig!.call(a, "GET", path)).status).toBe(200);
-  rig!.setEligible("owner", false);
+  rig!.setEligible("owner", false); await rig!.refreshPerson("owner");
   const denied = await rig!.call(a, "GET", path);expect(denied.status).toBe(403);expect(denied.text).not.toContain("History survives");
-  rig!.setEligible("owner", true);await rig!.call(a, "DELETE", "/hub/v1/session");
+  rig!.setEligible("owner", true); await rig!.refreshPerson("owner");await rig!.call(a, "DELETE", "/hub/v1/session");
   expect((await rig!.call(a, "GET", path)).status).toBe(401);
 });
 it("reading then sending another question returns the new history, not a stale snapshot", async () => {
@@ -65,7 +65,7 @@ it("different rooms and cursors share the same session work allowance", async ()
   const id = randomUUID();
   await rig!.http.receive(rig!.frame("exposure.snapshot", { revision: 2, exposures: [{ id, fleetId: link.fleetId, owner,
     displayName: "Other room", revision: 1, state: "published", dataViewId: "agent", allowedTools: [], policyDigest: "c".repeat(64) }] }, link) as never, link);
-  const g = (await rig!.call(o,"POST","/hub/v1/grants",{exposureId:id,exposureRevision:1,login:"asker",days:7})).json.grant;
+  const g = (await rig!.fixtureGrant(o, {exposureId:id,exposureRevision:1,login:"asker",days:7})).json.grant;
   const second = (await rig!.call(a,"POST","/hub/v1/rooms",{exposureId:id,grantId:g.id})).json.room.id;
   // Publishing the second snapshot withdraws the old exposure; use the new room and varying cursors.
   const time = vi.spyOn(performance,"now").mockReturnValue(1000);
@@ -77,6 +77,7 @@ it("different rooms and cursors share the same session work allowance", async ()
 });
 it("held reads keep both physical slots and a refusal adds no directory work", async () => {
   const {a,path,asker}=await chat(),directory=rig!.directory,original=directory.checkEligibility.bind(directory);
+  rig!.forgetEligibility("asker"); // M-4143: no kept answer, so the check reads the directory
   let release!:()=>void,entered!:()=>void,count=0;const gate=new Promise<void>(r=>release=r),both=new Promise<void>(r=>entered=r);
   directory.checkEligibility=async person=>{if(person.objectId===asker.objectId&&count<2){count++;if(count===2)entered();await gate;}return original(person);};
   const pending=[rig!.call(a,"GET",path),rig!.call(a,"GET",path)];
@@ -88,6 +89,7 @@ it("held reads keep both physical slots and a refusal adds no directory work", a
 it("a grant expiring during an awaited owner check cannot disclose history", async () => {
   let now=1000;const {a,path,grant,owner}=await chat({now:()=>now});
   rig!.db.prepare("UPDATE hub_grants SET expires_at=? WHERE id=?").run(now+100,grant.id);
+  rig!.forgetEligibility("owner"); // M-4143: no kept answer, so the check reads the directory
   const directory=rig!.directory,original=directory.checkEligibility.bind(directory);
   let release!:()=>void,entered!:()=>void;const gate=new Promise<void>(r=>release=r),started=new Promise<void>(r=>entered=r);
   directory.checkEligibility=async person=>{if(person.objectId===owner.objectId){entered();await gate;}return original(person);};
@@ -145,7 +147,7 @@ it("a real grant revocation during the final room view cannot disclose history",
     const value=await original.call(this,ctx,roomId);entered();await gate;return value;
   });
   const pending=rig!.call(a,"GET",path);
-  try{await started;expect((await rig!.call(o,"DELETE",`/hub/v1/grants/${grant.id}?revision=1`)).status).toBe(200);}
+  try{await started;expect((await rig!.fixtureRevokeGrant(o, grant.id, 1)).status).toBe(200);}
   finally{release();view.mockRestore();}
   const denied=await pending;expect(denied.status).toBe(403);expect(denied.text).not.toContain("History survives");
 });

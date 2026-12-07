@@ -15,10 +15,10 @@ const { setUsageFetcherForTests, setCapacityLookup } = await import(process.env.
 const at = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
 const WEEK = 6048e5;
 setUsageFetcherForTests(async () => ({ fetchedAt: new Date().toISOString(), providers: [
-  { id: "claude:hsinlin", name: "Claude", status: "ok", plan: "Max 20x", profile: "hsinlin",
+  { id: "claude:helenwu", name: "Claude", status: "ok", plan: "Max 20x", profile: "helenwu",
     metrics: [{ type: "percent", label: "Session", labelI18n: { key: "usage.metric.session" }, used: 4, resetsAt: at(3), windowMs: 18e6 },
       { type: "percent", label: "Weekly", labelI18n: { key: "usage.metric.weekly" }, used: 62, resetsAt: at(60), windowMs: WEEK }] },
-  { id: "codex:yanxianchen", name: "Codex", status: "ok", plan: "Pro", profile: "yanxianchen",
+  { id: "codex:yvonnechang", name: "Codex", status: "ok", plan: "Pro", profile: "yvonnechang",
     metrics: [{ type: "percent", label: "Weekly", labelI18n: { key: "usage.metric.weekly" }, used: 8, resetsAt: at(100), windowMs: WEEK }] },
   // Prism #3073 P1: an estimate with no basis (the lookup below) — the read must not fail; the bar stays, no capacity.
   { id: "claude", name: "Claude", status: "ok", plan: "Pro",
@@ -26,9 +26,9 @@ setUsageFetcherForTests(async () => ({ fetchedAt: new Date().toISOString(), prov
 ] }));
 setCapacityLookup((provider: string, metric: string) => {
   if (metric !== "Weekly") return null;
-  if (provider === "claude:hsinlin") return { status: "ok", windows: 3, deltaPct: 40, bestFit: "api", mixed: false,
+  if (provider === "claude:helenwu") return { status: "ok", windows: 3, deltaPct: 40, bestFit: "api", mixed: false,
     bases: { api: { median: 412, low: 378, high: 455, cv: 0.07, windows: 3 }, all: { median: 31e6, low: 29e6, high: 34e6, cv: 0.21, windows: 3 }, output: { median: 2e6, low: 1.7e6, high: 2.4e6, cv: 0.3, windows: 3 } } };
-  if (provider === "codex:yanxianchen") return { status: "not_enough", deltaPct: 6 };
+  if (provider === "codex:yvonnechang") return { status: "not_enough", deltaPct: 6 };
   if (provider === "claude") return { status: "ok", windows: 1, deltaPct: 30, bestFit: null, mixed: false, bases: {} };
   return null;
 });
@@ -71,7 +71,7 @@ for (const c of matrix()) {
   check(caps?.[0]?.line === want, `${tag}: the measured line "${caps?.[0]?.line}"`);
   check(caps?.[0]?.notes[0] === (zh ? "只計算這個 fleet 的 agent；同一帳號在別處的使用會讓這個值偏低。" : "Counts only this fleet's agents; use of the same account elsewhere makes this low."), `${tag}: the fleet-only limit, always`);
   check(caps?.[0]?.notes[1] === (zh ? "「API 等值」最吻合：3 週內 ±7%" : "API-equivalent fits best: ±7% across 3 weeks"), `${tag}: the best fit "${caps?.[0]?.notes[1]}"`);
-  check(caps?.[1]?.line === (zh ? "用量還不夠估算 100%（已用 Δ 6%，需 10%）" : "Not enough usage yet to measure 100% (Δ 6% of 10%)"), `${tag}: not enough yet "${caps?.[1]?.line}"`);
+  check(caps?.[1]?.line === (zh ? "用量到 10% 後估算 100%（目前 Δ 6%）" : "100% is estimated after 10% of usage (Δ 6% so far)"), `${tag}: below 10% "${caps?.[1]?.line}"`);
   check(!!caps && caps.every((x) => !x.clipped), `${tag}: nothing clipped`);
   const bars = await countBars(o.page, o.scope);
   check(bars >= 4, `${tag}: every bar served, the no-basis account's too (${bars} bars; Prism #3073 P1)`);

@@ -6,7 +6,6 @@
  */
 import Database from "better-sqlite3";
 import yaml from "js-yaml";
-import { createServer } from "node:net";
 import { request } from "node:https";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +20,7 @@ import type { HubGroupPolicy } from "../../src/hub/group-policy/model.js";
 import { ADMIN, makeTestCerts, type TestCerts } from "./hub-init-fixtures.js";
 import { directoryCertificates } from "./hub-directory-ca-fixture.js";
 import { groupWirePeer, GROUP_A, GROUP_B, GROUP_DN, type GroupWireUser } from "./hub-group-directory-wire.js";
+import { hubComposePorts } from "../helpers/hub-compose-ports.js";
 
 /** Immutable source material; the caller owns its lifetime, never a rig's mutable state. */
 export interface CompanyJoinCertificates {
@@ -39,8 +39,9 @@ export interface JoinHttpResult {
 }
 
 /** Only dummy passwords. Mutable entries let tests change eligibility/membership across a held browser operation. */
-export async function companyJoinRig(directoryListening: (port: number) => void, options: { host?: string; certificates?: CompanyJoinCertificates } = {}) {
+export async function companyJoinRig(directoryListening: (port: number) => void, options: { host?: string; certificates?: CompanyJoinCertificates; now?: () => number } = {}) {
   const host = options.host ?? "hub.example.test";
+  const now = options.now ?? (() => Date.now());
   if (options.certificates && options.certificates.host !== host) throw Error("Owned certificate hostname mismatch");
   const home = mkdtempSync(join(tmpdir(), "agend-company-join-"));
   chmodSync(home, 0o700);
@@ -68,17 +69,9 @@ export async function companyJoinRig(directoryListening: (port: number) => void,
     ];
     const wire = await groupWirePeer(dcCerts.leaf, people); cleanups.push(wire.close);
     directoryListening(wire.port);
-    // Reserve both addresses simultaneously: sequential probing can hand back the same port.
-    const reservations: ReturnType<typeof createServer>[] = [];
-    cleanups.push(async () => {
-      for (const server of reservations) if (server.listening) await new Promise<void>((done, reject) => server.close(e => e ? reject(e) : done()));
-    });
-    for (let i = 0; i < 2; i++) {
-      const server = createServer(); reservations.push(server);
-      await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-    }
-    const [memberPort, webPort] = reservations.map(server => (server.address() as { port: number }).port) as [number, number];
-    await Promise.all(reservations.map(server => new Promise<void>((done, reject) => server.close(e => e ? reject(e) : done()))));
+    // Keep both OS-assigned sockets bound until the real TLS listeners adopt them.
+    const ports = await hubComposePorts(); cleanups.push(ports.close);
+    const { memberPort, webPort } = ports;
     const webOrigin = `https://${host}:${webPort}`, memberOrigin = `https://${host}:${memberPort}`;
     const plan = {
       name: "Company-join test Hub", webOrigin, memberOrigin,
@@ -93,12 +86,17 @@ export async function companyJoinRig(directoryListening: (port: number) => void,
     await initializer.commit(plan, confirmation.reference);
     const config = (yaml.load(readFileSync(join(home, "fleet.yaml"), "utf8")) as { hub: Record<string, unknown> }).hub;
     let deps!: HubHttpDeps, directory!: ReturnType<typeof createHubDirectory>;
+    let memberAddressDecision: import("../../src/hub/settings-member-address-decision.js").HubMemberAddressDecision | undefined;
     const create = createHubServerFactory({ home,
+      memberAddressReady(decision) {
+        memberAddressDecision = decision;
+        return () => { memberAddressDecision = undefined; };
+      },
       components: { http: async () => ({ migrations: httpEntry.migrations, createHubHttp(value) {
         deps = value; return httpEntry.createHubHttp(value, hubTxDatabase);
       } }) },
-      createDirectory: (cfg, secrets) => directory = createHubDirectory({ ...cfg, caPem: dcCerts.ca }, secrets, { now: () => Date.now() }),
-      report: () => {}, log: () => {}, now: () => Date.now(),
+      createDirectory: (cfg, secrets) => directory = createHubDirectory({ ...cfg, caPem: dcCerts.ca }, secrets, { now }),
+      report: () => {}, log: () => {}, now,
     });
     let service = await create(config, () => !closed); cleanups.push(() => service.close());
     await service.start();
@@ -143,7 +141,7 @@ export async function companyJoinRig(directoryListening: (port: number) => void,
       const saved = await call(admin, "PUT", policyPath, { policy, previewDigest: preview.body.previewDigest });
       if (saved.status !== 200) throw Error("Fixture policy save refused");
     };
-    return { home, config, webOrigin, memberOrigin, certs, dcCerts, wire, people, get deps() { return deps; }, get directory() { return directory; }, db, call, signIn, enable,
+    return { home, config, webOrigin, memberOrigin, get memberAddressDecision() { return memberAddressDecision ?? null; }, certs, dcCerts, wire, people, get deps() { return deps; }, get directory() { return directory; }, db, call, signIn, enable,
       stopService: () => service.close(), async restartService() {
         if (closed) throw Error("Owned fixture is closed");
         await service.close(); service = await create(config, () => !closed); await service.start();

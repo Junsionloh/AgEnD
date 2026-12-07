@@ -76,7 +76,7 @@ describe("M-2797: npm is bounded for the update, for every key nobody set", () =
     const action = cli.slice(cli.indexOf('.command("update")'));
     const bounds = action.indexOf("applyUpdateNpmBounds(process.env");
     expect(bounds).toBeGreaterThan(0);
-    for (const npmCall of ["lookupTargetVersion(tag)", 'execSync("npm config get prefix"', "preflightUpdate(", 'spawnSync("npm", ["view", pkg', 'spawnSync("npm", ["exec"', "runUpdateInstall("]) {
+    for (const npmCall of ["lookupTargetVersion(tag)", 'said("npm config get prefix")', 'said("npm prefix -g")', 'said(`npm ${npmGlobalPrefix.ASK', "preflightUpdate(", 'spawnSync("npm", ["view", pkg', 'spawnSync("npm", ["exec"', "runUpdateInstall("]) {
       const at = action.indexOf(npmCall);
       expect(at, npmCall).toBeGreaterThan(bounds);
     }
@@ -155,7 +155,7 @@ describe("M-2797: a failure that is the network is said plainly", () => {
 
   it("chat /update: an unreachable registry leads with 'could not reach the update source; the current version keeps running'", () => {
     const m = run("npm error code EIDLETIMEOUT\nnpm error Idle timeout reached for host `registry:4873`\n  Failed to update; the current install was not touched.\n");
-    expect(m).toMatch(/^Could not reach the update source, so nothing was changed and the current version keeps running/);
+    expect(m).toMatch(/^Could not reach the update source; the current version keeps running/);
     expect(m).not.toContain("could not finish the update automatically");
     expect(m).toContain("Cause: npm error code EIDLETIMEOUT");             // the detail stays, after the plain words
   });

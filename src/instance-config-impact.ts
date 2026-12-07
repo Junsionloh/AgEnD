@@ -46,7 +46,7 @@ export const HOT_INSTANCE_CONFIG_KEYS: ReadonlySet<keyof InstanceConfig> = new S
   // #2303: the fleet reads it at each task board claim; the daemon only keeps it current.
   "board_cards_at_once",
   // The fleet reads it at each tool call; the daemon keeps it current for the next spawn's tool menu.
-  "dashboard", "office_access", "office_pack_access",
+  "dashboard", "office_access", "office_pack_access", "scene_access",
 ]);
 
 /**
@@ -78,7 +78,7 @@ const INSTANCE_FIELDS = [
   "quota_notice", "display_name", "description", "backend", "cli_adapter", "skipPermissions", "model", "working_directory",
   "resume_interrupted_work", "auto_pause_after", "warm_cap", "topic_id", "channel_id", "general_topic",
   "tool_progress", "reply_completion_guard", "reply_triggers", "mcp_proxy_reply", "log_level",
-  "systemPrompt", "tags", "hang_detector", "agent_mode", "tool_set",
+  "systemPrompt", "operations", "tags", "hang_detector", "agent_mode", "tool_set",
   "lightweight", "model_failover", "effort", "pre_task_command",
   // #1005: the status reactions follow at once, but the instructions' avoid
   // list is built at spawn, so the honest cost is an agent restart.
@@ -87,14 +87,14 @@ const INSTANCE_FIELDS = [
   // #2303: read by the fleet at each task board claim.
   "board_cards_at_once",
   // Read by the fleet at each tool call (dashboard-permissions.ts).
-  "dashboard", "office_access", "office_pack_access",
+  "dashboard", "office_access", "office_pack_access", "scene_access",
   // M-2446: the agent dialog's Codex speed (backend_options.codex.speed) — read at launch, so an agent restart.
   "backend_options",
 ] as const;
 
 /** ClassicBot channel fields the settings page renders. */
 const CLASSIC_FIELDS = [
-  "quota_notice", "backend", "model", "auto_pause_after", "tool_progress",
+  "quota_notice", "backend", "model", "effort", "auto_pause_after", "tool_progress",
   "reply_completion_guard", "reply_triggers", "collab", "context_lines", "pre_task_command",
   "web_echo",
   // M-2909: the room's AI account (backend_options.<cli>.credential_profile) — read at launch: a restart of that room's agent.
@@ -130,6 +130,8 @@ const FLEET_FIELD_IMPACTS: Readonly<Record<string, ConfigImpact>> = {
   "web.public_link.hostname": "now",
   "web.public_link.tunnel_token_env": "now",
   "web.public_link.origin_port": "now",
+  // M-3814: read per request (the listener's Host, the page's frame) and when a link's preview starts.
+  "web.public_link.preview_hostname": "now",
   // #named-link-ttl: read once, after the fleet starts.
   "web.public_link.auto_open": "fleet",
   // #1620: read at every session check, and by /login when it starts a terminal.
@@ -146,6 +148,9 @@ const FLEET_FIELD_IMPACTS: Readonly<Record<string, ConfigImpact>> = {
   // #2346: guests and web authority are read at each sign-in, message and check (`web` is read at the point of use);
   // the page asked for nothing and wrote "now" itself.
   "web.guests": "now",
+  // M-3276: the guest session limits, read at every session check (guestPolicy), like the local ones.
+  "web.guests.session.absolute_hours": "now",
+  "web.guests.session.idle_minutes": "now",
   "web.verified_authority": "now",
   // #2346: read once at startup (fleet-level-config.ts STARTUP_ONLY_FLEET_KEYS: setLocale(detectLocale(fleet))).
   "defaults.locale": "fleet",

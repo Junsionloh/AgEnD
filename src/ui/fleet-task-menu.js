@@ -17,7 +17,7 @@ register("taskmenu", {
     prev: "Previous card (K)", next: "Next card (J)", position: "{0} / {1}",
   },
   "zh-TW": {
-    label: "{0}：動作", open: "打開", moveTo: "移到", assignee: "負責人", priority: "優先度",
+    label: "{0}：動作", open: "打開", moveTo: "移到", assignee: "負責人", priority: "優先級",
     copyLink: "複製連結", copyId: "複製卡號", copied: "已複製 {0}", cancel: "取消這張卡…",
     prev: "上一張（K）", next: "下一張（J）", position: "{0} / {1}",
   },
@@ -107,7 +107,7 @@ export function stepsOf(trail, id, cards) {
   let ids = trail;
   if (!ids.includes(id)) {
     const card = cards.find((c) => c.id === id);
-    if (!card || card.kind !== "sub") return null;
+    if (!card || card.kind !== "sub" || !card.parentId) return null;   // no main task in view (kept out of sight over the link): no sibling to step to
     ids = cards.filter((c) => c.kind === "sub" && c.parentId === card.parentId && c.status !== "cancelled").sort((a, b) => a.sort - b.sort).map((c) => c.id);
   }
   const i = ids.indexOf(id);

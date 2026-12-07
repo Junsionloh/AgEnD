@@ -25,6 +25,7 @@ beforeAll(async()=>{
   globalThis.fetch=fetchFake as any;
   const {setLang}=await import("/assets/app-i18n.js");setLang("en",{store:false});
   app=await import("/assets/app-store.js");nav=await import("/assets/app-nav.js");shell=await import("/assets/app-shell.js");
+  (await import("/assets/instance-nav.js")).sidebarDensityStore.set({ value: "detailed", layout: "desk" });   // M-3252: these rows are the detailed ones (a desktop now defaults to compact)
   chat=await import("/ui/js/panel-chat.js");catalog=await import("/ui/js/windows-cli-catalog.js");
   NativeSettings=(await import("/ui/js/native-instance-settings.js")).NativeInstanceSettings;
   chat.boot({stream:{on(event:string,listener:(value:any)=>void){const rows=listeners.get(event)||[];rows.push(listener);listeners.set(event,rows);return()=>{};}},boot:null,deps:{fetch:fetchFake}});
@@ -151,7 +152,7 @@ describe("one fleet UI across runtimes",()=>{
     const status={instances:[{...nativeRow(),native_adapter:"pane",status:"stopped",native_recovery:{kind:"host-upgrade"}}],windows_cli:true};app.applyStatus(status);emit("status",status);
     await mountNative();expect(p.root.textContent).toContain("restart Windows");
     expect(p.root.querySelectorAll("button").some((button:any)=>button.textContent==="Recover saved session")).toBe(false);
-    p.root.querySelectorAll(".windows-agent-blocked button").find((button:any)=>button.textContent==="Start instance").click();await settle(6);
+    p.root.querySelectorAll(".windows-agent-blocked button").find((button:any)=>button.textContent==="Start agent").click();await settle(6);
     expect(sent.some(item=>item.path===`/ui/start/${nativeName}`)).toBe(true);expect(sent.some(item=>item.path==="/ui/send")).toBe(false);
   });
   it("keeps unsupported CLI commands as drafts instead of sending them to Linux controls",async()=>{

@@ -17,6 +17,7 @@ import {
   TOOL_PROFILES,
 } from "../src/tool-permissions.js";
 import { dispatchAgentOperation, toolForAgentOp, ToolNotPermittedError } from "../src/agent-endpoint.js";
+import { removeFleetDir } from "./helpers/fleet-scratch-dir.js";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -24,8 +25,10 @@ function tempDir(): string {
   dirs.push(dir);
   return dir;
 }
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+const fleets: unknown[] = [];   // M-4102: finishStartup leaves a write in flight; removeFleetDir waits for it
+afterEach(async () => {
+  const started = fleets.splice(0);
+  for (const dir of dirs.splice(0)) await removeFleetDir(dir, ...started);
   vi.restoreAllMocks();
 });
 
@@ -86,8 +89,10 @@ const BEFORE: Record<string, string[]> = {
     "deploy_template", "teardown_deployment",
     "create_team", "delete_team", "update_team",
     "update_fleet_defaults", "update_instance_config",
+    // M-3694 S-265: asks only; a fleet admin's Confirm in General makes the update.
+    "propose_update",
     "get_web_settings", "set_web_settings",
-    "migrate_kiro_instance", "reconcile_kiro_instance",
+    "migrate_kiro_instance", "reconcile_kiro_instance", "propose_contact_change", "contact_state",
     "update_decision",
     "task", "list_decisions", "post_decision",
     // #895 added update_schedule: general could already create and delete.
@@ -116,7 +121,11 @@ const BEFORE: Record<string, string[]> = {
 describe("tool profiles include durable delivery lookup", () => {
   it("preserves the prior profile members and adds delivery_status", () => {
     for (const [name, tools] of Object.entries(BEFORE)) {
-      expect([...toolsFor(name as never)].sort(), name).toEqual([...tools].sort());
+      // M-4114: standard and minimal also answer Hub questions (report_result; the other profiles already had it).
+      const hubAnswer = ["standard", "minimal"].includes(name) ? ["report_result"] : [];
+      // #4657: the person's own Test Room scene, in the profiles that carry the office tools (off until scene_access is on).
+      const scene = name === "minimal" ? [] : ["scene_actions", "scene_act"];
+      expect([...toolsFor(name as never)].sort(), name).toEqual([...tools, ...hubAnswer, ...scene, ...(name === "minimal" ? [] : ["hub_policy","hub_offer_policy","hub_set_intro", "hub_room_list", "hub_room_post", "hub_room_history", "hub_room_members", "hub_people_search"])].sort());
     }
   });
 
@@ -190,10 +199,11 @@ describe("tool profiles include durable delivery lookup", () => {
 
 describe("the worker profile", () => {
   it("can complete the protocol the fleet asks of it", () => {
-    // `standard` has no report_result, which is why every worker ran on `full`.
+    // `standard` had no report_result, which is why every worker ran on `full`. M-4114 gave it report_result (a Hub
+    // answer), not the rest of the delegation protocol.
     for (const tool of ["send_to_instance", "report_result", "request_information", "broadcast", "delegate_task"]) {
       expect(mayUseTool("worker", tool), tool).toBe(true);
-      if (tool !== "send_to_instance" && tool !== "broadcast") {
+      if (tool !== "send_to_instance" && tool !== "broadcast" && tool !== "report_result") {
         expect(mayUseTool("standard", tool), `standard should still lack ${tool}`).toBe(false);
       }
     }
@@ -301,10 +311,12 @@ describe("sink 1 — the fleet's outbound IPC", () => {
       worlds: new Map(),
       // A fleet with a channel whose adapters are not up yet (a web-only fleet answers a reply itself).
       isWebOnlyFleet: () => false,
+      classicHubPrivateBlocked: () => false,
       touchActivity: () => {},
       setTopicIcon: () => {},
       eventLog: null,
       checkToolPermission: (FleetManager.prototype as unknown as Record<string, unknown>).checkToolPermission,
+      requestContextCallOf: (FleetManager.prototype as any).requestContextCallOf,
       // #1774: a reply's sender, taken at the handler's entry (the name's generation and daemon then).
       webChatIdentity: () => ({ generation: 0, daemon: undefined }),
     };
@@ -612,9 +624,9 @@ describe("own-appearance family consistency (#2132)", () => {
     }
   });
 
-  it("general equals coordinator except for repository leases (36525f1b)", () => {
+  it("general equals coordinator except repository leases and its contact tools (confirmed proposals; the read-only contact_state, M-3693)", () => {
     const excluded = new Set(["checkout_repo", "release_repo"]);
-    expect([...toolsFor("general")].sort()).toEqual([...toolsFor("coordinator")].filter(t => !excluded.has(t)).sort());
+    expect([...toolsFor("general")].sort()).toEqual([...toolsFor("coordinator")].filter(t => !excluded.has(t)).concat("propose_contact_change", "contact_state").sort());
   });
 });
 
@@ -757,7 +769,7 @@ describe("the startup notice is actually wired up", () => {
     writeFileSync(join(dir, "fleet.yaml"), [
       "defaults:", "  tool_set: full", "instances:", "  w:", "    working_directory: /tmp/w", "",
     ].join("\n"));
-    const fm = new FleetManager(dir);
+    const fm = new FleetManager(dir); fleets.push(fm);
     fm.loadConfig(join(dir, "fleet.yaml"));
     const warn = vi.spyOn((fm as unknown as { logger: { warn: (...a: unknown[]) => void } }).logger, "warn");
 
@@ -850,10 +862,12 @@ describe("general administrator orchestration tools (decision 9e3bea6c, #3043)",
         ]),
         worlds: new Map(),
         isWebOnlyFleet: () => false,
+        classicHubPrivateBlocked: () => false,
         touchActivity: () => {},
         setTopicIcon: () => {},
         eventLog: null,
         checkToolPermission: (FleetManager.prototype as unknown as Record<string, unknown>).checkToolPermission,
+      requestContextCallOf: (FleetManager.prototype as any).requestContextCallOf,
         webChatIdentity: () => ({ generation: 0, daemon: undefined }),
       };
 

@@ -2,11 +2,11 @@
 // a test runs both over one list of cases). Pure: no DOM, no history.
 
 // #2347 §10: Config is gone from Fleet — each of its settings has one home in Settings (/ui/fleet/config leads there).
-export const FLEET_TABS = ["tasks", "schedules", "teams", "org", "cache", "usage"];
+export const FLEET_TABS = ["tasks", "schedules", "teams", "org", "cache", "usage", "authorizations", "host-health"];
 // #2347: two groups — "You" changes only you or this browser; "Fleet" changes AgEnD for everyone.
 export const SETTINGS_GROUPS = Object.freeze([
   Object.freeze({ id: "you", sections: Object.freeze(["preferences", "look"]) }),
-  Object.freeze({ id: "fleet", sections: Object.freeze(["agents", "runtimes", "agent-defaults", "notifications", "chat", "web-dashboard", "access", "hub", "advanced"]) }),
+  Object.freeze({ id: "fleet", sections: Object.freeze(["agents", "runtimes", "accounts", "agent-defaults", "notifications", "chat", "web-dashboard", "access", "hub", "advanced"]) }),
 ]);
 export const SETTINGS_SECTIONS = Object.freeze(SETTINGS_GROUPS.flatMap((g) => g.sections));
 /** #2347: the sections' names before the regrouping (links and bookmarks keep working) and where each one went. */
@@ -37,6 +37,7 @@ export function parseRoute(pathname) {
   // AgEnD Hub P1: a Hub workspace's pages (served only by a Hub's own listener; this fleet's answers not found).
   if (pathname === "/ui/hub") return { panel: "hub", tab: "ask" };
   if (pathname === "/ui/hub/exposures") return { panel: "hub", tab: "exposures" };
+  if (pathname === "/ui/hub/personal-agent") return { panel: "hub", tab: "personal-retired" };
   if (pathname === "/ui/hub/admin") return { panel: "hub", tab: "admin" };
   // #1523 N2: one instance's Details (`agent` is no Fleet tab; a tab is one segment).
   let m = /^\/ui\/fleet\/agent\/([^/]+)$/.exec(pathname);
@@ -106,7 +107,9 @@ export function sectionPath(name) {
   return path === "/settings" ? "/settings/agents" : path;
 }
 /** #2347: an old /settings/<name> address as its new one (with the place in it), or null. */
-export function legacySettingsTarget(pathname) {
+export function legacySettingsTarget(pathname, search = "") {
+  // AGEND-288: the installer's sign-in list (`?backend_signins=`) used to open on Agents; its accounts moved to their own section.
+  if ((pathname === "/settings/agents" || pathname === "/settings") && new URLSearchParams(search || "").has("backend_signins")) return "/settings/accounts" + search;
   // #2347 §10: Fleet → Config's settings live in Settings now; its project folders are in Agent defaults.
   if (pathname === "/ui/fleet/config") return "/settings/agent-defaults#project-roots";
   const m = /^\/settings\/([^/]+)$/.exec(pathname || "");
@@ -120,7 +123,7 @@ export function routePath(route) {
   if (route.panel === "settings") return settingsPath(route.section);
   if (route.panel === "needs") return NEEDS_PATH;
   if (route.panel === "notices") return NOTICES_PATH;
-  if (route.panel === "hub") return route.tab === "exposures" ? "/ui/hub/exposures" : route.tab === "admin" ? "/ui/hub/admin" : "/ui/hub";
+  if (route.panel === "hub") return route.tab === "exposures" ? "/ui/hub/exposures" : route.tab === "personal-retired" ? "/ui/hub/personal-agent" : route.tab === "admin" ? "/ui/hub/admin" : "/ui/hub";
   if (route.panel === "view") return viewPath(route.instance);
   if (route.panel === "details") return detailsPath(route.instance);
   if (route.panel === "log") return logPath(route.instance);

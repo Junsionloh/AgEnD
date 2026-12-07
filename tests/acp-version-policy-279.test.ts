@@ -25,8 +25,8 @@ describe("a new release is not refused by anything but the profile's floor", () 
     }
   });
   it("the dashboard's update view only says where an installed release stands (newer is `newer`, a label), and offers nothing that refuses it", () => {
-    expect(cliUpdateView("antigravity", "1.5.10", false)).toMatchObject({ state: "newer", button: false });
-    expect(cliUpdateView("grok", "1.0.99", false)).toMatchObject({ state: "newer", button: false });
+    expect(cliUpdateView("antigravity", "9.9.9", false)).toMatchObject({ state: "newer", button: false });
+    expect(cliUpdateView("grok", "9.9.9", false)).toMatchObject({ state: "newer", button: false });
   });
   it("only the ACP adapter's start reads the floor: no other module refuses on a version of grok or agy", () => {
     const here = join(process.cwd(), "src");

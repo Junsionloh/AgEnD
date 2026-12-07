@@ -10,6 +10,7 @@
  * Every manager command goes through an injected runner, so the sequences are testable without systemd or launchd.
  */
 import type { CommandResult } from "./update-install.js";
+import { plistProgramArguments, xmlUnescape } from "./plist-args.js";
 import { systemdWords } from "./service-installer.js";
 import { readSystemdRuntime, systemdChannel, systemdRunning, systemdStopped, type SystemdRuntime } from "./systemd-runtime.js";
 import type { PeerBus } from "./systemd-peer-bus.js";
@@ -125,6 +126,32 @@ function effectiveEnvironment(manager: Record<string, string>, own: Record<strin
  * private socket through `peer` — the same D-Bus values, the same proof. Without `peer`, such a host is refused.
  */
 export function readLoadedUnit(run: (command: string, args: string[]) => CommandResult, user: boolean, unit: string, peer?: PeerBus): LoadedUnitRead {
+  const start = loadedStart(run, user, unit, peer);
+  if (!start.ok) return start;
+  const { prop, bus, program, argv } = start;
+  const files = prop("Service", "EnvironmentFiles");
+  if (!Array.isArray(files)) return { ok: false, reason: "its EnvironmentFiles cannot be read" };
+  if (files.length > 0) return { ok: false, reason: "it reads EnvironmentFile=, whose effect cannot be proven here" };
+  const pass = prop("Service", "PassEnvironment");
+  if (!Array.isArray(pass)) return { ok: false, reason: "its PassEnvironment cannot be read" };
+  if (pass.length > 0) return { ok: false, reason: "it uses PassEnvironment=, whose effect cannot be proven here" };
+  const manager = assignments(bus(["get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Environment"]));
+  const own = assignments(prop("Service", "Environment"));
+  const unset = prop("Service", "UnsetEnvironment");
+  if (!manager || !own || !Array.isArray(unset) || !unset.every(item => typeof item === "string")) {
+    return { ok: false, reason: "its environment cannot be read" };
+  }
+  const env = effectiveEnvironment(manager, own, unset as string[]);
+  const need = prop("Unit", "NeedDaemonReload");
+  if (typeof need !== "boolean") return { ok: false, reason: "NeedDaemonReload cannot be read" };
+  return { ok: true, unit: { tuple: { program, argv, env }, needDaemonReload: need } };
+}
+
+type BusRead = (args: string[]) => unknown;
+type LoadedStart = { ok: true; program: string; argv: string[]; prop: (iface: string, property: string) => unknown; bus: BusRead } | { ok: false; reason: string };
+
+/** The loaded unit's single ExecStart (program and lossless argv) over D-Bus, and the reads to go on with. */
+function loadedStart(run: (command: string, args: string[]) => CommandResult, user: boolean, unit: string, peer?: PeerBus): LoadedStart {
   const name = unit.endsWith(".service") ? unit : `${unit}.service`;
   const channel = systemdChannel(run, user, name, peer);
   if (!channel.ok) return { ok: false, reason: channel.reason };
@@ -141,39 +168,25 @@ export function readLoadedUnit(run: (command: string, args: string[]) => Command
   }
   const argv = exec[0][1] as unknown[];
   if (!argv.every(item => typeof item === "string")) return { ok: false, reason: "its ExecStart argv is unreadable" };
-  const files = prop("Service", "EnvironmentFiles");
-  if (!Array.isArray(files)) return { ok: false, reason: "its EnvironmentFiles cannot be read" };
-  if (files.length > 0) return { ok: false, reason: "it reads EnvironmentFile=, whose effect cannot be proven here" };
-  const pass = prop("Service", "PassEnvironment");
-  if (!Array.isArray(pass)) return { ok: false, reason: "its PassEnvironment cannot be read" };
-  if (pass.length > 0) return { ok: false, reason: "it uses PassEnvironment=, whose effect cannot be proven here" };
-  const manager = assignments(bus(["get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Environment"]));
-  const own = assignments(prop("Service", "Environment"));
-  const unset = prop("Service", "UnsetEnvironment");
-  if (!manager || !own || !Array.isArray(unset) || !unset.every(item => typeof item === "string")) {
-    return { ok: false, reason: "its environment cannot be read" };
-  }
-  const env = effectiveEnvironment(manager, own, unset as string[]);
-  const need = prop("Unit", "NeedDaemonReload");
-  if (typeof need !== "boolean") return { ok: false, reason: "NeedDaemonReload cannot be read" };
-  return { ok: true, unit: { tuple: { program: exec[0][0] as string, argv: argv as string[], env }, needDaemonReload: need } };
+  return { ok: true, program: exec[0][0] as string, argv: argv as string[], prop, bus };
 }
 
-/** XML character data → text: the five named entities and numeric references (EJS writes `"` as `&#34;`), in one pass. */
-const xmlUnescape = (text: string) => text.replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));/g, (whole, dec?: string, hex?: string, name?: string) => {
-  if (dec !== undefined || hex !== undefined) {
-    const code = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16);
-    return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
-  }
-  return ({ lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" } as Record<string, string>)[name!]!;
-});
+/**
+ * Only what the loaded unit starts — its single ExecStart, program and argv — with no environment proof (S-252): the
+ * update's install tuple names the Node and entry by path in that command and compares nothing else. During an update
+ * the unit carries the transaction's own recovery drop-in (an `EnvironmentFile=` for its handoff), which
+ * readLoadedUnit's activation proof refuses by design; this read must not.
+ */
+export function readLoadedStart(run: (command: string, args: string[]) => CommandResult, user: boolean, unit: string, peer?: PeerBus):
+  { ok: true; program: string; argv: string[] } | { ok: false; reason: string } {
+  const start = loadedStart(run, user, unit, peer);
+  return start.ok ? { ok: true, program: start.program, argv: start.argv } : start;
+}
 
 /** A launchd plist on disk → the tuple it would run (ProgramArguments; EnvironmentVariables). */
 export function parsePlist(xml: string): ActivationTuple | null {
-  const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml);
-  if (!args) return null;
-  const argv = [...args[1]!.matchAll(/<string>([\s\S]*?)<\/string>/g)].map(m => xmlUnescape(m[1]!));
-  if (argv.length === 0) return null;
+  const argv = plistProgramArguments(xml);
+  if (!argv) return null;
   const env: Record<string, string> = {};
   const dict = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(xml);
   if (dict) for (const m of dict[1]!.matchAll(/<key>([\s\S]*?)<\/key>\s*<string>([\s\S]*?)<\/string>/g)) env[xmlUnescape(m[1]!)] = xmlUnescape(m[2]!);

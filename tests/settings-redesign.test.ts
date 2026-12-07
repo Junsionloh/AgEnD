@@ -148,13 +148,13 @@ describe("Settings P0 redesign shell", () => {
   it("provides the global pending-change apply bar and human impact labels", async () => {
     await mountSettings("general");
     expect(pending()).toBeNull();
-    // An instance-level default (model): the bar names the costliest kind staged.
+    // Shared model defaults wait by default; unrelated cold changes keep their own cost.
     await typeModel("#g-model", "claude-opus-4-8");
     await settle(4);
     const bar = pending()!;
     expect(bar).not.toBeNull();
     expect(bar.textContent).toContain("1 unsaved change(s)");      // #2347: the section's Save
-    expect(bar.textContent).toContain("Restart this Agent");
+    expect(bar.textContent).toContain("Next restart · no restart now");
     expect(bar.textContent).not.toContain("Restart AgEnD");
     expect(button("Save", bar)).toBeTruthy();
     expect(button("Discard", bar)).toBeTruthy();
@@ -415,7 +415,7 @@ describe("Settings P0 redesign shell", () => {
     expect(confirmed.at(-1)).toMatch(/^確定移除機器人「/);
     w = world({ fleet: null as any });
     await mountSettings("general");
-    expect(p.root.textContent).toContain("載入設定失敗 — 請重新開啟 Settings 連結。");
+    expect(p.root.textContent).toContain("載入設定失敗 — 請重新開啟設定連結。");
     expect(writes()).toEqual([]);
   });
 
@@ -427,8 +427,8 @@ describe("Settings P0 redesign shell", () => {
         { id: "vendor-b", display_name: "Vendor B", verifier: "available", token_present: true },
       ],
     });
-    await mountSettings("agents");                  // #2347: provider API keys are with the agents' sign-ins
-    const cards = [...p.root.querySelectorAll("section.card")].filter((s: any) => s.textContent.includes("Provider API keys"));
+    await mountSettings("accounts");
+    const cards = [...p.root.querySelectorAll("section.s-provider-keys")].filter((s: any) => s.textContent.includes("Provider API keys"));
     expect(cards).toHaveLength(1);
     const [a, b] = [...cards[0]!.querySelectorAll(".s-key")];
     // The unsupported provider: no key input at all, the reason shown instead.

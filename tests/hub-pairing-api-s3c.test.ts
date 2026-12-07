@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createHubMemberPairingApi, httpsOrigin } from "../src/hub/member/pairing-api.js";
+import { saveStartDisplay, settleDisplay } from "../src/hub/join/display.js";
 
 const homes: string[] = [];
 afterEach(() => { homes.splice(0).forEach((h) => rmSync(h, { recursive: true, force: true })); });
@@ -47,10 +48,47 @@ function rig(over: Record<string, unknown> = {}) {
   return { home, hubId, digest, api, begin, claim, answers, fence, withdrawAll, sleeps, flush, setLink: (l: typeof link) => { link = l; }, expire: () => { expires = now - 1; } };
 }
 const yes = () => true;
+
+it("projects the known Hub display name without changing its paired identity or origins", async () => {
+  const r = rig(), operation = randomUUID();
+  await r.api.connect({ address: "https://hub.test", code: "abcdef012345" }, yes);
+  r.answers.push("paired");
+  await r.api.confirmFingerprint(r.digest, yes); await r.flush();
+  saveStartDisplay(r.home, operation, "https://web.hub.test", "My Fleet");
+  settleDisplay(r.home, operation, r.hubId, { hubName: "Rig Hub", ownerLabel: "Alice" });
+  expect(r.api.view()).toMatchObject({ state: "paired", hub: { hubId: r.hubId, name: "Rig Hub", memberOrigin: "https://hub.test", webOrigin: "https://web.hub.test" } });
+});
 /** The pairing the page shows (what a disconnect is confirmed for). */
 const shownOf = (api: { boundHub(): { hubId: string; binding: string | null } | null }) => { const b = api.boundHub()!; return { hubId: b.hubId, binding: b.binding }; };
 
 describe("the member's pairing backend", () => {
+  it("reviews a local notice only under the authority and mounted binding that displayed it", async () => {
+    const markReviewed = vi.fn((_id: string, current: () => boolean) => {
+      if (!current()) throw Error("review no longer current");
+    });
+    const list = () => [];
+    let inbox = { list, markReviewed };
+    const r = rig({ notices: () => inbox });
+    await r.api.connect({ address: "https://hub.test", code: "abcdef012345" }, yes);
+    r.answers.push("paired");
+    await r.api.confirmFingerprint(r.digest, yes); await r.flush();
+    const input = { id: randomUUID(), ...shownOf(r.api) };
+
+    expect(() => r.api.reviewNotice({ ...input, binding: "previous link" }, yes)).toThrow();
+    expect(() => r.api.reviewNotice({ ...input, hubId: randomUUID() }, yes)).toThrow();
+    expect(() => r.api.reviewNotice(input, () => false)).toThrow();
+    expect(markReviewed).not.toHaveBeenCalled();
+    r.api.reviewNotice(input, yes);
+    expect(markReviewed).toHaveBeenCalledExactlyOnceWith(input.id, expect.any(Function));
+
+    markReviewed.mockImplementationOnce((_id, current) => {
+      inbox = { list, markReviewed: vi.fn() };
+      expect(current()).toBe(false);
+      throw Error("review no longer current");
+    });
+    expect(() => r.api.reviewNotice(input, yes)).toThrow("review no longer current");
+  });
+
   it("connect: the address and code are checked here; then pending — the Hub's confirmations unknown (null), the local receipt false", async () => {
     const r = rig();
     expect(r.api.view()).toEqual({ state: "unpaired" });
