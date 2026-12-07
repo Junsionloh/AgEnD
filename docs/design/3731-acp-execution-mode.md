@@ -44,6 +44,64 @@ AgEnD code references are `path:line`, relative to the repository root.
 5. What is lost is real: **no pane view and no `agend attach`** for instances on a structured adapter. §2.2 says what replaces the pane view in the web chat, and what has no replacement.
 6. Phasing (§8): extract the adapter interface and wrap `tmux` as the first adapter; then `acp` for grok + agy; then Kiro + OpenCode; then the Claude and Codex adapters. About 2–3 weeks for the first protocol phase and 1–2 weeks per additional adapter, as estimated in #3731. No phase merges before the maintainers decide, after 2.5.
 
+## 1a. Design review outcome
+
+The maintainers reviewed this document (at `bb8f463c3`), the Step 1 spike and the test build. **Verdict: go, for the `acp` adapter as an opt-in mode for grok and agy**, upstreamed in the phases below. tmux stays the default, and a missing `cli_adapter` keeps today's behaviour exactly. One rule settles the protocol choice: official ACP where the CLI has it, the CLI's own protocol otherwise, and no third-party wrappers.
+
+### The Step 1 leader observer is not in v1
+
+It works, but it depends on a hidden `--leader` flag and on a driver hand-over to the observer when the TUI dies; its session selection is a guess (the most recent in the working directory), and the daemon-restart gap is real. The `acp` mode gives the same live view without any of those. If the observer comes back later, it comes back under these conditions, the minimum from §7.4:
+
+- a separate type from `AcpClient`;
+- one write call site with the allow-list `initialize`, `session/load` (the hidden `--leader` flag stays tied to that exact allow-list);
+- a behavioural test with its mutation recorded;
+- it never becomes the session driver, including when the daemon is down while the TUI dies.
+
+### The four ground rules, as they read for `acp`
+
+1. **One leader per instance** becomes **no leader**: grok runs `--no-leader`, one process and one session per instance, MCP identity from `mcpServers`. "One process per instance" also holds after a daemon crash: the child runs in its own process group, its pid and start time are recorded, and the next start stops a verified leftover (or refuses) before `session/load` (must-fix 5). The tmux backends keep `--no-leader` as their default.
+2. **Permission requests stay with the TUI** becomes: **a request is answered only by the owner's configured policy or by a fleet admin, through a route bound to that request.** The policy is `skipPermissions` (unset = skip, as tmux), which picks `allow_once` and never an `always` option. Nothing else answers: not the agent or its tools, not another instance, not a guest or a Hub caller, and never a timeout that allows; an unanswered request is cancelled with its turn. The admin routes name the step id AgEnD issued, bound to the instance and the child process that asked (must-fix 2). A test pins the callers of `answerPermission`. Unchanged for the tmux modes.
+3. **The observer can never answer**: no observer ships in v1, so nothing in v1 can break it; the conditions above apply if it returns.
+4. **Version-gated fields with fixtures**: the floor (grok ≥ 1.0.77, agy ≥ 1.5.8) is enough to *start* (the standard methods). Every non-standard field or quirk has a verified range backed by redacted real fixtures and a safe path outside it (must-fix 4).
+
+### Must-fixes
+
+1. **Today's turn rules hold for ACP turns.** With request context off (the only mode the current release can be in), every per-turn limit the fleet applies holds whatever the runner; what a tmux runner adds itself is refused for an ACP instance rather than skipped (a Hub question is not delivered; a restricted Classic room does not start one; a start with request context installed is refused, and its first activation cannot proceed while an ACP instance runs). A person's ACP message that was admitted ends visibly — delivered, failed (❌), or cancelled with a notice — and its human receipt is `delivered` only with the agent's own word that it has the prompt, from the process and delivery epoch it was bound to.
+2. **Permission answers bind to AgEnD's step id**, the instance and the current child generation, never the CLI's JSON-RPC id.
+3. **No cancel on someone else's behalf**: the cancel fallback is used only for the sender's own running turn or a fleet admin; otherwise the message queues with a "could not interject" note. Send now is the author's or an admin's; `POST /ui/send-now` refuses a Hub gateway request.
+4. **Per-field version gates**: own-tool recognition (grok `_meta["x.ai/tool"]` + `rawInput.variant`, agy `name`), `_x.ai/interject`, agy's folded second `session/prompt`, agy dropping the first cancel after `session/load`. Above (or outside) a verified range: own-tool auto-allow is off (it asks), interjecting queues instead of cancelling; the instance shows "unverified" in the dashboard.
+5. **Process lifetime across a daemon crash**, as in rule 1.
+
+### Phase 1 upstream: five PRs
+
+Phase 1 upstream = Phase 0 (the seam) plus `acp` for grok and agy, as five PRs against `release/2.3.5-alpha`, each based on the previous one once merged; a moved base comes in with a plain merge, never a rebase. Each PR that changes runtime behaviour (C, D, E) carries an isolated real-CLI acceptance for its head, with the grok and agy versions used.
+
+| PR | Content | Must-fixes it carries |
+|---|---|---|
+| **A. The seam, no behaviour change** | `CliAdapter`, `InstanceRunner`, `TmuxAdapter`, the registry and `selectAdapter`; stop, cancel and health through the adapter; `cli_adapter` accepting only `tmux`, with the validator and the Windows refusal. Start goes through `selectAdapter` in one place before PR C. | — |
+| **B. The ACP protocol layer, not wired** | `client.ts` (JSON-RPC over stdio, no shell, the env allow-list), the frame decoder and the step reducer, the grok and agy profiles with the floor and the per-field ranges, the redacted fixtures and their tests. | 4 (ranges, fixtures) |
+| **C. The ACP runner behind `cli_adapter: acp`** | The validator accepts `acp` for grok and agy; process lifetime; resume by id and the delivery outcomes; the permission policy; `POST /ui/permission` bound to the step id; the admin-only chat card; the minimal dashboard card. | 1, 2, 5 (and 4's safe paths) |
+| **D. Web: the setting and the live feed** | The Terminal / ACP setting with its confirm-on-save and fallbacks; the live timeline and Log feed, thoughts admin-only; context % and `/status`; the "unverified version" state on the instance; the "no terminal view" wording. | 4 (dashboard state) |
+| **E. Interjecting and Send now** | `/steer` and `steer: true` for ACP targets; Ctrl+Enter; queued placement and Send now with must-fix 3's rules and the `/ui/send-now` gateway check. Separate because it changes the shared composer, `/ui/send` and the outbound queue-order rule. | 3 |
+
+### Out of v1
+
+- the Step 1 leader observer and the hidden `--leader` flag;
+- kiro and opencode over ACP;
+- `claude-stream-json` and `codex-app-server`;
+- quota notices over ACP;
+- keeping the child alive across a daemon restart, or re-attaching to it (a supervisor or `serve` mode);
+- resuming a tmux-mode conversation in ACP mode;
+- named accounts beyond the default sign-in, until a second signed-in account has been tested.
+
+Work already done for some of these stays in the fork when the PRs are cut; it is not proposed upstream in phase 1.
+
+### Follow-up work (suggestions, not blocking)
+
+- **A deadline for cancel.** A CLI that ignores `session/cancel` now blocks the queue until a person notices the hang notice. After a bounded wait: stop and restart the child, resume by id, and mark the cancelled turn's message `uncertain` (the crash path).
+- **Persist a queued message's send-time position** (`sentAt`), or say in the UI that the order may change after a restart.
+- **Close the queue-order exception for instance steer.** `send_to_instance` with `steer: true` used to jump ahead of the sender's own queued predecessor on ACP targets. With must-fix 3 an interruption goes ahead of the queue only when it may cancel (the sender's own running turn, or an admin); the remaining step is to keep a supplement behind the sender's own queued work, as upstream does for tmux.
+
 ## 2. Positioning
 
 ### 2.1 What the setting is
@@ -349,6 +407,8 @@ The Step 1 spike (fork PR #68, `c4e8996e6`) implements points 1–3 and 5 and ha
 
 ## 8. Phasing
 
+> The upstream split decided in the design review (five PRs, A–E, and which must-fix each carries) is in §1a. The phases below are the fork's own history.
+
 | Phase | Scope | Acceptance | Estimate |
 |---|---|---|---|
 | **0. Adapter interface, `tmux` as the first adapter** | Extract `CliAdapter` / `InstanceRunner` from the call sites; `TmuxAdapter` wraps the existing `Daemon` + `CliBackend`; `selectAdapter` always returns `tmux`; the `cli_adapter` field is parsed and validated but only `tmux` is accepted. **No behaviour change.** | All existing tests pass unchanged; a mutation check shows the interface is what the fleet actually uses; a fleet with no `cli_adapter` is byte-for-byte the same at runtime. Reviewable and revertible on its own. | 3–5 days |
@@ -438,6 +498,8 @@ Also avoided: `runtime` (already `wsl` | `windows`, `alpha:src/types.ts:106`) an
 
 ### 9.4 Relationship to Step 1 (grok per-instance leader spike)
 
+> The design review did not adopt the Step 1 observer for v1 (§1a); `acp` mode gives the same live view without the hidden `--leader` flag.
+
 The open review points on Step 1 itself are in §9.5, and the permission invariant is §7.4.
 
 Step 1 keeps the TUI and adds a **read-only ACP observer** attached to a per-instance grok leader. The `acp` adapter **does not depend on it, and it does not depend on the `acp` adapter**:
@@ -448,6 +510,8 @@ Step 1 keeps the TUI and adds a **read-only ACP observer** attached to a per-ins
 - If both exist, a grok instance would be either tmux + observer, or `acp`, never both at once. Step 1 reported that the TUI can join a per-instance leader and that an observer receives thoughts live (fork PR #68). That makes it the lower-cost route for grok *only* and the `acp` adapter's grok phase may be reduced to "for users who want no TUI at all".
 
 ### 9.5 Review points on the Step 1 leader observer
+
+> **Not adopted for v1** (design review, §1a). Kept as the record of what the observer would have to satisfy if it returns.
 
 These four points come from the upstream maintainers' review of the Step 1 results on #3731. They concern the *tmux + observer* configuration (grok with a per-instance leader and a read-only observer). The `acp` adapter launches `grok agent --no-leader stdio` and owns its process, so for that adapter none of items 2–4 can occur in this form. The comparison is made at the end of each item. Item 1 is §7.4.
 
@@ -507,7 +571,17 @@ These four points come from the upstream maintainers' review of the Step 1 resul
 
 Answered by the maintainer's direction and therefore removed: whether the mode may be per-instance and opt-in with an adapter chosen per CLI (adopted as the design); whether Codex may use its own `app-server` rather than an ACP wrapper (yes: no official ACP means a native adapter); the choice between an ACP wrapper and the native protocol for Claude (native).
 
-Still open:
+Answered by the design review (§1a):
+
+- An opt-in structured adapter is acceptable in principle (question 1): go, for `acp` on grok and agy, as an opt-in per agent.
+- The config key is `cli_adapter` (question 2).
+- Phase 0 goes upstream first, as PR A (question 3).
+- The permission default stays skip, the same as tmux, with ask as the opt-in (question 4).
+- `session/list` and the observer's re-attach fall away with the observer (questions 9 and 10): no observer ships in v1.
+- Recorded fixtures plus a fake CLI in CI is the test strategy, with each behaviour-changing PR carrying an isolated real-CLI acceptance for its head (question 7).
+- Kiro, OpenCode and Codex `app-server` are out of v1 (questions 5 and 8).
+
+Still open (kept for later phases):
 
 1. Is an opt-in structured adapter acceptable in principle, given #739's earlier "not ACP" decision? (Same question as in #3731; this document is the detail behind it.)
 2. **Config key** (§9.3): `cli_adapter` is recommended; is a bare `adapter` preferred despite the existing channel-adapter meaning?
