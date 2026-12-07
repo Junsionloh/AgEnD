@@ -41,7 +41,7 @@ async function boot(o: { grok?: boolean; plain?: boolean; env?: Record<string, s
   const profile = { ...base, ...(o.plain ? { interject: undefined } : {}), versionOf: AGY_PROFILE.versionOf, args: () => [FAKE] };
   const holder: { runner?: AcpRunner } = {};
   const adapter = new AcpAdapter({
-    profile, command: process.execPath, cwd: dir, instanceDir: dir, mcpServers: [], logger: o.log ?? logger, env: { PATH: process.env.PATH }, childEnv: { FAKE_ACP_STATE: state, FAKE_ACP_VERSION: "1.5.8", ...o.env },
+    profile, command: process.execPath, cwd: dir, instanceDir: dir, mcpServers: [], logger: o.log ?? logger, env: { PATH: process.env.PATH }, childEnv: { FAKE_ACP_STATE: state, FAKE_ACP_VERSION: o.grok ? "1.0.92" : "1.5.24", ...o.env },
     makeRunner: a => (holder.runner = new AcpRunner(a, { name: "worker", config, instanceDir: dir, topicMode: true, backend: o.grok ? "grok" : "antigravity", logger: o.log ?? logger, ...(o.cancelEveryMs ? { cancelRetryEveryMs: o.cancelEveryMs } : {}) })),
   });
   const runner = holder.runner!;
@@ -59,7 +59,7 @@ async function boot(o: { grok?: boolean; plain?: boolean; env?: Record<string, s
   fleet.on("message", (m: any) => { if (m.type === "fleet_outbound") fleet.send({ type: "fleet_outbound_response", fleetRequestId: m.fleetRequestId, result: { messageId: "m1" } }); });
   return { runner, fleet, state, queued, delivered, confirmed, steered };
 }
-const meta = (id: string, extra: Record<string, string> = {}) => ({ chat_id: "chat-1", message_id: id, user: "alice", source: "web", ...extra });
+const meta = (id: string, extra: Record<string, string> = {}) => ({ chat_id: "chat-1", message_id: id, user: "alice", user_id: "u-alice", source: "web", ...extra });
 const steps = (h: { runner: AcpRunner }) => h.runner.steps.snapshot(undefined, { thoughts: false }).steps;
 const calls = (state: string): any[] => readFileSync(join(state, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
 const sessions = (state: string): Record<string, string[]> => JSON.parse(readFileSync(join(state, "sessions.json"), "utf8"));
@@ -134,7 +134,8 @@ describe("an interruption where the CLI can add a message to the running turn (g
     expect(agy.runner.interruptMode()).toBe("idle");
     agy.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: meta("a") });
     await until(() => agy.runner.getInstanceState() === "working", 3000, "A is working");
-    expect(agy.runner.interruptMode()).toBe("interrupt");
+    expect(agy.runner.interruptMode(meta("x"))).toBe("interrupt");                                  // the person who started the turn
+    expect(agy.runner.interruptMode({ ...meta("y"), user_id: "u-bob" })).toBe("held");             // anyone else is not cancelled for (#3731 review, must-fix 3)
     const grok = await boot({ grok: true });
     expect(grok.runner.interruptMode()).toBe("idle");
     grok.fleet.send({ type: "steer", content: "hi", meta: meta("m") });                        // idle: sent as it is, the CLI is not asked to interject
@@ -243,7 +244,7 @@ describe("the bubble of a message that asked to interject hears how it went (AGE
     const h = await boot({ grok: true, env: { FAKE_ACP_INTERJECT: "reject" } });
     h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: meta("a") });
     await until(() => h.runner.getInstanceState() === "working", 3000, "A is working");
-    h.runner.interruptMessage("B instead", { chat_id: "chat-1", user: "alice", source: "web" });
+    h.runner.interruptMessage("B instead", { chat_id: "chat-1", user: "alice", user_id: "u-alice", source: "web" });
     await until(() => turnEnds(h).length === 2, 10000, "both turns");
     expect(h.steered).toEqual([]);
   });
@@ -520,7 +521,8 @@ describe("an interruption (/steer, steer: true)", () => {
 
   it("another agent's interruption says so in the note", async () => {
     const h = await boot({ plain: true });
-    h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: meta("a") });
+    // The planner started the running turn, so its own steer may cut it short (another sender's would wait: see the must-fix 3 tests).
+    h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: { chat_id: "", message_id: "a", user: "instance:planner", source: "cross_instance", from_instance: "planner" } });
     await until(() => h.runner.getInstanceState() === "working", 3000, "A is working");
     h.fleet.send({ type: "steer", content: "from the planner", meta: { chat_id: "", message_id: "x1", user: "instance:planner", source: "cross_instance", from_instance: "planner" } });
     await until(() => turnEnds(h).length === 2, 8000, "both turns");
@@ -556,7 +558,7 @@ describe("an interruption (/steer, steer: true)", () => {
 
 describe("/steer in a chat, for an ACP instance", () => {
   const inbound = (text: string): InboundMessage => ({ source: "discord", adapterId: "discord-main", chatId: "c", threadId: "t", messageId: "m1", userId: "u", username: "u", text, timestamp: new Date(), isBotMessage: false });
-  function setup(backend: string, acp: boolean, state: "working" | "idle" | "stuck" = "working") {
+  function setup(backend: string, acp: boolean, state: "working" | "idle" | "stuck" = "working", plan?: string) {
     const send = vi.fn();
     const sendText = vi.fn().mockResolvedValue({ messageId: "r", chatId: "c" });
     const commands = new TopicCommands({
@@ -564,24 +566,35 @@ describe("/steer in a chat, for an ACP instance", () => {
       fleetConfig: { defaults: {}, instances: { worker: { backend, working_directory: "/tmp", ...(acp ? { cli_adapter: "acp" } : {}) } } },
       instanceIpcClients: new Map([["worker", { connected: true, send }]]),
       instanceRunsAcp: () => acp, getInstanceExecutionState: () => state, getDeliveryEpoch: () => 3, isFleetAdmin: () => false,
+      ...(plan ? { acpSteerMode: () => plan } : {}),
     } as any);
     return { commands, send, sendText };
   }
   it.each(["grok", "antigravity"])("%s over ACP, working: the message goes to the runner and the reply says the turn was interrupted", async (backend) => {
-    const { commands, send, sendText } = setup(backend, true);
+    const { commands, send, sendText } = setup(backend, true, "working", "interrupt");
     expect(await commands.handleInstanceCommand(inbound("/steer do it"), "worker")).toBe(true);
     expect(send).toHaveBeenCalledOnce();
     expect(send.mock.calls[0][0]).toMatchObject({ type: "steer", content: "do it" });
     expect(String(sendText.mock.calls[0][1])).toMatch(/Interrupted worker's current turn and sent this message instead/);
   });
   it("idle: sent directly, and the reply says so; stuck counts as working", async () => {
-    const idle = setup("grok", true, "idle");
+    const idle = setup("grok", true, "idle", "idle");
     await idle.commands.handleInstanceCommand(inbound("/steer do it"), "worker");
     expect(idle.send).toHaveBeenCalledOnce();
     expect(String(idle.sendText.mock.calls[0][1])).toMatch(/is idle: your message was sent directly/);
     const stuck = setup("grok", true, "stuck");
     await stuck.commands.handleInstanceCommand(inbound("/steer do it"), "worker");
-    expect(String(stuck.sendText.mock.calls[0][1])).toMatch(/Interrupted/);
+    // With no runner to ask (a context without acpSteerMode), a working agent is never assumed interruptible: the safe answer is that it waits.
+    expect(String(stuck.sendText.mock.calls[0][1])).toMatch(/Could not interject/);
+  });
+  it("someone else's running turn: the /steer waits in the queue and the reply says it could not interject (#3731 review, must-fix 3)", async () => {
+    const held = setup("grok", true, "working", "held");
+    await held.commands.handleInstanceCommand(inbound("/steer do it"), "worker");
+    expect(held.send).toHaveBeenCalledOnce();
+    expect(String(held.sendText.mock.calls[0][1])).toBe(t("steer.held_acp", "worker"));
+    const unverified = setup("grok", true, "working", "held_unverified");
+    await unverified.commands.handleInstanceCommand(inbound("/steer do it"), "worker");
+    expect(String(unverified.sendText.mock.calls[0][1])).toBe(t("steer.held_unverified_acp", "worker"));
   });
   it("where the CLI adds it to the turn (grok), the reply says it was added and the turn is not interrupted", async () => {
     const { commands, send, sendText } = (() => {

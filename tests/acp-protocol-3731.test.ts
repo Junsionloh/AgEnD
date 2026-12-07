@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LineFramer, decodeFrame } from "../src/adapters/acp/frames.js";
 import { AcpAdapter, AcpAuthRequiredError, AcpVersionRefusedError, type AcpMcpServer } from "../src/adapters/acp/acp-adapter.js";
 import { AcpTransportError } from "../src/adapters/acp/client.js";
-import { AGY_PROFILE, GROK_PROFILE, buildChildEnv, checkVersion, compareVersions, versionAtLeast, type AcpProfile } from "../src/adapters/acp/profiles.js";
+import { AGY_PROFILE, GROK_PROFILE, behaviourGate, buildChildEnv, checkVersion, compareVersions, versionAtLeast, type AcpProfile } from "../src/adapters/acp/profiles.js";
 import { UpdateTranslator } from "../src/adapters/acp/translate.js";
 import type { AdapterEvent, InstanceRunner } from "../src/adapters/types.js";
 
@@ -87,9 +87,10 @@ describe("frame decoding", () => {
 });
 
 describe("profiles and the version gate", () => {
-  it("the policy is a floor and the newest version checked, not a list", () => {
-    expect([GROK_PROFILE.minVersion, GROK_PROFILE.verifiedVersion]).toEqual(["1.0.77", "1.0.77"]);
-    expect([AGY_PROFILE.minVersion, AGY_PROFILE.verifiedVersion]).toEqual(["1.5.8", "1.5.9"]);
+  it("the policy is a floor for starting, and a verified range per non-standard behaviour (#3731 review, must-fix 4), not a list", () => {
+    expect([GROK_PROFILE.minVersion, AGY_PROFILE.minVersion]).toEqual(["1.0.77", "1.5.8"]);
+    expect(GROK_PROFILE.verified).toMatchObject({ ownTool: { from: "1.0.77", through: "1.0.92" }, interject: { from: "1.0.92", through: "1.0.92" } });
+    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.24" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.24" } });
     expect(Object.hasOwn(GROK_PROFILE, "supportedVersions") || Object.hasOwn(AGY_PROFILE, "supportedVersions")).toBe(false);
   });
   it("refuses a release older than the floor, saying the floor and how to upgrade, and not that it falls back to tmux", () => {
@@ -99,24 +100,27 @@ describe("profiles and the version gate", () => {
       if (!v.ok) { expect(v.message).toContain(version); expect(v.message).toContain(floor); expect(v.message).toContain(hint); expect(v.message).toMatch(/does not fall back to tmux/); }
     }
   });
-  it("starts a release at the floor or checked, newer ones too (with a warning to log), and one that gives no readable version (also warned)", () => {
-    expect(checkVersion(AGY_PROFILE, { agentInfo: { version: "1.5.8" } })).toEqual({ ok: true, version: "1.5.8", verified: true });
-    expect(checkVersion(AGY_PROFILE, { agentInfo: { version: "1.5.9" } })).toEqual({ ok: true, version: "1.5.9", verified: true });
-    for (const version of ["1.5.10", "1.6.0", "2.0.0", "1.5.10-beta.1"]) {
+  it("starts every release at or above the floor; one outside a behaviour's verified range is warned, naming what takes its safe path", () => {
+    expect(checkVersion(GROK_PROFILE, { _meta: { agentVersion: "1.0.92" } })).toEqual({ ok: true, version: "1.0.92", verified: true });
+    for (const version of ["1.5.8", "1.5.9", "1.5.10", "1.5.24", "1.6.0", "2.0.0", "1.5.10-beta.1"]) {
       const v = checkVersion(AGY_PROFILE, { agentInfo: { version } });
-      expect(v, version).toMatchObject({ ok: true, verified: false });
+      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24)
       expect((v as { warning: string }).warning).toContain(version);
-      expect((v as { warning: string }).warning).toContain("verified up to 1.5.9");
+      expect((v as { warning: string }).warning).toMatch(/own tools ask, interjections wait in the queue/);
     }
+    expect((checkVersion(AGY_PROFILE, { agentInfo: { version: "1.5.24" } }) as { warning: string }).warning).toContain("ownTool (verified 1.5.9)");
+    expect((checkVersion(GROK_PROFILE, { _meta: { agentVersion: "1.0.93" } }) as { warning: string }).warning).toMatch(/ownTool \(verified 1\.0\.77–1\.0\.92\), interject \(verified 1\.0\.92\)/);
     expect(checkVersion(AGY_PROFILE, {})).toMatchObject({ ok: true, version: null, verified: false });
     expect(checkVersion(AGY_PROFILE, { agentInfo: { version: "nightly" } })).toMatchObject({ ok: true, verified: false });
   });
   it("compares numbers, not strings (1.5.10 is newer than 1.5.9, 1.10.0 than 1.9.9)", () => {
     expect([compareVersions("1.5.10", "1.5.9"), compareVersions("1.10.0", "1.9.9"), compareVersions("1.5.9", "1.5.9"), compareVersions("1.0.99", "1.0.100"), compareVersions("x", "1.0.0")]).toEqual([1, 1, 0, -1, null]);
   });
-  it("what depends on the release is decided by the release: a way of adding to a turn from its first release, none before; an unreadable release has none", () => {
+  it("what depends on the release is decided per behaviour: verified inside its range, unverified above, below or unreadable, absent where the profile does not use it", () => {
     expect([versionAtLeast("1.5.0", "1.5.0"), versionAtLeast("1.4.9", "1.5.0"), versionAtLeast("1.5.10", "1.5.0"), versionAtLeast(null, "1.5.0"), versionAtLeast("nightly", "1.5.0"), versionAtLeast(null, undefined)]).toEqual([true, false, true, false, false, true]);
-    expect([GROK_PROFILE.interjectFrom, AGY_PROFILE.interjectFrom]).toEqual(["1.0.14", "1.5.0"]);
+    expect(["1.0.76", "1.0.77", "1.0.92", "1.0.93", null, "nightly"].map(v => behaviourGate(GROK_PROFILE, "ownTool", v))).toEqual(["unverified", "verified", "verified", "unverified", "unverified", "unverified"]);
+    expect(["1.0.91", "1.0.92", "1.0.93"].map(v => behaviourGate(GROK_PROFILE, "interject", v))).toEqual(["unverified", "verified", "unverified"]);
+    expect([behaviourGate(GROK_PROFILE, "cancelAfterLoad", "1.0.92"), behaviourGate(AGY_PROFILE, "cancelAfterLoad", "1.5.24")]).toEqual(["absent", "verified"]);
   });
   it("starts grok without auto-update and without a shared leader, and passes effort and model", () => {
     expect(GROK_PROFILE.args({ model: "m", effort: "high", skipPermissions: false })).toEqual(["--no-auto-update", "agent", "--no-leader", "--model", "m", "--reasoning-effort", "high", "stdio"]);
@@ -402,21 +406,23 @@ describe("the adapter against the fake agent", () => {
     expect(adapter.health().process).not.toBe("running");
   });
 
-  it("starts under a newer, unverified release, with one warning in the log and no refusal; a verified one logs none", async () => {
+  it("starts under a release outside a verified range, with one warning in the log and no refusal; one inside every range logs none", async () => {
     const warned: string[] = [];
     const log = { info() {}, error() {}, warn: (_o: object, m?: string) => { warned.push(m ?? ""); } };
-    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.10" }), logger: log });
+    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.25" }), logger: log });
     await newer.adapter.start();
-    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.10", false, "running"]);
-    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.10 is an unverified version \(verified up to 1\.5\.9\): starting anyway/)]);
+    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.25", false, "running"]);
+    expect(newer.adapter.unverifiedBehaviours()).toEqual(["ownTool", "interject", "cancelAfterLoad"]);
+    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.25 is an unverified version for ownTool .*interject .*cancelAfterLoad .*: starting anyway/)]);
     warned.length = 0;
-    const checked = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.9" }), logger: log });
+    // A profile whose every range holds this release: verified, nothing logged.
+    const checked = adapterFor(fakeProfile({ verified: { interject: { from: "1.5.9", through: "1.5.9", fixtures: [] } } }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.9" }), logger: log });
     await checked.adapter.start();
-    expect([checked.adapter.versionVerified, warned.filter((m) => /unverified version/.test(m))]).toEqual([true, []]);
+    expect([checked.adapter.versionVerified, checked.adapter.unverifiedBehaviours(), warned.filter((m) => /unverified version/.test(m))]).toEqual([true, [], []]);
   });
 
-  it("adds to a running turn only from the release that can: an older one is cancelled and sent next", async () => {
-    for (const [version, expected] of [["1.5.9", true], ["1.5.10", true], ["1.4.9", false]] as const) {
+  it("adds to a running turn only on a release verified for it: any other (newer, older) neither interjects nor is asked to", async () => {
+    for (const [version, expected] of [["1.5.24", true], ["1.5.25", false], ["1.5.9", false]] as const) {
       const a = adapterFor(fakeProfile({ minVersion: "1.0.0" }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: version, FAKE_ACP_CONCURRENT: "fold" }) });
       await a.adapter.start();
       const turn = a.adapter.prompt("work #slow");

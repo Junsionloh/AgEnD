@@ -2,7 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AcpClient, AcpRpcError, AcpTransportError, type PermissionRequest } from "./client.js";
 import { UpdateTranslator } from "./translate.js";
-import { buildChildEnv, checkVersion, versionAtLeast, type AcpProfile } from "./profiles.js";
+import { behaviourGate, buildChildEnv, checkVersion, unverifiedBehaviours, type AcpProfile, type BehaviourGate, type GatedBehaviour } from "./profiles.js";
 import type {
   AdapterCapabilities, AdapterEvent, AdapterHealth, AdapterStartContext, CliAdapter, InstanceRunner,
   PermissionDecision, PromptAck, PromptRequest,
@@ -140,8 +140,14 @@ export class AcpAdapter implements CliAdapter {
   get isNewSession(): boolean { return this._newSession; }
   get agentVersion(): string | null { return this._agentVersion; }
   private _versionVerified = true;
-  /** False when the release is newer than the newest one this profile was checked against (or gave no readable version): it runs, with a warning in the log. */
+  /** False when some gated behaviour is not verified for this release (`profiles.ts`, must-fix 4): it runs, those behaviours take their safe path. */
   get versionVerified(): boolean { return this._versionVerified; }
+  /** How this release stands for one gated behaviour (`unverified` before the first start: no version is known yet). */
+  gate(behaviour: GatedBehaviour): BehaviourGate { return behaviourGate(this.opts.profile, behaviour, this._agentVersion); }
+  /** Whether the CLI's own way of adding to a running turn may be used on this release (`verified`), must not be (`unverified`), or does not exist (`absent`). */
+  get interjectGate(): BehaviourGate { return this.opts.profile.interject ? this.gate("interject") : "absent"; }
+  /** The gated behaviours this release takes the safe path for (empty before the agent has started: nothing is known then). */
+  unverifiedBehaviours(): GatedBehaviour[] { return this._agentVersion === null && !this.client ? [] : unverifiedBehaviours(this.opts.profile, this._agentVersion); }
   get pid(): number | undefined { return this.client?.pid; }
   get busy(): boolean { return this.turn !== null; }
   get pendingPermissionKeys(): string[] { return this.client?.pendingPermissionKeys ?? []; }
@@ -186,7 +192,7 @@ export class AcpAdapter implements CliAdapter {
       if (!verdict.ok) throw new AcpVersionRefusedError(verdict.message);
       this._agentVersion = verdict.version;
       this._versionVerified = verdict.verified;
-      if (verdict.warning) this.opts.logger.warn({ version: verdict.version, verifiedUpTo: profile.verifiedVersion, minVersion: profile.minVersion }, verdict.warning);
+      if (verdict.warning) this.opts.logger.warn({ version: verdict.version, unverified: unverifiedBehaviours(profile, verdict.version), minVersion: profile.minVersion }, verdict.warning);
       await this.openSession(client, init);
       ctx.admission?.();
     } catch (err) {
@@ -295,7 +301,7 @@ export class AcpAdapter implements CliAdapter {
   get canInterject(): boolean {
     const profile = this.opts.profile;
     // …and this release has that way of adding to a turn (an older one is cancelled and sent next, as for a CLI with none).
-    return !!profile.interject && versionAtLeast(this._agentVersion, profile.interjectFrom) && !!this.client?.isRunning && !!this.session && this.turn !== null;
+    return !!profile.interject && this.interjectGate === "verified" && !!this.client?.isRunning && !!this.session && this.turn !== null;
   }
 
   /**
@@ -307,7 +313,7 @@ export class AcpAdapter implements CliAdapter {
    */
   async interject(text: string, onLateRefusal?: (error: Error) => void): Promise<false | "taken" | "announced"> {
     const spec = this.opts.profile.interject, client = this.client, sessionId = this.session;
-    if (!spec || !versionAtLeast(this._agentVersion, this.opts.profile.interjectFrom) || !client?.isRunning || !sessionId || this.turn === null) return false;
+    if (!spec || this.interjectGate !== "verified" || !client?.isRunning || !sessionId || this.turn === null) return false;
     try {
       if (spec.via === "method") {
         try { return spec.accepted(await client.request(spec.method, spec.params(sessionId, text), { timeoutMs: 5000 })) ? "taken" : false; }

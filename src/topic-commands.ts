@@ -61,7 +61,9 @@ type ExecutionFleetContext = FleetContext & {
   /** The instance runs over ACP: it has no terminal, so what is typed into a pane is answered, not sent. */
   instanceRunsAcp?(instanceName: string): boolean;
   /** How a `/steer` sent now to an ACP instance would be delivered (the runner knows: the CLI's own way in, cancel and a new prompt, or nothing is running). */
-  acpSteerMode?(instanceName: string): "add" | "interrupt" | "idle" | undefined;
+  /** How an interruption from `meta`'s sender would go on an ACP instance (undefined: not ACP); `origin` says whether the sender is a fleet admin. */
+  acpSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "idle" | "held" | "held_unverified" | undefined;
+  humanOriginIsAdmin?(origin: import("./human-delivery-receipts.js").HumanOrigin | undefined): boolean;
 };
 
 /** Sanitize a directory name into a valid instance name. Keeps Unicode letters (incl. CJK). */
@@ -1302,14 +1304,17 @@ export class TopicCommands {
         ...(msg.webGuest ? { web_guest: "1" } : {}),     // #2855: "[user:… via web (guest), id:…]", as /ui/send
       },
     };
+    // Decided before the message is handed over (the runner's queue changes once it is): an ACP agent's running turn is cut short only for the
+    // sender who started it or a fleet admin; anyone else's /steer waits in the queue and the reply says it could not interject.
+    const mode = acp ? this.ctx.acpSteerMode?.(instanceName, payload.meta as Record<string, string>, this.ctx.humanOriginIsAdmin?.(msg.humanOrigin) === true)
+      ?? (["working", "stuck"].includes(this.ctx.getInstanceExecutionState?.(instanceName) ?? "") ? "held" : "idle") : undefined;
     const sent = this.ctx.sendHumanControl
       ? this.ctx.sendHumanControl(instanceName, payload, msg.humanOrigin, msg.humanOriginalBody ?? content)
       : ipc.send(payload) !== false;
     if (!sent) return t("steer.not_connected");
     if (!acp) return t("steer.sent", instanceName);
-    const mode = this.ctx.acpSteerMode?.(instanceName)
-      ?? (["working", "stuck"].includes(this.ctx.getInstanceExecutionState?.(instanceName) ?? "") ? "interrupt" : "idle");
-    return t(mode === "add" ? "steer.added_acp" : mode === "interrupt" ? "steer.interrupted_acp" : "steer.idle_acp", instanceName);
+    return t(mode === "add" ? "steer.added_acp" : mode === "interrupt" ? "steer.interrupted_acp" : mode === "held" ? "steer.held_acp"
+      : mode === "held_unverified" ? "steer.held_unverified_acp" : "steer.idle_acp", instanceName);
   }
 
   /** Ask a Claude Code side question without folding it into the active turn. */

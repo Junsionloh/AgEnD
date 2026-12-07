@@ -24,12 +24,16 @@ export interface AcpProfile {
   /** The binary's name, for locating it. */
   readonly binary: string;
   /**
-   * The oldest release this profile works with (a floor, as Multica's `MinVersions`): an older one is refused, with what to do about it. Newer
-   * releases are not blocked.
+   * The oldest release this profile starts (a floor): an older one is refused, with what to do about it. It decides starting only: the
+   * standard methods (`initialize`, `session/new|load|prompt|cancel`, `session/request_permission`) are all the floor vouches for.
    */
   readonly minVersion: string;
-  /** The newest release it has been checked against: a newer one starts as usual, with one warning in the log (never a card, never a refusal). */
-  readonly verifiedVersion: string;
+  /**
+   * Each non-standard field or quirk this profile depends on, with the releases it was verified on (#3731 review, must-fix 4). A release
+   * outside a behaviour's range takes that behaviour's safe path (`behaviourGate`); the range is backed by real, redacted fixtures, and a
+   * test fails when a range's ends have none.
+   */
+  readonly verified: Readonly<Partial<Record<GatedBehaviour, VerifiedRange>>>;
   /** How to take the CLI to a release that works, as the refusal words it. */
   readonly upgradeHint: string;
   /** Arguments after the binary. */
@@ -60,11 +64,6 @@ export interface AcpProfile {
       accepted(result: unknown): boolean;
     }
     | { readonly via: "prompt" };
-  /**
-   * The first release that has that way of adding to a turn. An older one has none (the running turn is cancelled and the message sent next, as
-   * for a CLI with no `interject`). Absent: every release the profile starts has it.
-   */
-  readonly interjectFrom?: string;
   /** What the instance can do under this profile. */
   readonly capabilities: AdapterCapabilities;
   /**
@@ -86,6 +85,37 @@ export interface AcpProfile {
   readonly mcpConnects: "with_session" | "first_prompt";
 }
 
+/**
+ * The behaviours that rest on something ACP does not define, each gated by the releases it was verified on:
+ *  - `ownTool`: telling a permission request for this instance's own `agend_acp` tools apart (grok: `_meta["x.ai/tool"].name` plus
+ *    `rawInput.variant`; agy: the tool's `name`), so that with `skipPermissions: false` they are allowed without asking. Safe path: they ask.
+ *  - `interject`: adding a message to the running turn (grok `_x.ai/interject`; agy folding a second `session/prompt` into the running turn).
+ *    Safe path: the message waits in the queue; nothing is interjected or cancelled.
+ *  - `cancelAfterLoad`: agy 1.5.9 dropped the first `session/cancel` after `session/load`, so an interruption's cancel is asked again every
+ *    2 s until the turn ends. Repeating a cancel is harmless whatever the release does, so its safe path is the same: keep asking.
+ */
+export type GatedBehaviour = "ownTool" | "interject" | "cancelAfterLoad";
+export const GATED_BEHAVIOURS: readonly GatedBehaviour[] = ["ownTool", "interject", "cancelAfterLoad"];
+
+/** A behaviour's verified releases, inclusive, and the fixtures (files under tests/fixtures/acp, named `<cli>-<version>-…`) that show it. */
+export interface VerifiedRange { readonly from: string; readonly through: string; readonly fixtures: readonly string[] }
+
+/**
+ * `verified`: this release is within the behaviour's range. `unverified`: it is not (newer, older, or no readable version): the safe path.
+ * `absent`: the profile does not depend on that behaviour at all.
+ */
+export type BehaviourGate = "verified" | "unverified" | "absent";
+export function behaviourGate(profile: AcpProfile, behaviour: GatedBehaviour, version: string | null | undefined): BehaviourGate {
+  const range = profile.verified[behaviour];
+  if (!range) return "absent";
+  const low = compareVersions(version, range.from), high = compareVersions(version, range.through);
+  return low !== null && high !== null && low >= 0 && high <= 0 ? "verified" : "unverified";
+}
+/** The behaviours this release takes the safe path for (shown on the instance in the dashboard). */
+export function unverifiedBehaviours(profile: AcpProfile, version: string | null | undefined): GatedBehaviour[] {
+  return GATED_BEHAVIOURS.filter(b => behaviourGate(profile, b, version) === "unverified");
+}
+
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null);
 
 const COMMON: AdapterCapabilities = {
@@ -105,7 +135,10 @@ export const GROK_PROFILE: AcpProfile = {
   label: "grok",
   binary: "grok",
   minVersion: "1.0.77",
-  verifiedVersion: "1.0.77",
+  verified: {
+    ownTool: { from: "1.0.77", through: "1.0.92", fixtures: ["grok-1.0.77-agend-acp-tool-permission.json", "grok-1.0.92-agend-tool-permission.json"] },
+    interject: { from: "1.0.92", through: "1.0.92", fixtures: ["grok-1.0.92-interject.jsonl"] },
+  },
   upgradeHint: "Update it (`grok update`), or set cli_adapter to tmux for this instance.",
   // --no-auto-update: as the terminal backend runs it (an update prompt on launch would corrupt readiness); the version policy is the floor above, not this flag.
   // --no-leader: this process is the only client and owns its own MCP children (no shared leader to leak identity).
@@ -116,8 +149,8 @@ export const GROK_PROFILE: AcpProfile = {
     return typeof v === "string" ? v : null;
   },
   // grok's `_x.ai/interject` {sessionId, text} → {"result": {"status": "queued"}}: the message joins the running turn at its next safe point, the tool call that was
-  // running is not cancelled (measured on 1.0.77: one turn, one `end_turn`, the answer covers both messages). Not announced in `initialize` (grok 1.0.14+).
-  interjectFrom: "1.0.14",
+  // running is not cancelled (recorded on 1.0.92, tests/fixtures/acp/grok-1.0.92-interject.jsonl: one turn, one `end_turn`, the answer covers both messages). Not
+  // announced in `initialize`. Used only on a release in `verified.interject`.
   interject: { via: "method", method: "_x.ai/interject", params: (sessionId, text) => ({ sessionId, text }), accepted: result => (obj(obj(result)?.result) ?? obj(result))?.status === "queued" },   // grok wraps the answer: `{"result":{"status":"queued"}}` (1.0.77)
   passEnv: ["XAI_API_KEY", /^GROK_/],
   // grok reports each model call's tokens in its own `_x.ai/session_notification`, and the current model's window in `models` (`_meta.totalContextTokens`).
@@ -142,7 +175,13 @@ export const AGY_PROFILE: AcpProfile = {
   label: "agy",
   binary: "agy",
   minVersion: "1.5.8",
-  verifiedVersion: "1.5.9",
+  verified: {
+    // agy 1.5.24 runs the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.24-agend-tool-no-permission.jsonl), so there is no request
+    // whose shape could be checked: the range stays at the release that asked. A request on any other release asks a person.
+    ownTool: { from: "1.5.9", through: "1.5.9", fixtures: ["agy-1.5.9-agend-acp-tool-permission.json"] },
+    interject: { from: "1.5.24", through: "1.5.24", fixtures: ["agy-1.5.24-interject-fold.jsonl"] },
+    cancelAfterLoad: { from: "1.5.24", through: "1.5.24", fixtures: ["agy-1.5.24-cancel-after-load.jsonl"] },
+  },
   upgradeHint: "Update it (`agy update`), or set cli_adapter to tmux for this instance.",
   // --dangerously-skip-permissions: listed by `agy acp --help` ("Auto-approve all tool permission requests"); `skipPermissions`, as for the tmux backend.
   args: ({ skipPermissions }) => ["acp", ...(skipPermissions !== false ? ["--dangerously-skip-permissions"] : [])],
@@ -155,9 +194,9 @@ export const AGY_PROFILE: AcpProfile = {
     return typeof v === "string" ? v : null;
   },
   // agy folds a second `session/prompt` sent for the same session while the first runs into the running turn: the tool in progress is not cancelled, the first request is
-  // answered `end_turn` at once and the work goes on, and the second request answers (`end_turn`) when everything is done (measured on 1.5.9). See `AcpAdapter.interject`.
+  // answered `end_turn` at once and the work goes on, and the second request answers (`end_turn`) when everything is done (recorded on 1.5.24,
+  // tests/fixtures/acp/agy-1.5.24-interject-fold.jsonl). See `AcpAdapter.interject`. Used only on a release in `verified.interject`.
   interject: { via: "prompt" },
-  interjectFrom: "1.5.0",
   passEnv: ["GEMINI_API_KEY", "GOOGLE_API_KEY", /^GOOGLE_/, /^ANTIGRAVITY_/],
   // The same launch the terminal backend gives a named agy account (`--app_data_dir <folder relative to ~/.gemini>` right after the binary, and the registry's pin that keeps the sign-in in the folder's file).
   accountLaunch: folder => credentialProfileLaunchAt("antigravity", folder),
@@ -194,9 +233,9 @@ export function versionAtLeast(version: string | null | undefined, from: string 
 }
 
 /**
- * The version policy: a floor, not a list. A release older than `minVersion` is refused with what to do; any other starts — one newer than the newest
- * verified (`verifiedVersion`) with a warning to log, and one whose version the handshake does not give (or that is not x.y.z) as well, since it cannot
- * be compared and nothing says it does not work. What depends on the release (adding to a running turn) is decided by `versionAtLeast` where it is used.
+ * The version policy: the floor decides starting. A release older than `minVersion` is refused with what to do; any other starts. A release outside
+ * a gated behaviour's verified range (or one whose version the handshake does not give, or that is not x.y.z) starts too, with one warning naming
+ * the behaviours that take their safe path (`behaviourGate`); `verified` is false then, and the dashboard shows it on the instance.
  */
 export function checkVersion(profile: AcpProfile, initializeResult: unknown): VersionVerdict {
   const version = profile.versionOf(initializeResult);
@@ -204,14 +243,11 @@ export function checkVersion(profile: AcpProfile, initializeResult: unknown): Ve
   if (below !== null && below < 0) {
     return { ok: false, message: `${profile.label} ${version} is older than ${profile.label} ${profile.minVersion}, the oldest release cli_adapter: acp works with. It is not started, and it does not fall back to tmux. ${profile.upgradeHint}` };
   }
-  if (version === null || parseVersion(version) === null) {
-    return { ok: true, version, verified: false, warning: `${profile.label} reported ${version === null ? "no version" : `the version "${version}"`}: unverified version, starting anyway (verified up to ${profile.verifiedVersion}, minimum ${profile.minVersion})` };
-  }
-  const above = compareVersions(version, profile.verifiedVersion);
-  if (above !== null && above > 0) {
-    return { ok: true, version, verified: false, warning: `${profile.label} ${version} is an unverified version (verified up to ${profile.verifiedVersion}): starting anyway` };
-  }
-  return { ok: true, version, verified: true };
+  const unverified = unverifiedBehaviours(profile, version);
+  if (!unverified.length) return { ok: true, version, verified: true };
+  const what = unverified.map(b => `${b} (verified ${profile.verified[b]!.from === profile.verified[b]!.through ? profile.verified[b]!.from : `${profile.verified[b]!.from}–${profile.verified[b]!.through}`})`).join(", ");
+  const which = version === null || parseVersion(version) === null ? `reported ${version === null ? "no version" : `the version "${version}"`}: an unverified version` : `${version} is an unverified version`;
+  return { ok: true, version, verified: false, warning: `${profile.label} ${which} for ${what}: starting anyway, those take their safe path (own tools ask, interjections wait in the queue)` };
 }
 
 const COMMON_ENV: readonly (string | RegExp)[] = [

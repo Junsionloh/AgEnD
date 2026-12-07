@@ -199,7 +199,7 @@ describe("POST /ui/send-now: a waiting message, interjected", () => {
     queuedRow("web-now-0001");
     const r = await now({ instance: "a", messageId: "web-now-0001" });
     expect([r.status, JSON.parse(r.body)]).toEqual([200, { sent: true, steer: "added" }]);
-    expect(spy).toHaveBeenCalledWith("a", "web-now-0001");
+    expect(spy.mock.calls[0]!.slice(0, 2)).toEqual(["a", "web-now-0001"]);   // (the third argument: an admin asking for someone else's message)
   });
   it("one that went meanwhile (delivered, or the turn ended) is not sent again: the queue sends it as any, this does nothing", async () => {
     const spy = vi.spyOn(fm, "sendQueuedNow").mockReturnValue("added");
@@ -250,7 +250,7 @@ describe("the fleet's part of Send now (sendQueuedNow)", () => {
     fm.sseClients.add(res);
     try {
       expect(fm.sendQueuedNow("a", "web-fl-0001")).toBe("added");
-      expect(r.interruptQueued).toHaveBeenCalledWith("web-fl-0001");
+      expect(r.interruptQueued).toHaveBeenCalledWith("web-fl-0001", false);
       expect([m.steer, typeof m.sentAt]).toEqual(["added", "string"]);
       const frame = frames.filter((w) => w.includes("event: delivery")).map((w) => JSON.parse(w.split("data: ")[1]!.split("\n")[0]!)).at(-1);
       expect(frame).toMatchObject({ instance: "a", messageId: "web-fl-0001", steer: "added", sentAt: m.sentAt });
@@ -292,5 +292,58 @@ describe("the status frame's `send_now_supported`", () => {
     vi.spyOn(fm, "instanceRunsAcp").mockReturnValue(false as never);
     const inst = fm.getUiStatus().instances.find((i: any) => i.name === "a");
     expect([inst.send_now_supported, inst.steer_supported]).toEqual([false, true]);          // claude-code steers, but has no queue to take one from
+  });
+});
+
+const { bindGatewayRequest } = await import("../src/web-request-context.js");
+const { handleWebRequest } = await import("../src/web-api.js");
+const { Readable } = await import("node:stream");
+describe("#3731 review, must-fix 3: Send now and interjecting are never anyone's but the author's or an admin's, and never over the public link", () => {
+  const now = (b: Record<string, unknown>, sid = session()) => raw(port, "POST", "/ui/send-now", write(sid), JSON.stringify(b));
+  /** A request as the public link's gateway hands it over (listener-owned provenance), straight to the route. */
+  function viaGateway(path: string, body: Record<string, unknown>, sid: string) {
+    const req: any = Readable.from([Buffer.from(JSON.stringify(body))]);
+    Object.assign(req, { method: "POST", url: path, headers: { host: `127.0.0.1:${port}`, ...write(sid) }, socket: { remoteAddress: "127.0.0.1" } });
+    bindGatewayRequest(req, { surface: "gateway", exposureId: "e".repeat(32), expectedOrigin: "https://abc.trycloudflare.com", isCurrent: () => true });
+    let status = 0, text = "";
+    const res: any = { headersSent: false, destroyed: false, writableEnded: false, setHeader() {}, getHeader() {}, writeHead(s: number) { status = s; this.headersSent = true; return this; },
+      end(b?: string) { text = b ?? ""; this.writableEnded = true; }, on() {}, once() {} };
+    handleWebRequest(req, res, new URL(path, `http://127.0.0.1:${port}`), fm);
+    return vi.waitFor(() => { expect(res.writableEnded).toBe(true); return { status, body: text ? JSON.parse(text) : null }; });
+  }
+  it("POST /ui/send-now over the public link (a Hub gateway request) is refused, as /ui/permission is: nothing is taken out of the queue", async () => {
+    const spy = vi.spyOn(fm, "sendQueuedNow").mockReturnValue("added");
+    fm.emitSseEvent("message", { instance: "a", sender: "me", role: "user", text: "waits", ts: new Date().toISOString(), messageId: "web-gw-0001" });
+    fm.reactMessageStatus("a", "", "web-gw-0001", "queued");
+    const r = await viaGateway("/ui/send-now", { instance: "a", messageId: "web-gw-0001" }, session());
+    // A local session's cookie is no credential on the link (401, its own gate); a link session meets the route's own refusal (403). Never sent.
+    expect([401, 403]).toContain(r.status);
+    expect(spy).not.toHaveBeenCalled();
+  });
+  it("`steer: true` over the public link is not an interjection: the message is delivered as any message, unmarked", async () => {
+    const { steer, normal } = steering("interrupt");
+    const mode = vi.spyOn(fm, "webSteerMode");
+    const r = await viaGateway("/ui/send", { instance: "a", message: "from the link", steer: true }, session());
+    expect(steer).not.toHaveBeenCalled();
+    expect(mode).not.toHaveBeenCalled();
+    if (r.status === 200) { expect(normal).toHaveBeenCalledOnce(); expect(r.body.steer).toBeUndefined(); }
+    else expect([401, 403]).toContain(r.status);                     // (or the link's own gate refuses it first: either way, never a steer)
+  });
+  it("an admin's Send now on someone else's message acts as an admin (it may interrupt that turn); on the admin's own, as its author", async () => {
+    const spy = vi.spyOn(fm, "sendQueuedNow").mockReturnValue("held");
+    fm.emitSseEvent("message", { instance: "a", sender: "someone", role: "user", text: "theirs", ts: new Date().toISOString(), messageId: "web-own-0002", from: "discord:999" });
+    fm.reactMessageStatus("a", "", "web-own-0002", "queued");
+    const r = await now({ instance: "a", messageId: "web-own-0002" });
+    expect([r.status, JSON.parse(r.body)]).toEqual([200, { sent: true, steer: "held" }]);
+    expect(spy).toHaveBeenCalledWith("a", "web-own-0002", true);
+  });
+  it("Ctrl+Enter asks the runner with the sender's identity and whether an admin sent it", async () => {
+    const { steer } = steering("held");
+    const mode = fm.webSteerMode as unknown as { mock: { calls: unknown[][] } };
+    const r = await post({ message: "steer me", steer: true });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body).steer).toBe("held");                    // it could not interject: queued, and the bubble says so
+    expect(steer).not.toHaveBeenCalled();
+    expect(mode.mock.calls[0]).toEqual(["a", { user_id: expect.any(String), source: "web" }, true]);
   });
 });

@@ -493,7 +493,7 @@ import { idleGateTimeoutLog } from "./idle-gate-log.js";
 import { DEFAULT_STUCK_TIMEOUT_MS, readLastInboundAt, type Daemon, type OwnSwitchOutcome } from "./daemon.js";
 import type { InstanceRunner } from "./adapters/types.js";
 import { adapterOf, cancelRunner, capabilitiesOf, requestContextTmuxRunner } from "./adapters/registry.js";
-import type { AcpRunner } from "./adapters/acp/acp-runner.js";
+import type { AcpRunner, InterruptPlan } from "./adapters/acp/acp-runner.js";
 import { splitAcpModel } from "./adapters/acp/model-id.js";
 import { adapterAfterRuntimeChange } from "./adapters/config.js";
 import { adapterUiView } from "./adapters/ui-view.js";
@@ -1470,6 +1470,14 @@ interface RequestContextModes {
  retireRoot(root:string):number;
  current():boolean;
  publish(ready:()=>boolean):import("./request-context-installation.js").RequestContextInstallationState;
+}
+
+/**
+ * #3334: a CLI-owned dialog (its legacy `webOnly` marker) is answered only by the owning adapter's fleet admin, from chat as from the
+ * dashboard. An ACP permission card (`acpPermission`) is one: a non-admin's click is refused before anything reaches the CLI (#3731 review).
+ */
+export function remoteCardRequiresAdmin(card: RemoteCard): boolean {
+  return card.kind === "question" && card.webOnly === true;
 }
 
 export class FleetManager implements FleetContext, LifecycleContext, ArchiverContext, StatuslineWatcherContext, OutboundContext, AgentEndpointContext {
@@ -10489,9 +10497,19 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /** How a `/steer` to an ACP instance would be delivered now (see `AcpRunner.interruptMode`); undefined: not an ACP instance. */
-  acpSteerMode(name: string): "add" | "interrupt" | "idle" | undefined {
+  /**
+   * How an interruption from `meta`'s sender would go on an ACP instance now (`InterruptPlan`), undefined when it does not run over ACP.
+   * `admin`: the sender is a fleet admin (the cancel form may then cut someone else's turn short, #3731 review must-fix 3).
+   */
+  acpSteerMode(name: string, meta: Record<string, string> = {}, admin = false): InterruptPlan | undefined {
     const runner = this.daemons.get(name);
-    return runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as { interruptMode?(): "add" | "interrupt" | "idle" }).interruptMode?.() : undefined;
+    return runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as AcpRunner).interruptMode(meta, admin) : undefined;
+  }
+
+  /** A chat person the platform vouches for who is a fleet admin of that connection. A web origin is never one here: the web passes its own admission. */
+  humanOriginIsAdmin(origin: HumanOrigin | undefined): boolean {
+    if (!origin || origin.platform === "web" || !origin.adapter_id || !origin.user_id) return false;
+    try { return this.isFleetAdmin(origin.user_id, origin.adapter_id); } catch { return false; }   // an admin list that cannot be read grants nothing
   }
 
   /** The context an ACP agent reports itself, for the places that otherwise read it off a screen (/ctx, /status, the dashboard). */
@@ -12799,8 +12817,15 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /** Synchronous steer/btw handoff, using the same evidence and owner binding. */
-  sendHumanControl(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string): boolean {
+  sendHumanControl(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string, opts: { admin?: boolean } = {}): boolean {
     if (this.shuttingDown || this.requestContextAdmission?.available() !== false && !this.instanceIpcClients.get(instanceName)?.connected) return false;
+    // #3731 review must-fix 3: whether the sender is a fleet admin is the fleet's to say, never the payload's. A chat person is judged by the
+    // platform identity; a web sender by the dashboard's own admission (`opts.admin`, from /ui/send). An ACP runner reads it to allow cancelling
+    // a turn someone else started; a tmux runner ignores it.
+    {
+      const { actor_admin: _given, ...meta } = (payload.meta ?? {}) as Record<string, unknown>;
+      payload = { ...payload, meta: { ...meta, ...(opts.admin === true || this.humanOriginIsAdmin(origin) ? { actor_admin: "1" } : {}) } };
+    }
     const admitted = this.humanReceiptPayload(instanceName, payload, origin, originalBody);
     const id = (admitted.meta as Record<string, string> | undefined)?.human_receipt_id;
     if (this.requestContextAdmission && !this.requestContextAdmission.available(requestPayloadContinuations.get(admitted))) {
@@ -22868,8 +22893,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * How a message that asks to interject would go now (AGEND-279): `add` into the running turn, `interrupt` (cancel, then it runs next),
    * `native` (a terminal agent's own steer), `idle` (nothing runs: sent as any message), `unsupported` (queued: the agent has no way to interject).
    */
-  webSteerMode(instanceName: string): "add" | "interrupt" | "native" | "idle" | "unsupported" {
-    const acp = this.acpSteerMode(instanceName);
+  webSteerMode(instanceName: string, meta: Record<string, string> = {}, admin = false): "add" | "interrupt" | "native" | "idle" | "unsupported" | "held" | "held_unverified" {
+    const acp = this.acpSteerMode(instanceName, meta, admin);
     if (acp) return acp;
     if (!["working", "stuck"].includes(this.getInstanceExecutionState(instanceName) ?? "")) return "idle";
     return instanceSupportsSteer(this.backendNameForInstance(instanceName), this.instanceLaunchSupportsSteer(instanceName)) ? "native" : "unsupported";
@@ -22879,11 +22904,12 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * AGEND-279 "Send now": a web message that waits in an ACP agent's queue is taken out and interjected. Its row says how (and when), the pages are told.
    * Null: it is not waiting in the queue (it started, or it is gone), nothing was sent. Only ACP agents have a queue that one message can leave.
    */
-  sendQueuedNow(instanceName: string, messageId: string): "added" | "interrupted" | "idle" | null {
+  sendQueuedNow(instanceName: string, messageId: string, admin = false): "added" | "interrupted" | "idle" | "held" | "held_unverified" | null {
     const runner = this.daemons.get(instanceName);
     if (!runner || adapterOf(runner)?.id !== "acp") return null;
-    const mode = (runner as unknown as { interruptQueued?(id: string): "add" | "interrupt" | "idle" | null }).interruptQueued?.(messageId) ?? null;
+    const mode = (runner as unknown as AcpRunner).interruptQueued(messageId, admin);
     if (mode === null || mode === "idle") return mode;
+    if (mode === "held" || mode === "held_unverified") { this.reportSteer(instanceName, messageId, mode); return mode; }   // it keeps its place, and says why
     const steer: WebSteerState = mode === "add" ? "added" : "interrupted";
     const m = this.webChatHistory.markSentNow(instanceName, messageId, steer);
     if (m) this.emitSseEvent("delivery", { instance: instanceName, messageId, ...(m.delivery ? { delivery: m.delivery } : {}), ...(m.sentAt ? { sentAt: m.sentAt } : {}), steer });
@@ -22891,8 +22917,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /** AGEND-279: a web message sent as an interjection, handed to the agent the way `/steer` hands one (the same receipt and epoch). */
-  sendWebSteer(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string): boolean {
-    return this.sendHumanControl(instanceName, { ...payload, type: "steer", delivery_epoch: this.getDeliveryEpoch(instanceName) ?? undefined }, origin, originalBody);
+  sendWebSteer(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string, admin = false): boolean {
+    return this.sendHumanControl(instanceName, { ...payload, type: "steer", delivery_epoch: this.getDeliveryEpoch(instanceName) ?? undefined }, origin, originalBody, { admin });
   }
 
   /**
@@ -26537,7 +26563,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     // #3334: CLI-owned dialogs also reach chat fleets. Their legacy webOnly marker now requires the owning
     // adapter's fleet admin to answer; ordinary agent questions retain their existing conversation authority.
     this.retireRemoteCard(instanceName, null, t("card.answered_in_pane"));
-    const requiresAdmin = card.kind === "question" && card.webOnly === true;
+    const requiresAdmin = remoteCardRequiresAdmin(card);
     // Classic rooms may include people outside the fleet. Keep their generic parked notice; the full CLI dialog
     // and its approval live only on the existing admin dashboard, never in that room or an assumed-private General.
     const privateDashboard = requiresAdmin && this.classicChannels?.getChannelIdByInstance(instanceName) !== undefined;

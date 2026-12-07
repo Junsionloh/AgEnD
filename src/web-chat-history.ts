@@ -69,8 +69,9 @@ export function nextDeliveryState(prev: WebDeliveryState | undefined, next: WebD
  * (the turn was cancelled and the message runs next), `sent` (a terminal agent's own steer), `unsupported` (the agent has no way
  * to interject: the message was queued), `refused` (the CLI took it and then refused it: it is sent again as the next message).
  */
-export type WebSteerState = "added" | "interrupted" | "sent" | "unsupported" | "refused";
-const STEER_STATES: ReadonlySet<string> = new Set(["added", "interrupted", "sent", "unsupported", "refused"]);
+/** `held` / `held_unverified` (#3731 review): it could not interject (someone else's turn runs; the CLI release's interjection is not verified) and waits in the queue. */
+export type WebSteerState = "added" | "interrupted" | "sent" | "unsupported" | "refused" | "held" | "held_unverified";
+const STEER_STATES: ReadonlySet<string> = new Set(["added", "interrupted", "sent", "unsupported", "refused", "held", "held_unverified"]);
 export const isWebSteerState = (v: unknown): v is WebSteerState => typeof v === "string" && STEER_STATES.has(v);
 
 export type WebChatRole = "agent" | "user" | "status";

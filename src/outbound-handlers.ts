@@ -199,6 +199,8 @@ export interface OutboundContext {
   instanceLaunchSupportsSteer?(instanceName: string): boolean | undefined;
   /** The instance runs over ACP (AGEND-279): `steer: true` interrupts its running turn instead of joining the queue behind earlier sends. */
   instanceRunsAcp?(instanceName: string): boolean;
+  /** How an interruption from `meta`'s sender would go on an ACP instance (#3731 review: it cancels only the sender's own turn). */
+  acpSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "idle" | "held" | "held_unverified" | undefined;
   saveFleetConfig(): void;
   queueMirrorMessage?(text: string): void;
   /** #2293: a cross-instance message to index for the dashboard's search (sender → target; never forwards or paths). */
@@ -579,7 +581,11 @@ const sendToInstance: Handler = async (ctx, rawArgs, respond, meta) => {
     && ctx.instanceRunsAcp?.(targetInstanceName) !== true
     && ctx.hasPendingIdleGatedDelivery?.(targetInstanceName) === true;
   const useSteer = steerCapable && !queuedPredecessor;
-  let steerFallbackWarning = steer === true && !useSteer
+  // An ACP target cuts a running turn short only for the instance that started it: another instance's steer waits in the queue, and the sender is told.
+  const acpPlan = useSteer && ctx.instanceRunsAcp?.(targetInstanceName) === true ? ctx.acpSteerMode?.(targetInstanceName, { from_instance: senderLabel }, false) : undefined;
+  let steerFallbackWarning = acpPlan === "held" ? t("delivery.steer_held_acp", targetInstanceName)
+    : acpPlan === "held_unverified" ? t("delivery.steer_held_unverified_acp", targetInstanceName)
+    : steer === true && !useSteer
     ? isExternalSession
       ? t("delivery.steer_external")
       : queuedPredecessor

@@ -609,9 +609,10 @@ export interface WebApiContext extends ClaudeCredentialApi {
   deliverToInstance(instanceName: string, payload: Record<string, unknown>, options?: { stillCurrent?: () => boolean; authorityCurrent?: () => boolean }): Promise<boolean | void>;
   /** AGEND-279: how a message that asks to interject would go now, and handing one to the agent as an interjection. */
   /** AGEND-279 "Send now": a message still waiting in the agent's queue is taken out and interjected (null: it is not waiting any more, so it is not sent again). */
-  sendQueuedNow?(instanceName: string, messageId: string): "added" | "interrupted" | "idle" | null;
-  webSteerMode?(instanceName: string): "add" | "interrupt" | "native" | "idle" | "unsupported";
-  sendWebSteer?(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin, originalBody: string): boolean;
+  /** `admin`: a fleet admin asked (the dashboard's own admission): the interruption may then cut someone else's turn short (#3731 review, must-fix 3). */
+  sendQueuedNow?(instanceName: string, messageId: string, admin?: boolean): "added" | "interrupted" | "idle" | "held" | "held_unverified" | null;
+  webSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "native" | "idle" | "unsupported" | "held" | "held_unverified";
+  sendWebSteer?(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin, originalBody: string, admin?: boolean): boolean;
   deliverHumanToInstance?(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin, originalBody: string, options?: { stillCurrent?: () => boolean; authorityCurrent?: () => boolean }): Promise<boolean | void>;
   /**
    * #4336 (M-3516): the reactions waiting for the agent (an Office pat or feed with Tell on, a platform reaction) as the
@@ -3428,14 +3429,20 @@ export function handleWebRequest(
       const instance = body && typeof body.instance === "string" ? body.instance : "", messageId = body && typeof body.messageId === "string" ? body.messageId : "";
       if (!instance || instance.length > 128 || !/^web-[A-Za-z0-9_-]{4,80}$/.test(messageId)) { json(res, 400, { error: "instance and messageId (a web message's) are required" }); return; }
       const guest = guestRequestOf(req);
-      // Interjecting is a command: not for a guest, whatever its page shows.
+      // Interjecting is a command: not for a guest, whatever its page shows; and, as /ui/permission, never over the public link (a Hub gateway request).
       if (guest) { json(res, 403, { error: "guest_no_commands" }); return; }
-      if (!webPersonOf(req, url, ctx)) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
+      if (gatewayRequestContext(req)) { json(res, 403, { error: "not_over_public_link" }); return; }
+      const person = webPersonOf(req, url, ctx);
+      if (!person) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
       if (isWindowsInstance(ctx.fleetConfig?.instances[instance]) || !ctx.sendQueuedNow) { json(res, 404, { error: "not available for this agent" }); return; }
       const row = ctx.webChatHistory?.findByMessageId(instance, messageId);
       // Only a message of this chat that still waits: one that went meanwhile (the turn ended, it was delivered) is not sent again.
       if (!row || row.role !== "user" || row.delivery !== "queued") { json(res, 200, { sent: false, reason: "not_queued" }); return; }
-      const steer = ctx.sendQueuedNow(instance, messageId);
+      // #3731 review must-fix 3: Send now is the message's author's, or a fleet admin's — never another member's.
+      const admin = adminAdmissionOf(req, url, ctx) !== null;
+      const author = row.from ? row.from === person.voterKey : !person.bound && row.sender === person.name;
+      if (!author && !admin) { json(res, 403, { error: "not_your_message" }); return; }
+      const steer = ctx.sendQueuedNow(instance, messageId, admin && !author);
       if (steer === null) { json(res, 200, { sent: false, reason: "not_queued" }); return; }
       json(res, 200, { sent: true, ...(steer === "idle" ? {} : { steer }) });
     })().catch((err) => { ctx.logger.error({ err }, "send-now failed"); if (!res.headersSent) json(res, 500, { error: "send-now failed" }); });
@@ -5679,9 +5686,14 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // AGEND-279: an interjection goes into the running turn where the agent can take one; an agent that cannot gets it queued (and the
       // bubble says so); an idle one just receives it. Never for a Windows runtime (no terminal input to steer).
       // A guest never interjects (`/steer` is a command, which a guest may not run): its `steer` is ignored and the message is queued like any.
-      const steerMode = steerAsked && !fromScene && !native && !guest ? ctx.webSteerMode?.(instance) ?? "idle" : "idle";
+      // …nor over the public link (a Hub gateway request): there too it is queued like any message (#3731 review). An interruption may cut short
+      // only a turn this person started, or any turn when a fleet admin sends it (must-fix 3): otherwise it waits and says it could not interject.
+      const steerAdmin = adminAdmissionOf(req, requestUrl, ctx) !== null;
+      const steerMode = steerAsked && !fromScene && !native && !guest && !gatewayRequestContext(req)
+        ? ctx.webSteerMode?.(instance, { user_id: person.userId, source: "web" }, steerAdmin) ?? "idle" : "idle";
       const asSteer = steerMode === "add" || steerMode === "interrupt" || steerMode === "native";
-      const steerMark: WebSteerState | undefined = steerMode === "add" ? "added" : steerMode === "interrupt" ? "interrupted" : steerMode === "native" ? "sent" : steerMode === "unsupported" ? "unsupported" : undefined;
+      const steerMark: WebSteerState | undefined = steerMode === "add" ? "added" : steerMode === "interrupt" ? "interrupted" : steerMode === "native" ? "sent"
+        : steerMode === "unsupported" ? "unsupported" : steerMode === "held" || steerMode === "held_unverified" ? steerMode : undefined;
       let delivered: boolean | void;
       // #4336 (M-3516): the reactions waiting for the agent ride this message, as a platform message's do (one line,
       // "[Recent reactions: …]"); they are consumed below only once it was accepted. The room's or topic's echo of it is
@@ -5689,7 +5701,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       const reactions = ctx.pendingReactionsMeta?.(instance) ?? { meta: {}, consume: () => {} };
       try {
         const deliver = (name: string, payload: Record<string, unknown>) => asSteer && ctx.sendWebSteer
-          ? ctx.sendWebSteer(name, payload, webHumanOrigin(false, authority, webIdentityOf(req, requestUrl, ctx), !!guest, webSessionHandleOf(req, requestUrl, ctx)), typed)
+          ? ctx.sendWebSteer(name, payload, webHumanOrigin(false, authority, webIdentityOf(req, requestUrl, ctx), !!guest, webSessionHandleOf(req, requestUrl, ctx)), typed, steerAdmin)
           : ctx.deliverHumanToInstance
           ? ctx.deliverHumanToInstance(name, payload, webHumanOrigin(false, authority, webIdentityOf(req, requestUrl, ctx), !!guest, webSessionHandleOf(req, requestUrl, ctx)), typed, { stillCurrent, ...(native ? { authorityCurrent } : {}) })
           : ctx.deliverToInstance(name, payload, { stillCurrent, ...(native ? { authorityCurrent } : {}) });

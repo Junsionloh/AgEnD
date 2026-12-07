@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IpcServer } from "../../channel/ipc-bridge.js";
 import { daemonBudgetMs } from "../../channel/ipc-timeouts.js";
-import { formatHumanInboundMessage } from "../../human-delivery-receipts.js";
+import { formatHumanInboundMessage, humanBodyHash, humanOwnerObjectId } from "../../human-delivery-receipts.js";
 import { formatCrossInstanceInboundMessage } from "../../cross-instance-envelope.js";
 import { AutoPauseController, readLastInboundAt, writeLastInboundAt } from "../../auto-pause.js";
 import { generalByName } from "../../general-instance.js";
@@ -67,6 +67,8 @@ interface InboundItem {
   readonly interrupts?: { readonly by: string };
   /** Sent a second time (the CLI refused the first copy after taking it): its "delivered" was reported then. */
   readonly resent?: true;
+  /** How it came in (its human receipt's input kind): a `/steer` keeps `steer` whichever way it is delivered. */
+  readonly kind: "fleet_inbound" | "steer" | "btw";
 }
 
 const FLEET_RESPONSE_TYPES = new Set([
@@ -223,6 +225,8 @@ export class AcpRunner extends EventEmitter {
     /** A cancel was asked for before the prompt left (the agent was still being started): sent right after it. */ cancelPending: boolean;
     /** Durable deliveries added to this turn (`interject`) whose verdict waits for the turn's end: a late refusal can still take them back. */
     pendingDurable: { deliveryId: string; attemptNo: number }[];
+    /** People's messages added to this turn (`interject`): their receipts wait for the turn's end, like `pendingDurable`. */
+    pendingHuman: { content: string; meta: Record<string, string>; kind: InboundItem["kind"] }[];
     /** How the turn ended (its stop reason, or `error`), once it has. */ ended: string | null } | null = null;
   /** Messages waiting for their turn, in the order they will run (an interruption goes in front of the others). `queued` counts these and the one running. */
   private readonly inbox: InboundItem[] = [];
@@ -352,8 +356,17 @@ export class AcpRunner extends EventEmitter {
   isSessionOomStopped(): boolean { return false; }
   isUnclearOomStopped(): boolean { return false; }
   collectHandoverContext(): string { return ""; }
-  captureHumanReceiptOwner(): string | null { return null; }
-  humanReceiptWire(content: string, meta: Record<string, string>, _kind: string): string { return this.format(content, meta); }
+  /**
+   * The owner a person's message is bound to when the fleet admits it (#3731 review, must-fix 1): this runner object, the agent process
+   * running now and the delivery epoch. A proof is given only while all three are the same; a respawn, a stop or a cancel's new epoch in
+   * between leaves the receipt `uncertain`. Null (receipt `uncertain` at once) while no agent process runs or the instance is stopping.
+   */
+  captureHumanReceiptOwner(): string | null {
+    if (this.stopping || this.writesFenced || this.adapter.health().process !== "running") return null;
+    return JSON.stringify(["acp", this.bootId, this.spawnGeneration, this.deliveryEpoch, humanOwnerObjectId(this.adapter)]);
+  }
+  /** Exactly the text the agent is given for this message (an interruption's note in front of it is not the person's words). */
+  humanReceiptWire(content: string, meta: Record<string, string>, _kind: string): string { return this.format(content, receiptWireMeta(meta)); }
   /**
    * A button of a permission card posted in the chat (AGEND-279): option `n` is what `choices` of that card says (allow once, deny,
    * cancel the turn), applied exactly as the web's buttons apply it. A request that is no longer waiting is `stale`.
@@ -849,8 +862,8 @@ export class AcpRunner extends EventEmitter {
   // ───────────────────────────────────────────────────────────────── inbound messages and turns
 
   /** Admit one message (a person's, another instance's, a schedule's). Returns at once; the turn runs when its turn comes. */
-  pushChannelMessage(content: string, meta: Record<string, string>, _targetSession?: string, deliveryEpoch = this.deliveryEpoch, raw = false): void {
-    this.admit(content, meta, deliveryEpoch, raw, false);
+  pushChannelMessage(content: string, meta: Record<string, string>, _targetSession?: string, deliveryEpoch = this.deliveryEpoch, raw = false, kind: "fleet_inbound" | "btw" = "fleet_inbound"): void {
+    this.admit(content, meta, deliveryEpoch, { raw, kind });
   }
 
   /**
@@ -860,39 +873,61 @@ export class AcpRunner extends EventEmitter {
    * answered "cancelled") and when it has ended with `cancelled` this message runs next, in the same session, with a line in front saying the
    * previous turn was cut short. That form goes ahead of the messages already queued, which keep their order behind it. An idle agent just
    * receives it, as any message.
+   *
+   * Cancelling is never done on someone else's behalf (#3731 review, must-fix 3): the cancel form is used only when the sender started the
+   * running turn (`actorKey`), or the fleet stamped the sender an admin (`actor_admin`). Otherwise the message waits in the queue like any
+   * other, and says it could not interject (`held`). On a CLI release whose way of interjecting has not been verified, nothing interjects
+   * or cancels: the message waits (`held_unverified`, must-fix 4).
    */
   interruptMessage(content: string, meta: Record<string, string>, deliveryEpoch = this.deliveryEpoch): void {
-    this.admit(content, meta, deliveryEpoch, false, true);
+    this.admit(content, meta, deliveryEpoch, { kind: "steer", interrupt: { admin: false } });
   }
 
   /**
    * "Send now" (AGEND-279): the message with this id still waits in the queue — it is taken out and sent as an interruption (`interruptMessage`), so
-   * it is not in the queue a second time. Returns how it goes (`add`, `interrupt`, `idle`), or null when it is not waiting (it has started, or it is
-   * gone): then nothing is sent, and the message is left to go as the queue sends it.
+   * it is not in the queue a second time. Returns how it goes, or null when it is not waiting (it has started, or it is gone): then nothing is sent,
+   * and the message is left to go as the queue sends it. The fleet lets only the message's author or an admin ask (must-fix 3); the interruption
+   * then acts for the author, unless `admin` says an admin asked. `held` / `held_unverified`: it could not interject, and keeps its place.
    */
-  interruptQueued(messageId: string): "add" | "interrupt" | "idle" | null {
+  interruptQueued(messageId: string, admin = false): InterruptPlan | null {
     const at = this.inbox.findIndex(i => !i.raw && i.meta.message_id === messageId);
     if (at < 0) return null;
-    const [item] = this.inbox.splice(at, 1);
+    const item = this.inbox[at]!;
+    const plan = this.interruptPlan(item.meta, admin);
+    if (plan === "held" || plan === "held_unverified") return plan;
+    this.inbox.splice(at, 1);
     this.queued--;
-    const mode = this.interruptMode();
-    this.admit(item!.content, item!.meta, item!.epoch, false, true);
-    return mode;
+    this.admit(item.content, item.meta, item.epoch, { kind: item.kind, interrupt: { admin } });
+    return plan;
   }
 
-  /** How an interruption sent now would be delivered: `add` (into the running turn, the CLI's own way), `interrupt` (cancel and a new prompt), `idle` (nothing runs: sent as it is). */
-  interruptMode(): "add" | "interrupt" | "idle" {
+  /** How an interruption sent now would be delivered (see `InterruptPlan`), by `meta`'s sender, `admin` when the fleet says an admin asks. */
+  interruptMode(meta: Record<string, string> = {}, admin = false): InterruptPlan { return this.interruptPlan(meta, admin); }
+
+  private interruptPlan(meta: Record<string, string>, admin: boolean, native = true): InterruptPlan {
     if (this.queued === 0) return "idle";
+    const gate = this.adapter.interjectGate;
+    if (gate === "unverified") return "held_unverified";
     const turn = this.turn;
-    return turn && !turn.cancelled && !this.inbox.some(i => i.interrupts) && this.adapter.canInterject ? "add" : "interrupt";
+    if (native && gate === "verified" && turn && !turn.cancelled && !this.inbox.some(i => i.interrupts) && this.adapter.canInterject) return "add";
+    return this.mayCancelFor(meta, admin) ? "interrupt" : "held";
+  }
+
+  /** Whether an interruption from `meta`'s sender may cut the running turn short: the sender started it, or is an admin (stamped by the fleet). */
+  private mayCancelFor(meta: Record<string, string>, admin: boolean): boolean {
+    if (admin || meta.actor_admin === "1") return true;
+    const running = this.turn?.item ?? this.startingItem;
+    const asker = actorKey(meta);
+    return !!running && !!asker && asker === actorKey(running.meta);
   }
 
   /**
    * The CLI took `content` into the turn that is running: it is a step of that turn, delivered, and confirmed when the turn ends as it should.
    * When the CLI does not take it (an error, a refusal, the turn ended meanwhile) the message goes the other way: cancel and a new prompt.
    */
-  private async interjectInto(turn: NonNullable<AcpRunner["turn"]>, content: string, meta: Record<string, string>, deliveryEpoch: number): Promise<void> {
+  private async interjectInto(turn: NonNullable<AcpRunner["turn"]>, content: string, meta: Record<string, string>, deliveryEpoch: number, admin: boolean, kind: InboundItem["kind"]): Promise<void> {
     const status = statusOf(meta);
+    const receipt = { content, meta, kind };
     let taken: false | "taken" | "announced" = false;
     let record: { stepId: string; durable?: { deliveryId: string; attemptNo: number } } | null = null;
     try {
@@ -900,6 +935,7 @@ export class AcpRunner extends EventEmitter {
         // The CLI took the message and then refused it: it was not delivered, and what was reported about it is taken back.
         if (status) { const at = turn.interjected.findIndex(s => s.messageId === status.messageId); if (at >= 0) turn.interjected.splice(at, 1); }
         if (record) this.steps.refuseUserMessage(record.stepId);
+        { const at = turn.pendingHuman.indexOf(receipt); if (at >= 0) turn.pendingHuman.splice(at, 1); }   // its receipt goes with the copy sent again
         const durable = record?.durable;
         if (durable) {
           const at = turn.pendingDurable.findIndex(d => d.deliveryId === durable.deliveryId);
@@ -913,13 +949,13 @@ export class AcpRunner extends EventEmitter {
         }
         this.log.warn({ name: this.name, error: error.message }, "acp: the interjection was refused after being taken; sending the message again");
         const { delivery_id: _id, delivery_attempt: _attempt, ...plain } = meta;
-        this.admit(content, durable ? plain : meta, deliveryEpoch, false, true, false, true);
+        this.admit(content, durable ? plain : meta, deliveryEpoch, { kind, interrupt: { admin }, native: false, resent: true });
         if (status) this.emit("message_steered", { ...status, steer: "refused" });     // the bubble says it goes again as the next message
       });
     } catch { taken = false; }
     if (!taken) {
-      this.log.info({ name: this.name }, "acp: the CLI did not take the interjection; interrupting the turn instead");
-      this.admit(content, meta, deliveryEpoch, false, true, false);
+      this.log.info({ name: this.name }, "acp: the CLI did not take the interjection; interrupting the turn instead (if the sender may), else it waits");
+      this.admit(content, meta, deliveryEpoch, { kind, interrupt: { admin }, native: false });
       return;
     }
     // Taken, but the turn it was meant for has ended or been cancelled in the meantime: it joins no turn, so it is sent again as a message of its own
@@ -928,7 +964,7 @@ export class AcpRunner extends EventEmitter {
     const endedNormally = taken === "announced" && turn.ended === "end_turn" && !turn.cancelled;
     if (!endedNormally && (this.turn !== turn || turn.cancelled || turn.ended !== null)) {
       this.log.warn({ name: this.name, ended: turn.ended }, "acp: the turn ended or was cancelled while the interjection was in flight; sending the message again as its own");
-      this.admit(content, meta, deliveryEpoch, false, true, false);
+      this.admit(content, meta, deliveryEpoch, { kind, interrupt: { admin }, native: false });
       return;
     }
     record = { stepId: this.steps.addUserMessage(content) };
@@ -941,29 +977,39 @@ export class AcpRunner extends EventEmitter {
       if (endedNormally) this.outbox.complete(attempt.deliveryId, this.bootId, attempt.attemptNo, "delivered", "acp:interjected");
       else { record.durable = { deliveryId: attempt.deliveryId, attemptNo: attempt.attemptNo }; turn.pendingDurable.push(record.durable); }
     }
-    if (endedNormally) { if (status) this.emit("message_confirmed", status); }
-    else if (status) turn.interjected.push(status);
+    if (endedNormally) { if (status) this.emit("message_confirmed", status); this.finishHumanReceipt(receipt, true); }
+    else { if (status) turn.interjected.push(status); turn.pendingHuman.push(receipt); }
     this.log.info({ name: this.name }, "acp: the message was added to the running turn (the CLI's own interjection)");
   }
 
   /** The verdicts of the durable deliveries added to turn `t` (`interjectInto` held them back): its end says whether they were read. */
   private settleInterjected(t: NonNullable<AcpRunner["turn"]>, outcome: "delivered" | "uncertain"): void {
     for (const d of t.pendingDurable.splice(0)) this.outbox?.complete(d.deliveryId, this.bootId, d.attemptNo, outcome, outcome === "delivered" ? "acp:interjected" : "acp:interjected-turn-not-finished");
+    for (const h of t.pendingHuman.splice(0)) this.finishHumanReceipt(h, outcome === "delivered");
   }
 
-  private admit(content: string, meta: Record<string, string>, deliveryEpoch: number, raw: boolean, interrupt: boolean, tryNative = true, resent = false): void {
+  private admit(content: string, meta: Record<string, string>, deliveryEpoch: number, o: { raw?: boolean; kind?: InboundItem["kind"]; interrupt?: { admin: boolean }; native?: boolean; resent?: boolean }): void {
+    const raw = o.raw === true, kind = o.kind ?? (o.interrupt ? "steer" : "fleet_inbound");
     if (deliveryEpoch !== this.deliveryEpoch) {
       this.log.info({ name: this.name }, "acp: pending delivery dropped by cancel");
       this.deferDurable(meta, "delivery epoch changed before queue admission");
       this.noteCancelledHuman(meta);
+      this.finishHumanReceipt({ content, meta, kind }, false);
       return;
     }
-    if (!this.started && !this.adapter.health().process) return;
+    if (!this.started && !this.adapter.health().process) { this.failHuman({ content, meta, kind }, "the instance is not started"); return; }
     this.updateLastChat(meta.chat_id, meta.thread_id, meta.adapter_id);
     if (meta.chat_id) this.noteWorkActivity();
-    if (interrupt && tryNative && !raw && this.interruptMode() === "add") { void this.interjectInto(this.turn!, content, meta, deliveryEpoch); return; }
-    const interrupts = interrupt && this.queued > 0 ? { by: meta.from_instance ? `another agent (${meta.from_display || meta.from_instance})` : "the user" } : undefined;
-    const item: InboundItem = { content, meta, epoch: deliveryEpoch, turnId: `${this.bootId.slice(0, 8)}-${++this.turnSeq}`, ...(raw ? { raw: true } : {}), ...(interrupts ? { interrupts } : {}), ...(resent ? { resent: true as const } : {}) };
+    const plan = o.interrupt && !raw ? this.interruptPlan(meta, o.interrupt.admin, o.native !== false) : "idle";
+    if (plan === "add") { void this.interjectInto(this.turn!, content, meta, deliveryEpoch, o.interrupt!.admin, kind); return; }
+    if (plan === "held" || plan === "held_unverified") {
+      // It could not interject: it waits behind what is queued, like any message, and says so.
+      const status = statusOf(meta);
+      if (status) this.emit("message_steered", { ...status, steer: plan });
+      this.log.info({ name: this.name, reason: plan === "held" ? "someone else's turn" : "unverified CLI release" }, "acp: an interruption could not interject; it waits in the queue");
+    }
+    const interrupts = plan === "interrupt" ? { by: meta.from_instance ? `another agent (${meta.from_display || meta.from_instance})` : "the user" } : undefined;
+    const item: InboundItem = { content, meta, epoch: deliveryEpoch, kind, turnId: `${this.bootId.slice(0, 8)}-${++this.turnSeq}`, ...(raw ? { raw: true } : {}), ...(interrupts ? { interrupts } : {}), ...(o.resent ? { resent: true as const } : {}) };
     this.queued++;
     if (interrupts) {
       { const status = statusOf(meta); if (status) this.emit("message_steered", { ...status, steer: "interrupted" }); }   // the bubble says the turn was cut short for it
@@ -1018,7 +1064,7 @@ export class AcpRunner extends EventEmitter {
           const item = this.inbox.shift()!;
           this.startingItem = item;
           try { await this.runItem(item); }
-          catch (err) { this.log.error({ error: (err as Error).message }, "acp: a delivery failed"); }
+          catch (err) { this.log.error({ error: (err as Error).message }, "acp: a delivery failed"); this.failHuman(item, "the delivery failed"); }
           finally { this.queued--; this.startingItem = null; this.startInterrupted = false; }
         }
       } finally { this.pumping = false; }
@@ -1031,23 +1077,26 @@ export class AcpRunner extends EventEmitter {
   private async runItem(item: InboundItem): Promise<void> {
     const { meta, content } = item;
     const status = statusOf(meta);
-    if (this.stopping || this.writesFenced) { this.deferDurable(meta, "the instance is stopping"); return; }
+    // Stopping (a restart, a stop, the daemon going down): a person's message that never reached the agent is told failed (❌), never left without an end.
+    if (this.stopping || this.writesFenced) { this.deferDurable(meta, "the instance is stopping"); this.failHuman(item, "the instance stopped before it was sent"); return; }
     // `/raw <text>` is "type this into the CLI as it is" (tmux only, see `onRawPaste`): not a message for an agent with no terminal.
     if (!item.raw && !meta.from_instance && content.startsWith("/raw ")) {
       this.log.warn({ name: this.name }, "acp: /raw was not sent — an ACP instance has no terminal");
       if (status && !meta.delivery_id) this.emit("message_failed", status);
+      this.finishHumanReceipt(item, false);
       return;
     }
     if (item.epoch !== this.deliveryEpoch) {
       this.deferDurable(meta, "delivery epoch changed while queued");
       this.noteCancelledHuman(meta);
+      this.finishHumanReceipt(item, false);
       return;
     }
     // Wake a paused instance (an agent that was stopped to pause starts again, resuming its conversation).
     if (this.isPaused) {
-      try { await this.wake(); } catch (err) { this.deferDurable(meta, `target wake failed: ${(err as Error).message}`); return; }
+      try { await this.wake(); } catch (err) { this.deferDurable(meta, `target wake failed: ${(err as Error).message}`); this.failHuman(item, "the agent could not be woken"); return; }
     }
-    if (this.adapter.health().process !== "running") { this.deferDurable(meta, "the agent is not running"); if (status && !meta.delivery_id) this.emit("message_failed", status); return; }
+    if (this.adapter.health().process !== "running") { this.deferDurable(meta, "the agent is not running"); this.failHuman(item, "the agent is not running"); return; }
 
     const attempt = this.durableAttempt(meta);
     if (attempt === false) { this.deferDurable(meta, "invalid durable delivery attempt metadata"); return; }
@@ -1056,7 +1105,7 @@ export class AcpRunner extends EventEmitter {
       if (this.outbox.begin(attempt.deliveryId, this.bootId, attempt.attemptNo) !== "begun") return;
     }
     const wire = item.raw ? content : this.format(content, meta);
-    const t: NonNullable<AcpRunner["turn"]> = { item, startedAt: this.now(), text: "", outbound: false, consumed: false, deliveryId: attempt ? attempt.deliveryId : null, attemptNo: attempt ? attempt.attemptNo : 0, cancelled: false, interjected: [], cancelPending: false, pendingDurable: [], ended: null };
+    const t: NonNullable<AcpRunner["turn"]> = { item, startedAt: this.now(), text: "", outbound: false, consumed: false, deliveryId: attempt ? attempt.deliveryId : null, attemptNo: attempt ? attempt.attemptNo : 0, cancelled: false, interjected: [], cancelPending: false, pendingDurable: [], pendingHuman: [], ended: null };
     this.turn = t;
     this.startingItem = null;
     // An interruption arrived while this message was being started (a paused agent waking): this turn is cut short as soon as its prompt has left.
@@ -1078,7 +1127,7 @@ export class AcpRunner extends EventEmitter {
       t.ended = "error";
       this.settleInterjected(t, "uncertain");
       this.log.warn({ name: this.name, error: message }, "acp: the turn failed");
-      if (!t.consumed) this.finishDurable(t, attempt ? "uncertain" : null, `acp:${message.slice(0, 120)}`);
+      if (!t.consumed) { this.finishDurable(t, attempt ? "uncertain" : null, `acp:${message.slice(0, 120)}`); this.finishHumanReceipt(item, false); }
       else this.steps.error(message);
       if (status && !attempt && !t.cancelled) this.emit("message_failed", status);
       this.endTurn(t, "error");
@@ -1108,6 +1157,7 @@ export class AcpRunner extends EventEmitter {
     const status = statusOf(t.item.meta);
     if (status && !t.item.resent) this.emit("message_delivered", status);
     this.finishDurable(t, t.deliveryId ? "delivered" : null, `acp:${proof}`);
+    this.finishHumanReceipt(t.item, true);
   }
 
   private finishDurable(t: NonNullable<AcpRunner["turn"]>, outcome: "delivered" | "uncertain" | "failed" | null, evidence: string): void {
@@ -1211,7 +1261,8 @@ export class AcpRunner extends EventEmitter {
   }
 
   private onPermission(e: Extract<AdapterEvent, { kind: "permission" }>): void {
-    const own = ownToolName(e.tool);
+    // Own tools are told apart only on a release whose request shape was verified (must-fix 4); on any other they ask, as every other tool does.
+    const own = this.adapter.gate("ownTool") === "verified" ? ownToolName(e.tool) : null;
     const auto = this.config.skipPermissions !== false || (own !== null && !OWN_TOOLS_ASK.has(own));
     const allow = auto ? e.options.find(o => o.kind === "allow_once") : undefined;
     if (allow && this.adapter.answerPermission(e.requestId, { optionId: allow.id })) {
@@ -1307,7 +1358,7 @@ export class AcpRunner extends EventEmitter {
       // A side question does not interrupt: it waits its turn like any message.
       case "btw": {
         const meta = (msg.meta ?? {}) as Record<string, string>;
-        this.pushChannelMessage(String(msg.content ?? msg.text ?? ""), meta, undefined, this.captureEpoch(msg.delivery_epoch));
+        this.pushChannelMessage(String(msg.content ?? msg.text ?? ""), meta, undefined, this.captureEpoch(msg.delivery_epoch), false, "btw");
         return;
       }
       case "raw_paste": this.onRawPaste(msg); return;
@@ -1405,6 +1456,42 @@ export class AcpRunner extends EventEmitter {
     via({ type: "fleet_outbound", tool, args: routed, ...(operationId ? { operationId, sourceDaemonBootId: this.bootId } : {}), adapterId: this.lastAdapterId }, noteSent);
   }
 
+  // ───────────────────────────────────────────────────────────────── a person's message: its visible end and its receipt
+
+  private readonly settledReceipts = new Set<string>();
+  /**
+   * A person's message that will not reach the agent: its bubble is marked failed (❌), and its receipt is closed `uncertain`. An agent's
+   * message or a durable delivery has its own verdict (the outbox), and is not marked here.
+   */
+  private failHuman(item: { content: string; meta: Record<string, string>; kind: InboundItem["kind"] }, why: string): void {
+    const status = statusOf(item.meta);
+    if (status && !item.meta.delivery_id && !item.meta.from_instance) {
+      this.log.info({ name: this.name, messageId: status.messageId, why }, "acp: a person's message was not delivered");
+      this.emit("message_failed", status);
+    }
+    this.finishHumanReceipt(item, false);
+  }
+
+  /**
+   * The verdict of a person's message's receipt, given once. Positive only with the agent's own word that it has the prompt (an update of
+   * the turn, its answer to `session/prompt`, or an interjection taken into a turn that ended as it should), from the same runner, agent
+   * process and delivery epoch the receipt was bound to, and only for exactly the text that was bound. Anything else closes it `uncertain`.
+   */
+  private finishHumanReceipt(item: { content: string; meta: Record<string, string>; kind: InboundItem["kind"] }, positive: boolean): void {
+    const meta = item.meta, id = meta.human_receipt_id;
+    if (!id || !meta.human_owner_key || this.settledReceipts.has(id)) return;
+    this.settledReceipts.add(id);
+    if (this.settledReceipts.size > 2000) this.settledReceipts.delete(this.settledReceipts.values().next().value as string);
+    let proof: Record<string, string> | null = null;
+    if (positive && meta.human_daemon_owner && meta.human_daemon_owner === this.captureHumanReceiptOwner() && /^[a-f0-9]{64}$/.test(meta.human_wire_sha256 ?? "")
+      && humanBodyHash(this.humanReceiptWire(item.content, meta, item.kind)) === meta.human_wire_sha256 && meta.verification_id === `hmsg-${id}`) {
+      proof = { receipt_id: id, verification_id: meta.verification_id, wire_sha256: meta.human_wire_sha256!, owner_key: meta.human_owner_key,
+        mode: item.kind === "fleet_inbound" ? "idle_submit" : "steer", tag: "acp-turn" };
+    }
+    try { this.emit("human_receipt_result", { receipt_id: id, owner_key: meta.human_owner_key, proof }); }
+    catch (err) { this.log.error({ err }, "acp: could not publish a person's delivery evidence"); }
+  }
+
   // ───────────────────────────────────────────────────────────────── small helpers
 
   private format(content: string, meta: Record<string, string>): string {
@@ -1485,6 +1572,25 @@ export class AcpRunner extends EventEmitter {
       if (saved.chatId) { this.lastChatId = saved.chatId; this.lastThreadId = saved.threadId || undefined; this.lastAdapterId = saved.adapterId || undefined; }
     } catch { /* corrupt: ignore */ }
   }
+}
+
+/**
+ * How an interruption goes: `idle` (nothing runs: sent as any message), `add` (into the running turn, the CLI's own way), `interrupt` (the
+ * running turn is cancelled and this runs next), `held` (it could not interject: the running turn is someone else's, so it waits in the
+ * queue), `held_unverified` (it could not interject: this CLI release's way of interjecting is not verified, so it waits in the queue).
+ */
+export type InterruptPlan = "idle" | "add" | "interrupt" | "held" | "held_unverified";
+
+/** Who sent a message, as the fleet stamped it: another instance, or a person on a platform (null when it does not say). */
+export function actorKey(meta: Record<string, string>): string | null {
+  if (meta.from_instance) return `instance:${meta.from_instance}`;
+  return meta.user_id ? `person:${meta.source ?? ""}:${meta.user_id}` : null;
+}
+
+/** The meta a person's message was bound with: what the fleet adds after binding (its owner and the bound text's hash) is not part of it. */
+function receiptWireMeta(meta: Record<string, string>): Record<string, string> {
+  const { human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, human_prepare_token: _p, human_wire_dialect: _x, ...bound } = meta;
+  return bound;
 }
 
 function statusOf(meta: Record<string, string>): { chatId: string; messageId: string; threadId?: string } | undefined {

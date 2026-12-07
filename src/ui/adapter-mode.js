@@ -14,6 +14,8 @@ register("adapter", {
     skipLabel: "Skip tool permission prompts",
     skipHint: "On (the default, as in a terminal): the agent runs its tools without asking, including commands and file changes; a tool call it ran this way is marked auto in the chat. Off: each request waits in the chat for you to allow or deny.",
     badge: "ACP", badgeTitle: "Runs over ACP: no terminal. Live thinking and permission requests show in the Log.",
+    badgeUnverified: "ACP · unverified", badgeUnverifiedTitle: "{cli} {version} is not a verified release for: {what}. Those take their safe path until it is verified: own tools ask for permission, interjections wait in the queue, cancels are asked again.",
+    unverifiedNoVersion: "no version reported", gate_ownTool: "telling its own agend tools apart", gate_interject: "interjecting", gate_cancelAfterLoad: "cancelling after a resume",
     switchTitle: "Switch execution mode?",
     switchToAcp: "{0} will restart in ACP mode. Its terminal screen will be lost: ACP has no terminal view and no attach. Whether the conversation carries over depends on the CLI.",
     switchToTmux: "{0} will restart in a terminal (tmux). Live thinking and permission buttons go away and a terminal appears. Whether the conversation carries over depends on the CLI.",
@@ -30,6 +32,8 @@ register("adapter", {
     skipLabel: "跳過工具權限詢問",
     skipHint: "開啟（預設，和終端機模式一樣）：Agent 直接執行它的工具、不會詢問你，包括執行指令與修改檔案；這樣執行的工具呼叫會在聊天裡標「auto」。關閉：每個要求都會在聊天裡等你允許或拒絕。",
     badge: "ACP", badgeTitle: "以 ACP 執行：沒有終端機。即時思考與權限要求顯示在「紀錄」。",
+    badgeUnverified: "ACP · 未驗證", badgeUnverifiedTitle: "{cli} {version} 不是已驗證的版本：{what}。驗證前這些功能走安全路徑：自己的工具改為詢問權限、插話改排隊、取消會重送。",
+    unverifiedNoVersion: "沒有回報版本", gate_ownTool: "辨識自己的 agend 工具", gate_interject: "插話", gate_cancelAfterLoad: "續接後取消",
     switchTitle: "切換執行模式？",
     switchToAcp: "{0} 會以 ACP 模式重新啟動，目前的終端畫面會消失：ACP 沒有終端畫面，也不能 attach。對話是否延續取決於這個 CLI。",
     switchToTmux: "{0} 會改用終端機（tmux）重新啟動。即時思考與權限按鈕會消失，並出現終端機。對話是否延續取決於這個 CLI。",
@@ -113,7 +117,21 @@ export const askModeConfirm = (entry) => confirmModeSwitch(entry.name, entry.to)
 /** A small "ACP" marker for an agent that runs over ACP; nothing for a terminal agent (the default). */
 export function ModeBadge({ inst, className = "" }) {
   if (modeOf(inst) !== "acp") return null;
+  const unverified = unverifiedTitle(inst);
+  if (unverified) return html`<span class=${`mode-badge unverified${className ? ` ${className}` : ""}`} title=${unverified} role="status">${ta("badgeUnverified")}</span>`;
   return html`<span class=${`mode-badge${className ? ` ${className}` : ""}`} title=${ta("badgeTitle")}>${ta("badge")}</span>`;
+}
+
+/**
+ * #3731 review (must-fix 4): the running agent's CLI release is not verified for some of what ACP mode relies on (`acp_unverified` in the
+ * status frame). The sentence that says which, and what happens meanwhile; null when everything is verified (or it is not running).
+ */
+export function unverifiedTitle(inst) {
+  const list = inst && Array.isArray(inst.acp_unverified) ? inst.acp_unverified.filter((g) => typeof g === "string") : [];
+  if (!list.length) return null;
+  const what = list.map((g) => ta(`gate_${g}`)).join(", ");
+  const cli = inst.backend === "antigravity" ? "agy" : String(inst.backend || "");
+  return ta("badgeUnverifiedTitle").replace("{cli}", cli).replace("{version}", inst.acp_cli_version || ta("unverifiedNoVersion")).replace("{what}", what);
 }
 
 // ── A permission request, as a row (the Log's and the chat's activity block: log-row.js) ──

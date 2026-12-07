@@ -10,6 +10,13 @@ export interface AdapterUiView {
   pane_view: boolean;
   /** `acp` only: `skipPermissions` (unset = true): every permission request is allowed once without asking. */
   skip_permissions?: boolean;
+  /** `acp`, running: the CLI release the agent reported in its handshake (null: it gave none). */
+  acp_cli_version?: string | null;
+  /**
+   * `acp`, running: the gated behaviours this release is not verified for (#3731 review, must-fix 4), each on its safe path: `ownTool` (own
+   * tools ask), `interject` (interjections wait in the queue), `cancelAfterLoad` (cancels are asked again). Empty: everything is verified.
+   */
+  acp_unverified?: string[];
 }
 
 /**
@@ -25,5 +32,8 @@ export function adapterUiView(
   const cli_adapter: CliAdapterId = configured === "acp" ? "acp" : "tmux";
   const bound = runner ? adapterOf(runner) : undefined;
   const pane_view = bound ? bound.capabilities.paneView : cli_adapter === "tmux";
-  return { cli_adapter, pane_view, ...(cli_adapter === "acp" ? { skip_permissions: (config?.skipPermissions ?? defaults?.skipPermissions) !== false } : {}) };
+  const acp = bound?.id === "acp" ? bound as unknown as { agentVersion?: string | null; unverifiedBehaviours?(): string[]; health?(): { process: string } } : undefined;
+  const version = acp && typeof acp.unverifiedBehaviours === "function" && acp.health?.().process === "running"
+    ? { acp_cli_version: acp.agentVersion ?? null, acp_unverified: acp.unverifiedBehaviours() } : {};
+  return { cli_adapter, pane_view, ...(cli_adapter === "acp" ? { skip_permissions: (config?.skipPermissions ?? defaults?.skipPermissions) !== false, ...version } : {}) };
 }

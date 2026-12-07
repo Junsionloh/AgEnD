@@ -37,7 +37,7 @@ async function boot(o: { config?: Partial<InstanceConfig>; name?: string; dir?: 
   const profile = { ...AGY_PROFILE, args: () => [FAKE] };
   const holder: { runner?: AcpRunner } = {};
   const adapter = new AcpAdapter({
-    profile, command: process.execPath, cwd: dir, instanceDir: dir, mcpServers: [], logger, env: { PATH: process.env.PATH }, childEnv: { FAKE_ACP_STATE: state, FAKE_ACP_VERSION: "1.5.8", ...o.env },
+    profile, command: process.execPath, cwd: dir, instanceDir: dir, mcpServers: [], logger, env: { PATH: process.env.PATH }, childEnv: { FAKE_ACP_STATE: state, FAKE_ACP_VERSION: "1.5.24", ...o.env },
     makeRunner: a => (holder.runner = new AcpRunner(a, { name: o.name ?? "worker", config, instanceDir: dir, topicMode: true, backend: "antigravity", logger, now: () => o.clock.t, ...(o.hangCheckEveryMs ? { hangCheckEveryMs: o.hangCheckEveryMs } : {}) })),
   });
   const runner = holder.runner!;
