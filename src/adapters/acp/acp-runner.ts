@@ -732,8 +732,10 @@ export class AcpRunner extends EventEmitter {
     this.mcpReported = false;
     this.mcpErrorStepId = null;
     this.clearMcpTimer();
-    // agy declares the server in `session/new` but starts it with the first prompt: an instance nobody has written to has
-    // not had the chance to connect, so counting from the launch reports every idle agy. The count starts when a turn ends.
+    // agy connects the server it is given at different times: for a NEW session (`session/new`) only when the first prompt arrives,
+    // so an instance nobody has written to yet has not had the chance and counting from the launch would report every idle agy; for a
+    // RESUMED one (`session/load`) as soon as the session is loaded. For agy the count therefore starts when a turn ends, either way:
+    // after a resume the server is normally already connected by then (and its first word retracts nothing), so waiting costs nothing.
     this.mcpAwaitingTurn = this.adapter.profile.mcpConnects === "first_prompt";
     if (!this.mcpAwaitingTurn) this.startMcpTimer();
   }

@@ -78,9 +78,9 @@ export interface AcpProfile {
    */
   readonly mcpTransport: "stdio";
   /**
-   * When the CLI starts the MCP servers a `session/new` declares. `with_session`: while the session opens (grok), so a server
-   * that is still not connected 45 s later is missing. `first_prompt`: only when the first prompt arrives (agy builds its
-   * toolbox per turn), so an instance nobody has written to yet is not a missing server, and the check waits for a turn.
+   * When the CLI starts the MCP servers it is given. `with_session`: while the session opens (grok), so a server that is still not
+   * connected 45 s later is missing. `first_prompt`: for a new session only when the first prompt arrives (agy), though a resumed one
+   * (`session/load`) connects as it loads; an instance nobody has written to yet is not a missing server, so the check waits for a turn.
    */
   readonly mcpConnects: "with_session" | "first_prompt";
 }
