@@ -1,6 +1,6 @@
 /**
- * AGEND-279: the version policy is a floor, not a list (Multica's `MinVersions`): a release older than the profile's minimum is refused, any other
- * runs — one newer than the newest verified with a warning in the log. Decided by the user: a CLI that updates itself (agy does, even with
+ * AGEND-279: the version policy is a floor, not a list: a release older than the profile's minimum is refused, any other
+ * runs — one outside a behaviour's verified range with a warning in the log and that behaviour on its safe path (tests/acp-version-gates-3731.test.ts). Decided by the user: a CLI that updates itself (agy does, even with
  * `AGY_CLI_DISABLE_AUTO_UPDATE` set) must not leave the instance stopped. This file is the "nothing else still refuses a new release" half: the
  * Runtime / CLI switch, the dashboard's availability and its update view never read a version to say no to a new one, and the only place that
  * refuses is the profile's floor in the ACP adapter's start.
