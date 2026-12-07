@@ -12824,7 +12824,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     // a turn someone else started; a tmux runner ignores it.
     {
       const { actor_admin: _given, ...meta } = (payload.meta ?? {}) as Record<string, unknown>;
-      payload = { ...payload, meta: { ...meta, ...(opts.admin === true || this.humanOriginIsAdmin(origin) ? { actor_admin: "1" } : {}) } };
+      payload = { ...payload, meta: { ...meta, ...(opts.admin === true || FleetManager.prototype.humanOriginIsAdmin.call(this, origin) ? { actor_admin: "1" } : {}) } };
     }
     const admitted = this.humanReceiptPayload(instanceName, payload, origin, originalBody);
     const id = (admitted.meta as Record<string, string> | undefined)?.human_receipt_id;
