@@ -97,7 +97,11 @@ export class AcpClient extends EventEmitter {
   private signal(sig: NodeJS.Signals): void {
     const child = this.child;
     if (!child) return;
-    if (this.grouped) (this.opts.processes ?? hostProcesses).killGroup(child.pid!, sig);
+    if (this.grouped) {
+      const ports = this.opts.processes ?? hostProcesses, pid = child.pid!;
+      // Its own group, and the groups of what it started in sessions of their own (a tool under `setsid`).
+      for (const g of [pid, ...ports.descendantGroups(pid)]) ports.killGroup(g, sig);
+    }
     else { try { child.kill(sig); } catch { /* already gone */ } }
   }
   get isRunning(): boolean { return !!this.child && !this.exited; }

@@ -131,7 +131,7 @@ async function turn(id, sessionId, text) {
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
   } else if (text.includes("#bgsleep")) {
     // A tool that runs a subprocess (as a shell tool runs `sleep 30`): it is in the agent's process group, and its pid is logged.
-    const tool = spawn("sleep", ["30"], { stdio: "ignore" });
+    const tool = spawn("sleep", ["30"], { stdio: "ignore", detached: text.includes("#setsid") });   // #setsid: a session of its own, as grok runs a shell command
     log({ toolPid: tool.pid, agentPid: process.pid });
     update(sessionId, { sessionUpdate: "tool_call", toolCallId: "bg1", title: "sleep 30", kind: "execute", status: "in_progress", rawInput: { command: "sleep 30" } });
     await new Promise(r => { cancelWake = r; setTimeout(r, 30000); });

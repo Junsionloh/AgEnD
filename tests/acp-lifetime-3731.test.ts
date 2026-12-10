@@ -37,6 +37,7 @@ function ports(table: Record<number, { ticks: string | null; group?: number[] }>
     alive: pid => live.has(pid),
     groupAlive: pgid => live.has(pgid) || (members.get(pgid)?.size ?? 0) > 0,
     killGroup: (pgid, signal) => { signals.push(`${signal}:-${pgid}`); live.delete(pgid); members.get(pgid)?.clear(); },
+    descendantGroups: () => [],
     sleep: async () => undefined,
   };
 }
@@ -154,6 +155,30 @@ describe.skipIf(process.platform === "win32")("with real processes", () => {
     await expect(a.start()).rejects.toThrow(AcpLeftoverError);
     expect(a.pid).toBeUndefined();                                         // nothing was spawned
     expect(alive(stranger.pid!)).toBe(true);
+  });
+
+  it("a tool the agent started in a session of its own (as grok runs a shell command under setsid) is stopped with it, and with a leftover", async () => {
+    const dir = tmp(), state = tmp();
+    const a = adapter(dir, state);
+    await a.start();
+    void a.prompt("#bgsleep #setsid").catch(() => undefined);
+    await until(() => !!toolPid(state), 4000, "the tool process");
+    const tool = toolPid(state)!;
+    expect(readFileSync(`/proc/${tool}/stat`, "utf8").split(") ")[1]!.split(" ")[2]).toBe(String(tool));   // its own group, not the agent's
+    await a.stop();
+    await until(() => !alive(tool), 6000, "the setsid tool to stop");
+    const s2 = tmp(), old = adapter(dir, s2);                                // and when a killed daemon left it running
+    await old.start();
+    const oldPid = old.pid!;
+    void old.prompt("#bgsleep #setsid").catch(() => undefined);
+    await until(() => !!toolPid(s2), 4000, "the second tool");
+    const tool2 = toolPid(s2)!;
+    cleanup.push(() => { process.kill(-oldPid, "SIGKILL"); process.kill(-tool2, "SIGKILL"); });
+    const fresh = adapter(dir, s2);
+    await fresh.start();
+    cleanup.push(() => void fresh.stop());
+    await until(() => !alive(oldPid) && !alive(tool2), 6000, "the leftover and its setsid tool");
+    await fresh.stop();
   });
 
   it("an agent process that dies takes the tool it was running with it", async () => {

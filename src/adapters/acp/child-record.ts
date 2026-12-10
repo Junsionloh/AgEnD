@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -39,6 +39,11 @@ export interface ProcessPorts {
   alive(pid: number): boolean;
   groupAlive(pgid: number): boolean;
   killGroup(pgid: number, signal: NodeJS.Signals): void;
+  /**
+   * The process groups of `pid`'s descendants other than its own. A CLI may start a tool in a session of its own (grok 1.0.92 runs each
+   * shell command under `setsid`), outside the agent's group: stopping the agent stops those groups too, found while the agent still lives.
+   */
+  descendantGroups(pid: number): number[];
   sleep(ms: number): Promise<void>;
 }
 
@@ -65,6 +70,26 @@ export const hostProcesses: ProcessPorts = {
   killGroup(pgid, signal) {
     if (process.platform === "win32") return;
     try { process.kill(-pgid, signal); } catch { /* already gone */ }
+  },
+  descendantGroups(pid) {
+    if (process.platform !== "linux") return [];
+    const parent = new Map<number, number>(), group = new Map<number, number>();
+    let entries: string[];
+    try { entries = readdirSync("/proc"); } catch { return []; }
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, "utf8");
+        const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");      // state, ppid, pgrp, …
+        parent.set(Number(name), Number(rest[1])); group.set(Number(name), Number(rest[2]));
+      } catch { /* gone meanwhile */ }
+    }
+    const out = new Set<number>(), seen = new Set<number>([pid]), queue = [pid];
+    while (queue.length) {
+      const at = queue.shift()!;
+      for (const [child, ppid] of parent) if (ppid === at && !seen.has(child)) { seen.add(child); queue.push(child); const g = group.get(child); if (g && g !== pid && g > 1) out.add(g); }
+    }
+    return [...out];
   },
   sleep: ms => new Promise(r => { const t = setTimeout(r, ms); t.unref?.(); }),
 };
@@ -97,13 +122,16 @@ export function clearChildRecord(dir: string, pid?: number): void {
 
 /** Stop process group `pgid`: SIGTERM, then SIGKILL after `graceMs`. True when nothing of it is left. */
 export async function stopGroup(pgid: number, ports: ProcessPorts = hostProcesses, graceMs = 3000): Promise<boolean> {
-  ports.killGroup(pgid, "SIGTERM");
-  for (let waited = 0; waited < graceMs && ports.groupAlive(pgid); waited += 100) await ports.sleep(100);
-  if (ports.groupAlive(pgid)) {
-    ports.killGroup(pgid, "SIGKILL");
-    for (let waited = 0; waited < 2000 && ports.groupAlive(pgid); waited += 100) await ports.sleep(100);
+  // The groups its descendants started (a tool under `setsid`) are found first: once the agent is gone they cannot be traced to it.
+  const groups = [pgid, ...ports.descendantGroups(pgid)];
+  const alive = () => groups.filter(g => ports.groupAlive(g));
+  for (const g of groups) ports.killGroup(g, "SIGTERM");
+  for (let waited = 0; waited < graceMs && alive().length; waited += 100) await ports.sleep(100);
+  if (alive().length) {
+    for (const g of alive()) ports.killGroup(g, "SIGKILL");
+    for (let waited = 0; waited < 2000 && alive().length; waited += 100) await ports.sleep(100);
   }
-  return !ports.groupAlive(pgid) && !ports.alive(pgid);
+  return !alive().length && !ports.alive(pgid);
 }
 
 /**
