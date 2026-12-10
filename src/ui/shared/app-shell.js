@@ -619,13 +619,13 @@ export function openInstanceOf(route) {
 }
 
 function BottomTabs({ route, viewOnly }) {
-  const app = useStore(appStore);
+  // S-356: the tabs show two counts — a status frame that leaves both alone doesn't draw them again.
+  const { anyAwaiting, needs } = useStore(appStore, (s) => ({ anyAwaiting: Object.keys(s.awaiting).length, needs: needsCount(s) }));
   let last = null;
   try { last = localStorage.getItem("agend_last_instance"); } catch { /* none */ }
   const open = openInstanceOf(route);
   // #2183: Chat stands for the open agent's pages (its View, Log and Details are the tabs under its header), so it goes to that agent's chat.
   const chatHref = open ? chatPath(open) : last ? chatPath(last) : "/ui";
-  const anyAwaiting = Object.keys(app.awaiting).length;
   const tab = (href, icon, label, active, badge, badgeLabel) => html`<a class=${`tab${active ? " active" : ""}`} href=${href} aria-current=${active ? "page" : undefined}>
     <${Icon} name=${icon} size=${20} /><span>${label}</span>${badge ? html`<span class="tab-badge" aria-label=${badgeLabel || t("app.needsYou")}>${badge}</span>` : null}</a>`;
   if (viewOnly) {
@@ -643,7 +643,7 @@ function BottomTabs({ route, viewOnly }) {
   // last tab), Settings.
   return html`<nav data-trust="navigation" class="tabs" aria-label=${t("app.menu")}>
     ${tab(chatHref, "chat", t("app.chat"), !!open || (!!route && route.panel === "chat"), anyAwaiting)}
-    ${tab(NEEDS_PATH, "inbox", t("app.needsTab"), route && route.panel === "needs", needsCount(app), t("app.needsCount", needsCount(app)))}
+    ${tab(NEEDS_PATH, "inbox", t("app.needsTab"), route && route.panel === "needs", needs, t("app.needsCount", needs))}
     ${tab(fleetEntryPath(route), "fleet", t("app.fleet"), route && route.panel === "fleet")}
     ${tab(settingsPath(), "settings", t("app.settings"), route && route.panel === "settings")}
   </nav>`;
@@ -706,6 +706,7 @@ register("pendingHub", {
 register("pendingSummary", {
   en: {
     "host_cli.install_confirm": "Install {0} on the AgEnD host",
+    "host_clock.sync": "Set this computer's clock now: {0}",
     "host_cli.update": "Update {0} on the AgEnD computer to {1}, the release AgEnD has audited (the registry's update command, run unattended). Only this CLI changes, using AgEnD's own command.",
     "host_cli.update_latest": "Update {0} on the AgEnD computer to the LATEST release (not audited by AgEnD): the registry's update command for this CLI, run unattended; the CLI's own updater picks the release. Only this CLI changes, using AgEnD's own command.",
     "host_cli.native_switch": "Switch Claude Code on the AgEnD computer from its npm install to Claude's native install: run claude.ai/install.sh for {0}, the release AgEnD has audited (unattended). The npm copy stays until you remove it in a separate step.",
@@ -749,6 +750,22 @@ register("pendingSummary", {
     "hub.owner.summary.findable": "Let rooms find \"{0}\"",
     "hub.owner.summary.previous": "Add back the people who could ask \"{0}\" before sharing stopped",
     "hub.owner.summary.madeAs": "These changes are made as this Fleet's Hub owner.",
+    "connectors.add": "Add AgEnD connector {0}",
+    "connectors.change": "Change AgEnD connector {0}",
+    "connectors.remove": "Remove AgEnD connector {0}. Its saved keys and recorded tools are deleted.",
+    "connectors.command": "It runs this command on the AgEnD computer: {0}",
+    "connectors.address": "Its web address: {0}",
+    "connectors.env": "Environment variables that aren't secret: {0}",
+    "connectors.headers": "Headers that aren't secret: {0}",
+    "connectors.secrets": "Keys saved for it: {0}",
+    "connectors.agents_of": "Choose which agents use AgEnD connector {0}",
+    "connectors.agents": "Agents that use it: {0}",
+    "connectors.agents_none": "Agents that use it: none yet",
+    "connectors.default_on": "New agents get it",
+    "connectors.default_off": "New agents start without it",
+    "connectors.review": "Accept the changed tools of AgEnD connector {0}",
+    "connectors.review_hash": "Tool list fingerprint: {0}",
+    "connectors.restart": "Applies when each agent restarts.",
     "hub.pairing.summary.connect": "Connect this fleet to the Hub at {0}",
     "hub.pairing.summary.approval": "It asks the Hub's owner and administrator to approve it",
     "hub.pairing.summary.confirm": "Confirm the pairing fingerprint for {0}",
@@ -765,6 +782,7 @@ register("pendingSummary", {
   },
   "zh-TW": {
     "host_cli.install_confirm": "在 AgEnD 主機上安裝 {0}",
+    "host_clock.sync": "立即校正這台電腦的時鐘：{0}",
     "host_cli.update": "在 AgEnD 這台電腦上把 {0} 更新到 {1}（AgEnD 稽核過的版本），使用登錄表裡的更新指令（無人值守執行）。只會更新這個 CLI，使用 AgEnD 自己的指令。",
     "host_cli.update_latest": "在 AgEnD 這台電腦上把 {0} 更新到「最新版」（未經 AgEnD 稽核）：使用登錄表裡這個 CLI 的更新指令（無人值守執行），版本由 CLI 自己的更新器決定。只會更新這個 CLI，使用 AgEnD 自己的指令。",
     "host_cli.native_switch": "把 AgEnD 這台電腦上的 Claude Code 從 npm 安裝改成 Claude 的原生安裝：以 claude.ai/install.sh 安裝 {0}（AgEnD 稽核過的版本，無人值守執行）。npm 那份會留著，等你另外移除。",
@@ -808,6 +826,22 @@ register("pendingSummary", {
     "hub.owner.summary.findable": "讓房間可以找到「{0}」",
     "hub.owner.summary.previous": "把停止分享前可以向「{0}」提問的人加回來",
     "hub.owner.summary.madeAs": "這些變更會以這個 Fleet 的 Hub 擁有者身分進行。",
+    "connectors.add": "新增 AgEnD 連接器 {0}",
+    "connectors.change": "變更 AgEnD 連接器 {0}",
+    "connectors.remove": "移除 AgEnD 連接器 {0}。它已儲存的金鑰與記錄的工具會一併刪除。",
+    "connectors.command": "它會在 AgEnD 電腦上執行這個指令：{0}",
+    "connectors.address": "它的網址：{0}",
+    "connectors.env": "不是秘密的環境變數：{0}",
+    "connectors.headers": "不是秘密的標頭：{0}",
+    "connectors.secrets": "為它儲存的金鑰：{0}",
+    "connectors.agents_of": "選擇使用 AgEnD 連接器 {0} 的 Agent",
+    "connectors.agents": "使用的 Agent：{0}",
+    "connectors.agents_none": "使用的 Agent：尚未選擇",
+    "connectors.default_on": "新的 Agent 也會使用",
+    "connectors.default_off": "新的 Agent 預設不使用",
+    "connectors.review": "接受 AgEnD 連接器 {0} 變動後的工具",
+    "connectors.review_hash": "工具清單指紋：{0}",
+    "connectors.restart": "各 Agent 重新啟動後生效。",
     "hub.pairing.summary.connect": "將這個 Fleet 連接到 {0} 的 Hub",
     "hub.pairing.summary.approval": "需要 Hub 的擁有者與管理員核准",
     "hub.pairing.summary.confirm": "確認 {0} 的配對指紋",
@@ -825,6 +859,7 @@ register("pendingSummary", {
 });
 const pendingSummaryArguments = Object.fromEntries([
   ["host_cli.install_confirm", "s"],
+  ["host_clock.sync", "s"],
   ["host_cli.update", "ss"],
   ["host_cli.update_latest", "s"],
   ["host_cli.native_switch", "s"],
@@ -868,6 +903,22 @@ const pendingSummaryArguments = Object.fromEntries([
   ["hub.owner.summary.findable", "s"],
   ["hub.owner.summary.previous", "s"],
   ["hub.owner.summary.madeAs", ""],
+  ["connectors.add", "s"],
+  ["connectors.change", "s"],
+  ["connectors.remove", "s"],
+  ["connectors.command", "s"],
+  ["connectors.address", "s"],
+  ["connectors.env", "s"],
+  ["connectors.headers", "s"],
+  ["connectors.secrets", "s"],
+  ["connectors.agents_of", "s"],
+  ["connectors.agents", "s"],
+  ["connectors.agents_none", ""],
+  ["connectors.default_on", ""],
+  ["connectors.default_off", ""],
+  ["connectors.review", "s"],
+  ["connectors.review_hash", "s"],
+  ["connectors.restart", ""],
   ["hub.pairing.summary.connect", "s"],
   ["hub.pairing.summary.approval", ""],
   ["hub.pairing.summary.confirm", "s"],

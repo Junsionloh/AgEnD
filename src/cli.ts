@@ -86,7 +86,7 @@ import {
 } from "./service-restart-selection.js";
 import { getTmuxSession, loadRawFleetConfig } from "./config.js";
 import { detectLocale, setLocale, getLocale, t } from "./locale.js";
-import { settingsSourceLabel } from "./settings-confirmation.js";
+import { settingsOutcomeText, settingsSourceLabel } from "./settings-confirmation.js";
 import { DeliveryOutbox, deliveryStatusSelector, type DeliveryStatusSelector } from "./delivery-outbox.js";
 import { DeliveryStatusArgs } from "./outbound-schemas.js";
 import type { CpuProfile } from "./cpu-profile.js";
@@ -96,7 +96,7 @@ import { canonicalCliEntry, selfCommand } from "./cli-entry.js";
 import { DIRECT_FLEET_START_ENV, redirectsToService, serviceRunsHome, startedByServiceManager } from "./service-owner.js";
 import { handOff, shouldHandOff } from "./launchd-handoff.js";
 
-// S-252 (Prism #4854 r2): the key a fleet hands the `agend update` it launched, and its mark on a chat /update's,
+// S-252 (Prism #4854 r2): the key a fleet hands the `agend update` it launched, and its mark on an unclaimed chat /update's,
 // taken out of this process's environment before any command or hook runs — so no npm or other subprocess, on any path,
 // inherits them. Only update's selection reads them (the key: the fleet's /update/preflight header).
 const UPDATE_LAUNCH = takeUpdateLaunch();
@@ -259,6 +259,36 @@ function openCliSchedulerDb(): SchedulerDb {
 }
 
 /**
+ * S-312: before any lock or attempt, wait (nothing held) for the running fleet to be idle — up to `updates.maxIdleWait`.
+ * Every launch comes here: a typed `agend update`, and the fleet's own (web, card, idle queue, unattended) through
+ * launchInstalledUpdate. No fleet, or no answer: the update goes on as before ("go-on").
+ * While it waits, the update's record is marked waiting (Fable #4949 F2): still an update for admission, not yet one for
+ * crash alerts or a full restart, and its 15-minute life starts when the wait ends. `create`: with no record (a typed
+ * update), this updater writes its own. "superseded": a restart or another update replaced that record — stop.
+ */
+async function waitForIdleFleetBeforeUpdate(create: boolean): Promise<"go-on" | "timeout" | "superseded"> {
+  const [{ loadFleetConfig }, { resolveUpdates }, { readFleetLockRecord }, w, m] = await Promise.all([
+    import("./config.js"), import("./update-settings.js"), import("./fleet-lock.js"), import("./update-idle-wait.js"), import("./update-marker.js")]);
+  const rec = readFleetLockRecord(DATA_DIR);
+  if (rec?.role !== "fleet") return "go-on";
+  let port = 19280, raw: import("./update-settings.js").UpdatesSettings | undefined;
+  try { const fleet = loadFleetConfig(FLEET_CONFIG_PATH); port = fleet.health_port ?? 19280; raw = fleet.updates; } catch { /* the defaults */ }
+  let token = "";
+  try { token = readFileSync(join(DATA_DIR, "web.token"), "utf-8").trim(); } catch { /* no answer without it */ }
+  const maxMs = resolveUpdates(raw).maxIdleWait * 3_600_000;
+  let marked = false;
+  const r = await w.waitForIdleFleet({
+    ask: () => w.askFleetIdle(port, token), sleep: ms => new Promise(res => setTimeout(res, ms)), now: () => performance.now(),
+    log: line => console.log(line), maxMs,
+    onWait: () => { marked = m.markUpdateWaiting(DATA_DIR, { now: Date.now(), pid: process.pid, untilMs: maxMs + 60_000, create }); },
+    stillMine: () => !marked || m.holdsUpdateWait(DATA_DIR, process.pid),
+  });
+  if (r === "superseded") return r;
+  if (marked) m.endUpdateWait(DATA_DIR, process.pid, r === "timeout" ? "timeout" : "go-on");
+  return r === "timeout" ? "timeout" : "go-on";
+}
+
+/**
  * M-3770 2.5: the service a Phase 2 update drives — a systemd unit (the user's, else the system's) as the transaction
  * records it, a launchd job (kind only: launchd keeps Phase 1 until S-260), or none (a detached fleet).
  */
@@ -301,6 +331,12 @@ async function goBackFromCli(committedId: string): Promise<void> {
   const fleetPid = readFleetLockRecord(DATA_DIR)?.pid ?? null;
   const launch = UPDATE_LAUNCH.receipt !== undefined && fleetPid !== null ? { receipt: UPDATE_LAUNCH.receipt, fleetPid } : undefined;
   const confirmed = Array.isArray(UPDATE_LAUNCH.setAside) ? { confirmedSetAside: UPDATE_LAUNCH.setAside } : {};
+  // A web Go back's record is the fleet's: it is marked waiting, never given a stage here (the fleet writes those).
+  const waited = await waitForIdleFleetBeforeUpdate(false);
+  if (waited !== "go-on") {
+    console.error(waited === "timeout" ? "  ✗ Not gone back: the fleet isn't idle. Nothing was changed." : "  ✗ Not gone back: a restart or another update took over while it waited. Nothing was changed.");
+    process.exitCode = 1; return;
+  }
   const r = runGoBackUpdate({ home: DATA_DIR, committedId, service: service.owned, cliEntry: canonicalCliEntry(), ...confirmed, ...(launch ? { webReceipt: launch.receipt } : {}) }, {
     host: realHostEnv(), liveness, self, hex8: () => randomBytes(4).toString("hex"), date: () => new Date(),
     lockDeps: { ...liveness, pid: process.pid, newToken: () => randomBytes(16).toString("hex"), now: () => new Date(), log: (message: string) => console.log(message) },
@@ -441,7 +477,7 @@ settingsCommand.command("confirm <id>").option("--yes", "Explicit noninteractive
         try { confirmed = (await input.question(t("settings_confirm.cli_question"))).trim().toLowerCase() === "y"; } finally { input.close(); }
       }
       const result = await requestSettingsConfirmation(DATA_DIR, { action: confirmed ? "confirm" : "reject", ticket: inspected.ticket });
-      console.log(result.pending_change.outcome?.message ?? result.pending_change.state);
+      console.log(settingsOutcomeText(result.pending_change));
       // S-35: the reason a confirmed change failed, on its own line.
       if (result.pending_change.outcome?.detail) console.log(`  ${result.pending_change.outcome.detail}`);
       if (result.pending_change.state !== "applied" && confirmed) process.exitCode = 1;
@@ -452,7 +488,7 @@ settingsCommand.command("reject <id>").description("Reject a pending Settings ch
     const inspected = await requestSettingsConfirmation(DATA_DIR, { action: "inspect", id }) as SettingsInspection;
     console.log([t("settings_confirm.source", settingsSourceLabel(inspected.pending_change.source)), t("settings_confirm.requester", inspected.pending_change.requested_by), ...inspected.pending_change.summary].join("\n"));
     const result = await requestSettingsConfirmation(DATA_DIR, { action: "reject", ticket: inspected.ticket });
-    console.log(result.pending_change.outcome?.message ?? result.pending_change.state);
+    console.log(settingsOutcomeText(result.pending_change));
   } catch (err) { console.error((err as Error).message); process.exitCode = 1; }
 });
 
@@ -1970,8 +2006,9 @@ program
       // S-252: the readiness check is the running fleet's own (P2 and P3 judge the fleet, not this updater), or this
       // process's with no fleet on this home. Asked only with the switch on and a known target.
       let readiness: import("./update-selection-preflight.js").SelectionPreflight | null = null;
-      // S-315 (Prism #4854 r3): a chat /update (slash, typed, the Hub notice) keeps today's updater — nothing is asked,
-      // whether or not its progress marker was written.
+      // Prism #4854 r3: an unclaimed chat /update (the fleet marks it: the machine was busy, it had no progress message,
+      // or its marker changed before the spawn) keeps today's updater — nothing is asked, marker or not. S-315: one that
+      // claimed has the key instead, and is asked like a web press.
       if (switchedOn && targetVersion && !UPDATE_LAUNCH.chat) {
         const [sel, rd, { readFleetLockRecord }, { loadFleetConfig }] = await Promise.all([import("./update-selection-preflight.js"), import("./update-readiness.js"), import("./fleet-lock.js"), import("./config.js")]);
         let port = 19280;
@@ -2001,7 +2038,7 @@ program
       });
       // With the switch on, say why today's updater runs (a readiness check that had no answer says that too).
       if (switchedOn && "phase" in choice && choice.phase === 1) {
-        console.log(`  ℹ Today's updater runs: ${UPDATE_LAUNCH.chat ? "a chat /update keeps it for now" : readiness?.source === "none" ? readiness.reason : choice.why}.`);
+        console.log(`  ℹ Today's updater runs: ${UPDATE_LAUNCH.chat ? "a chat /update that couldn't claim the machine keeps it" : readiness?.source === "none" ? readiness.reason : choice.why}.`);
       }
       if ("refuse" in choice) {
         console.error(`\n  ✗ Not updated: ${choice.why}\n`);
@@ -2021,6 +2058,20 @@ program
         const hands = realHands(DATA_DIR);
         let installPrefix = npmPrefixFound;
         try { installPrefix = realpathSync(npmPrefixFound); } catch { /* the prefix lock says so */ }
+        // S-312: the wait comes first, so the record isn't "in progress" (alerts held back, its 15 minutes running) for it.
+        const waited = await waitForIdleFleetBeforeUpdate(true);
+        if (waited === "superseded") {
+          console.error("  ✗ Not updated: a restart or another update took over while it waited. Nothing was changed.");
+          process.exitCode = 1;
+          return;
+        }
+        if (waited === "timeout") {
+          const line = `  ✗ Not updated to v${targetVersion}: the fleet isn't idle — nothing was changed.`;
+          console.error(line);
+          setUpdateProgressStage(DATA_DIR, "failed", { error: line.trim() });
+          process.exitCode = 1;
+          return;
+        }
         markUpdateInProgress(DATA_DIR, Date.now(), process.pid, { writerBound: true });        // "preparing" until the barrier holds; S-252
         const r = runTransactionUpdate({ home: DATA_DIR, target: { name: "@songsid/agend", version: targetVersion }, prefix: installPrefix, service: service.owned, cliEntry: canonicalCliEntry() }, {
           host: realHostEnv(), liveness, self, hex8: () => randomBytes(4).toString("hex"), date: () => new Date(),

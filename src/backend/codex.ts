@@ -20,6 +20,8 @@ import {
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { execFile } from "../child-process.js";
+import { CODEX_HUMAN_REVIEWER } from "../windows-cli-providers.js";
+import { CONNECTORS_ONLY_LIST_TIMEOUT_MS, codexListedServers, codexServerKey, connectorsOnlyStatus, type ConnectorsOnlyStatus } from "../agend-connectors-only.js";
 import { promisify } from "node:util";
 import { basename, dirname, join, resolve } from "node:path";
 import { stripCodexPassiveHintRow, withCodexPassiveHintTail, codexPaneRows, CODEX_COMPOSER_RULE_ROW, CODEX_EMPTY_PASSIVE_COMPOSER, codexFooterlessResumeComposer, isCodexStatusAutocompleteComposer } from "./codex-footer-hints.js";
@@ -47,6 +49,9 @@ import { quotaLine, quotaLowLine, quotaPausedLine } from "../quota-notice.js";
 import { parse as parseToml } from "smol-toml";
 import { codexPolicyRecourseVisible, codexPolicyRecourseCard } from "./codex-policy-recourse.js";
 import { codexPrecaution } from "./codex-precaution.js";
+import { type HookSource, withCarriedHookTrust } from "./codex-hook-trust.js";
+import { logDangerGuard, writeDangerGuardScript } from "./claude-danger-guard.js";
+import { withCodexDangerGuard } from "./codex-danger-guard.js";
 import { selectionCard } from "../selection-card.js";
 /**
  * #2910 D4: a Codex selection AgEnD holds for a person (an approval, a trust variant, a model switch, a session picker),
@@ -836,11 +841,45 @@ function codexResumeCwdPickerVisible(pane: string): boolean {
     && !block.some(row => /^[›>]\s+Ask Codex to do anything\b/.test(row) || isCodexContextFooter(row));
 }
 
+/**
+ * M-4286: the installer picker as Codex has drawn it since at least 0.174 (`update_prompt.rs`, the same in 0.175; the
+ * real screen captured offline from a cached `version.json`): `Update available · <from> → <to>`, the release-notes
+ * row, the three options with one cursor, and a footer that names Escape as skip. Every row is checked; a different
+ * Enter-only menu never matches.
+ */
+function codexUpdatePromptScreenVisible(rows: string[], last: number): boolean {
+  // One contiguous block, read upward from the footer: blank rows only between its parts, nothing else in it.
+  if (!/^\s*enter continue · esc skip\s*$/.test(rows[last])) return false;
+  const blanksAbove = (i: number) => { let j = i; while (j >= 0 && rows[j].trim() === "") j--; return j; };
+  const cursor = /^\s*[›❯>]\s/;
+  const option = (row: string | undefined, n: number) => new RegExp(`^\\s*(?:[›❯>]\\s+)?${n}\\.\\s+(.*?)\\s*$`).exec(row ?? "")?.[1];
+  const third = blanksAbove(last - 1);
+  if (third < 2 || option(rows[third], 3) !== "Skip until next version" || option(rows[third - 1], 2) !== "Skip") return false;
+  // Option 1 names the installer command and may wrap at a narrow width: its row plus at most four indented
+  // continuation rows with no option number, read together as exactly that one option (a cursor on one is refused below).
+  let first = third - 2;
+  const continuation: string[] = [];
+  while (first >= 0 && option(rows[first], 1) === undefined) {
+    if (continuation.length === 4 || !/^\s+\S/.test(rows[first]) || /^\s*\d+\./.test(rows[first])) return false;
+    continuation.unshift(rows[first].trim());
+    first--;
+  }
+  if (first < 0 || ![option(rows[first], 1), ...continuation].join(" ").match(/^Update now \(runs `[^`]+`\)$/)) return false;
+  // Exactly one cursor in the whole block, and it is on one of the three options (never a wrapped continuation).
+  if (rows.slice(first, last + 1).filter(row => cursor.test(row)).length !== 1
+    || ![rows[first], rows[third - 1], rows[third]].some(row => cursor.test(row))) return false;
+  // Directly above option 1 (blank rows only): the release-notes row, and directly above that the header.
+  const notes = blanksAbove(first - 1);
+  return notes >= 1 && /^\s*Release notes: https:\/\/github\.com\/openai\/codex\/releases\/latest\s*$/.test(rows[notes])
+    && /^\s*Update available · \S+ → \S+\s*$/.test(rows[notes - 1]);
+}
+
 /** Only the complete, current Codex installer picker may receive Escape. */
 function codexUpdatePickerVisible(pane: string): boolean {
   const rows = codexPaneRows(pane);
   let last = rows.length - 1;
   while (last >= 0 && rows[last].trim() === "") last--;
+  if (last >= 0 && codexUpdatePromptScreenVisible(rows, last)) return true;
   if (last < 0 || !/^\s*Press enter to continue\s*$/.test(rows[last])) return false;
   for (let first = last - 3; first >= Math.max(0, last - 9); first--) {
     if (!/^\s*[›❯>]\s+1\.\s+Update now\b/.test(rows[first])) continue;
@@ -859,8 +898,13 @@ function codexUpdatePickerVisible(pane: string): boolean {
   return false;
 }
 
+/** The key AgEnD gives one of its servers in this instance's Codex config. */
+function codexAgendServerKey(name: string, instanceName: string): string {
+  return `${name}-${instanceName}`.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
 function renderMcpServer(name: string, entry: McpServerEntry, instanceName: string): string {
-  const mcpName = `${name}-${instanceName}`.replace(/[^A-Za-z0-9_-]/g, "_");
+  const mcpName = codexAgendServerKey(name, instanceName);
   const env = { ...entry.env, AGEND_INSTANCE_NAME: instanceName };
   const args = entry.args.map(tomlString).join(", ");
   const envLines = Object.entries(env)
@@ -1636,6 +1680,7 @@ export class CodexPaneDetectors {
       this.rateSwitchPickerDialog(),
       ...this.sessionHoldDialogs(),
       this.policyRecourseHoldDialog(),
+      this.hooksReviewHoldDialog(),
       this.unknownSelectionHoldDialog(),
     ];
   }
@@ -1737,7 +1782,8 @@ export class CodexPaneDetectors {
       // Defense in depth for config written by older AgEnD versions or a Codex
       // regression. Match the release URL as well as the banner so ordinary
       // agent prose cannot trigger a keypress.
-      pattern: /Update available![\s\S]{0,200}Release notes: https:\/\/github\.com\/openai\/codex\/releases/m,
+      // `Update available!` up to 0.153-era layouts, `Update available · <from> → <to>` since (M-4286).
+      pattern: /Update available(?:!| · )[\s\S]{0,200}Release notes: https:\/\/github\.com\/openai\/codex\/releases/m,
       keys: ["Escape"],
       description: "Codex startup update-available picker",
       // A delivery must never land on this screen. Its selected option is
@@ -1827,6 +1873,27 @@ export class CodexPaneDetectors {
     };
   }
 
+  /**
+   * M-4272: "Hooks need review" — a hook Codex would run that no record trusts here: new or changed in the person's
+   * settings, a project's hooks, or trust carryHookTrust could not carry (Windows, a skipped record). Held, never
+   * answered: reviewing is the person's, in their own Codex; the notice does not promise a restart clears it. Ahead of
+   * the generic selection hold so the notice says what to do.
+   */
+  private hooksReviewHoldDialog(): RuntimeDialog {
+    return {
+      pattern: /^\s*Hooks need review\s*$/m,
+      keys: [],
+      description: "Codex hooks need review — reviewed in the person's own Codex, then a restart",
+      holdOnly: true,
+      blocksDelivery: true,
+      inputBlocked: true,
+      humanOnly: true,
+      parkedAdvice: "codex-hooks-review",
+      isActive: pane => codexUnknownSelectionVisible(pane) && /^\s*Hooks need review\s*$/m.test(pane)
+        && /^\s*(?:[›❯>]\s+)?\d+\.\s+Trust all and continue\s*$/m.test(pane),
+    };
+  }
+
   private unknownSelectionHoldDialog(): RuntimeDialog {
     return {
       pattern: /^\s*[›❯>]\s+\S/m,
@@ -1865,6 +1932,7 @@ export class CodexPaneDetectors {
       this.workspaceLimitPromptDialog(),
       ...this.sessionHoldDialogs(),
       this.policyRecourseHoldDialog(),
+      this.hooksReviewHoldDialog(),
       this.unknownSelectionHoldDialog(),
     ];
   }
@@ -2035,6 +2103,40 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
 
   /** #1811: what the last launch left out and why — the Log tab and daemon.log, never a channel. */
   private quietLaunchNotes: string[] = [];
+  /** S-341: the servers this launch switches off for "Only AgEnD connectors". */
+  private connectorsOnlyOff: string[] = [];
+  /**
+   * S-341 "Only AgEnD connectors": Codex merges several layers (user, profile, trusted project `.codex/config.toml`,
+   * managed requirements, plugins), so the private config alone cannot promise anything. Ask Codex itself, with this
+   * launch's home and folder, which servers it would load (`codex mcp list --json`), switch every other one off with a
+   * `-c mcp_servers.<name>.enabled=false` override, and ask again with those overrides: active only when nothing else
+   * is left on. A list that cannot be read is "not verified", never a failed launch.
+   */
+  async checkOnlyAgendConnectors(config: CliBackendConfig, cwd: string): Promise<ConnectorsOnlyStatus> {
+    this.connectorsOnlyOff = [];
+    // AgEnD's servers under the keys renderMcpServer gives them in Codex's config.
+    const ours = new Set(Object.keys(config.mcpServers).map(name => codexAgendServerKey(name, config.instanceName)));
+    const list = async (overrides: string[]) => {
+      try {
+        const { stdout } = await execFileAsync(this.binaryPath, ["mcp", "list", "--json", ...overrides], {
+          cwd, env: { ...process.env, CODEX_HOME: this.isolatedCodexHome }, timeout: CONNECTORS_ONLY_LIST_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
+        });
+        return codexListedServers(String(stdout));
+      } catch { return null; }
+    };
+    const unread = "AgEnD could not read Codex's server list at this launch.";
+    const first = await list([]);
+    if (!first) return connectorsOnlyStatus("codex", "not-verified", { detail: unread });
+    const others = first.enabled.filter(name => !ours.has(name));
+    if (!others.length) return connectorsOnlyStatus("codex", "active");
+    const second = await list(others.flatMap(name => ["-c", `${codexServerKey(name)}.enabled=false`]));
+    if (!second) return connectorsOnlyStatus("codex", "not-verified", { detail: unread });
+    const still = second.enabled.filter(name => !ours.has(name));
+    this.connectorsOnlyOff = others;
+    return still.length
+      ? connectorsOnlyStatus("codex", "partly", { stillLoads: still, leftOut: others.filter(name => !still.includes(name)), detail: "added by a Codex layer AgEnD cannot switch off" })
+      : connectorsOnlyStatus("codex", "active", { leftOut: others });
+  }
   consumeQuietLaunchNotes(): string[] { const notes = this.quietLaunchNotes; this.quietLaunchNotes = []; return notes; }
 
   buildCommand(config: CliBackendConfig): string {
@@ -2043,9 +2145,14 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
     this.credentialProfile = this.readProfile(config);
     // #2886: `--full-auto` is gone from codex (no supported version, 0.155 on, accepts it: the instance never started);
     // spelled out, it was a workspace-write sandbox that asks for approval on request.
+    // M-4286: an AgEnD instance that asks for approval asks the person. Codex keeps a thread's approvals reviewer and a
+    // resume brings it back (a thread once set to "Approve for me" resumed with automatic review on 0.174 and 0.175
+    // alike), and 0.175 documents `auto_review` as the default for eligible OpenAI sessions. Pin the human reviewer on
+    // every launch, fresh and resume; /new takes the same launch value. A managed requirement that forbids `user` still
+    // wins (codex keeps its own choice, measured: no launch failure). Bypass never consults a reviewer.
     const approvalFlag = config.skipPermissions !== false
       ? "--dangerously-bypass-approvals-and-sandbox"
-      : "--sandbox workspace-write --ask-for-approval on-request";
+      : `--sandbox workspace-write --ask-for-approval on-request -c ${shellQuote(CODEX_HUMAN_REVIEWER)}`;
 
     // #984: never trust `codex resume --last` to pick this instance's session.
     // Codex 0.157 scopes it to the git REPOSITORY, so in a worktree it resumes
@@ -2136,6 +2243,9 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
     // Both observed Codex 0.155.0 and 0.156.1 support this launch flag. Pin
     // the initial layout so a user/global fullscreen preference cannot make a
     // header-only pane look ready. A later unknown layout still fails closed.
+    // S-341 "Only AgEnD connectors": every other server Codex would load, from any of its layers, is switched off for
+    // this launch (checkOnlyAgendConnectors found them and proved the overrides take).
+    if (config.onlyAgendConnectors) for (const name of this.connectorsOnlyOff) cmd += ` -c ${shellQuote(`${codexServerKey(name)}.enabled=false`)}`;
     cmd += " -c check_for_update_on_startup=false --no-alt-screen";
     // codex 0.159's opt-in `instant_interrupt` makes new input steer the
     // running response instead of queueing behind it, which AgEnD's delivery
@@ -2168,11 +2278,14 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
     for (const [name, entry] of Object.entries(config.mcpServers)) {
       content += `\n${renderMcpServer(name, entry, config.instanceName)}`;
     }
+    content = this.carryHookTrust(content);
     atomicWritePrivate(join(this.isolatedCodexHome, "config.toml"), content);
 
     this.enableContextStatusLine();
     this.disableStartupUpdateCheck();
     this.hideRateLimitModelNudge();
+    // Last, so the other edits never land inside the appended hook tables.
+    this.installDangerGuard();
 
     // Write fleet instructions into AGENTS.md (additive via marker block)
     if (config.instructions) {
@@ -2226,6 +2339,66 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
       ? (content.length && !content.endsWith("\n") ? `${content}\n${LINE}` : `${content}${LINE}`)
       : `${content.slice(0, firstSection)}${LINE}${content.slice(firstSection)}`;
     try { atomicWritePrivate(configPath, updated); } catch { /* best effort */ }
+  }
+
+  /**
+   * M-4272: the person's own hook trust from ~/.codex, re-keyed to this home's paths (see codex-hook-trust.ts), so a
+   * hook they trusted does not stop every launch on "Hooks need review". Never throws; skips are logged.
+   */
+  private carryHookTrust(content: string, platform: NodeJS.Platform = process.platform): string {
+    try {
+      // The keys hold resolved paths as Codex spells them; on Windows that spelling is not verified yet.
+      if (platform === "win32") return content;
+      const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+      const shared = this.sharedCodexHome, home = real(this.isolatedCodexHome);
+      const paths = (file: string) => [...new Set([join(shared, file), join(real(shared), file)])];
+      let configHooks: unknown;
+      try { configHooks = (parseToml(content) as Record<string, unknown>).hooks; } catch { /* withCarriedHookTrust reports it */ }
+      const sources: HookSource[] = [{ sharedPaths: paths("config.toml"), instancePath: join(home, "config.toml"), hooks: configHooks }];
+      // hooks.json only when this home's file is the person's (the link prepareIsolatedHome made), so the hooks match.
+      const sharedJson = join(shared, "hooks.json"), ownJson = join(this.isolatedCodexHome, "hooks.json");
+      if (existsSync(sharedJson) && existsSync(ownJson) && real(sharedJson) === real(ownJson)) {
+        try {
+          const parsed = JSON.parse(readFileSync(sharedJson, "utf-8")) as { hooks?: unknown };
+          sources.push({ sharedPaths: paths("hooks.json"), instancePath: join(home, "hooks.json"), hooks: parsed?.hooks });
+        } catch { console.warn("[agend] Codex hook trust: ~/.codex/hooks.json does not parse; its trust is not carried"); }
+      }
+      const result = withCarriedHookTrust(content, sources);
+      if (result.skipped.length) console.warn(`[agend] Codex hook trust not carried: ${result.skipped.join("; ").slice(0, 400)}`);
+      return result.content;
+    } catch (e) {
+      console.warn(`[agend] Codex hook trust not carried: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+      return content;
+    }
+  }
+
+  /**
+   * M-4271: AgEnD's dangerous-command guard as a trusted PreToolUse hook, in this instance's config.toml only
+   * (see codex-danger-guard.ts). Never throws: when it can't be added, the instance starts without it and
+   * danger-guard.log says why.
+   */
+  private installDangerGuard(platform: NodeJS.Platform = process.platform): void {
+    try {
+      // The trust key holds the resolved config path as Codex spells it; on Windows that spelling is not verified yet.
+      if (platform === "win32") { logDangerGuard(this.instanceDir, "not installed: not verified on Windows yet"); return; }
+      const command = writeDangerGuardScript(this.instanceDir);
+      if (!command) return;
+      const configPath = join(this.isolatedCodexHome, "config.toml");
+      // writeConfig has just written this file: if it can't be read back, leave it as it is rather than replace it.
+      let content: string;
+      try { content = readFileSync(configPath, "utf-8"); } catch (e) {
+        logDangerGuard(this.instanceDir, `not installed: config.toml could not be read (${String((e as Error)?.message ?? e).slice(0, 200)})`);
+        return;
+      }
+      // Codex names the hook by its config file's path under the resolved CODEX_HOME.
+      let home = this.isolatedCodexHome;
+      try { home = realpathSync(home); } catch { /* use it as given */ }
+      const result = withCodexDangerGuard(content, join(home, "config.toml"), command);
+      if ("skipped" in result) { logDangerGuard(this.instanceDir, `not installed: ${result.skipped}`); return; }
+      atomicWritePrivate(configPath, result.content);
+    } catch (e) {
+      logDangerGuard(this.instanceDir, `not installed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
   }
 
   /**

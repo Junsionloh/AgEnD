@@ -24,10 +24,13 @@ import { IpcClient } from "./ipc-bridge.js";
 import { TOOLS, withComposites, expandCompositeCall } from "./mcp-tools.js";
 import { CANVAS_WORKER_EXPERIMENTAL_MESSAGE, isCanvasWorkerTool } from "../web-experimental.js";
 import { readDashboardOff, watchDashboardOff } from "../dashboard-live.js";
+import { readConnectorMenu, watchConnectorMenu, type ConnectorMenu } from "../connector-menu.js";
+import { CONNECTOR_CALL_TOOL, coreToolNames, isConnectorToolCall } from "../connector-tools.js";
 import { encodeOperationError, encodeOperationSuccess } from "./mcp-operation-response.js";
 import { buildMcpCoreInstructions } from "../instructions.js";
 import { reconnectDelayMs } from "./reconnect-backoff.js";
 import { mcpTimeoutMs } from "./ipc-timeouts.js";
+import { takeLaunchToken } from "./launch-token.js";
 import { loadRawFleetConfig } from "../config.js";
 import { getAgendHome } from "../paths.js";
 import { detectLocale, setLocale } from "../locale.js";
@@ -42,8 +45,9 @@ try {
 // Configuration
 // ---------------------------------------------------------------------------
 
-// Captured once: a reconnect must never adopt a later launch.
-const LAUNCH_TOKEN=process.env.AGEND_LAUNCH_TOKEN;
+// Captured once: a reconnect must never adopt a later launch. M-4232: also read from the 0600 file a backend names
+// instead (Antigravity), and dropped from this process's environment so nothing the connector starts inherits it.
+const LAUNCH_TOKEN=takeLaunchToken();
 const SOCKET_PATH = process.env.AGEND_SOCKET_PATH ?? "";
 /** The session name announced in mcp_ready; echoed in pong so the daemon can attribute the answer. */
 let announcedSessionName: string | undefined;
@@ -316,8 +320,21 @@ const featureDataDir = SOCKET_PATH ? dirname(dirname(dirname(SOCKET_PATH))) : ge
 const spawnDashboardOff = featuresOffFromEnv(process.env.AGEND_DASHBOARD_OFF);
 const menuInstance = process.env.AGEND_INSTANCE_NAME ?? "";
 const dashboardOffNow = () => (menuInstance ? readDashboardOff(featureDataDir, menuInstance, spawnDashboardOff) : spawnDashboardOff);
+// S-339: the recorded tools of the agent's MCP servers (connector-menu.ts), read from disk and never from a server;
+// none in a restricted Classic room. An unreadable fleet.yaml keeps the list as it was.
+const reservedToolNames = coreToolNames();
+let connectorMenu: ConnectorMenu | null = menuInstance && !classicAllowedTools ? readConnectorMenu(featureDataDir, menuInstance, reservedToolNames) : null;
 // The connector catalog is static within its configured permission ceiling. Dependency availability is checked at call time.
-const currentTools = () => withComposites(withoutFeatures(TOOLS.filter(t => allowedTools.has(t.name)), dashboardOffNow()));
+const currentTools = () => [...withComposites(withoutFeatures(TOOLS.filter(t => allowedTools.has(t.name)), dashboardOffNow())), ...(connectorMenu?.tools ?? [])];
+
+/** A server tool's answer as the Fleet returns it (connector-gateway.ts): passed on as the server gave it. */
+function connectorCallResult(result: unknown): { content: unknown[]; structuredContent?: unknown; isError?: boolean } {
+  const r = result && typeof result === "object" ? result as Record<string, unknown> : null;
+  if (r && Array.isArray(r.content)) {
+    return { content: r.content, ...(r.structuredContent !== undefined ? { structuredContent: r.structuredContent } : {}), ...(r.isError === true ? { isError: true } : {}) };
+  }
+  return { content: [{ type: "text", text: typeof result === "string" ? result : JSON.stringify(result ?? null) }] };
+}
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: currentTools() }));
 
@@ -336,6 +353,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     return { content: [{ type: "text", text: CANVAS_WORKER_EXPERIMENTAL_MESSAGE }], isError: true };
   }
   const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+  // S-339: a tool of one of the agent's MCP servers (its menu, or a server's prefix); the Fleet checks that this agent
+  // still uses it. Every other name keeps the IPC path below.
+  if (!classicAllowedTools && isConnectorToolCall(req.params.name, connectorMenu, reservedToolNames)) {
+    try {
+      return connectorCallResult(await ipcRequest(CONNECTOR_CALL_TOOL, { tool: req.params.name, arguments: args }));
+    } catch (err) {
+      return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+    }
+  }
   // This process is the MCP caller's child and survives FleetManager/Daemon
   // IPC round-trips long enough to return the same key on timeout/error.
   const operationId = DURABLE_OPERATION_TOOLS.has(req.params.name) ? randomUUID() : undefined;
@@ -378,6 +404,8 @@ async function main(): Promise<void> {
   await mcp.connect(transport);
   // CLI clients that cache tool menus can refresh without restarting the instance. Every call still checks current state.
   if (menuInstance) watchDashboardOff(featureDataDir, menuInstance, spawnDashboardOff, () => { void mcp.sendToolListChanged().catch(() => {}); });
+  // S-339: a change of the agent's MCP servers, or of a server's recorded tools, is announced the same way.
+  if (menuInstance && !classicAllowedTools) watchConnectorMenu(featureDataDir, menuInstance, reservedToolNames, connectorMenu, menu => { connectorMenu = menu; void mcp.sendToolListChanged().catch(() => {}); });
 
   // Parent death detection.
   // Primary: ppid polling — works on all platforms, immune to libuv/kqueue bugs.

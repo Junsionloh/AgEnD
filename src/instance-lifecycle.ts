@@ -32,7 +32,7 @@ import { access, unlink } from "node:fs/promises";
 import { getAgendHome, ensureWorkspaceGit } from "./paths.js";
 import type { InstanceConfig, FleetConfig } from "./types.js";
 import type { TopicDeleteOutcome } from "./instance-topic-delete.js";
-import { DEFAULT_INSTANCE_CONFIG, getEffectiveInstanceDefaults, getTmuxSession, newInstanceKiroUi } from "./config.js";
+import { DEFAULT_INSTANCE_CONFIG, getEffectiveInstanceDefaults, getTmuxSession, newInstanceKiroUi, NEW_INSTANCE_CONNECTORS_ONLY } from "./config.js";
 import { readStatuslineModel, uniqueInstanceName } from "./topic-commands.js";
 import { sanitizeInstanceName } from "./instance-names.js";
 import { isModelCompatible, noteResolvedBinary } from "./backend/types.js";
@@ -53,7 +53,7 @@ import { thinkingOn } from "./log-service.js";
 import type { TmuxControlClient } from "./tmux-control.js";
 import type { FleetInstructionsParams } from "./instructions.js";
 import type { DeliveryStatus } from "./status-emojis.js";
-import { clearPausedMarker, hasPausedMarker, readPausedAt, readPauseReason, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
+import { clearPausedMarker, hasPausedMarker, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
 import { antigravityCapKey, reportProviderRateLimit } from "./usage/provider-alerts.js";
 import { isFleetStartCommandLine } from "./fleet-lock.js";
 import { GENERAL_PAUSE_ERROR, isGeneralInstance, GENERAL_NAME } from "./general-instance.js";
@@ -305,6 +305,8 @@ export interface LifecycleContext {
   retireRemoteCard?(name: string, identity: string | null): void;
   /** #1386: an instance's interaction observation, pause or wake changed ("Needs you" recomputes at once, not at its tick). */
   onAttentionChanged?(name: string): void;
+  /** M-4293: a message kept for after this agent's sign-in (swallowed by the ended login, or held before any write). */
+  onSignInHeld?(name: string, held: { first: boolean; swallowed: boolean; fromInstance?: string; deliveryId?: string; status?: { chatId: string; messageId: string; threadId?: string } }): void;
   /** M-3749: a Claude launch found (or no longer has) MCP servers missing after a profile switch: tell the agent once. */
   onMcpMissing?(name: string, missing: import("./backend/claude-mcp-carry.js").McpMissing | null): void;
   /** #3647: supervision gave up on the instance (crash loop, supervision ended): it will not come back by itself. */
@@ -624,6 +626,9 @@ export async function verifyClaudeQuotaStatus(
     if (timer) clearTimeout(timer);
   }
 }
+
+/** S-352 F8: the wake refusal for an instance that is not paused but whose CLI is not running (leader copy PASS, S-352). */
+export const WAKE_UNSUPERVISED_ERROR = "The agent's CLI has stopped and won't restart by itself. Restart the agent instead.";
 
 export class InstanceLifecycle {
   /** Active daemon processes: instanceName → Daemon */
@@ -1480,7 +1485,7 @@ export class InstanceLifecycle {
         this.ctx.logger.error({ err, name }, "MCP auto-restart failed"));
     }, this.ctx.logger, `daemon.mcp_restart_requested[${name}]`));
 
-    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-repo-trust"; screen?: string }) => {
+    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review"; screen?: string }) => {
       // A CLI dialog the daemon will NOT answer on its own. No assist buttons
       // here on purpose: the General "Confirm" assist sends Enter, and Enter is
       // exactly the destructive default for Claude's resume prompt. The text
@@ -1513,13 +1518,23 @@ export class InstanceLifecycle {
       }
       const category = data.kind && data.kind !== "dialog" ? interactionCategory(data.kind, data.backend) : null;
       // #4735: Claude's trust dialog for a whole repository is recognised and held on purpose — its own notice, not "not recognised".
-      const text = category ? t("inst.interaction_parked", label, category) : data.advice === "claude-repo-trust" ? t("inst.dialog_parked_claude_repo_trust", label) : data.holdOnly
+      const text = category ? t("inst.interaction_parked", label, category) : data.advice === "claude-repo-trust" ? t("inst.dialog_parked_claude_repo_trust", label)
+        // M-4238: Claude's account dialog — what its choices mean, chosen in the pane.
+        : data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
+        // M-4272: Codex's hooks review — what to do, in the person's own Codex.
+        : data.advice === "codex-hooks-review" ? t("inst.dialog_parked_codex_hooks_review", label) : data.holdOnly
         // #2872: the Claude session-resume advice only for that prompt (it read as nonsense under a grok or kiro dialog).
         ? t("inst.dialog_parked_hold", label, data.description) + (data.advice === "claude-resume" ? " " + t("inst.dialog_parked_hold_claude_resume") : "")
         : t("inst.dialog_parked_stuck", label, data.description) + (data.advice === "claude-resume" ? " " + t("inst.dialog_parked_stuck_claude_resume") : "");
       // #1990: in General, the instance's name links to its topic.
       this.notifyParked(name, "dialog_parked", text, category ? t("fleet.interaction_parked", place, category) : t("fleet.dialog_parked", place, data.description));
     }, this.ctx.logger, `daemon.dialog_parked[${name}]`));
+
+    // M-4238: an answer AgEnD made that a person would want to see (Claude's account question after AgEnD's own profile
+    // switch): a line on the agent's Log tab, nothing in the channel.
+    daemon.on("dialog_answer_logged", safeHandler((data: { name: string; event: string; detail: Record<string, unknown> }) => {
+      this.ctx.eventLog?.insert(name, data.event, data.detail);
+    }, this.ctx.logger, `daemon.dialog_answer_logged[${name}]`));
 
     // #2897: the held dialog is gone (closed, answered, auto-answered) — its notices go with it.
     daemon.on("dialog_unparked", safeHandler(() => this.ctx.resolveParkedNotice?.(name), this.ctx.logger, `daemon.dialog_unparked[${name}]`));
@@ -1539,6 +1554,11 @@ export class InstanceLifecycle {
     // #2822: a usage-limit hold began or ended — Needs you lists it while it lasts.
     daemon.on("model_observation", () => this.ctx.onAttentionChanged?.(name));
     daemon.on("usage_hold", () => this.ctx.onAttentionChanged?.(name));
+    // M-4293: Claude's sign-in ended (or works again) — Needs you offers Connect account while it holds.
+    daemon.on("signin_lost", () => this.ctx.onAttentionChanged?.(name));
+    daemon.on("signin_held", safeHandler((data: { first: boolean; swallowed: boolean; fromInstance?: string; deliveryId?: string; status?: { chatId: string; messageId: string; threadId?: string } }) => {
+      this.ctx.onSignInHeld?.(name, data);
+    }, this.ctx.logger, `daemon.signin_held[${name}]`));
     daemon.on("mcp_missing", (data: { missing: import("./backend/claude-mcp-carry.js").McpMissing | null }) => {
       try { this.ctx.onMcpMissing?.(name, data?.missing ?? null); } catch (err) { this.ctx.logger.warn({ err, name }, "MCP-missing notice failed"); }
       this.ctx.onAttentionChanged?.(name);
@@ -2333,6 +2353,12 @@ export class InstanceLifecycle {
     }, this.ctx.logger, `autoPause[${name}]`));
 
     daemon.on("auto_paused", (data: { pausedAt: number; reason: PauseReason }) => {
+      // M-4314: a sign-in pause is for the login this daemon was launched with. If the agent is moved to another login,
+      // the pause (and its Needs you item) no longer applies; the manager compares against this record.
+      if (isSignInPause(data.reason)) {
+        try { writePausedLogin(this.ctx.getInstanceDir(name), launchBinding); }
+        catch (err) { this.ctx.logger.warn({ name, err: (err as Error).message }, "Could not record the login a sign-in pause is for"); }
+      }
       this.ctx.eventLog?.insert(name, "instance_paused", { reason: data.reason, paused_at: data.pausedAt });
       this.ctx.logger.info({ name, ...data }, "Instance paused");
       this.ctx.setTopicIcon(name, "remove");
@@ -2502,13 +2528,18 @@ export class InstanceLifecycle {
       const instanceDir = this.ctx.getInstanceDir(name);
       const pausedAt = this.getLastPausedAt(name) ?? Date.now();
       const reason = readPauseReason(instanceDir);
+      const pausedLogin = readPausedLogin(instanceDir);
       await this.stop(name, transition);
       // Our stop invalidates once; a newer stop/restart must not be revived.
       if (this.epochOf(name) !== epoch + 1) throw new SupersededStartError(name);
       writePausedMarker(instanceDir, pausedAt, reason);
+      if (pausedLogin && isSignInPause(reason)) writePausedLogin(instanceDir, pausedLogin);
       daemon = undefined;
     }
     if (daemon) {
+      // S-352 F8: daemon.wake() returns at once for an active daemon, so an instance whose supervision ended (its CLI
+      // exited and is not being restarted) would be reported woken while it stays down. Say so instead.
+      if (!daemon.isPaused && daemon.errorStateCause === "unsupervised") throw new Error(WAKE_UNSUPERVISED_ERROR);
       await daemon.wake(timeoutMs, wakeReason);
       // A stop/restart requested while the resident CLI was respawning is
       // queued behind this wake and will tear it down next: do not open a
@@ -2519,6 +2550,7 @@ export class InstanceLifecycle {
       if (!hasPausedMarker(instanceDir)) throw new Error(`Cannot wake stopped instance '${name}'`);
       const pausedAt = readPausedAt(instanceDir) ?? Date.now();
       const reason = readPauseReason(instanceDir);
+      const pausedLogin = readPausedLogin(instanceDir);
       clearPausedMarker(instanceDir);
       this.markActivitySeedNow(name);
       const startedAt = performance.now();
@@ -2528,6 +2560,7 @@ export class InstanceLifecycle {
       } catch (err) {
         this.clearActivitySeedNow(name);
         writePausedMarker(instanceDir, pausedAt, reason);
+        if (pausedLogin && isSignInPause(reason)) writePausedLogin(instanceDir, pausedLogin);
         if (isNativePaneInstance(this.ctx.fleetConfig?.instances[name])) this.ctx.setNativePanePaused?.(name, true);
         throw err;
       }
@@ -2677,7 +2710,7 @@ export class InstanceLifecycle {
           const { TmuxManager } = await import("./tmux-manager.js");
           const { getTmuxSession } = await import("./config.js");
           const tmux = new TmuxManager(getTmuxSession(), windowId);
-          await tmux.killWindow();
+          await tmux.killWindowIfNamed(name);
         }
         try { const { unlinkSync } = await import("node:fs"); unlinkSync(windowIdPath); } catch {}
       }
@@ -2834,6 +2867,7 @@ export class InstanceLifecycle {
     execution?: SettingsExecution,
     toolSetCaller?: string,
     originCaller?: string,
+    deployedBy?: string,
   ): Promise<void> {
     const check = (): void => execution?.assert(); check();
     if (args.runtime !== undefined && args.runtime !== "wsl" && args.runtime !== "windows") { respond(null,"Unknown instance runtime"); return; }
@@ -3134,6 +3168,7 @@ export class InstanceLifecycle {
         ...(args.lightweight != null ? { lightweight: args.lightweight } : {}),
         ...(args.workflow !== undefined ? { workflow: args.workflow === "false" ? false : args.workflow } : {}),
         ...(args.tags ? { tags: args.tags } : {}),
+        ...(deployedBy ? { deployed_by: deployedBy } : {}),   // M-4283: from deploy_template's caller, never from args
         ...(worktreePath ? { worktree_source: directory } : {}),
       } as InstanceConfig;
       // Match the loader: a shared model belongs to its declaring backend,
@@ -3147,6 +3182,7 @@ export class InstanceLifecycle {
       // #2598: a new kiro instance is written with the TUI engine, explicitly (an unset one is classic).
       const newKiroUi = newInstanceKiroUi(instanceConfig.backend, this.ctx.fleetConfig?.defaults);
       if (newKiroUi) instanceConfig.kiro_ui = newKiroUi;
+      Object.assign(instanceConfig, NEW_INSTANCE_CONNECTORS_ONLY);   // S-341, C23
       createdConfig = instanceConfig;
       const beforeCreate = structuredClone(this.ctx.fleetConfig);
       const persist = (): void => {

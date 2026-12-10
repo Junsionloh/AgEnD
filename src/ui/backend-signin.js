@@ -74,6 +74,7 @@ register("signin", {
     install: "Install on the machine: {0}",
     update: "Update on the machine: {0}",
     profile: "{0} · profile {1}",
+    profileUsage: "{0} · usage sign-in of {1}",
   },
   "zh-TW": {
     title: "連接 AI 帳號：{0}",
@@ -129,6 +130,7 @@ register("signin", {
     install: "在機器上安裝：{0}",
     update: "在機器上更新：{0}",
     profile: "{0} · 設定檔 {1}",
+    profileUsage: "{0} · {1} 的用量登入",
   },
 });
 // M-3238 (the user): the device step as numbered steps with a big link and a big code, and the end as one headline and one
@@ -162,7 +164,8 @@ register("signin", {
   },
 });
 const tn = (k, ...v) => t(`signin.${k}`, ...v);
-const shownOf = (backend, profile) => (profile ? tn("profile", cliLabel(backend), profile) : cliLabel(backend));
+// M-4298: `usage` — the profile's usage-only sign-in, never its agents' own.
+const shownOf = (backend, profile, usage = false) => (profile ? tn(usage ? "profileUsage" : "profile", cliLabel(backend), profile) : cliLabel(backend));
 /** An agent by the name the person sees (its display name). */
 const agentLabel = (n) => { const it = (appStore.get().instances || []).find((i) => i && i.name === n); return (it && typeof it.display_name === "string" && it.display_name.trim()) || n; };
 /**
@@ -172,7 +175,7 @@ const agentLabel = (n) => { const it = (appStore.get().instances || []).find((i)
 function SignedIn({ login }) {
   const r = login.recovery, back = r ? [...(r.woken || []), ...(r.restarted || [])] : [], pending = r ? r.pending || [] : [];
   const list = !r || r.failed ? null : pending.length ? ["donePendingCaption", pending] : back.length ? ["doneReloadedCaption", back] : null;
-  return html`<div class="signin-done-banner" role="status"><${Icon} name="check" size=${18} /><span class="signin-headline">${tn("signedIn", shownOf(login.backend, login.profile))}</span></div>
+  return html`<div class="signin-done-banner" role="status"><${Icon} name="check" size=${18} /><span class="signin-headline">${tn("signedIn", shownOf(login.backend, login.profile, login.usage === true))}</span></div>
     ${list ? html`<div class="signin-recovery-box" data-recovery="known"><span class="note">${tn(list[0])}</span>
         <div class="chips">${list[1].map((n) => html`<span key=${n} class="tag" title=${n}>${agentLabel(n)}</span>`)}</div></div>`
       : html`<p class=${r && r.failed ? "s-info signin-after" : "note signin-after"} data-recovery=${r ? "known" : "pending"}>${!r ? tn("doneReloading") : r.failed ? tn("doneFailed") : tn("doneNone")}</p>`}
@@ -239,8 +242,11 @@ export function openSignIn({ backend, profile, method, machine, subscription = f
   else showDialog(SignInDialog, { backend, ...(profile ? { profile } : {}) });
 }
 
+/** M-4298: sign in a setup-token profile's usage-only Claude login (its own folder; the agents are not touched). */
+export function openUsageSignIn(profile) { showDialog(SignInDialog, { backend: "claude-code", profile, usage: true }); }
+
 /** Open the dialog on the running sign-in (its starter's view, or the cancel-only one). */
-function openRunning(login) { showDialog(SignInDialog, { backend: login.backend, ...(login.profile ? { profile: login.profile } : {}), resume: true }); }
+function openRunning(login) { showDialog(SignInDialog, { backend: login.backend, ...(login.profile ? { profile: login.profile, ...(login.usage === true ? { usage: true } : {}) } : {}), resume: true }); }
 
 async function post(path, body) {
   try {
@@ -312,14 +318,19 @@ export function BrowserSignInDialog({ backend, profile, backends, onClose }) {
   const single = !backends;
   useEffect(() => {
     let cards, last = "";
+    const seen = new Set();   // M-4274: the CLIs this dialog has seen selected
     // Ridge #3321 S01: "Sign in again" asks in the dashboard's own confirmation (its title names the CLI), not the browser's.
     const ask = (message, cli) => confirmDialog({ title: t("signin.reloginTitle", cli), message, confirmLabel: t("signin.reloginGo") });
     cards = mountStructuredSignIns(root.current, { endpoint, lang, ask, dashboard: true, codeHint: b => !!capsOf(b)?.codeHint, ...(single ? { dialog: true, focus: backend, footerCancel: true } : {}), started: id => { run.current = id; },
       // The dialog was closed while its start was still in flight and the server made the run after all: nobody sees it, so it is ended here — by its id, so no other run is touched.
       abandoned: id => { if (profile || single) void post(endpoint, { operation: "cancel", id }).then(() => refreshSignIn()); }, changed: next => {
+      // M-4274: opening this dialog selects its CLI(s); each one, once the server has it, is never added again by a later poll that lacks it
+      // (dismissed in Needs you meanwhile). One not yet seen is asked for again (a first add that failed).
       if (!profile) {
-        if (backends) { if (backends.some(b => !next.selected.includes(b))) void cards.addBackends(backends); }
-        else if (!next.selected.includes(backend)) void cards.addBackend(backend);
+        const wanted = backends || [backend];
+        for (const b of wanted) if (next.selected.includes(b)) seen.add(b);
+        const missing = wanted.filter(b => !seen.has(b));
+        if (missing.length) void cards.addBackends(missing);
       }
       if (single) { const l = next.login && next.login.backend === backend ? next.login : null; setRunning(!!l && l.phase !== "done" && !(l.phase === "failed" && l.reason)); }
       const signature = JSON.stringify([next.login, next.pending]);
@@ -358,15 +369,15 @@ export function BrowserSignInDialog({ backend, profile, backends, onClose }) {
   </${Dialog}>`;
 }
 
-export function SignInDialog({ backend, profile, resume = false, onClose }) {
+export function SignInDialog({ backend, profile, usage = false, resume = false, onClose }) {
   const s = useStore(signInStore);
   const [step, setStep] = useState(resume ? { kind: "login" } : { kind: "checking" });
   const [busy, setBusy] = useState(false);
-  const shown = shownOf(backend, profile);
+  const shown = shownOf(backend, profile, usage);
   const dismiss = onClose || closeDialog;
   const check = () => {
     setStep({ kind: "checking" });
-    return post("/ui/backend-login/check", { backend, ...(profile ? { profile } : {}) }).then((r) => {
+    return post("/ui/backend-login/check", { backend, ...(profile ? { profile, ...(usage ? { usage: true } : {}) } : {}) }).then((r) => {
       if (gone.current) return;
       if (r.body && r.body.confirm) setStep({ kind: "confirm", confirm: r.body.confirm });
       else setStep({ kind: "message", text: (r.body && (r.body.message || (r.body.error && errorText(r.body.error)))) || tn("failed"),
@@ -390,12 +401,17 @@ export function SignInDialog({ backend, profile, resume = false, onClose }) {
     dismiss();
   };
   const live = step.kind === "login" && login && login.phase === "running";
-  // While a running sign-in is on screen, read it every 2 s too (a page without the stream still sees it move).
+  // While a running sign-in is on screen and the stream is down, read it every 2 s (a page without the stream still sees it
+  // move), skipped while the tab is hidden. S-356 (S-344 F11): on the stream, each change is pushed (`backend_login`,
+  // installSignIn): no poll, and one read when the stream comes back for what it missed.
+  const { connection } = useStore(appStore, (a) => ({ connection: a.connection }));
+  const pushed = connection === "live";
   useEffect(() => {
     if (!live) return undefined;
-    const h = setInterval(() => { void refreshSignIn(); }, 2000);
+    if (pushed) { void refreshSignIn(); return undefined; }
+    const h = setInterval(() => { if (!(typeof document !== "undefined" && document.hidden === true)) void refreshSignIn(); }, 2000);
     return () => clearInterval(h);
-  }, [live]);
+  }, [live, pushed]);
   const start = async (tunnel) => {
     setBusy(true); setStep({ kind: "starting" });
     const r = await post("/ui/backend-login/start", { confirm: step.confirm.id, ...(tunnel ? { tunnel: true } : {}) });
@@ -446,7 +462,7 @@ export function SignInDialog({ backend, profile, resume = false, onClose }) {
     body = html`<p class="signin-note">${tn("ended")}</p>`;
     actions = html`<button type="button" class="btn btn-primary" onClick=${close}>${tn("close")}</button>`;
   } else if (!login.mine) {
-    body = html`<p>${login.phase === "running" ? tn("running", shownOf(login.backend, login.profile), login.startedOn) : tn("ended")}</p>`;
+    body = html`<p>${login.phase === "running" ? tn("running", shownOf(login.backend, login.profile, login.usage === true), login.startedOn) : tn("ended")}</p>`;
     actions = html`<button type="button" class="btn" onClick=${close}>${tn("close")}</button>
       ${login.phase === "running" ? html`<button type="button" class="btn btn-danger" disabled=${busy} onClick=${cancelRun}>${tn("cancelSignIn")}</button>` : null}`;
   } else {
@@ -456,7 +472,7 @@ export function SignInDialog({ backend, profile, resume = false, onClose }) {
     const structuredEnd = login.ok && Object.hasOwn(login, "recovery");
     body = html`${login.phase === "running" ? html`<${Running} login=${login} />`
         : structuredEnd ? html`<${SignedIn} login=${login} />`
-        : html`<p role="status" class=${login.ok ? "signin-ok" : "signin-message"}>${login.ok ? tn("signedIn", shownOf(login.backend, login.profile)) : tn("ended")}</p>`}
+        : html`<p role="status" class=${login.ok ? "signin-ok" : "signin-message"}>${login.ok ? tn("signedIn", shownOf(login.backend, login.profile, login.usage === true)) : tn("ended")}</p>`}
       ${lines.length && !structuredEnd ? html`<ul class="signin-lines">${lines.map((l, i) => html`<li key=${i}>${l}</li>`)}</ul>` : null}`;
     // M-3238 (Argon): Cancel connecting a quiet danger button on the footer's left, Close on its right; at the end, Close alone.
     actions = login.phase === "running"
@@ -476,7 +492,7 @@ export function SignInLine() {
   }
   if (!login || login.phase !== "running") return null;
   return html`<div data-trust="status" class="conn op-line signin-line" role="status">
-    <span>${tn("running", shownOf(login.backend, login.profile), login.startedOn)}</span>
+    <span>${tn("running", shownOf(login.backend, login.profile, login.usage === true), login.startedOn)}</span>
     <button type="button" class="btn btn-sm" onClick=${() => openRunning(login)}>${tn("open")}</button></div>`;
 }
 

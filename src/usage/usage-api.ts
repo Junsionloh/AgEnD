@@ -27,6 +27,7 @@ import { guestRequestOf } from "../web-guest-access.js";
 import { quotaHistoryOffForTests, recordQuotaReadings } from "./quota-history.js";
 import type { CapacityBasis, CapacityEstimate } from "./capacity.js";
 import type { UsageI18nRef } from "./providers.js";
+import { USAGE_KEYS_GENERATION, usageKeysGeneration, usageRefKnownTo } from "./key-generation.js";
 
 export interface UsageApiContext {
   readonly fleetConfig: FleetConfig | null;
@@ -263,12 +264,44 @@ function isTransientFailure(p: ProviderUsage): boolean {
  */
 const EXPIRED_ERROR_KEYS = new Set<string>([
   "usage.error.token_rejected", "usage.error.claude_token_expired", "usage.error.codex_token_expired",
-  "usage.error.grok_expired", "usage.error.agy_no_refresh", "usage.error.agy_token_expired",
+  "usage.error.codex_profile_token_expired", "usage.error.codex_profile_token_rejected", "usage.error.grok_expired", "usage.error.agy_no_refresh", "usage.error.agy_token_expired",
   "usage.error.agy_login_expired", "usage.error.grok_auth_readonly", "usage.error.grok_no_refresh",
 ]);
 function isExpiredFailure(p: ProviderUsage): boolean {
   return EXPIRED_ERROR_KEYS.has(p.errorI18n?.key ?? "")
     || /expired|unauthori[sz]ed|\b401\b|\b403\b|invalid api key|token (?:was )?(?:rejected|revoked)/i.test(p.error ?? "");
+}
+
+/**
+ * M-4240 S2: whether the snapshot the fleet holds (at most STALE_MAX_MS old, never a fetch) reads this provider's login as
+ * rejected or expired — its error row, or the last known numbers kept with that error (`staleCause: "expired"`).
+ */
+export function usageReadsRejected(providerId: string, now: number = Date.now()): boolean {
+  if (!cache || now - cache.at > STALE_MAX_MS) return false;
+  const p = cache.payload.providers.find(x => x.id === providerId);
+  return !!p && readsRejected(p);
+}
+const readsRejected = (p: ProviderUsage): boolean => p.status === "error" ? isExpiredFailure(p) : p.stale === true && p.staleCause === "expired";
+/**
+ * M-4296: a Claude usage read the server refused (401/403) with an access token that had not expired — its error row,
+ * or the last known numbers kept with that error. Unlike `readsRejected`, an access token that only lapsed (normal for
+ * a login whose agents sit idle) does not count: only a refusal says the login itself is gone.
+ */
+const readsTokenRefused = (p: ProviderUsage): boolean =>
+  (p.status === "error" ? p.errorI18n?.key : p.stale === true && p.staleCause === "expired" ? p.hintI18n?.key : undefined) === "usage.error.token_rejected";
+export function usageReadsTokenRefused(providerId: string, now: number = Date.now()): boolean {
+  if (!cache || now - cache.at > STALE_MAX_MS) return false;
+  const p = cache.payload.providers.find(x => x.id === providerId);
+  return !!p && readsTokenRefused(p);
+}
+/** M-4296: the providers a snapshot reads as refused (the rule of usageReadsTokenRefused). */
+export function tokenRefusedUsageProviderIds(payload: UsagePayload): string[] {
+  return payload.providers.filter(readsTokenRefused).map(p => p.id);
+}
+
+/** M-4240 S2: the providers a snapshot reads as rejected or expired (the same rule as usageReadsRejected). */
+export function rejectedUsageProviderIds(payload: UsagePayload): string[] {
+  return payload.providers.filter(readsRejected).map(p => p.id);
 }
 
 /**
@@ -743,6 +776,20 @@ function resetSuffix(resetsAt?: string | null): string {
   return text ? ` (${text})` : "";
 }
 
+export { USAGE_KEYS_GENERATION, usageKeysGeneration } from "./key-generation.js";
+/** The payload as a page of `generation` reads it: provider-level references it has no text for are dropped (a copy). */
+export function usagePayloadForKeys<T extends { providers: ProviderUsage[] }>(payload: T, generation: number): T {
+  if (generation >= USAGE_KEYS_GENERATION) return payload;
+  if (payload.providers.every(p => usageRefKnownTo(p.errorI18n, generation) && usageRefKnownTo(p.hintI18n, generation))) return payload;
+  return {
+    ...payload,
+    providers: payload.providers.map(p => {
+      if (usageRefKnownTo(p.errorI18n, generation) && usageRefKnownTo(p.hintI18n, generation)) return p;
+      const { errorI18n, hintI18n, ...rest } = p;
+      return { ...rest, ...(usageRefKnownTo(errorI18n, generation) && errorI18n ? { errorI18n } : {}), ...(usageRefKnownTo(hintI18n, generation) && hintI18n ? { hintI18n } : {}) };
+    }),
+  };
+}
 /** True if the path belongs to the usage feature (so the caller can skip the
  * global web-token gate and let this module answer, like isViewPath). */
 export function isUsagePath(path: string): boolean {
@@ -777,7 +824,7 @@ export function handleUsageRequest(
   // #1585: the panel opens from the last snapshot at once (refreshing behind it); never a browser or proxy cache — the
   // snapshot lives in this process, behind the same gate as every read, and goes when a request may not see it.
   getUsageSnapshot(usageForce(req, url), ctx.getActiveUsageProviderIds?.(), { allowStale: true })
-    .then(payload => json(res, 200, payload))
+    .then(payload => json(res, 200, usagePayloadForKeys(payload, usageKeysGeneration(url))))
     .catch(err => {
       ctx.logger.debug({ err }, "ai-usage fetch failed");
       json(res, 500, { error: String((err as Error)?.message ?? err) });

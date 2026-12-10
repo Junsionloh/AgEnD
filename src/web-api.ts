@@ -1,6 +1,8 @@
+import { SCENE_LIBRARY_WIRE_BYTES, type SceneAssetLibrary, type SceneAssetSuites } from "./web-scene-asset-library.js";
+import type { SceneAssetMember } from "./scene-asset-suite.js";
 import { handleRequestContactApi, type RequestContactApiHost } from "./request-contact-api.js";
 import type { RoomCaller, TestRoom } from "./test-room.js";
-import { SCENE_LIMITS, sceneView, type SceneStore } from "./web-scenes.js";
+import { SCENE_LIMITS, sceneView, type SceneMeta, type SceneStore } from "./web-scenes.js";
 import type { PackSetStore } from "./web-office-pack-sets.js";
 import { testRoomOriginLine } from "./app-message-origin.js";
 import { projectRequestContextControl, projectRequestContextNeeds, requestContextControlSnapshot, type RequestContextControlHost } from "./request-context-control-api.js";
@@ -13,7 +15,8 @@ import { buildAgentExport, parseAgentExport } from "./agent-export.js";
 import { STRUCTURED_PROFILE_BACKENDS } from "./structured-signin-transport.js";
 import { hubModeOf, hubNameOf, type HubSwitches } from "./hub-mode.js";
 import { validCredentialProfileName } from "./runtime-credential-profiles.js";
-import { MACHINE_ACCOUNT_CLIS } from "./accounts-view.js";
+import { MACHINE_ACCOUNT_CLIS, accountsViewForKeys, type AccountsView } from "./accounts-view.js";
+import { usageKeysGeneration } from "./usage/key-generation.js";
 import { CANVAS_WORKER_EXPERIMENTAL_MESSAGE } from "./web-experimental.js";
 import { MachineSlotLimitError } from "./windows-agents.js";
 import { daemonTopicMode } from "./web-only-fleet.js";
@@ -27,6 +30,7 @@ import type { SettingsExecution } from "./settings-transaction.js";
 import type { PaneContextSource } from "./pane-context-cache.js";
 import { settingsRequestExecution, settingsRequestLocalAdmin, settingsRequestRequester, settingsWrite, isSettingsReplay } from "./settings-request-capability.js";
 import { readBoundedWebBody } from "./web-body.js";
+import { hasEnhancedDialogue, MAX_SCENE_SAVE_BYTES } from "./ui/test-room-features.js";
 import type { OwnerCssStore } from "./web-owner-css-store.js";
 import { APP_ICON_MAX_BYTES, type AppIconStore } from "./web-app-icon.js";
 import { withAppIconLinks } from "./web-icons.js";
@@ -86,11 +90,12 @@ import { STRUCTURED_SIGNIN_BACKENDS } from "./structured-signin.js";
 import { isRuntimeDefaultLoginCli, type RuntimeDefaultLoginCli } from "./cli-registry.js";
 import { evaluateWebRequest, isPassiveWebRead, isSecureRequest, isWebRequestAuthorized, WEB_TOKEN_INVALID_MESSAGE, type WebGateRequest } from "./web-auth.js";
 import { dashboardOriginFor, type PreviewAvailability } from "./web-preview.js";
-import { WEB_CHAT_CARDS_OVERFLOW, catchUpWindow, newWebMessageId, parseLastEventId, webChatReplyRef, webChatReplyText, type WebChatAttachment, type WebChatHistory, type WebChatMessage, type WebChatPost, type WebSteerState } from "./web-chat-history.js";
+import { WEB_CHAT_CARDS_OVERFLOW, catchUpWindow, newWebMessageId, parseLastEventId, tickWindow, webChatReplyRef, webChatReplyText, type WebChatAttachment, type WebChatHistory, type WebChatMessage, type WebChatPost, type WebSteerState } from "./web-chat-history.js";
 import { PAGE_SHARE_LIMITS, htmlFences, htmlTitle } from "./page-share.js";
 import { attachmentDelivery, createPartFile, displayName, fileTooLargeText, INLINE_MIME, isFileId, MEDIA_RANGE_MAX, publicAttachment, removeQuietly, UPLOAD_LIMITS, UPLOAD_MAX_MS, UPLOAD_STALL_MS, UploadSniffer, uploadLimits, wellFormed, type ServedFile, type UploadEntry, type WebFileLedger } from "./web-upload.js";
 import { getAgendHome } from "./paths.js";
 import { workspaceChanges, workspaceFile, workspaceFileDiff, workspaceImage, workspaceList, workspaceRoot, WorkspaceError } from "./agent-workspace.js";
+import { AgentSecretError, SECRETS_DIR, agentSecretDeletedLine, agentSecretSavedLine, deleteAgentSecret, listAgentSecrets, saveAgentSecret } from "./agent-secrets.js";
 import { readReplyPreview, ReplyPreviewError } from "./reply-preview-files.js";
 import { REMOTE_PREVIEW_REFUSAL } from "./reply-preview-spec.js";
 import { resolveFollowSteps, type FollowStep } from "./workspace-follow.js";
@@ -298,7 +303,9 @@ const SendMessageSchema = z.object({
    * from ([App origin: …]), and the turn may act in that scene. `interaction`: an in-game gesture the host page recorded
    * with a real user activation (header X-Agend-Scene-Gesture), sent as the host's own words instead of `message`.
    */
-  scene: z.object({ session: z.string().regex(/^[0-9a-f]{32}$/), interaction: z.string().regex(/^[a-z0-9_-]{1,40}$/).optional() }).strict().optional(),
+  scene: z.object({ session: z.string().regex(/^[0-9a-f]{32}$/), interaction: z.string().regex(/^[a-z0-9_-]{1,40}$/).optional(),
+    /** The character of the agent's the person is talking to (the scene's talkCharacter switch; one its manifest declares). */
+    character: z.string().regex(/^[a-z0-9_-]{1,40}$/).optional() }).strict().optional(),
 }).strict().refine(v => v.message.trim().length > 0 || (v.attachments?.length ?? 0) > 0 || !!v.scene?.interaction, { message: "a message or at least one file", path: ["message"] });
 
 /** An instance name that is safe as one path segment (no separator, no NUL, not a dot name). */
@@ -430,6 +437,13 @@ export function broadcastToGuests(clients: Set<ServerResponse>, event: string, d
   for (const c of guests) if (!live.has(c)) clients.delete(c);     // the ones it ended (their session went)
 }
 
+/** S-351: tell the open pages the fleet status changed (one coalesced frame where the fleet offers it). */
+export function statusChanged(ctx: Pick<WebApiContext, "emitSseEvent" | "getUiStatus" | "markStatusDirty">): void {
+  if (typeof ctx.markStatusDirty === "function") ctx.markStatusDirty(); else ctx.emitSseEvent("status", ctx.getUiStatus());
+}
+/** S-354 (S-344 F4): the status for a reader that needs only a recent one (/ui/poll, the shared tick, a new stream). */
+export const recentUiStatus = (ctx: Pick<WebApiContext, "getUiStatus" | "sharedUiStatus">): unknown =>
+  typeof ctx.sharedUiStatus === "function" ? ctx.sharedUiStatus() : ctx.getUiStatus();
 export function broadcastSseEvent(
   clients: Set<ServerResponse>,
   event: string,
@@ -583,6 +597,10 @@ export interface WebApiContext extends ClaudeCredentialApi {
   signOutAccount?(backend: string, profile: unknown, confirm: unknown, by: string, machine?: AccountMachine): Promise<AccountWriteResult & { keychainLeft?: true; unverified?: true }>;
   /** #3292: Keep sign-in alive (signin-keepalive.ts): `profile` null for the CLI's default sign-in. */
   setAccountKeepAlive?(backend: unknown, profile: unknown, enabled: unknown, fallback: unknown, by: string): { ok: true } | { ok: false; error: string };
+  /** M-4298: a usage-only Claude sign-in's Keep sign-in alive switch (false: no such sign-in is offered for the profile). */
+  setUsageSigninKeepAlive?(profile: string, enabled: boolean, by: string): boolean;
+  /** M-4298: a usage-only Claude sign-in's Disconnect (false: there was none). */
+  disconnectUsageSignin?(profile: string, by: string): Promise<boolean>;
   readonly eventLog: { logActivity(event: string, sender: string, summary: string, receiver?: string, detail?: string): void; listActivity(opts?: { since?: string; limit?: number }): unknown[] } | null;
   readonly logger: { info(obj: unknown, msg?: string): void; debug(obj: unknown, msg?: string): void; error(obj: unknown, msg?: string): void };
   getInstanceDir(name: string): string;
@@ -621,6 +639,10 @@ export interface WebApiContext extends ClaudeCredentialApi {
    */
   pendingReactionsMeta?(instanceName: string): { meta: Record<string, string>; consume: () => void };
   getUiStatus(): unknown;
+  /** S-351: the status changed — one coalesced frame to every stream (FleetManager.markStatusDirty); absent: emit it now. */
+  markStatusDirty?(): void;
+  /** S-354: a status build at most ~2 s old (FleetManager.sharedUiStatus); absent: a fresh one. */
+  sharedUiStatus?(): unknown;
   /** Current owned pane reader shared with status; absent means context is unavailable. */
   getPaneContextSource?(name: string): PaneContextSource | null;
   /** The context an ACP agent reports itself (no screen to read), or null. */
@@ -630,6 +652,8 @@ export interface WebApiContext extends ClaudeCredentialApi {
   /** #1723: the same for a page of the public link (exposure `exposureId`, at `dashboardOrigin`); absent: none there. */
   publicPreviewForUi?(exposureId: string, dashboardOrigin: string): PublicPreviewForUi;
   emitSseEvent(event: string, data: unknown): void;
+  /** M-4302 P2: an answer to an agent's ask for a secret, from the person asked (FleetManager.answerSecretRequest). */
+  answerSecretRequest?(id: string, actor: { adapterId: string; userId: string }, value: unknown): Promise<{ ok: true; name: string } | { refused: "gone" | "not_for_you" | "invalid_value" | "folder" | "write" }>;
   /** The web chat's recent messages (history + SSE replay); absent in contexts that have no chat. */
   readonly webChatHistory?: WebChatHistory;
   /** #2293: the global search index (null or absent: off — web.search.enabled false — or not started). */
@@ -703,6 +727,10 @@ export interface WebApiContext extends ClaudeCredentialApi {
   readonly testRoom?: TestRoom;
   readonly scenes?: SceneStore;
   readonly packSets?: PackSetStore;
+  readonly sceneAssetLibrary?: SceneAssetLibrary;
+  readonly sceneAssetSuites?: SceneAssetSuites;
+  /** The character the agent's open person turn is with in a Test Room scene (fleet-manager.ts): undefined, no turn open. */
+  sceneTurnCharacter?(instance: string): string | null | undefined;
   /** #4657: whether an agent may be in a Test Room (exists, not hidden, its `scene` switch on). */
   testRoomAgentAllowed?(agent: string): boolean;
   /** How often a person may upload or delete a skin pack (absent: no limit). */
@@ -1321,6 +1349,11 @@ function testRoomCaller(req: IncomingMessage, url: URL, ctx: WebApiContext): Roo
  *   GET /ui/office-pack-sets → { sets: [{ id, name, members: [{pack, sha}], ok, problem? }] }
  *   POST /ui/office-pack-sets { id, name, members } → { set } | 400 { error, message }
  *   DELETE /ui/office-pack-sets/<id> → { ok }
+ *   GET /ui/office-pack-sets/<id>/repin → { changed: [{ pack, name, from, to }], deleted: [pack] }
+ *   POST /ui/office-pack-sets/<id>/repin { confirm: [{pack, sha}] } → { set, changed, deleted }
+ *     | 409 { error: "confirm" | "nothing_to_repin", message, changed, deleted } | 400 { error, message } (checkPackSet)
+ * "Use the current versions": a member whose pack was replaced is re-pinned only when the person confirmed exactly the
+ * versions they were shown; a deleted member cannot be re-pinned and stays.
  */
 function handlePackSets(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, path: string, method: string): boolean {
   const sets = ctx.packSets;
@@ -1329,7 +1362,13 @@ function handlePackSets(req: IncomingMessage, res: ServerResponse, url: URL, ctx
   const caller = testRoomCaller(req, url, ctx);
   if ("status" in caller) { json(res, caller.status, { error: caller.error }); return true; }
   const one = /^\/ui\/office-pack-sets\/([A-Za-z0-9_-]{1,40})$/.exec(path);
+  const repin = /^\/ui\/office-pack-sets\/([A-Za-z0-9_-]{1,40})\/repin$/.exec(path);
   if ((method === "GET" || method === "HEAD") && path === "/ui/office-pack-sets") { json(res, 200, { sets: sets.list() }); return true; }
+  if ((method === "GET" || method === "HEAD") && repin) {
+    const plan = sets.repinPlan(repin[1]!);
+    if (!plan) json(res, 404, { error: "pack_set_unknown" }); else json(res, 200, plan);
+    return true;
+  }
   const limited = (): boolean => {
     const allowed = ctx.officeSkinWrites ? ctx.officeSkinWrites.check(caller.person) : { ok: true as const };
     if (allowed.ok) return false;
@@ -1344,16 +1383,29 @@ function handlePackSets(req: IncomingMessage, res: ServerResponse, url: URL, ctx
     json(res, 200, { ok: true });
     return true;
   }
-  if (method !== "POST" || path !== "/ui/office-pack-sets") { json(res, 404, { error: "not found" }); return true; }
+  if (method !== "POST" || (path !== "/ui/office-pack-sets" && !repin)) { json(res, 404, { error: "not found" }); return true; }
   (async () => {
     let bytes: Buffer;
-    try { bytes = await readBoundedWebBody(req, 16 * 1024); } catch { json(res, 413, { error: "pack_set_too_large" }); return; }
+    try { bytes = await readBoundedWebBody(req, sets.writeBodyLimit()); } catch { json(res, 413, { error: "pack_set_too_large" }); return; }
     if (!permitWebContinuation(req, res, ctx)) return;
     const now = testRoomCaller(req, url, ctx);
     if ("status" in now) { json(res, now.status, { error: now.error }); return; }
     let body: unknown;
     try { body = JSON.parse(bytes.toString("utf8")); } catch { json(res, 400, { error: "Invalid JSON" }); return; }
     if (limited()) return;
+    if (repin) {
+      const confirm = body && typeof body === "object" && !Array.isArray(body) ? (body as { confirm?: unknown }).confirm : undefined;
+      const r = sets.repin(repin[1]!, confirm);
+      if (!r) { json(res, 404, { error: "pack_set_unknown" }); return; }
+      if (!r.ok) {
+        const conflict = r.error === "confirm" || r.error === "nothing_to_repin";
+        json(res, conflict ? 409 : 400, { error: r.error, message: r.message, changed: r.changed ?? [], deleted: r.deleted ?? [] });
+        return;
+      }
+      ctx.officeSkinWrites?.record(now.person);
+      json(res, 200, { set: r.set, changed: r.changed, deleted: r.deleted });
+      return;
+    }
     const r = sets.put(body);
     if (!r.ok) { json(res, 400, { error: r.error, message: r.message }); return; }
     ctx.officeSkinWrites?.record(now.person);
@@ -1371,11 +1423,76 @@ function handlePackSets(req: IncomingMessage, res: ServerResponse, url: URL, ctx
  * in the preview listener's sandboxed /scene frame.
  *   GET /ui/scenes → { scenes, limits, packSets, agents, preview }
  *   GET /ui/scenes/<id> → scene & { html }; POST /ui/scenes { id?, name, html, manifest }; DELETE /ui/scenes/<id>
- *   PUT /ui/scenes/<id>/settings { actions?, packSet? }; POST /ui/scenes/<id>/reset; GET /ui/scenes/<id>/asset?name=
- *   POST /ui/scene-sessions { scene, boot } → { session, scene, saved }
- *   GET /ui/scene-sessions/<sid>/events?after=n → { events, next } | 410
- *   POST /ui/scene-sessions/<sid>/state { data } | /activity { agent, end } | /close
+ *   PUT /ui/scenes/<id>/settings { actions?, signals?, packSet?, features? }; POST /ui/scenes/<id>/reset; GET /ui/scenes/<id>/asset?name=
+ *   POST /ui/scene-sessions { scene, boot, members? } → { session, scene, saved } (members: the agents in the room, each
+ *     one the person may bring in — the only agents the scene's signals, when on, are about)
+ *   GET /ui/scene-sessions/<sid>/events?after=n → { events, next, roster? } | 410
+ *   POST /ui/scene-sessions/<sid>/state { data } | /save { data } | /activity { agent, end } | /close
  */
+function sceneOfficeMember(ctx: WebApiContext, member: SceneAssetMember) {
+  const pack = ctx.officeSkins?.get(member.id);
+  return pack && pack.sha === member.sha && Object.keys(pack.files).length === member.files.length &&
+    member.files.every(name => Object.hasOwn(pack.files, name)) ? pack : null;
+}
+
+function sceneAssetSummary(ctx: WebApiContext, store: SceneStore, person: string, meta: SceneMeta) {
+  const suite = ctx.sceneAssetSuites?.get(store, person, meta);
+  if (suite === null) return null;
+  if (!suite) return meta.packSet ? ctx.packSets?.sceneAssets(meta.packSet) ?? null : null;
+  if (suite.catalog) {
+    const shared = ctx.sceneAssetLibrary?.matches(person, meta.id, suite.shared);
+    return { id: suite.shared.id, files: shared ? [...suite.byName.keys()] : [], missing: shared ? [] : [suite.shared.label] };
+  }
+  const members = new Set(suite.byName.values());
+  const present = new Set([...members].filter(member => sceneOfficeMember(ctx, member)));
+  return { id: suite.shared.id, files: present.has(suite.shared)
+    ? [...suite.byName].flatMap(([name, member]) => present.has(member) ? [name] : []) : [],
+    missing: [...members].filter(member => !present.has(member)).map(member => member.label) };
+}
+
+/** Private catalog imports use the existing signed-in person's scene ownership and CSRF gate. */
+function handleSceneLibrary(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext,
+  store: SceneStore, caller: RoomCaller, scene: string, version: RegExpExecArray | null, method: string): boolean {
+  const library = ctx.sceneAssetLibrary;
+  if (!library || store.meta(caller.person, scene)?.features?.assetCatalog !== true) {
+    json(res, 404, { error: "scene_library_disabled" });
+    return true;
+  }
+  try {
+    if (method === "GET" && !version) {
+      json(res, 200, { packs: library.list(caller.person, scene) }); return true;
+    }
+    if (method === "DELETE" && version) {
+      const ok = library.remove(caller.person, scene, version[2]!, version[3]!);
+      json(res, ok ? 200 : 404, ok ? { ok } : { error: "scene_asset_unknown" }); return true;
+    }
+  } catch {
+    json(res, 503, { error: "scene_library_unavailable" }); return true;
+  }
+  if (method !== "POST" || version) { json(res, 404, { error: "not found" }); return true; }
+  const release = library.acquireUpload();
+  if (!release) { json(res, 429, { error: "scene_library_busy" }); return true; }
+  void (async () => {
+    let bytes: Buffer;
+    try { bytes = await readBoundedWebBody(req, SCENE_LIBRARY_WIRE_BYTES); }
+    catch { json(res, 413, { error: "skin_too_large" }); return; }
+    if (!permitWebContinuation(req, res, ctx)) return;
+    const now = testRoomCaller(req, url, ctx);
+    if ("status" in now) { json(res, now.status, { error: now.error }); return; }
+    const meta = store.meta(now.person, scene);
+    if (now.person !== caller.person || now.handle !== caller.handle || !meta || meta.features?.assetCatalog !== true) {
+      json(res, 404, { error: "scene_library_disabled" }); return;
+    }
+    let body: unknown;
+    try { body = JSON.parse(bytes.toString("utf8")); }
+    catch { json(res, 400, { error: "Invalid JSON" }); return; }
+    const result = library.put(now.person, meta, body);
+    if (!result.ok) json(res, result.status, { error: result.error, ...("detail" in result && result.detail ? { detail: result.detail } : {}) });
+    else json(res, 200, result);
+  })().catch(() => { if (!res.writableEnded) json(res, 503, { error: "scene_library_unavailable" }); }).finally(release);
+  return true;
+}
+
 function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, path: string, method: string): boolean {
   const room = ctx.testRoom, store = ctx.scenes;
   res.setHeader("Cache-Control", "private, no-store");
@@ -1385,6 +1502,9 @@ function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx
   const SID = "([0-9a-f]{32})", SCENE = "([0-9a-f]{12})";
   const m = (re: string) => new RegExp(`^${re}$`).exec(path);
   const reading = method === "GET" || method === "HEAD";
+  const library = m(`/ui/scenes/${SCENE}/asset-library`);
+  const libraryVersion = m(`/ui/scenes/${SCENE}/asset-library/([A-Za-z0-9_-]{1,40})/([0-9a-f]{32})`);
+  if (library || libraryVersion) return handleSceneLibrary(req, res, url, ctx, store, first, (library ?? libraryVersion)![1]!, libraryVersion, method);
   const agents = () => Object.keys(ctx.fleetConfig?.instances ?? {}).filter(n => ctx.testRoomAgentAllowed?.(n) === true)
     .map(name => { const d = ctx.fleetConfig?.instances[name]?.display_name; return { name, ...(typeof d === "string" && d ? { display_name: d } : {}) }; });
   if (reading) {
@@ -1398,15 +1518,39 @@ function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx
     if (asset) {
       const meta = store.meta(first.person, asset[1]!), name = url.searchParams.get("name") ?? "";
       if (!meta) { json(res, 404, { error: "scene_unknown" }); return true; }
-      if (!meta.packSet || !ctx.packSets) { json(res, 404, { error: "unavailable", message: "This scene draws from no pack set." }); return true; }
+      const optedIn = meta.features?.assetCatalog === true || meta.features?.multiPack === true;
+      if (optedIn && url.searchParams.get("v") !== meta.sha256) {
+        json(res, 409, { error: "scene_changed" }); return true;
+      }
+      if (!optedIn && (!meta.packSet || !ctx.packSets)) {
+        json(res, 404, { error: "unavailable", message: "This scene draws from no pack set." }); return true;
+      }
       if (!name || name.length > 200) { json(res, 404, { error: "unavailable", message: "Ask for a file by its exact name." }); return true; }
-      const f = ctx.packSets.file(meta.packSet, name);
-      if (!f.ok) { json(res, 404, { error: f.error, message: f.message }); return true; }
-      res.setHeader("Content-Type", skinPictureType(f.bytes));
+      let bytes: Buffer | null = null;
+      try {
+        const suite = optedIn ? ctx.sceneAssetSuites?.get(store, first.person, meta) : undefined;
+        if (suite) {
+          const member = suite.byName.get(name);
+          if (member && suite.catalog) bytes = ctx.sceneAssetLibrary?.picture(first.person, meta.id, member, name) ?? null;
+          else if (member) {
+            const pack = sceneOfficeMember(ctx, member);
+            if (pack) bytes = ctx.officeSkins?.picture(member.id, pack.files[name]!) ?? null;
+          }
+          if (!bytes) { json(res, 404, { error: "unavailable", ...(member ? { missing: member.label } : {}) }); return true; }
+        } else if (suite !== null && meta.packSet && ctx.packSets) {
+          const file = ctx.packSets.file(meta.packSet, name);
+          if (!file.ok) { json(res, 404, { error: file.error, message: file.message }); return true; }
+          bytes = file.bytes;
+        }
+      } catch {
+        json(res, 503, { error: "unavailable" }); return true;
+      }
+      if (!bytes) { json(res, 404, { error: "unavailable" }); return true; }
+      res.setHeader("Content-Type", skinPictureType(bytes));
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
       res.writeHead(200);
-      res.end(method === "HEAD" ? undefined : f.bytes);
+      res.end(method === "HEAD" ? undefined : bytes);
       return true;
     }
     const events = m(`/ui/scene-sessions/${SID}/events`);
@@ -1424,19 +1568,28 @@ function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx
   if (method === "DELETE" && one) {
     room.settingsChanged(first.person, one[1]!, false);   // its open copies lose their leases and activities first
     const r = store.remove(first.person, one[1]!);
-    if (!r.ok) json(res, r.status, { error: r.error }); else json(res, 200, { ok: true });
+    if (!r.ok) json(res, r.status, { error: r.error });
+    else {
+      try { ctx.sceneAssetLibrary?.removeScene(first.person, one[1]!); }
+      catch { ctx.logger.error({}, "Could not remove the scene's private asset library."); }
+      json(res, 200, { ok: true });
+    }
     return true;
   }
   const settings = method === "PUT" ? m(`/ui/scenes/${SCENE}/settings`) : null;
   const reset = method === "POST" ? m(`/ui/scenes/${SCENE}/reset`) : null;
-  const sessionWrite = method === "POST" ? m(`/ui/scene-sessions/${SID}/(state|activity|close)`) : null;
+  const sessionWrite = method === "POST" ? m(`/ui/scene-sessions/${SID}/(state|activity|close|save|reply|event|dialogue)`) : null;
   const upload = method === "POST" && path === "/ui/scenes";
   const open = method === "POST" && path === "/ui/scene-sessions";
   if (!settings && !reset && !sessionWrite && !upload && !open) { json(res, 404, { error: "not found" }); return true; }
   (async () => {
     let bytes: Buffer;
-    try { bytes = await readBoundedWebBody(req, upload ? SCENE_LIMITS.htmlBytes * 2 + SCENE_LIMITS.manifestBytes + 64 * 1024 : 32 * 1024); }
-    catch { json(res, 413, { error: upload ? "scene_too_large" : "body_too_large" }); return; }
+    const saveWrite = sessionWrite?.[2] === "save";
+    const bodyLimit = upload ? SCENE_LIMITS.htmlBytes * 2 + SCENE_LIMITS.manifestBytes + 64 * 1024 :
+      saveWrite ? MAX_SCENE_SAVE_BYTES + 1024 :
+      sessionWrite?.[2] === "state" || sessionWrite?.[2] === "reply" ? room.stateRequestLimit(first, sessionWrite[1]) : 32 * 1024;
+    try { bytes = await readBoundedWebBody(req, bodyLimit); }
+    catch { json(res, 413, { error: upload ? "scene_too_large" : saveWrite ? "scene_save_too_large" : "body_too_large" }); return; }
     if (!permitWebContinuation(req, res, ctx)) return;
     const now = testRoomCaller(req, url, ctx);
     if ("status" in now) { json(res, now.status, { error: now.error }); return; }
@@ -1453,20 +1606,54 @@ function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx
     }
     if (settings) {
       if (body.packSet !== undefined && body.packSet !== null && !ctx.packSets?.get(String(body.packSet))) { json(res, 400, { error: "pack_set_unknown" }); return; }
-      const r = store.setSettings(now.person, settings[1]!, { actions: body.actions, packSet: body.packSet });
+      const r = store.setSettings(now.person, settings[1]!, { actions: body.actions, signals: body.signals, packSet: body.packSet, features: body.features, saveBytes: body.saveBytes, stateBytes: body.stateBytes });
       if (!r.ok) { json(res, r.status, { error: r.error }); return; }
       room.settingsChanged(now.person, r.value.id, r.value.actions);
       json(res, 200, sceneView(r.value)); return;
     }
     if (reset) { if (room.resetSaved(now, reset[1]!)) json(res, 200, { ok: true }); else json(res, 404, { error: "scene_unknown" }); return; }
     if (open) {
-      const r = room.open(now, body.scene, body.boot);
-      if (!r.ok) json(res, r.status, { error: r.error }); else json(res, 200, { session: r.session, scene: r.scene, saved: r.saved });
+      const r = room.open(now, body.scene, body.boot, body.members);
+      if (!r.ok) json(res, r.status, { error: r.error });
+      else {
+        const features = r.scene.features;
+        let extra = {};
+        if (features?.startupContext === true || features?.multiPack === true || features?.assetCatalog === true) {
+          try { extra = { pack: sceneAssetSummary(ctx, store, now.person, r.scene) }; }
+          catch { extra = { pack: null }; }
+        }
+        json(res, 200, { session: r.session, scene: r.scene, saved: r.saved, ...extra,
+          ...(r.roster ? { roster: r.roster } : {}),
+          ...(r.save !== undefined ? { save: r.save } : {}),
+          ...(r.scene.features?.startupContext === true || r.scene.features?.memberUpdates === true ||
+            r.scene.features?.talkOpenId === true || r.scene.features?.actionMessage === true || hasEnhancedDialogue(r.scene.features)
+            ? { members: r.members } : {}) });
+      }
       return;
     }
     const [, sid, what] = sessionWrite!;
     if (what === "close") { room.closeMine(now, sid); json(res, 200, { ok: true }); return; }
     if (what === "state") { const r = room.reportState(now, sid, body.data); if (!r) json(res, 410, { error: "session_ended" }); else json(res, 200, r); return; }
+    if (what === "save") {
+      const r = room.writeSave(now, sid, body.data);
+      if (!r.ok) json(res, r.status, { error: r.error }); else json(res, 200, { ok: true });
+      return;
+    }
+    if (what === "reply") {
+      const ok = room.receiveActionReply(now, sid, body.request, body.reply);
+      json(res, ok ? 200 : 409, { ok });
+      return;
+    }
+    if (what === "dialogue") {
+      const ok = room.canOpenDialogue(now, sid, body.agent, body.mode, body.character);
+      json(res, ok ? 200 : 403, { ok });
+      return;
+    }
+    if (what === "event") {
+      const ok = room.sceneEvent(now, sid, body.id, body.event, body.period, body.value);
+      json(res, ok ? 200 : 409, { ok });
+      return;
+    }
     const r = room.endActivity(now, sid, body.agent, body.end);
     if (!r) json(res, 400, { error: "activity" }); else json(res, 200, r);
   })().catch(err => {
@@ -1629,7 +1816,7 @@ function handleOwnerCss(req: IncomingMessage, res: ServerResponse, url: URL, ctx
     if (now.person !== first.person) { json(res, 409, { error: "owner_css_person_changed" }); return null; }
     return now.person;
   };
-  const announce = () => ctx.emitSseEvent("status", ctx.getUiStatus());   // their other devices see the new prefs rev
+  const announce = () => statusChanged(ctx);   // their other devices see the new prefs rev
   const fail = (err: unknown) => {
     ctx.logger.error({ err: (err as Error).message }, "Owner CSS request failed");
     try { json(res, 500, { error: "Owner CSS request failed" }); } catch { /* already answered */ }
@@ -1815,14 +2002,27 @@ function handleBrowserBackendSignIns(req: IncomingMessage, res: ServerResponse, 
           z.strictObject({ kind: z.enum(["code", "start_url", "region"]), value: z.string().max(4096) }),
         ]) }),
         z.strictObject({ operation: z.literal("skip"), backend: z.enum(ONBOARDING_BACKENDS as unknown as [typeof ONBOARDING_BACKENDS[number], ...typeof ONBOARDING_BACKENDS]) }),
+        // M-4274: Settings → Accounts' dialog adds to the CLIs selected now (a stale tab's whole list would undo another tab's dismiss).
+        z.strictObject({ operation: z.literal("add"), backends: z.array(z.enum(ONBOARDING_BACKENDS as unknown as [typeof ONBOARDING_BACKENDS[number], ...typeof ONBOARDING_BACKENDS])).min(1).max(ONBOARDING_BACKENDS.length) }),
+        // M-4274: Needs you's "won't use": the CLI leaves the saved checklist (skip only hides it on this page).
+        z.strictObject({ operation: z.literal("dismiss"), backend: z.enum(ONBOARDING_BACKENDS as unknown as [typeof ONBOARDING_BACKENDS[number], ...typeof ONBOARDING_BACKENDS]) }),
         z.strictObject({ operation: z.literal("cancel"), id: z.string().regex(/^[0-9a-f]{32}$/).optional(), backend: z.enum(ONBOARDING_BACKENDS as unknown as [typeof ONBOARDING_BACKENDS[number], ...typeof ONBOARDING_BACKENDS]).optional() }), z.strictObject({ operation: z.literal("refresh") }),
       ]).safeParse(body);
       if (!parsed.success) { json(res, 400, { error: "invalid_signin_action" }); return; }
       const action = parsed.data;
-      if (action.operation === "select") result = await service.select(owner, action.backends);
+      // M-4274: only a page loaded before `add` existed sends `select`: its whole list, again on every poll while its dialog is open, so it cannot tell
+      // a deliberate choice from a CLI dismissed since. It changes nothing: one naming a CLI not selected is refused (that page shows its own error
+      // line; it signs a new CLI in after a reload). It keeps re-posting each second while that dialog is open, so the refusal reads memory only:
+      // no file, no scan.
+      if (action.operation === "select") {
+        if (action.backends.some(backend => !service.snapshot(owner).selected.includes(backend))) throw new Error("invalid_signin_checklist");
+        result = await service.refresh(owner);
+      }
       else if (action.operation === "start") result = await service.begin(owner, action.backend, action.relogin === true);
       else if (action.operation === "input") result = await service.input(owner, action.id, action.revision, action.action);
       else if (action.operation === "skip") result = await service.skip(owner, action.backend);
+      else if (action.operation === "add") result = await service.add(owner, action.backends);
+      else if (action.operation === "dismiss") result = await service.dismiss(owner, action.backend);
       else if (action.operation === "cancel") result = await service.cancel(owner, action.id, action.backend);
       else result = await service.refresh(owner, true);
     }
@@ -1873,9 +2073,11 @@ function handleBackendLogin(req: IncomingMessage, res: ServerResponse, url: URL,
     if (now.handle !== first.handle) { json(res, 409, { error: "sign_in_session_changed" }); return; }
     let body: unknown; try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { json(res, 400, { error: "sign_in_json" }); return; }
     if (action === "check") {
-      const parsed = z.strictObject({ backend: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/i), profile: z.string().min(1).max(64).optional() }).safeParse(body);
+      // M-4298: `usage` (with a profile) signs in that profile's usage-only Claude login.
+      const parsed = z.strictObject({ backend: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/i), profile: z.string().min(1).max(64).optional(), usage: z.literal(true).optional() })
+        .refine(b => !b.usage || b.profile !== undefined).safeParse(body);
       if (!parsed.success) { json(res, 400, { error: "sign_in_args" }); return; }
-      json(res, 200, await logins.check(now, parsed.data.backend, parsed.data.profile));
+      json(res, 200, await logins.check(now, parsed.data.backend, parsed.data.profile, parsed.data.usage));
     } else if (action === "start") {
       const parsed = z.strictObject({ confirm: z.string().regex(/^[0-9a-f]{32}$/), tunnel: z.boolean().optional() }).safeParse(body);
       if (!parsed.success) { json(res, 400, { error: "sign_in_args" }); return; }
@@ -2073,6 +2275,42 @@ function handleAccountKeepAlive(req: IncomingMessage, res: ServerResponse, url: 
 }
 
 /**
+ * M-4298: Settings → Accounts, a setup-token profile's usage-only sign-in — `{ profile, keepAlive }` sets its Keep sign-in
+ * alive switch, `{ profile, disconnect: true }` signs it out and removes it. The gate is Keep sign-in alive's own: a
+ * signed-in admin session, asked again once the body is in. Connect is the sign-in window's (`/ui/backend-login/check`
+ * with `usage: true`).
+ */
+function handleAccountUsageSignin(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, method: string): boolean {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (method !== "POST") { json(res, 405, { error: "method_not_allowed" }); return true; }
+  const who = (): { handle: string; label: string } | { error: string; status: number } => {
+    const v = evaluateWebRequest(req as unknown as WebGateRequest, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
+    if (v.kind !== "allow") return { error: WEB_TOKEN_INVALID_MESSAGE, status: 401 };
+    if (v.via !== "session" || v.session.tier !== "admin") return { error: "accounts_need_a_local_admin", status: 403 };   // M-3278: any listener
+    return { handle: v.session.handle, label: v.session.label };
+  };
+  const first = who(); if ("error" in first) { json(res, first.status, { error: first.error }); return true; }
+  if (typeof ctx.setUsageSigninKeepAlive !== "function" || typeof ctx.disconnectUsageSignin !== "function") { json(res, 404, { error: "not_found" }); return true; }
+  (async () => {
+    let bytes: Buffer;
+    try { bytes = await readBoundedWebBody(req, 1024); } catch { json(res, 413, { error: "accounts_body_bound" }); return; }
+    if (!permitWebContinuation(req, res, ctx)) return;
+    const now = who(); if ("error" in now) { json(res, now.status, { error: now.error }); return; }
+    if (now.handle !== first.handle) { json(res, 409, { error: "accounts_session_changed" }); return; }
+    let body: unknown; try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { json(res, 400, { error: "accounts_json" }); return; }
+    const profile = z.string().min(1).max(64);
+    const parsed = z.union([z.strictObject({ profile, keepAlive: z.boolean() }), z.strictObject({ profile, disconnect: z.literal(true) })]).safeParse(body);
+    if (!parsed.success) { json(res, 400, { error: "accounts_args" }); return; }
+    const ok = "disconnect" in parsed.data
+      ? await ctx.disconnectUsageSignin!(parsed.data.profile, now.label)
+      : ctx.setUsageSigninKeepAlive!(parsed.data.profile, parsed.data.keepAlive, now.label);
+    json(res, ok ? 200 : 404, ok ? { ok: true } : { error: "usage_signin_not_found" });
+  })().catch(() => { try { json(res, 500, { error: "accounts_request_failed" }); } catch { /* response ended */ } });
+  return true;
+}
+
+/**
  * #1629 r4 §4 (r4-5): mods — a person's import (stage, then commit), uninstall and export. Every route is a signed-in
  * session's, writes an admin's: never the CLI's header token (the way an agent could reach it); M-3278: the public link's
  * sessions too, as locally. `who()` is asked first and again once a body is in.
@@ -2161,7 +2399,7 @@ function handleMods(req: IncomingMessage, res: ServerResponse, url: URL, ctx: We
     if (path === "/ui/mods/proposal/dismiss") { const r = mods.dismiss(body.instance); answer(r, { ok: true }); return; }
     if (path === "/ui/mods/commit") {
       const r = mods.commit(person, body);
-      if (r.ok) ctx.emitSseEvent("status", ctx.getUiStatus());   // themes_rev and prefs_rev moved: every page re-reads
+      if (r.ok) statusChanged(ctx);   // themes_rev and prefs_rev moved: every page re-reads
       answer(r, r.ok ? { id: r.id, applied: r.applied, ...(r.css ? { css: r.css } : {}) } : null);
       return;
     }
@@ -2667,7 +2905,7 @@ function statusTick(ctx: WebApiContext, t: { streams: Set<StatusTickStream> }): 
   if (!live.length) return;
   let status: unknown, admin: string | null = null;
   const guests = new Map<string, string>();
-  try { status = measureSyncWork("web.sseStatus", () => ctx.getUiStatus()); }
+  try { status = measureSyncWork("web.sseStatus", () => recentUiStatus(ctx)); }
   catch { return; }                                           // nothing to send this tick; the next one tries again
   const frameFor = (s: StatusTickStream): string => {
     if (!s.scope) return admin ??= `event: status\ndata: ${JSON.stringify(status)}\n\n`;
@@ -2981,31 +3219,37 @@ export function handleWebRequest(
     const history = ctx.webChatHistory;
     const after = url.searchParams.get("after");
     const fresh = after === null || after === "";              // a cursor that is not ours in shape still gets nothing
+    // S-354 (S-344 F5): the ticks that moved since the page's tick cursor; none yet, or another process's → all of them.
+    const ticksSince = history ? history.ticksSince(url.searchParams.get("ticks")) : null;
     if (guest) {
       // #2085 review: with what became the channel's after its cursor (an older row, its copy sent since), once each —
       // replayFor counts a row where it was seen (seenSeq), as for every reader (#1774).
-      json(res, 200, guestPollBody(ctx.getUiStatus(), guest.scope(), Date.now(), guest, after, () => {
+      json(res, 200, guestPollBody(recentUiStatus(ctx), guest.scope(), Date.now(), guest, after, () => {
         if (!history) return [];
         return fresh ? history.after(0) : history.replayFor(parseLastEventId(after));
-      }));
+      }, url.searchParams.get("ticks")));
       return true;
     }
+    // The ticks too, so polling never has to re-read a chat's history — that read would count as the person's
+    // activity; this poll does not (isPassiveWebRead). #1266: a reply's buttons that ended after the page saw the reply
+    // (the message itself is not sent again). #2305: the instance's reactions, likewise (a reaction is no new message).
+    // S-354: only those that moved since `ticks`, within the catch-up budget.
+    const ticks = tickWindow({
+      deliveries: history ? history.deliveries(ticksSince) : [],
+      reply_buttons: history ? history.buttonStates(ticksSince) : [],
+      reactions: history ? history.reactionStates(ticksSince) : [],
+    });
     json(res, 200, {
-      status: ctx.getUiStatus(),
+      status: recentUiStatus(ctx),
       // #2341 review: over the public link, without a summary line that names a card hidden there.
       // M-2260: the newest within the catch-up budget; `truncated` when older ones were left out (the page re-reads its
       // chats' newest history, as a reload would) — never megabytes that a slow link cannot bring in time.
       ...(() => {
         const w = catchUpWindow(history ? visibleMessages(ctx, linkRestricted(req, url, ctx), fresh ? history.after(0) : history.replayFor(parseLastEventId(after))) : []);
-        return w.truncated ? { messages: w.messages, truncated: true } : { messages: w.messages };
+        return w.truncated || ticks.truncated ? { messages: w.messages, truncated: true } : { messages: w.messages };
       })(),
-      // The ticks too, so polling never has to re-read a chat's history — that read would count as the person's
-      // activity; this poll does not (isPassiveWebRead).
-      deliveries: history ? history.deliveries() : [],
-      // #1266: a reply's buttons that ended after the page saw the reply (the message itself is not sent again).
-      reply_buttons: history ? history.buttonStates() : [],
-      // #2305: the instance's reactions, likewise (a reaction is no new message).
-      reactions: history ? history.reactionStates() : [],
+      ...ticks.ticks,
+      tickCursor: history ? history.tickCursor() : null,
       // And the fleet prompts open on the dashboard (C4): prompt events are stream-only too.
       prompts: ctx.listWebPrompts?.() ?? [],
       // #1386: "Needs you" rides the passive channels only — no endpoint of its own to poll. Over the public link,
@@ -3062,7 +3306,7 @@ export function handleWebRequest(
       }
       return value;
     });
-    const statusFrame = () => `event: status\ndata: ${JSON.stringify(guest ? guestStatus(ctx.getUiStatus(), guest.scope()) : ctx.getUiStatus())}\n\n`;
+    const statusFrame = () => { const status = recentUiStatus(ctx); return `event: status\ndata: ${JSON.stringify(guest ? guestStatus(status, guest.scope()) : status)}\n\n`; };
     res.write(`${statusFrame()}${sseClock()}`);
     // An EventSource that reconnects says what it last saw: send what it missed, before anything new.
     const lastSeen = parseLastEventId(req.headers["last-event-id"]);
@@ -3191,7 +3435,7 @@ export function handleWebRequest(
     if (typeof ctx.accountsView !== "function") { json(res, 404, { error: "not_found" }); return true; }
     void ctx.accountsView().then(view => {
       if (localAdmin()?.handle !== who.handle) { json(res, 403, { error: "accounts_need_a_local_admin" }); return; }
-      json(res, 200, view);
+      json(res, 200, accountsViewForKeys(view as AccountsView, usageKeysGeneration(url)));   // #4957: an open tab from before an upgrade
     }, err => { ctx.logger.error({ err: (err as Error).message }, "Accounts view failed"); json(res, 500, { error: "could not read the accounts" }); });
     return true;
   }
@@ -3446,6 +3690,17 @@ export function handleWebRequest(
       if (steer === null) { json(res, 200, { sent: false, reason: "not_queued" }); return; }
       json(res, 200, { sent: true, ...(steer === "idle" ? {} : { steer }) });
     })().catch((err) => { ctx.logger.error({ err }, "send-now failed"); if (!res.headersSent) json(res, 500, { error: "send-now failed" }); });
+    return true;
+  }
+
+  // M-4302 P2 (§4.2): the web chat's answer to an agent's ask — the person asked, web-verified; the id in the body.
+  if (method === "POST" && path === "/ui/secret-request") {
+    handleSecretRequestAnswer(req, res, url, ctx);
+    return true;
+  }
+  // M-4302 (docs/design/agent-secrets.md §2–§3): a secret for an agent — its own route, never /ui/send or its retry queue.
+  if ((method === "GET" && path === "/ui/secrets") || (method === "POST" && (path === "/ui/secrets" || path === "/ui/secrets/delete"))) {
+    handleAgentSecrets(req, res, url, ctx, path === "/ui/secrets/delete" ? "delete" : method === "GET" ? "list" : "save");
     return true;
   }
 
@@ -3838,7 +4093,7 @@ export function handleWebRequest(
       const r = set(who.owner, body.name);
       if (!r.ok) { json(res, r.status, { error: r.error }); return; }
       // The person's other devices read it at their next status (the prefs rev moved).
-      ctx.emitSseEvent("status", ctx.getUiStatus());
+      statusChanged(ctx);
       json(res, 200, profileBody(r.person));
     })().catch(err => {
       ctx.logger.error({ err: (err as Error).message }, "Saving the web name failed");
@@ -3929,7 +4184,7 @@ export function handleWebRequest(
       if (personal) { json(res, 403, { error: "canvas_worker_experimental", message: CANVAS_WORKER_EXPERIMENTAL_MESSAGE }); return; }
       const written = prefs.writeForViewer(now.person, parsed.patch, { onlyIfUnset: body.onlyIfUnset === true, validateEffect: () => "effects_unavailable" });
       if (!written.ok) { json(res, written.status, { error: written.error }); return; }
-      if (written.changed.length) ctx.emitSseEvent("status", ctx.getUiStatus());
+      if (written.changed.length) statusChanged(ctx);
       json(res, 200, { ...written.view, ...prefsScope(now), changed: written.changed });
     })().catch(err => {
       ctx.logger.error({ err: (err as Error).message }, "Saving web preferences failed");
@@ -3964,6 +4219,7 @@ export function handleWebRequest(
   if (path === "/ui/host-install" || path === "/ui/host-install/cancel" || HOST_CLI_PATHS.has(path)) return handleHostInstall(req, res, url, ctx, path, method);
   // #3292: before the accounts prefix — its Add pattern (`POST /ui/accounts/<backend>`) would read "keep-alive" as a backend.
   if (path === "/ui/accounts/keep-alive") return handleAccountKeepAlive(req, res, url, ctx, method);
+  if (path === "/ui/accounts/claude-usage") return handleAccountUsageSignin(req, res, url, ctx, method);
   if (handleClaudeCredentials(req, res, url, ctx)) return true;
   if (path.startsWith("/ui/accounts/")) return handleAccountWrite(req, res, url, ctx, path, method);
 
@@ -4416,7 +4672,7 @@ export function handleWebRequest(
     (async () => {
       try {
         await ctx.stopInstance(name);
-        ctx.emitSseEvent("status", ctx.getUiStatus());
+        statusChanged(ctx);
         json(res, 200, { stopped: name });
       } catch (err) {
         json(res, 500, { error: (err as Error).message });
@@ -4439,7 +4695,7 @@ export function handleWebRequest(
       try {
         await withSpawnHoldReply(async message => { held = true; json(res, 202, { held: true, message, instance: name }); },
           () => ctx.startInstance(name, config, topicMode ?? false, "fleet-topic", true));
-        ctx.emitSseEvent("status", ctx.getUiStatus());
+        statusChanged(ctx);
         if (!held) json(res, 200, { started: name });
       } catch (err) {
         if (!held) json(res, 500, { error: (err as Error).message });
@@ -4471,7 +4727,7 @@ export function handleWebRequest(
           topic = await ctx.removeInstanceAndTopic(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"), { deleteTopic: true, ...(execution ? { execution } : {}) });
         } else if (execution) await ctx.removeInstance(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"), execution);
         else await ctx.removeInstance(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"));
-        ctx.emitSseEvent("status", ctx.getUiStatus());
+        statusChanged(ctx);
         json(res, 200, { deleted: name, ...topicFields(name, topic) });
       } catch (err) {
         json(res, 500, { error: (err as Error).message });
@@ -4570,7 +4826,7 @@ export function handleWebRequest(
       try {
         await withSpawnHoldReply(async message => { held = true; json(res, 202, { held: true, message, instance: name }); },
           () => ctx.restartSingleInstance(name, { explicit: true }));
-        ctx.emitSseEvent("status", ctx.getUiStatus());
+        statusChanged(ctx);
         if (!held) json(res, 200, { restarted: name });
       } catch (err) {
         const status = (err as Error).message.includes("not found") ? 404 : 500;
@@ -4610,7 +4866,7 @@ export function handleWebRequest(
         if (error) {
           json(res, 400, { error });
         } else {
-          ctx.emitSseEvent("status", ctx.getUiStatus());
+          statusChanged(ctx);
           json(res, 200, result);
         }
       } catch (err) {
@@ -5468,6 +5724,125 @@ async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ct
   }
 }
 
+/** M-4302 §2: a secret's body — a name and up to 4000 characters, with room for JSON escapes; nothing bigger is read. */
+const SECRET_BODY_MAX = 16 * 1024;
+/** M-4302 §2: a page's repeat of a save (its answer lost) is that save, for ten minutes — never a second "exists". */
+const SECRET_REPEAT_MS = 10 * 60_000;
+const secretSavesByServer = new WeakMap<WebApiContext, Map<string, { at: number; answer: Promise<[number, Record<string, unknown>]> }>>();
+/**
+ * M-4302 (docs/design/agent-secrets.md §2–§3): list, save or delete an agent's secrets. Who: a web-verified admin
+ * session (on this computer, the LAN, or a link the policy lets verify) — never a guest, an unverified session, the CLI's
+ * header token or a non-admin. The value is read once from a body of at most 16 KiB and goes only to the saver: never
+ * into an answer, a log, the chat's history, the channel, the search index or the receipt. The agent gets one line
+ * (its name and path), delivered as the person, the line being all any of those keep.
+ */
+function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, op: "list" | "save" | "delete"): void {
+  const arrival = webAuthorityOf(req, url, ctx);
+  const answer = (status: number, body: Record<string, unknown>) => { if (!res.headersSent && !res.destroyed) json(res, status, body); };
+  void (async () => {
+    let body: Record<string, unknown> = {};
+    if (op !== "list") {
+      // Any failure here is answered with a fixed word: the body (the value) is never logged, echoed or kept.
+      let raw: unknown;
+      try { raw = JSON.parse((await readBoundedWebBody(req, SECRET_BODY_MAX)).toString("utf8")); }
+      catch { answer(400, { error: "invalid_body" }); return; }
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) { answer(400, { error: "invalid_body" }); return; }
+      body = raw as Record<string, unknown>;
+    }
+    const instance = op === "list" ? url.searchParams.get("instance") ?? "" : body.instance;
+    if (typeof instance !== "string" || !instance) { answer(400, { error: "instance required" }); return; }
+    if (guestRequestOf(req)) { answer(403, { error: "secret_not_allowed" }); return; }
+    const cfg = ctx.fleetConfig?.instances && Object.hasOwn(ctx.fleetConfig.instances, instance) ? ctx.fleetConfig.instances[instance] : undefined;
+    if (!cfg) { answer(404, { error: "not_found" }); return; }
+    // §5: a Windows agent's folder has no owner-only mode, and a remote machine's folder is not here.
+    if (cfg.runtime === "windows" || (cfg as { machine_id?: unknown }).machine_id) { answer(404, { error: "secret_not_supported" }); return; }
+    const { authority } = op === "list" ? webAuthorityOf(req, url, ctx, instance) : confirmAfterBody(arrival, webAuthorityOf(req, url, ctx, instance));
+    if (authority.kind !== "web-verified") { answer(403, { error: "secret_not_verified" }); return; }
+    const person = webPersonOf(req, url, ctx);
+    if (!person) { answer(401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
+    let root: string;
+    try { root = (await workspaceRoot(String(cfg.working_directory ?? "").replace(/^~(?=$|\/)/, process.env.HOME ?? "~"), getAgendHome())).root; }
+    catch { answer(404, { error: "secret_no_folder" }); return; }
+    if (op === "list") { answer(200, { secrets: await listAgentSecrets(root), folder: join(root, SECRETS_DIR) }); return; }
+    const refused = (err: unknown) => {
+      const code = err instanceof AgentSecretError ? err.code : "write";
+      return [code === "exists" ? 409 : code === "not_found" ? 404 : code === "invalid_name" || code === "invalid_value" ? 400 : 500, { error: `secret_${code}` }] as [number, Record<string, unknown>];
+    };
+    const tell = async (line: string): Promise<boolean> => {
+      // The same delivery and the same receipt as a web chat message, holding only the line.
+      const syncAdapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
+      const groupId = ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? "");
+      const topicId = cfg.topic_id;
+      const ts = new Date().toISOString(), messageId = newWebMessageId();
+      const payload = { type: "fleet_inbound", content: line, targetSession: instance,
+        meta: { chat_id: groupId ? String(groupId) : "", message_id: messageId, user: person.name, user_id: person.userId, ts,
+          thread_id: topicId != null ? String(topicId) : "", source: "web", adapter_id: syncAdapter?.id } };
+      let delivered: boolean | void = false;
+      try {
+        delivered = ctx.deliverHumanToInstance
+          ? await ctx.deliverHumanToInstance(instance, payload, webHumanOrigin(false, authority, webIdentityOf(req, url, ctx), false, webSessionHandleOf(req, url, ctx)), line, { stillCurrent: () => true })
+          : await ctx.deliverToInstance(instance, payload, { stillCurrent: () => true });
+      } catch { delivered = false; }
+      ctx.eventLog?.logActivity("message", person.name, line.slice(0, 200), instance);
+      ctx.emitSseEvent("message", { instance, sender: person.name, role: "user", text: line, ts, messageId, ...(person.bound ? { from: person.voterKey } : {}) });
+      return delivered !== false;
+    };
+    if (op === "delete") {
+      try { await deleteAgentSecret(root, body.name); } catch (err) { answer(...refused(err)); return; }
+      const told = await tell(agentSecretDeletedLine(person.name, body.name as string));
+      answer(200, { deleted: true, told }); return;
+    }
+    const clientId = typeof body.clientId === "string" && body.clientId.length <= 100 ? body.clientId : "";
+    let secretSaves = secretSavesByServer.get(ctx);
+    if (!secretSaves) secretSavesByServer.set(ctx, secretSaves = new Map());
+    const now = Date.now();
+    for (const [k, v] of secretSaves) if (now - v.at > SECRET_REPEAT_MS) secretSaves.delete(k);
+    const key = clientId ? `${person.key}\0${instance}\0${clientId}` : "";
+    const seen = key ? secretSaves.get(key) : undefined;
+    if (seen) { const [status, out] = await seen.answer; answer(status, out); return; }
+    const value = body.value; body.value = undefined;
+    const save = (async (): Promise<[number, Record<string, unknown>]> => {
+      let saved: { name: string; path: string };
+      try { saved = await saveAgentSecret(root, body.name, value, { replace: body.replace === true }); } catch (err) { return refused(err); }
+      const told = await tell(agentSecretSavedLine(person.name, saved.name, saved.path));
+      return [200, { saved: true, name: saved.name, path: saved.path, told }];
+    })();
+    if (key) secretSaves.set(key, { at: now, answer: save });
+    const [status, out] = await save;
+    if (key && status !== 200) secretSaves.delete(key);
+    answer(status, out);
+  })().catch(() => answer(500, { error: "secret_write" }));
+}
+
+/**
+ * M-4302 P2 (docs/design/agent-secrets.md §4.2): `{ id, value }` — the answer to an agent's ask, from the web person it
+ * names (the session's own account, web-verified). Read once from a body of at most 16 KiB; the value goes to the fleet's
+ * saver only: never into an answer, a log or an event. The agent is told by the fleet (a notice with the path).
+ */
+function handleSecretRequestAnswer(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext): void {
+  const arrival = webAuthorityOf(req, url, ctx);
+  const answer = (status: number, body: Record<string, unknown>) => { if (!res.headersSent && !res.destroyed) json(res, status, body); };
+  void (async () => {
+    let raw: unknown;
+    try { raw = JSON.parse((await readBoundedWebBody(req, SECRET_BODY_MAX)).toString("utf8")); }
+    catch { answer(400, { error: "invalid_body" }); return; }
+    if (!permitWebContinuation(req, res, ctx)) return;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { answer(400, { error: "invalid_body" }); return; }
+    const body = raw as Record<string, unknown>;
+    if (!ctx.answerSecretRequest) { answer(404, { error: "secret_request_gone" }); return; }
+    if (guestRequestOf(req)) { answer(403, { error: "secret_not_allowed" }); return; }
+    const { authority } = confirmAfterBody(arrival, webAuthorityOf(req, url, ctx));
+    if (authority.kind !== "web-verified") { answer(403, { error: "secret_not_verified" }); return; }
+    const person = webPersonOf(req, url, ctx);
+    if (!person) { answer(401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
+    const out = await ctx.answerSecretRequest(String(body.id ?? ""), { adapterId: "web", userId: person.userId }, body.value);
+    body.value = undefined;
+    if ("ok" in out) { answer(200, { saved: true, name: out.name }); return; }
+    answer(out.refused === "gone" ? 410 : out.refused === "not_for_you" ? 403 : out.refused === "invalid_value" ? 400 : 500, { error: `secret_request_${out.refused}` });
+  })().catch(() => answer(500, { error: "secret_request_write" }));
+}
+
 function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebApiContext): void {
   const arrival = webAuthorityOf(req, new URL(req.url ?? "/", "http://localhost"), ctx);   // #1939 §3: again after the body
   let body = "";
@@ -5500,7 +5875,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // #4567/#4657: from the person's own Test Room scene — their own current scene session, an agent that may be in a
       // Test Room, within their input limit; never a command. An interaction is the host's own words, and only with the
       // host page's gesture header (it sends one only after a real user activation in the visible, focused page).
-      let room: { caller: RoomCaller; sid: string; gesture?: string; origin: string } | null = null;
+      let room: { caller: RoomCaller; sid: string; gesture?: string; origin: string; character?: string } | null = null;
       let sent = given;
       if (fromScene) {
         const caller = testRoomCaller(req, new URL(req.url ?? "/", "http://localhost"), ctx);
@@ -5509,8 +5884,19 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
         if (attachments.length || replyTo) { json(res, 400, { error: "scene_text_only" }); return; }
         if (fromScene.interaction !== undefined && req.headers["x-agend-scene-gesture"] !== "1") { json(res, 403, { error: "gesture" }); return; }
         if (fromScene.interaction === undefined && /^\s*\//.test(given)) { json(res, 400, { error: "scene_no_commands" }); return; }
+        // Checked before the input is counted: a character the scene does not declare, or with its switch off, sends nothing.
+        const meta = ctx.testRoom.sceneOf(caller, fromScene.session);
+        const character = meta && fromScene.character !== undefined ? ctx.testRoom.character(meta, fromScene.character) : null;
+        if (fromScene.character !== undefined && !character) { json(res, meta ? 400 : 410, { error: meta ? "character" : "session_ended" }); return; }
+        // talkCharacter: while the agent's turn on a person's message is open, a message to another of its characters (or
+        // to none) waits — its replies are filed by that turn's character (fleet-manager.ts), never by a later message's.
+        if (meta?.features?.talkCharacter === true) {
+          const busy = ctx.sceneTurnCharacter?.(instance);
+          if (busy !== undefined && busy !== (character?.id ?? null)) { json(res, 409, { error: "character_busy" }); return; }
+        }
         const admitted = ctx.testRoom.admitInput(caller, fromScene.session, instance);
         if (!admitted.ok) { json(res, admitted.status, { error: admitted.error }); return; }
+        const who = character ? { character: character.id } : {};
         if (fromScene.interaction !== undefined) {
           const gesture = ctx.testRoom.interaction(admitted.scene, fromScene.interaction);
           if (!gesture) { json(res, 400, { error: "interaction" }); return; }
@@ -5518,8 +5904,8 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
           // What the agent is told; the dialogue never shows it. In its place the page draws the host's own line, a narration
           // in the person's language ("（你對米娜做了「摸頭」）"), from the session's "line" event (test-room.ts), and a copy from
           // the history after a reload is matched by this exact sentence (AGENT_GESTURE in ui/fleet-test-room.js): keep them in step.
-          room = { caller, sid: fromScene.session, gesture: gesture.label, origin: testRoomOriginLine(admitted.scene.name, gesture.label) };
-        } else room = { caller, sid: fromScene.session, origin: testRoomOriginLine(admitted.scene.name) };
+          room = { caller, sid: fromScene.session, gesture: gesture.label, origin: testRoomOriginLine(admitted.scene.name, gesture.label, character?.label), ...who };
+        } else room = { caller, sid: fromScene.session, origin: testRoomOriginLine(admitted.scene.name, undefined, character?.label), ...who };
       }
       // #4145: this fleet's sign-in access token pasted here is hidden before it goes anywhere (the agent, the chat's
       // history, the topic's copy, the activity log), and taken back at once — a new one goes privately.
@@ -5748,7 +6134,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // stream's copy) — a Retry then gets this messageId, never a second delivery.
       acceptedId = messageId;
       // #4657: the single-turn lease waits under this message id for the turn it starts (test-room.ts).
-      if (room) { ctx.testRoom?.delivered(room.caller, room.sid, instance, messageId); if (room.gesture) ctx.testRoom?.line(room.caller, room.sid, instance, room.gesture, messageId); }
+      if (room) { ctx.testRoom?.delivered(room.caller, room.sid, instance, messageId); if (room.gesture) ctx.testRoom?.line(room.caller, room.sid, instance, room.gesture, messageId, room.character); }
       reactions.consume();
       settleEcho?.(true);
       settleClassicEcho?.(true);
@@ -5764,7 +6150,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       ctx.eventLog?.logActivity("message", person.name, (message || `[${files.length} file(s)]`).slice(0, 200), instance);
       // #1920: the account that wrote it (a guest sees its own); channel-visible once its copy was sent (above).
       ctx.emitSseEvent("message", { instance, sender: person.name, role: "user", retryOwner: person.voterKey, text: message, ts, attachments: files.map(publicAttachment), messageId, ...(person.bound ? { from: person.voterKey } : {}),
-        ...(quoted ? { replyTo: webChatReplyRef(quoted) } : {}), ...(clientId ? { clientId } : {}), ...(steerMark ? { steer: steerMark } : {}) });
+        ...(quoted ? { replyTo: webChatReplyRef(quoted) } : {}), ...(clientId ? { clientId } : {}), ...(steerMark ? { steer: steerMark } : {}), ...(room?.character ? { character: room.character } : {}) });
       json(res, 200, { sent: true, messageId, ...(steerMark ? { steer: steerMark } : {}), ...(room?.gesture ? { gesture: room.gesture } : {}) });
     } catch {
       // A failure after the agent has it is no failed send: the page is told it went (a Retry would only find it).
@@ -6107,7 +6493,7 @@ function shellOwnerCss(ctx: AppShellContext, mode: AppShellMode, viewer: PrefsVi
  * `hub_member.enabled` (over the public link, an admin session's only: M-3278). `hub` is only the Hub listener's own workspace page
  * (serveHubWorkspaceShell). Nothing otherwise: no Hub UI is drawn and no Hub module loads.
  */
-function hubBodyAttrs(req: IncomingMessage, ctx: AppShellContext): string {
+export function hubBodyAttrs(req: IncomingMessage, ctx: AppShellContext): string {   // exported for M-4292's tests
   // alpha.6 user report: the mark read the parsed FleetConfig, which never has `hub_member` — a saved switch (or one in the
   // file at start) never marked the page, so Connect to a Hub never loaded. It reads what the runtime reads: the raw file.
   let config: HubSwitches = null;
@@ -6123,19 +6509,25 @@ function hubBodyAttrs(req: IncomingMessage, ctx: AppShellContext): string {
   // learned in this process, never by reading a Hub session across origins. Never over the public link.
   let groups = false;
   try { groups = ctx.hubGroupPermissions?.() === true; } catch { groups = false; }
+  // M-4292: `setup` is the AgEnD computer's own host session, or (over the fixed link only) its verified admin —
+  // FleetManager.hubLinkHostSession; never the temporary link, an unverified session or a guest.
+  // Over a gateway, only an owner the link gate made (`overLink`) marks the cards.
   let setup = false;
-  try { setup = !!ctx.hubSetupSession?.(req); } catch { /* unavailable authority never offers setup */ }
+  try {
+    const owner = ctx.hubSetupSession?.(req) as { overLink?: unknown } | null | undefined;
+    setup = !!owner && (!gatewayRequestContext(req) || !!owner.overLink);
+  } catch { /* unavailable authority never offers setup */ }
   return member + (groups && !gatewayRequestContext(req) ? ' data-hub-groups="1"' : "")
-    + (setup && !gatewayRequestContext(req) ? ' data-hub-setup="1"' : "")
-    + (setup && !gatewayRequestContext(req) && typeof ctx.hubDirectorySettings === "function"
+    + (setup ? ' data-hub-setup="1"' : "")
+    + (setup && typeof ctx.hubDirectorySettings === "function"
       && !!(config as { hub?: { hubId?: unknown } } | null)?.hub?.hubId ? ' data-hub-directory-settings="1"' : "")
-    + (setup && !gatewayRequestContext(req) && typeof ctx.hubDirectoryNotices === "function"
+    + (setup && typeof ctx.hubDirectoryNotices === "function"
       && !!(config as { hub?: { hubId?: unknown } } | null)?.hub?.hubId ? ' data-hub-directory-notices="1"' : "")
     // M-2901 (#3428): Settings → Hub's "Hub address" card, for the same host owner on a fleet whose Hub is set up.
-    + (setup && !gatewayRequestContext(req) && typeof ctx.hubWebAddress === "function"
+    + (setup && typeof ctx.hubWebAddress === "function"
       && !!(config as { hub?: { hubId?: unknown } } | null)?.hub?.hubId ? ' data-hub-web-address="1"' : "")
     // #3429: Settings → Hub's "Fleet connection address" card, for the same host owner on a fleet whose Hub is set up.
-    + (setup && !gatewayRequestContext(req) && typeof ctx.hubMemberAddress === "function"
+    + (setup && typeof ctx.hubMemberAddress === "function"
       && !!(config as { hub?: { hubId?: unknown } } | null)?.hub?.hubId ? ' data-hub-member-address="1"' : "");
 }
 function guestBodyAttrs(ctx: AppShellContext, owner: WebAccount, attr: (v: string | null | undefined) => string): string {

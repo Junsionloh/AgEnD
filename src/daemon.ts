@@ -42,7 +42,7 @@ import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, unlink
 import { COMPACT_WATCH_TIMEOUT_MS, launchIdentity } from "./compact-watch.js";
 import { TurnWatch } from "./dispatcher-liveness.js";
 import { KIRO_COMPACT_PANE_LINES, KiroCompactPaneFollower } from "./kiro-compact-pane.js";
-import { clearKiroSessionProof, proveKiroSessionId, recordKiroSessionProof } from "./kiro-session-proof.js";
+import { proveKiroSessionId } from "./kiro-session-proof.js";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { ensureInstanceDir } from "./private-dir.js";
@@ -81,6 +81,8 @@ import { isCrossInstanceVisibility } from "./cross-instance-notice.js";
 import { ContextGuardian } from "./context-guardian.js";
 import { IpcServer } from "./channel/ipc-bridge.js";
 import { daemonBudgetMs } from "./channel/ipc-timeouts.js";
+import { connectorsOnlyStatus, writeConnectorsOnlyStatus, type ConnectorsOnlyStatus } from "./agend-connectors-only.js";
+import { CONNECTOR_CALL_TOOL, CONNECTOR_HUB_REFUSAL } from "./connector-tools.js";
 import { MessageBus } from "./channel/message-bus.js";
 import type { RequestContextLocalTurns, RequestContextRuntimeOwner, RequestContextTurnSnapshot } from "./request-context-turns.js";
 import { captureRequestContextCall, type RequestContextLocalCall } from "./request-context-call.js";
@@ -97,7 +99,7 @@ import { answerRemoteCard, type RemoteCardAction, type RemoteCardOutcome } from 
 import type { Pane, PaneHost, PaneObservation, PaneOutputEvent, PaneOutputEventName } from "./pane-port.js";
 import { tmuxPaneHost } from "./tmux-pane-host.js";
 import { buildFleetInstructions, INBOUND_HEADER_RULE } from "./instructions.js";
-import { formatHumanInboundMessage, prepareDeliveryWire, steerInboundEnvelope, btwInboundEnvelope,
+import { formatHumanInboundMessage, prepareDeliveryWire, steerInboundEnvelope, btwInboundEnvelope, signInRedeliveryEnvelope,
   humanBodyHash, humanOwnerObjectId, type HumanReceiptAttempt, type HumanWriteMode, type HumanPositiveTag } from "./human-delivery-receipts.js";
 import type { FleetInstructionsParams } from "./instructions.js";
 import {
@@ -178,7 +180,7 @@ const WEB_THEME_IPC: Readonly<Record<string, string>> = Object.freeze({
 });
 /** The largest picture any slot may take (a card slot's ceiling; the fleet checks the limit in force): read no more. */
 const WEB_THEME_ASSET_MAX_BYTES = ASSET_UPLOAD_MAX_BYTES;
-const CROSS_INSTANCE_TOOLS = new Set(["hub_policy", "hub_offer_policy", "hub_set_intro", "hub_room_status", "hub_room_list", "hub_room_post", "hub_room_history", "hub_room_members", "hub_people_search", "send_to_instance", "broadcast", "list_instances", "start_instance", "restart_instance", "create_instance", "delete_instance", "replace_instance", "request_information", "delegate_task", "report_result", "delivery_status", "describe_instance"]);
+const CROSS_INSTANCE_TOOLS = new Set(["hub_policy", "hub_offer_policy", "hub_set_intro", "hub_room_status", "hub_room_list", "hub_room_post", "hub_room_history", "hub_room_members", "hub_people_search", "send_to_instance", "broadcast", "list_instances", "start_instance", "restart_instance", "create_instance", "delete_instance", "replace_instance", "request_information", "delegate_task", "report_result", "delivery_status", "describe_instance", CONNECTOR_CALL_TOOL]);
 const SCHEDULE_TOOLS = new Set(["create_schedule", "list_schedules", "update_schedule", "delete_schedule"]);
 const DECISION_TOOLS = new Set(["post_decision", "list_decisions", "update_decision"]);
 const TASK_TOOL = "task";
@@ -1706,12 +1708,18 @@ export class Daemon extends EventEmitter {
   /** Since when (monotonic) the `answeredByAgend` dialog now on screen has been withheld from the interaction state. */
   private agendAnswerGrace: { key: string; since: number } | null = null;
   private acceptedInstanceSnapshot: InstanceStateSnapshot | null = null;
-  private lastClaudeInput?: ClaudePromptObservation;
+  /**
+   * M-4268: the safety notice owed to the agent after AgEnD answered No for it. It stays owed until it is pasted (or may have
+   * been): a newer prompt or a delivered message does not settle it, as the agent would otherwise believe the person refused.
+   */
   private pendingDialogNotice: {
     text: string;
     label: string;
     dialog: string;
-    answeredAt: number;
+    /** Monotonic time of the No, for the age logged when the notice waits. */
+    answeredMono: number;
+    /** M-4270: each reason a scan could not deliver is logged once per notice, not every 5 s. */
+    loggedReasons: Set<string>;
     current: () => boolean;
   } | null = null;
   /** Generation/signature fence for safety dialogs while their screen is still visible. */
@@ -1929,6 +1937,39 @@ export class Daemon extends EventEmitter {
     const hold = this.refusedClaudeSession;
     return hold && hold.generation === this.spawnGeneration ? { since: hold.since } : null;
   }
+
+  /**
+   * M-4293: Claude recorded that this CLI's sign-in ended (`error: "authentication_failed"`, 2.1.340: "Login reached its
+   * time limit · Please run /login"): its own record, not pane text. The CLI holds its login in memory, so only a new CLI
+   * (the restart after a sign-in) or an answer from the model (a /login in its own pane) ends it. While it holds,
+   * deliveries wait (authFailureUnresolved), and Needs you offers Connect account even where no pause can land (General).
+   */
+  private claudeSignInLost: { generation: number; since: number } | null = null;
+
+  claudeSignInLostIssue(): { since: number } | null {
+    const hold = this.claudeSignInLost;
+    return hold && hold.generation === this.spawnGeneration ? { since: hold.since } : null;
+  }
+
+  /**
+   * M-4293: the last message AgEnD submitted to an idle Claude CLI of this spawn that no output has answered yet: what a
+   * sign-in record right after it swallowed. Kept as AgEnD wrote it (never read back from the transcript).
+   */
+  private lastIdleSubmission: {
+    generation: number; at: number; marker: string; content: string; wire: string; meta: Record<string, string>;
+    /** A redelivery's own record (its id and count), and when the message first arrived. */
+    redeliveryOf?: string; redeliveries: number; firstAt: number;
+    /** The record a sign-in failure made of it, if one did. */
+    heldAs?: string;
+  } | null = null;
+
+  /** M-4293: a redelivery after sign-in older than this is not sent again; it is marked not delivered. */
+  static readonly SIGNIN_HELD_MAX_AGE_MS = 24 * 60 * 60_000;
+  /** M-4293: a sign-in failure recorded this long after a submission is not that submission's. */
+  static readonly SIGNIN_SWALLOW_WINDOW_MS = 5 * 60_000;
+  /** M-4293: while the hold lasts, kept messages are checked this often for the 24-hour limit. */
+  static readonly SIGNIN_HELD_SWEEP_MS = 10 * 60_000;
+  private signInHeldSweep: ReturnType<typeof setInterval> | null = null;
 
   private staleAuth: { generation: number; since: number } | null = null;
   /** One login-screen auth report per spawn — the screen persists across polls. */
@@ -2420,9 +2461,181 @@ export class Daemon extends EventEmitter {
       notice: quotaPausedLine("Claude", "usage", claudeResetTime(when)) });
   }
 
+  /**
+   * M-4293: an idle submission is about to be written: remembered until output answers it, so a sign-in failure recorded
+   * right after it can hold it for the next CLI. Claude Code on a local pane only (the record is judged from its
+   * transcript file); anything else forgets the previous one.
+   */
+  private noteIdleSubmission(backend: string, marker: string | null | undefined, wire: string,
+    track: { content: string; meta: Record<string, string>; id?: string; redeliveries?: number }): void {
+    if (backend !== "claude-code" || this.nativePaneLifecycle || !marker || !wire.startsWith(marker)) { this.lastIdleSubmission = null; return; }
+    const at = Date.now();
+    const firstAt = Number(track.meta.signin_held_at);
+    this.lastIdleSubmission = {
+      generation: this.spawnGeneration, at, marker, content: track.content, wire, meta: track.meta,
+      ...(track.id ? { redeliveryOf: track.id } : {}), redeliveries: track.redeliveries ?? 0,
+      firstAt: Number.isSafeInteger(firstAt) && firstAt > 0 && firstAt <= at ? firstAt : at,
+    };
+  }
+
+  /**
+   * M-4293: Claude's own record that this CLI's sign-in ended. Holds deliveries for this CLI, and keeps the message it
+   * swallowed — the idle submission no output answered — as a hand-off record whose transcript checkpoint is the end of
+   * the file now: the next CLI (after the sign-in) reads on from there, finds it not taken, and redelivers it once
+   * (#3030's reconciliation). Never read back from the transcript: what is kept is what AgEnD wrote.
+   */
+  private noteClaudeSignInLost(at: number | null): void {
+    if (!this.isClaudeCodeBackend() || this.nativePaneLifecycle || this.deliveryWritesStopping) return;
+    const generation = this.spawnGeneration;
+    if (at !== null && this.lastSpawnAt > 0 && at < this.lastSpawnAt) return;   // an older CLI's record, read on resume
+    this.beginSignInHold("Claude recorded that its sign-in ended — deliveries wait until the account is connected again");
+    const idle = this.lastIdleSubmission;
+    // The record belongs to that submission: written from 5 s before it (clock skew) to 5 min after it.
+    if (!idle || idle.generation !== generation || idle.heldAs
+      || (at !== null && (at < idle.at - 5_000 || at > idle.at + Daemon.SIGNIN_SWALLOW_WINDOW_MS))) return;
+    const id = this.keepForSignIn(idle, true);
+    if (id) idle.heldAs = id;
+  }
+
+  /** M-4293: this CLI's hold starts (once per CLI): deliveries wait, Needs you asks to connect the account. */
+  private beginSignInHold(why: string): void {
+    if (!this.claudeSignInLostIssue()) {
+      this.claudeSignInLost = { generation: this.spawnGeneration, since: Date.now() };
+      this.logger.warn(why);
+      this.emit("signin_lost", { name: this.name, lost: true });
+      this.armSignInHeldSweep();
+    }
+    this.authFailureUnresolved = true;
+  }
+
+  /**
+   * M-4296: keep-alive's read-only look found this agent's Claude sign-in ended while it sat idle (its CLI has not tried
+   * the login yet, so it recorded nothing): the same hold as Claude's own record, so the next message waits instead of
+   * being written into a CLI that would drop it. It ends as that one does — a new CLI (the restart after Connect
+   * account) or an answer from the model. False when this is not a local Claude Code pane.
+   */
+  holdForEndedSignIn(): boolean {
+    if (!this.isClaudeCodeBackend() || this.nativePaneLifecycle || this.deliveryWritesStopping) return false;
+    this.beginSignInHold("Keep-alive found this agent's sign-in ended — deliveries wait until the account is connected again");
+    return true;
+  }
+
+  /** M-4293: the first message held in this sign-in episode (its person is told once in the topic). */
+  private signInHeldTold: number | null = null;
+
+  /**
+   * M-4293: keep one message for after the sign-in, as a hand-off record whose transcript checkpoint is the end of the
+   * file now (the next CLI reads on from there and finds it not taken), and tell its sender. `swallowed`: the CLI took
+   * it and did nothing; otherwise it was held before any write. Returns the record id, or null when none could be kept.
+   */
+  private keepForSignIn(message: { marker: string; content: string; wire: string; meta: Record<string, string>; redeliveryOf?: string; redeliveries: number; firstAt: number },
+    swallowed: boolean): string | null {
+    const path = this.transcriptMonitor?.currentPath?.() ?? null;
+    if (!path) { this.logger.warn("Could not keep a message for after the sign-in: no transcript file"); return null; }
+    let offset: number;
+    try { offset = statSync(path).size; }
+    catch (err) { this.logger.warn({ err }, "Could not keep a message for after the sign-in: transcript unreadable"); return null; }
+    const { signin_held_at: _held, ...meta } = message.meta;
+    const entry: QueuedHandoff = {
+      id: message.redeliveryOf ?? randomUUID(), marker: message.marker, backend: "claude-code", path, offset,
+      content: message.content, meta, wire: message.wire, holder: this.handoffHolder(), createdAt: message.firstAt,
+      redeliveries: message.redeliveries, signInHeldAt: message.firstAt,
+    };
+    try {
+      for (const old of this.handoffStore().put(entry)) this.logger.warn({ handoff: old.id, createdAt: old.createdAt }, "Queued hand-off record dropped: too many on record");
+    } catch (err) {
+      this.logger.warn({ err }, "Could not keep a message for after the sign-in");
+      return null;
+    }
+    this.logger.warn({ handoff: entry.id, swallowed }, "Message kept for after the sign-in; it is sent again once the account is connected");
+    const since = this.claudeSignInLost?.since ?? null;
+    const first = since !== null && this.signInHeldTold !== since;
+    if (first) this.signInHeldTold = since;
+    const status = channelStatus(meta);
+    this.emit("signin_held", {
+      name: this.name, first, swallowed,
+      ...(meta.from_instance ? { fromInstance: meta.from_instance } : {}),
+      ...(meta.delivery_id ? { deliveryId: meta.delivery_id } : {}),
+      ...(status ? { status } : {}),
+    });
+    return entry.id;
+  }
+
+  /**
+   * M-4293: the model answered in this same CLI (a /login in its own pane): the sign-in works again. The hold ends, and
+   * a message this CLI kept is sent again now (the next CLI would never come for it).
+   */
+  /**
+   * M-4293: the 24-hour promise holds while nobody reconnects: what this CLI kept is checked on a timer, not only when a
+   * new CLI or an answer comes. Records a gone CLI left are the next CLI's reconciliation's.
+   */
+  private armSignInHeldSweep(): void {
+    if (this.signInHeldSweep) return;
+    this.signInHeldSweep = setInterval(() => this.sweepSignInHeld(), Daemon.SIGNIN_HELD_SWEEP_MS);
+    this.signInHeldSweep.unref?.();
+  }
+
+  private disarmSignInHeldSweep(): void {
+    if (this.signInHeldSweep) { clearInterval(this.signInHeldSweep); this.signInHeldSweep = null; }
+  }
+
+  /** M-4293: this CLI's kept messages past 24 hours are marked not delivered (their senders told). */
+  private sweepSignInHeld(): void {
+    let mine: QueuedHandoff[];
+    try { mine = this.handoffStore().list().filter(e => e.signInHeldAt !== undefined && e.holder === this.handoffHolder()); }
+    catch (err) { this.logger.warn({ err }, "Could not read the queued hand-off records"); return; }
+    for (const entry of mine) if (Date.now() - entry.signInHeldAt! > Daemon.SIGNIN_HELD_MAX_AGE_MS) this.expireSignInHeld(entry, "age");
+    if (!this.claudeSignInLostIssue() && !mine.length) this.disarmSignInHeldSweep();
+  }
+
+  /**
+   * M-4293: a kept message that is not sent again: its delivery (when it had one) moves to not delivered — Needs you
+   * lists it and its sender is told — and the record is settled. `age`: past 24 hours; `limit`: sent again too often;
+   * `unverifiable`: after the sign-in its transcript could not be read, so sending it could send it twice.
+   */
+  private expireSignInHeld(entry: QueuedHandoff, why: "age" | "limit" | "unverifiable"): void {
+    const deliveryId = entry.meta.delivery_id;
+    if (deliveryId) {
+      const reason = why === "age" ? "not delivered: the AI account was signed out, and it was not connected again within 24 hours"
+        : why === "limit" ? "not delivered: it was sent again after each sign-in, but the AI account was still signed out each time"
+          : "not delivered: the AI account was signed out, and after it was connected again AgEnD couldn't tell whether the agent had already seen it, so it wasn't sent again to avoid a duplicate";
+      try { this.deliveryOutbox?.markNotDelivered?.(deliveryId, this.name, reason); }
+      catch (err) { this.logger.warn({ err, deliveryId }, "Could not mark a kept message not delivered"); }
+    }
+    this.settleQueuedHandoff(entry, why === "unverifiable" ? "unverifiable" : "not-taken", `signin-held-${why}`);
+  }
+
+  private endClaudeSignInLost(): void {
+    if (!this.claudeSignInLostIssue()) return;
+    this.claudeSignInLost = null;
+    if (!this.staleAuthIssue()) this.authFailureUnresolved = false;
+    this.logger.info("Claude answered again — its sign-in works; deliveries resume");
+    this.emit("signin_lost", { name: this.name, lost: false });
+    let mine: QueuedHandoff[];
+    try { mine = this.handoffStore().list().filter(e => e.signInHeldAt !== undefined && e.holder === this.handoffHolder()); }
+    catch (err) { this.logger.warn({ err }, "Could not read the queued hand-off records"); return; }
+    for (const entry of mine) this.redeliverSignInHeld(entry, this.handoffHolder(), this.deliveryEpoch);
+  }
+
+  /** M-4293: one kept message, sent again with its note — or, once too old, marked not delivered. */
+  private redeliverSignInHeld(entry: QueuedHandoff, holder: string, epoch: number): "redelivered" | "expired" | "skipped" {
+    const firstAt = entry.signInHeldAt ?? entry.createdAt;
+    if (Date.now() - firstAt > Daemon.SIGNIN_HELD_MAX_AGE_MS) { this.expireSignInHeld(entry, "age"); return "expired"; }
+    if (entry.redeliveries >= QUEUED_HANDOFF_MAX_REDELIVERIES) { this.expireSignInHeld(entry, "limit"); return "expired"; }
+    const next: QueuedHandoff = { ...entry, holder, redeliveries: entry.redeliveries + 1 };
+    try { this.handoffStore().put(next); }
+    catch (err) { this.logger.warn({ err, handoff: entry.id }, "Could not update a queued hand-off record; not redelivered now"); return "skipped"; }
+    // Never a fresh receipt: the person's receipt was settled by the first write.
+    const { human_receipt_id: _r, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, ...meta } = entry.meta;
+    this.pushChannelMessage(entry.content, { ...meta, handoff_redelivery: entry.id,
+      handoff_redeliveries: String(next.redeliveries), handoff_holder: next.holder, signin_held_at: String(firstAt) }, undefined, epoch);
+    return "redelivered";
+  }
+
   /** #2822: Claude recorded a failed API call. */
-  private noteClaudeApiError(text: string, status: number | null, errorKind: string | null = null): void {
+  private noteClaudeApiError(text: string, status: number | null, errorKind: string | null = null, at: number | null = null): void {
     const seq = ++this.transcriptEventSeq;
+    if (errorKind === "authentication_failed") { this.noteClaudeSignInLost(at); return; }
     if (errorKind === "billing_error" || (status === 400 && Daemon.CREDIT_BALANCE_LOW.test(text))) {
       this.emit("pty_error", { name: this.name, type: "quota", action: "pause", message: "Insufficient API credits", notice: quotaPausedLine("Claude", "api_credits") });
       return;
@@ -2440,6 +2653,15 @@ export class Daemon extends EventEmitter {
   }
 
   /** #2822: Claude produced output (text or a tool call): the model answers again, so a hold ends. */
+  /**
+   * M-4293: the model answered in the main conversation (never a sidechain, a subagent or a synthetic record): what AgEnD
+   * submitted was taken up, and a sign-in that had ended works again.
+   */
+  private noteClaudeAnswer(): void {
+    this.lastIdleSubmission = null;
+    this.endClaudeSignInLost();
+  }
+
   private noteClaudeOutput(): void {
     ++this.transcriptEventSeq;
     if (!this.usageLimitHold) return;
@@ -2448,14 +2670,12 @@ export class Daemon extends EventEmitter {
     this.emit("usage_hold", { name: this.name, held: false });
   }
 
-  /** #2822: a prompt reached Claude (recorded in its transcript). */
-  private noteClaudePrompt(prompt?: ClaudePromptObservation): void {
+  /**
+   * #2822: a prompt reached Claude (recorded in its transcript). M-4268: it leaves a pending safety notice owed — a queued
+   * message Claude takes the moment the denial interrupts the turn is still no answer to that denial.
+   */
+  private noteClaudePrompt(_prompt?: ClaudePromptObservation): void {
     ++this.transcriptEventSeq;
-    if (prompt?.fromNewInput) this.lastClaudeInput = prompt;
-    const pending = this.pendingDialogNotice;
-    if (pending && prompt?.fromNewInput && (prompt.at === null || prompt.at >= pending.answeredAt)) {
-      this.pendingDialogNotice = null;
-    }
   }
 
   /**
@@ -2523,7 +2743,8 @@ export class Daemon extends EventEmitter {
    * is still live and stays.
    */
   clearSuspectedAuthFailure(): boolean {
-    if (this.staleAuthIssue()) return false;
+    // M-4293: a probe that reads the credentials file cannot speak for a CLI that holds an ended login in memory.
+    if (this.staleAuthIssue() || this.claudeSignInLostIssue()) return false;
     this.unverifiedAuthMatch = null;
     if (!this.authFailureUnresolved && !this.loginScreenReported) return false;
     this.authFailureUnresolved = false;
@@ -3293,15 +3514,16 @@ export class Daemon extends EventEmitter {
   ): Promise<void> {
     const track = verdict.trackHandoff;
     if (!track) return;
+    const backend = this.config.backend ?? this.backend?.binaryName ?? "";
+    const marker = durableAttempt ? `[agend-delivery-id:${durableAttempt.deliveryId}]`
+      : humanVerificationId ? verdict.humanReceipt?.marker ?? `[agend-human-id:${humanVerificationId}]` : roomContextInputMarker(track.meta);
+    if (!handingOff) this.noteIdleSubmission(backend, marker, formatted, track);
     if (!handingOff && !track.id) {
       // An earlier attempt of this delivery was a hand-off; this one is an idle submission.
       if (verdict.handoff) this.dropQueuedHandoff(verdict);
       return;
     }
-    const backend = this.config.backend ?? this.backend?.binaryName ?? "";
     if (!["claude-code", "codex"].includes(backend)) return;
-    const marker = durableAttempt ? `[agend-delivery-id:${durableAttempt.deliveryId}]`
-      : humanVerificationId ? verdict.humanReceipt?.marker ?? `[agend-human-id:${humanVerificationId}]` : roomContextInputMarker(track.meta);
     if (!marker || !formatted.startsWith(marker)) return;
     let found: { path?: string; offset?: number; runtime?: RuntimeTranscriptReference } | null = verdict.transcriptCheckpoint ?? null;
     if (!found) {
@@ -3335,6 +3557,12 @@ export class Daemon extends EventEmitter {
    */
   private afterTrackedWrite(meta: Record<string, string>, verdict: DeliveryVerdict, sent: boolean, deliveryEpoch: number): void {
     try {
+      // M-4293: a submission that never reached the pane was swallowed by nothing — the outbox still owns it.
+      const idle = this.lastIdleSubmission;
+      if (idle && idle.meta === verdict.trackHandoff?.meta && !sent && !verdict.paneWriteStarted) {
+        this.lastIdleSubmission = null;
+        if (idle.heldAs) this.handoffStore().remove(idle.heldAs);
+      }
       // A stale epoch with writes still allowed is a cancel (the person's); a stop fences writes too, and keeps records.
       const cancelled = !this.isDeliveryEpochCurrent(deliveryEpoch) && !this.deliveryWritesStopping;
       if (verdict.handoff) {
@@ -3465,6 +3693,13 @@ export class Daemon extends EventEmitter {
       try { current = this.handoffStore().get(entry.id); } catch { current = undefined; }
       if (!current || current.holder !== entry.holder || current.redeliveries !== entry.redeliveries) continue;
       if (markerConsumed(kind as TranscriptMarkerKind)) { taken++; this.settleQueuedHandoff(entry, "taken", `restart-transcript:${kind}`); continue; }
+      // M-4293: a message a sign-in failure swallowed: its checkpoint is after that failure, so "not taken" is read from
+      // there. Sent again with its note — or, once too old, marked not delivered.
+      if (entry.signInHeldAt !== undefined) {
+        if (kind === "unavailable") { unverifiable++; this.expireSignInHeld(entry, "unverifiable"); continue; }
+        if (this.redeliverSignInHeld(entry, holder, epoch) === "redelivered") redelivered++; else unverifiable++;
+        continue;
+      }
       if (kind === "unavailable" || entry.redeliveries >= QUEUED_HANDOFF_MAX_REDELIVERIES) {
         unverifiable++;
         this.settleQueuedHandoff(entry, "unverifiable", kind === "unavailable" ? "restart-transcript:unavailable" : "redelivery-limit");
@@ -3930,21 +4165,7 @@ export class Daemon extends EventEmitter {
       log: (msg, data) => this.logger.info(data ?? {}, msg) });
     this.startupAdmission?.();
 
-    // Strategy A: always start fresh Claude window (MCP server has no reconnection)
-    // Kill any existing window from previous run
-    const windowIdFile = join(this.instanceDir, "window-id");
-    if (existsSync(windowIdFile)) {
-      const savedId = readFileSync(windowIdFile, "utf-8").trim();
-      if (savedId) {
-        const oldTmux = this.paneHost.bind(this.tmuxSessionName, savedId);
-        if (await oldTmux.isWindowAlive()) {
-          this.startupAdmission?.();
-          await this.checkpointSessionId(); this.startupAdmission?.();
-          await oldTmux.killWindow(); this.startupAdmission?.();
-          this.logger.info({ savedId }, "Killed old tmux window for fresh start");
-        }
-      }
-    }
+    await this.retireSavedTmuxWindow();
 
     const resumed = await this.spawnClaudeWindow(); this.startupAdmission?.();
     this.isNewSession = !resumed;
@@ -4022,10 +4243,11 @@ export class Daemon extends EventEmitter {
         // show only elapsed time than to leave a stale "Bash: npm test" on screen.
         this.publishActivity(null);
       });
-      this.transcriptMonitor.on("api_error", (text: string, status: number | null, _at: number | null, errorKind: string | null) =>
-        this.noteClaudeApiError(text, status, errorKind));
+      this.transcriptMonitor.on("api_error", (text: string, status: number | null, at: number | null, errorKind: string | null) =>
+        this.noteClaudeApiError(text, status, errorKind, at));
       this.transcriptMonitor.on("system_informational", (text: string, at: number | null) => this.noteClaudeInformational(text, at));
       this.transcriptMonitor.on("user_prompt", (prompt?: ClaudePromptObservation) => this.noteClaudePrompt(prompt));
+      this.transcriptMonitor.on("model_answer", () => this.noteClaudeAnswer());
       this.transcriptMonitor.on("assistant_text", (text: string) => {
         this.noteClaudeOutput();
         this.logger.debug({ text: text.slice(0, 200) }, "Claude response");
@@ -4261,11 +4483,14 @@ export class Daemon extends EventEmitter {
    * force-restarted: see that constant for why staying mute costs more.
    */
   private armMcpRestartWhenIdle(): void {
-    if (this.mcpRestartPending) return;
+    // S-352 F9: a frozen daemon (paused, stopped, respawning) drops a revival request, as freezeRuntimeMonitors does:
+    // the respawn brings a fresh MCP server. A request kept pending while frozen blocked every later arm after wake.
+    if (this.mcpRestartPending || this.runtimeMonitorsFrozen) return;
     this.mcpRestartPending = true;
     this.mcpRestartStaleTimer = setTimeout(() => {
       this.mcpRestartStaleTimer = null;
-      if (!this.mcpRestartPending || this.runtimeMonitorsFrozen) return;
+      if (this.runtimeMonitorsFrozen) { this.clearMcpRestartRequest(); return; }
+      if (!this.mcpRestartPending) return;
       this.fireMcpRestartRequest("stale_timeout");
     }, Daemon.MCP_RESTART_MAX_WAIT_MS);
     this.mcpRestartStaleTimer.unref?.();
@@ -4330,7 +4555,8 @@ export class Daemon extends EventEmitter {
       this.mcpRestartGraceTimer = null;
       const committed = this.mcpRestartGraceTrigger ?? trigger;
       this.mcpRestartGraceTrigger = null;
-      if (!this.mcpRestartPending || this.runtimeMonitorsFrozen) return;
+      if (this.runtimeMonitorsFrozen) { this.clearMcpRestartRequest(); return; }   // S-352 F9
+      if (!this.mcpRestartPending) return;
       if (this.mcpRestartCancelledByRecovery(committed)) return;
       if (this.mcpServerAlive().alive) {
         this.logger.info({ trigger: committed }, "MCP revival restart stood down — replacement came up during the grace window");
@@ -5295,8 +5521,6 @@ export class Daemon extends EventEmitter {
               if (stale()) return;
               const keyScreen = this.nativePaneLifecycle ? await pollTmux.capturePane() : currentPane;
               if (stale() || !Daemon.dialogMatches(dialog, keyScreen)) return;
-              const answeredAt = Date.now();
-              const previousInput = this.lastClaudeInput;
               let sent = false;
               if (SPECIAL_KEYS.has(key)) {
                 sent = await (this.nativePaneLifecycle ? pollTmux.sendSpecialKey(key as "Enter" | "Escape" | "Up" | "Down" | "Right" | "Left", undefined, { kind: "dialog", screen: keyScreen }) : pollTmux.sendSpecialKey(key as "Enter" | "Escape" | "Up" | "Down" | "Right" | "Left"));
@@ -5307,15 +5531,17 @@ export class Daemon extends EventEmitter {
               }
               // M-4044: the last key was accepted: a one-time answer is spent at once — before the stale check and any
               // wait, so a freeze or a stale poll cannot leave it authorized, whatever the screen does next.
-              if (sent && keyIndex === dialog.keys.length - 1) { try { dialog.onAnswered?.(); } catch { /* bookkeeping never breaks the poller */ } }
+              if (sent && keyIndex === dialog.keys.length - 1) this.noteDialogAnswered(dialog);
               if (stale()) return;
               if (sent && keyIndex === dialog.keys.length - 1) {
                 answered = true;
                 const notice = dialog.postDismissNotice;
-                const input = this.lastClaudeInput;
-                if (notice?.retryAfterDismissal
-                  && (input === previousInput || (input?.at != null && input.at < answeredAt))) {
-                  this.pendingDialogNotice = { ...notice, dialog: dialog.description, answeredAt, current: () => !stale() };
+                // M-4268: owed whatever input arrived around the key: one notice per denial episode (a second denial
+                // while one is owed replaces it; the text is the same).
+                if (notice?.retryAfterDismissal) {
+                  this.pendingDialogNotice = {
+                    ...notice, dialog: dialog.description, answeredMono: performance.now(), loggedReasons: new Set(), current: () => !stale(),
+                  };
                 }
               }
               if (!sent) {
@@ -5419,12 +5645,30 @@ export class Daemon extends EventEmitter {
     const retire = () => {
       if (this.pendingDialogNotice === notice) this.pendingDialogNotice = null;
     };
-    if (!notice.current()) { retire(); return; }
+    if (!notice.current()) {
+      retire();
+      this.logger.warn({ dialog: notice.dialog, reason: "pane-replaced" }, "Safety dialog notice dropped");
+      return;
+    }
     const current = () => this.pendingDialogNotice === notice && notice.current();
+    const ageMs = () => Math.round(performance.now() - notice.answeredMono);
+    // M-4270: a busy pane fails every scan for the same reason: say it once per notice. The notice has no age bound, as
+    // dropping it would leave the agent believing the person refused: a late delivery is logged with its age instead.
+    const logOnce = (reason: string, fields: Record<string, unknown> = {}) => {
+      // A paste that may have gone through is its own outcome: never folded into an earlier failure of the same reason.
+      const key = fields.mayHavePasted ? `${reason}:may-have-pasted` : reason;
+      if (notice.loggedReasons.has(key)) return;
+      notice.loggedReasons.add(key);
+      if (reason === "composer-not-empty") {
+        this.logger.info({ dialog: notice.dialog, reason, ageMs: ageMs() }, "Safety dialog notice waiting for an empty input box");
+      } else {
+        this.logger.warn({ dialog: notice.dialog, reason, ageMs: ageMs(), ...fields }, "Safety dialog notice follow-up failed");
+      }
+    };
     try {
       if (await this.transcriptMonitor?.pollIncrement() === false) return;
     } catch {
-      if (current()) this.logger.warn({ dialog: notice.dialog, reason: "transcript-read-failed" }, "Safety dialog notice follow-up failed");
+      if (current()) logOnce("transcript-read-failed");
       return;
     }
     if (!current()) return;
@@ -5452,7 +5696,9 @@ export class Daemon extends EventEmitter {
       const input = this.inputRegion(pane);
       reason = "composer-unreadable";
       if (!input) return false;
-      if (input.text.trim() || input.collapsedPastes || input.queued) { retire(); return false; }
+      // M-4268: a draft or queued text in the box waits its turn: the notice stays owed and a later scan pastes it.
+      reason = "composer-not-empty";
+      if (input.text.trim() || input.collapsedPastes || input.queued) return false;
       reason = "paste-failed";
       return true;
     };
@@ -5461,8 +5707,9 @@ export class Daemon extends EventEmitter {
         mayHavePasted = outcome === "possibly-sent";
       });
     } finally {
-      if (current() && !submitted) {
-        this.logger.warn({ dialog: notice.dialog, reason, mayHavePasted }, "Safety dialog notice follow-up failed");
+      if (current() && !submitted) logOnce(reason, { mayHavePasted });
+      if ((submitted || mayHavePasted) && notice.loggedReasons.size) {
+        this.logger.info({ dialog: notice.dialog, ageMs: ageMs(), submitted }, "Safety dialog notice delivered after a wait");
       }
       if (submitted || mayHavePasted) retire();
     }
@@ -5536,7 +5783,8 @@ export class Daemon extends EventEmitter {
           // entry per pattern per recovery.
           if (seen > 0) this.lastErrorCount.set(Daemon.errorPatternKey(ep), seen);
         }
-        this.authFailureUnresolved = false;
+        // M-4293: a ready prompt is no repair for a CLI whose sign-in ended (Claude's own record): it still holds.
+        if (!this.claudeSignInLostIssue()) this.authFailureUnresolved = false;
         this.clearErrorRecoveryGate();
         this.logger.info({ downtime_s: downtime }, "PTY error recovered — agent is ready again");
         this.emit("pty_recovered", { name: this.name, downtime_s: downtime });
@@ -7414,7 +7662,7 @@ export class Daemon extends EventEmitter {
       this.pauseReconfirmAuth = false;
       // An unreadable pane keeps the pause: when in doubt, stop feeding a CLI
       // that may be unable to answer (42512a46).
-      if (reconfirm && pane !== undefined && !this.authErrorAtPaneBottom(pane)) {
+      if (reconfirm && pane !== undefined && !this.authErrorAtPaneBottom(pane) && !this.claudeSignInLostIssue()) {
         this.authFailureUnresolved = false;
         this.logger.warn({ state: snapshot.state },
           "Deferred auth pause dropped: the auth-error text is no longer at the bottom of the pane at the end of the turn, "
@@ -7931,11 +8179,46 @@ export class Daemon extends EventEmitter {
       this.logger.warn({ err }, "Hub answer turn end could not be saved; a restart reads it as a turn that ends at its first idle edge");
     }
   }
+  /**
+   * M-4279: the async subagents a Hub answer turn launched (Claude's "Async agent launched", by tool_use id). The turn may
+   * end before they do — an agent hands a screenshot to a subagent and yields — and that end must not settle the question
+   * as unanswered: the fleet is told `background` and keeps it answerable. The first turn end after they all finished
+   * settles it (hub_question_background_ended), as do a new CLI, the next Hub question, or HUB_BACKGROUND_MAX_MS.
+   * Deliveries are not held for it: the answer turn itself ends as before. In memory only (a new daemon ends it).
+   */
+  private hubBackground: { correlationId: string; running: Set<string>; deferred: boolean; timer: ReturnType<typeof setTimeout> | null; doneAt: number; pending?: boolean } | null = null;
+  static readonly HUB_BACKGROUND_MAX_MS = 15 * 60_000;
+  private noteHubBackground(phase: "started" | "ended", call: string): void {
+    if (phase === "ended") {
+      const bg = this.hubBackground;
+      if (bg?.running.delete(call) && bg.running.size === 0) bg.doneAt = performance.now();
+      return;
+    }
+    // A launch inside the answer turn, or in a later turn while the question still waits on earlier background work.
+    const cid = this.hubAnswerTurn?.correlationId ?? (this.hubBackground?.deferred ? this.hubBackground.correlationId : undefined);
+    if (!cid) return;
+    if (this.hubBackground?.correlationId !== cid) {
+      this.settleHubBackground("next-question");
+      this.hubBackground = { correlationId: cid, running: new Set(), deferred: false, timer: null, doneAt: 0 };
+    }
+    this.hubBackground!.running.add(call);
+  }
+  /** The question's background wait is over: if its turn already ended, the fleet may now settle it as unanswered. */
+  private settleHubBackground(reason: "follow-up-turn" | "launch" | "next-question" | "cap"): void {
+    const bg = this.hubBackground;
+    if (!bg) return;
+    if (bg.timer) clearTimeout(bg.timer);
+    this.hubBackground = null;
+    if (!bg.deferred) return;
+    this.logger.info({ correlationId: bg.correlationId, reason, stillRunning: bg.running.size }, "Hub question's background work settled");
+    this.broadcastFleetMessage({ type: "hub_question_background_ended", correlationId: bg.correlationId });
+  }
   private hubAnswerTurnBegins(correlationId: string | undefined, contactLimit = true, answerOnly = false): void {
     if (correlationId !== undefined && this.hubAnswerTurn?.correlationId === correlationId) return; // a retried write
     this.resolveUnknownHubAnswerTurn();   // written into the idle pane: whatever might have run is over
     this.endHubAnswerTurn();
     if (correlationId === undefined) return;
+    this.settleHubBackground("next-question");   // a new Hub question supersedes the wait (not any other input)
     // Throws when the turn cannot be recorded: the question is then not written, and its delivery fails (reported).
     this.setHubAnswerTurn({ correlationId, contactLimit, answerOnly, sawWorking: false, restored: false, startedAt: Date.now() });
     this.broadcastFleetMessage({ type: "hub_question_input", correlationId, contactLimit });
@@ -7950,7 +8233,15 @@ export class Daemon extends EventEmitter {
     const turn = this.hubAnswerTurn;
     if (!turn || expectedCid!==undefined&&turn.correlationId!==expectedCid) return;
     this.setHubAnswerTurn(null);
-    this.broadcastFleetMessage({ type: "hub_question_turn_ended", correlationId: turn.correlationId });
+    // M-4279: the turn left async subagents running: the question stays answerable until they finish (see hubBackground).
+    const bg = this.hubBackground, background = bg?.correlationId === turn.correlationId && (bg.running.size > 0 || bg.pending === true);
+    if (bg && background) {
+      bg.deferred = true;
+      bg.timer ??= setTimeout(() => this.settleHubBackground("cap"), Daemon.HUB_BACKGROUND_MAX_MS);
+      bg.timer.unref?.();
+      this.logger.info({ correlationId: turn.correlationId, running: bg.running.size }, "Hub answer turn ended with background work running: the question stays answerable");
+    } else if (bg?.correlationId === turn.correlationId) this.settleHubBackground("follow-up-turn");
+    this.broadcastFleetMessage({ type: "hub_question_turn_ended", correlationId: turn.correlationId, ...(background ? { background: true } : {}) });
   }
   /**
    * Lumen #4420 R2-A: a turn taken up from the record outlives nothing but the pane it ran in. A launch that starts a new
@@ -7958,6 +8249,7 @@ export class Daemon extends EventEmitter {
    */
   private settleHubAnswerTurnAtLaunch(reattached: boolean): void {
     if (reattached) return;
+    this.settleHubBackground("launch");                  // a new CLI: the old one's subagents are gone
     if (this.hubAnswerTurn?.restored) this.endHubAnswerTurn();
     this.resolveUnknownHubAnswerTurn();
   }
@@ -7965,7 +8257,8 @@ export class Daemon extends EventEmitter {
   private hubAnswerTurnStateMessage(): Record<string, unknown> {
     const turn = this.hubAnswerTurn;
     if (!turn && this.hubAnswerTurnUnknown) return { type: "hub_question_turn_state", correlationId: null, unknown: true };
-    return { type: "hub_question_turn_state", correlationId: turn?.correlationId ?? null, ...(turn ? { contactLimit: turn.contactLimit } : {}) };
+    return { type: "hub_question_turn_state", correlationId: turn?.correlationId ?? null, ...(turn ? { contactLimit: turn.contactLimit } : {}),
+      ...(this.hubBackground?.deferred ? { background: this.hubBackground.correlationId } : {}) };
   }
 
   /** M-3239: Claude's and Codex's transcripts tell each tool call and answer; their pane's spinner alone is not a turn. */
@@ -7996,6 +8289,7 @@ export class Daemon extends EventEmitter {
     if (this.hubAnswerTurn?.restored) this.endHubAnswerTurn();
     if (this.turnEndTimer) return;
     const roomGeneration=this.roomConversationState?this.roomConversationGeneration():null,roomInputEpoch=this.hubRoomInputEpoch;
+    const idleAt = performance.now();
     this.turnEndTimer = setTimeout(() => {
       this.turnEndTimer = null;                                        // a working edge before this cancels it: the turn went on
       const turn = this.turnWatch.end();
@@ -8008,8 +8302,17 @@ export class Daemon extends EventEmitter {
       // or, taken up again after a daemon restart, on the first idle edge.
       const hubTurn = this.hubAnswerTurn;
       const guardedHub=this.turnReplyGuard?.snapshot()?.target?.hubRoute;
-      if (hubTurn?.sawWorking && (realWork || hubTurn.restored || hubTurn.failed) && guardedHub?.correlationId!==hubTurn.correlationId) this.endHubAnswerTurn();
+      if (hubTurn?.sawWorking && (realWork || hubTurn.restored || hubTurn.failed) && guardedHub?.correlationId!==hubTurn.correlationId) {
+        // M-4279: a subagent that finished after this idle edge (inside the settle wait) starts a turn of its own next.
+        const bg = this.hubBackground;
+        if (bg?.correlationId === hubTurn.correlationId && bg.doneAt > idleAt) bg.pending = true;
+        this.endHubAnswerTurn();
+      }
       else if (!hubTurn) this.resolveUnknownHubAnswerTurn();   // an unreadable record: the pane is idle now, nothing runs
+      // M-4279: a turn that really worked after the question's background work all finished (its notification came in).
+      // The idle edge must come after the last notification: the yielding turn's own edge settles nothing.
+      const bg = this.hubBackground;
+      if (!hubTurn && realWork && bg?.deferred && bg.running.size === 0 && idleAt > bg.doneAt) this.settleHubBackground("follow-up-turn");
       if(!guardedHub&&turn&&realWork&&roomGeneration&&roomGeneration===this.roomConversationGeneration()&&roomInputEpoch===this.hubRoomInputEpoch)
         this.broadcastFleetMessage({type:"hub_room_turn_ended",generation:roomGeneration,turn:`${this.hubRoomTurnBoot}:${++this.hubRoomTurnSequence}`});
       if (!turn || turn.messaged || !turn.text.trim() || !this.turnEvidence()) return;
@@ -8030,6 +8333,21 @@ export class Daemon extends EventEmitter {
         this.unavailableCodexModel = { model, since: Date.now(), generation };
       }
     });
+    monitor.on("codex_reviewer_override", (reviewer: string) => {
+      if ((monitor !== this.transcriptMonitor && monitor !== this.roomModelMonitor)
+          || generation !== this.spawnGeneration || this.runtimeMonitorsFrozen || this.startupAborted) return;
+      this.noteCodexReviewerOverride(reviewer);
+    });
+  }
+
+  /** M-4299: once per launch, tell the person that a managed setting sends this agent's approvals to automatic review. */
+  private codexReviewerNoticeEpoch: string | null = null;
+  private noteCodexReviewerOverride(reviewer: string): void {
+    const epoch = `${this.spawnGeneration}:${this.launchAttempt}`;
+    if (this.codexReviewerNoticeEpoch === epoch) return;
+    this.codexReviewerNoticeEpoch = epoch;
+    this.logger.warn({ reviewer }, "Codex approvals reviewer overridden by a managed setting");
+    this.emit("backend_launch_warning", { name: this.name, message: t("codex.reviewer_overridden") });
   }
 
   private async startRoomModelMonitor(): Promise<void> {
@@ -8166,6 +8484,7 @@ export class Daemon extends EventEmitter {
     monitor.on("tool_use", (name: string, input: unknown) => { if (mine()) { this.hubRoomTranscriptActivity++;this.turnWatch.tool(name, input, Date.now()); this.reportTurnActivity(); } });
     monitor.on("tool_result", () => { if (mine()) { this.hubRoomTranscriptActivity++;this.turnWatch.result(Date.now()); this.reportTurnActivity(); } });
     monitor.on("assistant_text", (text: string) => { if (mine()) { this.hubRoomTranscriptActivity++;this.turnWatch.text(text, Date.now()); this.reportTurnActivity(); } });
+    monitor.on("background_task", (phase: "started" | "ended", call: string) => { if (mine()) this.noteHubBackground(phase, call); });
     return monitor;
   }
 
@@ -9021,7 +9340,9 @@ export class Daemon extends EventEmitter {
   /** Stop every runtime poller/watcher while preserving IPC and daemon state. */
   private freezeRuntimeMonitors(): void {
     this.cancelCapacityNudge("the instance was stopped, paused or respawned");
+    this.disarmSignInHeldSweep();   // M-4293: what it kept is the next CLI's reconciliation's
     this.runtimeMonitorsFrozen = true;
+    if (this.pendingDialogNotice) this.logger.warn({ dialog: this.pendingDialogNotice.dialog, reason: "monitors-stopped" }, "Safety dialog notice dropped");
     this.pendingDialogNotice = null;
     this.launchFenceEpoch++;
     this.hubContactAdmissions?.clear();
@@ -9738,7 +10059,11 @@ export class Daemon extends EventEmitter {
       return;
     }
 
-    const formatted = this.formatInboundMessage(content, meta);
+    // M-4293: a message a sign-in failure swallowed, sent again: it says so, with when it first arrived.
+    const signInHeldAt = Number(meta.signin_held_at);
+    const formatted = meta.handoff_redelivery && Number.isSafeInteger(signInHeldAt) && signInHeldAt > 0
+      ? signInRedeliveryEnvelope(this.formatInboundMessage(content, meta), signInHeldAt, !meta.from_instance)
+      : this.formatInboundMessage(content, meta);
 
     // Serialize deliveries: each message waits for the previous to complete,
     // and each waits for the CLI to be idle before pasting. Messages are never
@@ -9975,7 +10300,7 @@ export class Daemon extends EventEmitter {
     const settleGeneration = this.spawnGeneration;
     const settleFence = this.launchFenceEpoch;
     if (cancelled()) return false;
-    if (this.refuseBlockedDelivery(verdict, status)) return false;
+    if (this.refuseBlockedDelivery(verdict, status, formatted)) return false;
 
     let windowId = this.getWindowId();
 
@@ -10117,7 +10442,7 @@ export class Daemon extends EventEmitter {
         // here (startup dismissal needs this lock) — back out and redo the
         // delivery from the top, where the settle wait runs again outside it.
         if (!settledClean || settleGeneration !== this.spawnGeneration || this.spawning) return "spawn-started";
-        if (this.refuseBlockedDelivery(verdict, status)) return false;
+        if (this.refuseBlockedDelivery(verdict, status, formatted)) return false;
         // The Fleet arms the in-memory restriction immediately and confirms its
         // durable write before this pane's final readiness check and first paste.
         if (opts?.hubContactAdmission && !hubContactCurrent) {
@@ -11021,6 +11346,20 @@ export class Daemon extends EventEmitter {
   private static heldReasonOf(dialog: RuntimeDialog, pane: string): Record<string, unknown> {
     try { return dialog.heldReason?.(pane) ?? {}; } catch { return {}; }
   }
+  /**
+   * The last of a dialog's keys was accepted: its Log-tab line (RuntimeDialog.answerLog, read first), then its own
+   * bookkeeping (onAnswered). Neither ever breaks the poller.
+   */
+  private noteDialogAnswered(dialog: RuntimeDialog): void {
+    let logged: { event: string; detail: Record<string, unknown> } | null = null;
+    if (dialog.answerLog) { try { logged = { event: dialog.answerLog.event, detail: dialog.answerLog.detail() }; } catch { logged = { event: dialog.answerLog.event, detail: {} }; } }
+    try { dialog.onAnswered?.(); } catch { /* bookkeeping never breaks the poller */ }
+    if (logged) {
+      this.logger.info({ dialog: dialog.description, ...logged.detail }, `Answered a CLI dialog: ${logged.event}`);
+      this.emit("dialog_answer_logged", { name: this.name, event: logged.event, detail: logged.detail });
+    }
+  }
+
   /** What an answered dialog says about the answer (RuntimeDialog.answerDetail); {} when it gives none. */
   private static answerDetailOf(dialog: RuntimeDialog, pane: string): Record<string, unknown> {
     try { return dialog.answerDetail?.(pane) ?? {}; } catch { return {}; }
@@ -11504,8 +11843,7 @@ export class Daemon extends EventEmitter {
    * to — fixed by the caller BEFORE its paste await, so a write that lands
    * while the CLI is replaced is never credited to the replacement.
    */
-  private rememberPaste(text: string, generation: number, supersedesDialogNotice = true): void {
-    if (supersedesDialogNotice && generation === this.spawnGeneration) this.pendingDialogNotice = null;
+  private rememberPaste(text: string, generation: number): void {
     this.recentPastes.push({ generation, text });
     if (this.recentPastes.length > RECENT_PASTES_KEPT) this.recentPastes.splice(0, this.recentPastes.length - RECENT_PASTES_KEPT);
   }
@@ -11829,7 +12167,26 @@ export class Daemon extends EventEmitter {
    * what to fix, and holding would only build a queue that floods the pane the
    * moment the flag clears.
    */
-  private refuseBlockedDelivery(verdict: DeliveryVerdict, status?: DeliveryStatus): boolean {
+  private refuseBlockedDelivery(verdict: DeliveryVerdict, status?: DeliveryStatus, formatted?: string): boolean {
+    // M-4293: this CLI's sign-in ended: nothing is pasted into it. A queued delivery stays queued (the outbox holds it
+    // while the reason lasts, 24 h at most); a person's message is kept for after the sign-in, and the person told.
+    if (this.claudeSignInLostIssue()) {
+      verdict.phase = "pre-write";
+      verdict.proof = "signin-lost";
+      if (verdict.durableAttempt) return true;
+      const track = verdict.trackHandoff;
+      const marker = formatted?.match(/^\[(?:agend-(?:delivery|human)-id|hid):[^\]\r\n]+\]/)?.[0];
+      const firstAt = Number(track?.meta.signin_held_at);
+      if (track && formatted !== undefined && marker && !this.nativePaneLifecycle && this.keepForSignIn({
+        marker, content: track.content, wire: formatted, meta: track.meta,
+        ...(track.id ? { redeliveryOf: track.id } : {}), redeliveries: track.redeliveries ?? 0,
+        firstAt: Number.isSafeInteger(firstAt) && firstAt > 0 ? firstAt : Date.now(),
+      }, false)) {
+        // A redelivery kept again is no longer "redelivered as an ordinary submission": its record stays.
+        return true;
+      }
+      return this.failDelivery(verdict, status, "pre-write", "signin-lost"), true;
+    }
     if (this.claudeSessionIssue()) {
       this.failDelivery(verdict, status, "pre-write", "claude-session-refused");
       return true;
@@ -13440,7 +13797,7 @@ export class Daemon extends EventEmitter {
       return false;
     }
     if (current && !current()) return false;
-    this.rememberPaste(text, pasteGeneration, !pasteOutcome);
+    this.rememberPaste(text, pasteGeneration);
     const acceptsDraft = pasteOutcome ? (pane: string) => {
       const input = this.inputRegion(pane);
       return !!input && !input.queued && !input.collapsedPastes
@@ -13513,6 +13870,21 @@ export class Daemon extends EventEmitter {
       return false;
     }
     return true;
+  }
+
+  /** A checkpoint can take time. The kill must prove the same name again after it. */
+  private async retireSavedTmuxWindow(): Promise<void> {
+    const windowIdFile = join(this.instanceDir, "window-id");
+    if (!existsSync(windowIdFile)) return;
+    const savedId = readFileSync(windowIdFile, "utf-8").trim();
+    const oldWindow = new TmuxManager(this.tmuxSessionName, savedId);
+    if (!await oldWindow.isWindowNamed(this.name)) return;
+    this.startupAdmission?.();
+    await this.checkpointSessionId();
+    this.startupAdmission?.();
+    const killed = await oldWindow.killWindowIfNamed(this.name);
+    this.startupAdmission?.();
+    if (killed) this.logger.info({ savedId }, "Killed old tmux window for fresh start");
   }
 
   /** Re-resolve this instance's tmux window by name (stale id after crash/respawn). */
@@ -13680,6 +14052,27 @@ export class Daemon extends EventEmitter {
     }
     try {dispatch();}catch(error){finish?.();throw error;}
   }
+  /**
+   * S-341 "Only AgEnD connectors": the backend checks the MCP server set this launch's CLI will load and arranges the
+   * rest out; the status goes to the agent's folder for Settings, and anything short of active to the Log. Never fails
+   * the launch. With the switch off the status is removed.
+   */
+  private async checkOnlyAgendConnectors(config: CliBackendConfig, cwd: string): Promise<void> {
+    if (!config.onlyAgendConnectors) { writeConnectorsOnlyStatus(this.instanceDir, null); return; }
+    const backend = this.config.backend ?? "claude-code";
+    let status: ConnectorsOnlyStatus;
+    try {
+      status = this.backend?.checkOnlyAgendConnectors
+        ? await this.backend.checkOnlyAgendConnectors(config, cwd)
+        : connectorsOnlyStatus(backend, "unsupported");
+    } catch {
+      status = connectorsOnlyStatus(backend, "not-verified");
+    }
+    writeConnectorsOnlyStatus(this.instanceDir, status);
+    this.logger.info({ state: status.state, stillLoads: status.still_loads, leftOut: status.left_out }, "Only AgEnD connectors checked");
+    if (status.state !== "active") this.emit("backend_launch_warning", { name: this.name, message: status.reason, quiet: true });
+  }
+
   private handleTrackedToolCall(msg: Record<string, unknown>, socket: import("node:net").Socket | undefined, peer?: { current(): boolean; send(value: Record<string, unknown>): boolean; dispatch?(tool: string, args: Record<string, unknown>, respond: (result: unknown, error?: string) => void): boolean }, originatingCall?: RequestContextLocalCall, finish?: () => void): void {
     const runLocal = <T>(work: () => Promise<T>): Promise<T> => this.requestContextPendingWork ? this.requestContextPendingWork.run(this.name, work) : work();
     const tool = msg.tool as string;
@@ -13779,7 +14172,11 @@ export class Daemon extends EventEmitter {
       try { assertSharingPolicyAnswer(sharingTurn.correlationId, tool, args); }
       catch (error) { respond(null, (error as Error).message); return; }
     }
-    try{if(this.requestContextPolicy)requireRequestContextPolicy(this,this.name,tool,args,originatingCall?.admission,originatingCall?.replyRoute);}catch(error){respond(null,(error as Error).message);return;}
+    // S-339, C7: the administrator's MCP servers are off while this agent answers a Hub question, unless its owner allowed them.
+    if (tool === CONNECTOR_CALL_TOOL && sharingTurn && this.config.mcp_servers_in_hub_answers !== true) {
+      respond(null, CONNECTOR_HUB_REFUSAL); return;
+    }
+    try{if(this.requestContextPolicy)requireRequestContextPolicy(this,this.name,tool,args,originatingCall?.admission,originatingCall?.replyRoute,tool===CONNECTOR_CALL_TOOL&&this.config.mcp_servers_in_hub_answers===true);}catch(error){respond(null,(error as Error).message);return;}
     if (this.requestContextLifecycle && !peer && !originatingCall || originatingCall && !originatingCall.current()) {
       respond(null, "Originating request context is unavailable"); return;
     }
@@ -14276,6 +14673,8 @@ export class Daemon extends EventEmitter {
     return {
       ...(managedClaudeCredential ? { managedClaudeCredential } : {}),
       ...(this.classicRestriction ? { classicRestriction: this.classicRestriction } : {}),
+      // S-341: a restricted Classic room has its own, stricter guard; an agent without the MCP connector has nothing to keep.
+      ...(this.config.only_agend_connectors === true && !this.classicRestriction && !isCliMode ? { onlyAgendConnectors: true } : {}),
       workingDirectory: this.config.working_directory,
       instanceDir: this.instanceDir,
       instanceName: this.name,
@@ -14876,8 +15275,6 @@ export class Daemon extends EventEmitter {
     const deadline = performance.now() + Daemon.AGENT_SWITCH_BUDGET_MS;
     const live = () => { this.startupAdmission?.(); return fenced() && performance.now() < deadline; };
     if (!live()) return;
-    // A proof belongs to the launch that read it: an earlier launch's never stands for this one.
-    try { clearKiroSessionProof(this.instanceDir); } catch { /* recorded again below only on a fresh match */ }
     const TIMEOUT = Symbol("deadline");
     const within = <T>(work: Promise<T>): Promise<T | typeof TIMEOUT> => {
       const left = deadline - performance.now();
@@ -14970,8 +15367,6 @@ export class Daemon extends EventEmitter {
           this.emit("backend_launch_warning", { name: this.name, message });
         } else if (verdict.kind === "match" || verdict.kind === "fresh") {
           this.logger.info({ id: verdict.id, kind: verdict.kind }, "kiro /session-id on the pane");
-          try { recordKiroSessionProof(this.instanceDir, { sessionId: verdict.id, kind: verdict.kind }); }
-          catch (err) { this.logger.warn({ err, id: verdict.id }, "kiro /session-id was proven on the pane but could not be recorded"); }
         }
       }
       if (!live() || !proof.titleCommand) return;
@@ -15501,6 +15896,11 @@ export class Daemon extends EventEmitter {
 
     // Resolve working directory (e.g. symlink for hidden paths)
     const resolvedCwd = this.backend!.resolveWorkingDirectory?.(this.config.working_directory, this.name) ?? this.config.working_directory;
+    await this.checkOnlyAgendConnectors(backendConfig, resolvedCwd);
+    // The check can wait on the CLI (Codex lists twice): a pause or stop meanwhile cancels this launch, as after prepareLaunch.
+    admit();
+    this.assertSessionOomAdmission();
+    if (launchFence !== this.launchFenceEpoch) throw new Error("Launch cancelled: the instance was stopped or paused while the launch was being prepared");
 
     // Generate a fresh per-instance agent token each spawn. agent-cli reads
     // this file from <instanceDir>/agent.token (mode 0o600) and sends its
@@ -15881,6 +16281,7 @@ export class Daemon extends EventEmitter {
                 }
                 await new Promise(r => setTimeout(r, 200));
               }
+              this.noteDialogAnswered(dialog);
               return true;
             });
             if (!sent) {
@@ -15889,9 +16290,8 @@ export class Daemon extends EventEmitter {
             }
             // Wait for next screen to render — bounded by what is left of the budget.
             const renderWait = Math.max(0, Math.min(10_000, remaining()));
-            if (this.controlClient) {
-              const wid = this.nativePaneLifecycle ? ownerTmux!.getWindowId()
-                : readFileSync(join(this.instanceDir, "window-id"), "utf-8").trim();
+            const wid = owned() ? ownerTmux?.getWindowId?.() : undefined;
+            if (this.controlClient && wid) {
               await this.controlClient.waitForIdle(wid, renderWait);
             } else {
               await new Promise(r => setTimeout(r, Math.min(3_000, renderWait)));

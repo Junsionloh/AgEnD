@@ -1,4 +1,5 @@
 import { HostMonitoringSettings } from "./settings-host-monitoring.js";
+import { HostClockSettings } from "./settings-host-clock.js";
 import { RequestContextSettings } from "./request-context-control.js";
 import { SettingsBuildVersion } from "./settings-build-version.js";
 // #1408 step 3: the Settings panel (/settings[/<section>]) — agents, connections, ClassicBot rooms, general defaults,
@@ -36,6 +37,7 @@ import "./settings-public-session-strings.js";   // #3708: the public link's ses
 import "./settings-access-strings.js";   // the words Access & security added (settings.webLoginQr…): an older settings-strings.js from a tab that visited Fleet first lacks them (#3061)
 import { UpdatePillMark, UpdateSection } from "./settings-update.js";
 import { ArchiveFilesSetting } from "./settings-archive-files.js";   // M-3281: the archived chat files' size limit
+import { UploadLimitsSetting } from "./settings-upload-limits.js";   // M-4244: the web chat's upload limits
 import { api, attach, confirmedWrite, newKey } from "./settings-confirm.js";
 import { dismissOperation, operationActive, restartFleet, startOperation, takeLeftover } from "./settings-apply.js";
 import {
@@ -75,6 +77,7 @@ import { OutsideCard } from "./settings-outside.js";
 import { DevicesCard } from "./settings-devices.js";
 import { AccessOverview, accessOverviewLabel } from "./settings-access-overview.js";
 import { HubSection, hubSectionText } from "./settings-hub-section.js";
+import { AgendConnectorsSection } from "./settings-agend-connectors.js";
 import { NamedLinkTest, setTypedTunnelToken } from "./settings-named-test.js";
 import { FixedPreviewAddress, bareHost, previewHostPlaceholder, previewPortOf } from "./settings-preview-address.js";
 import { SignInList } from "./backend-signin.js";
@@ -104,11 +107,13 @@ const APPLY_ERRORS = new Set(["unsupported_sensitive_effect", "confirmation_diff
   "request_no_longer_current", "too_many_pending_changes", "fleet_unavailable", "invalid_settings_effect", "settings_confirmation_unavailable", "failed"]);
 // #2726: a code or words of the setup host (the wizard's commit) in the page's language; anything else as it came.
 export const applyErrorText = (code) => (APPLY_ERRORS.has(code) ? tn(`applyError_${code}`) : tn("applyErrorOther", hostText(String(code), lang())));
-const ICONS = { preferences: "user", look: "palette", agents: "bot", notifications: "sliders", runtimes: "view", accounts: "idcard", "agent-defaults": "sliders", chat: "chat", "web-dashboard": "globe", access: "key", hub: "plug", advanced: "code" };
+const ICONS = { preferences: "user", look: "palette", agents: "bot", notifications: "sliders", runtimes: "view", accounts: "idcard", connectors: "link", "agent-defaults": "sliders", chat: "chat", "web-dashboard": "globe", access: "key", hub: "plug", advanced: "code" };
 
 /** GET under the panel's lease → { ok, status, body }. */
 async function read(lease, path) {
-  const r = await lease.fetch(path);
+  let r;
+  // Leaving Settings mid-load aborts the lease's fetch: the callers check lease.current() and stop, so that is no error.
+  try { r = await lease.fetch(path); } catch (err) { if (!lease.current()) return { ok: false, status: 0, body: null }; throw err; }
   let body = null;
   try { body = await r.json(); } catch { /* not JSON */ }
   return { ok: r.ok, status: r.status, body };
@@ -147,7 +152,7 @@ async function loadLive(lease) {
   if (!lease.current()) return null;
   const live = {}, classicLive = {};
   if (f.ok && f.body && Array.isArray(f.body.instances)) for (const i of f.body.instances) {
-    live[i.name] = { display_name: i.display_name || i.classicName, status: i.status, state: i.state, backend: i.backend, model: i.model, model_display: modelText(i, i.model_display), effort: i.effort, effort_supported: i.effort_supported, runtime:i.runtime, capabilities:i.capabilities, machine_id:i.machine_id, machine_name:i.machine_name, machine_status:i.machine_status };
+    live[i.name] = { display_name: i.display_name || i.classicName, status: i.status, state: i.state, backend: i.backend, model: i.model, model_display: modelText(i, i.model_display), effort: i.effort, effort_supported: i.effort_supported, runtime:i.runtime, capabilities:i.capabilities, machine_id:i.machine_id, machine_name:i.machine_name, machine_status:i.machine_status, connectors_only:i.connectors_only || null };
     if (i.classic) classicLive[i.name] = { status: i.status, state: i.state };
   }
   // /api/fleet carries live state for ClassicBot rooms; the profiles are the fallback for one not listed there yet.
@@ -462,8 +467,9 @@ export function SettingsPanel({ route, navKey }) {
     : data.error ? html`<${ErrorState} message=${tn("configLoadFailed")} onRetry=${reload} />`
     : section === "agents" ? html`<${YamlLock} staged=${staged}><${Agents} ctx=${ctx} search=${search} clearSearch=${() => setSearch("")} openDialog=${toDialog} /></${YamlLock}>${SETTINGS_SECTIONS.includes("accounts") ? html`<p class="note s-agents-accounts-link">${layoutText("agentsAccountsNote")} <a href=${settingsPath("accounts")}>${layoutText("agentsAccountsLink")}<span aria-hidden="true">→</span></a></p>` : accountsCard()}`
     : section === "accounts" ? accountsCard()
+    : section === "connectors" ? html`<${AgendConnectorsSection} />`
     : section === "agent-defaults" ? html`<${GeneralLocation} /><${YamlLock} staged=${staged}><${General} key=${formKey} ctx=${ctx} part="fleet" />${!SETTINGS_SECTIONS.includes("notifications") ? html`<${QuotaNoticeSettings} key=${`quota:${formKey}`} ctx=${ctx} />` : null}</${YamlLock}>`
-    : section === "notifications" ? html`<${YamlLock} staged=${staged}><${HostMonitoringSettings} key=${`monitoring:${formKey}`} ctx=${ctx} /><${QuotaNoticeSettings} key=${formKey} ctx=${ctx} /></${YamlLock}>`
+    : section === "notifications" ? html`<${YamlLock} staged=${staged}><${HostMonitoringSettings} key=${`monitoring:${formKey}`} ctx=${ctx} /><${QuotaNoticeSettings} key=${formKey} ctx=${ctx} /></${YamlLock}><${HostClockSettings} ctx=${ctx} />`
     : section === "chat" ? html`<${SettingsConnector} /><${YamlLock} staged=${staged}><${Bots} ctx=${ctx} search=${search} clearSearch=${() => setSearch("")} openDialog=${toDialog} /></${YamlLock}>
         <${WebSection} key=${formKey} ctx=${ctx} staged=${staged} part="chat" />
         <div id="classicbot" class="s-anchor s-classic-area"><section class="card s-chat-classic"><h2 class="s-ap-group">ClassicBot</h2><${Classic} ctx=${ctx} search=${search} clearSearch=${() => setSearch("")} openDialog=${toDialog} /></section>
@@ -1655,6 +1661,7 @@ function WebSection({ ctx, staged, part = "all" }) {
     </section>`) : null}
     ${has("dashboard") && !overPublicLink ? html`<${LevelTitlesCard} />` : null}
     ${has("dashboard") ? html`<${ArchiveFilesSetting} />` : null}
+    ${has("dashboard") ? html`<${UploadLimitsSetting} web=${web} onSaved=${() => ctx.reload()} />` : null}
     ${has("readonly") ? html`<div class="s-effective-view"><p class="s-effective-notice"><${Icon} name="info" size=${18} />${layoutText("revEffectiveHint")}</p>
       <section class="card s-web-readonly"><h3 class="sr-only">${tn("webReadOnlyTitle")}</h3>
         <div class="s-ro-columns" aria-hidden="true"><span>${layoutText("effectiveKey")}</span><span>${layoutText("effectiveValue")}</span><span>${layoutText("effectiveSource")}</span></div>

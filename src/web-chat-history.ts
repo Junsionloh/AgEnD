@@ -118,6 +118,20 @@ function webChatButtons(raw: unknown): WebChatButtons | undefined {
   };
 }
 
+/**
+ * M-4302 P2 (docs/design/agent-secrets.md §4.2): an agent reply's ask for a secret, as the page shows it — never a value.
+ * Live only, like buttons: not written to web-chat.json (an ask belongs to the process that made it).
+ */
+export interface WebChatSecretRequest { id: string; name: string; for: string; replaces: boolean; state: "open" | "saved" | "expired"; where: "web" | "discord" | "telegram" }
+export function webChatSecretRequest(raw: unknown): WebChatSecretRequest | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== "string" || !/^[0-9a-f]{32}$/.test(r.id) || typeof r.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(r.name)) return undefined;
+  if (typeof r.for !== "string" || !r.for) return undefined;
+  return { id: r.id, name: r.name, for: r.for.slice(0, 80), replaces: r.replaces === true,
+    state: r.state === "saved" || r.state === "expired" ? r.state : "open", where: r.where === "discord" || r.where === "telegram" ? r.where : "web" };
+}
+
 /** Retry ownership is assigned by the accepted server path, never by a message body. */
 export interface WebChatRetry { owner: string; attempt: number; failedAt?: number; acknowledged?: true }
 function retryInfo(raw: unknown): WebChatRetry | null {
@@ -137,6 +151,8 @@ export interface WebChatMessage {
   attachments?: Array<WebChatAttachment | WebChatGoneAttachment>;
   /** #1266: an agent reply's buttons (agent messages only). */
   buttons?: WebChatButtons;
+  /** M-4302 P2: an agent reply's ask for a secret (agent messages only; live only). */
+  secretRequest?: WebChatSecretRequest;
   /** Inert relative file references, delivered by the agent; read only after an admin clicks. */
   previews?: ReplyPreviewSpec[];
   /**
@@ -169,6 +185,12 @@ export interface WebChatMessage {
    * falls back to matching text).
    */
   anchor?: string;
+  /**
+   * A Test Room conversation with one of the agent's characters (the scene's talkCharacter switch): the character's id,
+   * on the person's message (checked against the scene's manifest when it was sent) and on the agent's reply in the turn
+   * that message started. The dashboard keeps each character's conversation apart; absent everywhere else.
+   */
+  character?: string;
   /**
    * Who the server says wrote it (#1306), set by the code path that emitted it — never read from the text or the
    * sender name: `agent` (a delivered reply), `user` (a person, on any surface; the default), `status` (a daemon
@@ -358,6 +380,8 @@ export interface StoredWebChatMessage {
   attachments?: Array<{ id?: string; path?: string; kind: "photo" | "document"; name: string; size: number; mime: string }>;
   /** AGEND-181: see WebChatMessage.anchor. */
   anchor?: string;
+  /** See WebChatMessage.character. */
+  character?: string;
   /** The label of a person's button click (what the page shows for it; the buttons themselves are not kept). */
   click?: { label: string };
   /** #1990: a status line's links (validated again when read back). */
@@ -435,6 +459,13 @@ export class WebChatHistory {
   private nextId = 1;
   /** This process's generation: ids are only unique within it. */
   readonly boot: string;
+  /**
+   * S-354 (S-344 F5): when each kept row's ticks (delivery, retry, buttons, reactions) last moved in this process. A
+   * poll hands out `tickCursor()` and the next one sends only the ticks that moved since (`ticksSince`), so a polling
+   * page's answer stays within the catch-up budget instead of every kept row's state every 5 s.
+   */
+  private tickSeq = 0;
+  private readonly tickAt = new WeakMap<WebChatMessage, number>();
   private readonly byInstance = new Map<string, { messages: WebChatMessage[]; chars: number }>();
   private readonly perInstance: number;
   private readonly perInstanceChars: number;
@@ -481,7 +512,7 @@ export class WebChatHistory {
 
   /** #1565: what was said, with no interactive state or web delivery ids; native turn identity is durable. */
   private stored(m: WebChatMessage): StoredWebChatMessage {
-    const row: StoredWebChatMessage = { boot: m.boot, id: m.id, instance: m.instance, role: m.role, sender: m.sender, text: m.text, ts: m.ts, ...(m.anchor ? { anchor: m.anchor } : {}), ...(m.click ? { click: { label: m.click.label } } : {}), ...(m.links ? { links: m.links } : {}),
+    const row: StoredWebChatMessage = { boot: m.boot, id: m.id, instance: m.instance, role: m.role, sender: m.sender, text: m.text, ts: m.ts, ...(m.anchor ? { anchor: m.anchor } : {}), ...(m.character ? { character: m.character } : {}), ...(m.click ? { click: { label: m.click.label } } : {}), ...(m.links ? { links: m.links } : {}),
       ...(m.channel ? { channel: true as const } : {}), ...(m.from ? { from: m.from } : {}), ...(m.seenSeq !== undefined ? { seenSeq: m.seenSeq } : {}),
       ...(m.steer ? { steer: m.steer } : {}), ...(m.replyTo ? { replyTo: m.replyTo } : {}), ...(m.reactions?.length ? { reactions: [...m.reactions] } : {}), ...(m.cards?.length ? { cards: [...m.cards] } : {}), ...(m.role === "agent" && m.previews?.length ? { previews: m.previews } : {}) };
     if (nativeHistoryMessageId(m.messageId, m.role)) row.messageId = m.messageId;
@@ -597,7 +628,7 @@ export class WebChatHistory {
   get lastId(): number { return this.nextId - 1; }
 
   /** Record one message; returns it with its id. Text beyond WEB_CHAT_TEXT_MAX is cut. */
-  record(msg: { instance: string; sender: string; text: string; ts: string; steer?: unknown; contactTicket?: unknown; requestProvenance?:unknown; wrap?:unknown; attachments?: WebChatAttachment[]; messageId?: string; anchor?: string; role?: string; retryOwner?: unknown; buttons?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown }): WebChatMessage {
+  record(msg: { instance: string; sender: string; text: string; ts: string; steer?: unknown; contactTicket?: unknown; requestProvenance?:unknown; wrap?:unknown; attachments?: WebChatAttachment[]; messageId?: string; anchor?: string; character?: unknown; role?: string; retryOwner?: unknown; buttons?: unknown; secretRequest?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown }): WebChatMessage {
     return this.recordEntry(msg);
   }
 
@@ -627,12 +658,15 @@ export class WebChatHistory {
     // AGEND-181: a web person's message is anchored by the id the agent was given for it; any row by the `anchor` given.
     const anchor = typeof msg.anchor === "string" && msg.anchor ? msg.anchor : entry.messageId;
     if (anchor && ANCHOR_ID.test(anchor)) entry.anchor = anchor.slice(0, 80);
+    if ((entry.role === "user" || entry.role === "agent") && typeof msg.character === "string" && CHARACTER_ID.test(msg.character)) entry.character = msg.character;
     if (entry.role === "user" && entry.messageId && typeof msg.retryOwner === "string") {
       const retry = retryInfo({ owner: msg.retryOwner, attempt: 0 });
       if (retry) entry.retry = retry;
     }
     const buttons = msg.role === "agent" ? webChatButtons(msg.buttons) : undefined;
     if (buttons) entry.buttons = buttons;
+    const ask = msg.role === "agent" ? webChatSecretRequest(msg.secretRequest) : undefined;
+    if (ask) entry.secretRequest = ask;
     const previews = entry.role === "agent" ? replyPreviews(msg.previews) : null;
     const badge = contactBadge(msg.contactTicket);
     if (badge) entry.contactTicket = badge;
@@ -685,6 +719,20 @@ export class WebChatHistory {
    * #1266: a reply's buttons ended (or changed): the recorded message shows it too, so a page that loads the history
    * later, or polls it (the public link), sees the same state. Returns the message it changed, if it is still kept.
    */
+  /** M-4302 P2: an ask for a secret ended (saved or expired): its reply shows it. Never back to open. */
+  updateSecretRequest(instance: string, raw: unknown): WebChatMessage | null {
+    const next = webChatSecretRequest(raw);
+    const slot = this.byInstance.get(instance);
+    if (!next || !slot || next.state === "open") return null;
+    for (let i = slot.messages.length - 1; i >= 0; i--) {
+      const m = slot.messages[i]!;
+      if (m.secretRequest?.id !== next.id) continue;
+      if (m.secretRequest.state !== "open") return m;
+      m.secretRequest = { ...m.secretRequest, state: next.state }; this.ticked(m); return m;
+    }
+    return null;
+  }
+
   updateButtons(instance: string, raw: unknown): WebChatMessage | null {
     const next = webChatButtons(raw);
     const slot = this.byInstance.get(instance);
@@ -695,7 +743,7 @@ export class WebChatHistory {
       // #1823: a poll's views can arrive out of order; the newest (by rev) stands, and closed is final.
       const had = m.buttons.poll;
       if (had && next.poll && (m.buttons.state === "closed" && next.state !== "closed" || (m.buttons.state === next.state && had.rev > next.poll.rev))) return m;
-      m.buttons = next; this.persist(instance); return m;
+      m.buttons = next; this.ticked(m); this.persist(instance); return m;
     }
     return null;
   }
@@ -715,14 +763,15 @@ export class WebChatHistory {
     const list = m.reactions ?? [];
     if (list.includes(emoji) || list.length >= WEB_REACTIONS_MAX) return { message: m, added: false };
     m.reactions = [...list, emoji];
+    this.ticked(m);
     this.persist(instance);
     return { message: m, added: true };
   }
 
-  /** #2305: every kept message's reactions (what a poll sends, as it sends the ticks): its row, and the list. */
-  reactionStates(): Array<{ instance: string; boot: string; id: number; reactions: string[] }> {
+  /** #2305: every kept message's reactions (what a poll sends, as it sends the ticks): its row, and the list. S-354: `since` → only those that moved after it. */
+  reactionStates(since?: number | null): Array<{ instance: string; boot: string; id: number; reactions: string[] }> {
     const out: Array<{ instance: string; boot: string; id: number; reactions: string[] }> = [];
-    for (const [instance, slot] of this.byInstance) for (const m of slot.messages) if (m.reactions?.length) out.push({ instance, boot: m.boot, id: m.id, reactions: [...m.reactions] });
+    for (const [instance, slot] of this.byInstance) for (const m of slot.messages) if (m.reactions?.length && this.moved(m, since)) out.push({ instance, boot: m.boot, id: m.id, reactions: [...m.reactions] });
     return out;
   }
 
@@ -838,11 +887,11 @@ export class WebChatHistory {
   }
 
   /** #1266: every kept reply whose buttons have ended — what a polling page applies (a stream page hears it live). */
-  buttonStates(): Array<{ instance: string; buttons: WebChatButtons }> {
+  buttonStates(since?: number | null): Array<{ instance: string; buttons: WebChatButtons }> {
     const out: Array<{ instance: string; buttons: WebChatButtons }> = [];
     for (const [instance, slot] of this.byInstance) {
       // #1823: an open poll too — its count of answers changes while it is open.
-      for (const m of slot.messages) if (m.buttons && (m.buttons.state !== "open" || m.buttons.poll)) out.push({ instance, buttons: m.buttons });
+      for (const m of slot.messages) if (m.buttons && (m.buttons.state !== "open" || m.buttons.poll) && this.moved(m, since)) out.push({ instance, buttons: m.buttons });
     }
     return out;
   }
@@ -915,7 +964,7 @@ export class WebChatHistory {
       const aliases = [...new Set([...(previousRetired ?? []), previousId])];
       this.retiredNativeIds.set(m, aliases.filter(id => !nativeJournalIds || nativeJournalIds.has(id)).slice(-10));
     }
-    r.attempt++; m.messageId = messageId; m.delivery = "queued";
+    r.attempt++; m.messageId = messageId; m.delivery = "queued"; this.ticked(m);
     // failedAt survives queued/processing: attention clears only on confirmed delivery.
     try { this.persist(instance); } catch (error) { r.attempt--; m.messageId = previousId; m.delivery = "failed"; if (previousRetired) this.retiredNativeIds.set(m, previousRetired); else this.retiredNativeIds.delete(m); throw error; }
     return { kind: "started", message: m };
@@ -938,7 +987,7 @@ export class WebChatHistory {
     for (const [instance, slot] of this.byInstance) {
       const m = slot.messages.find(row => row.boot === match[1] && row.id === Number(match[2]));
       if (!m?.retry?.failedAt || m.retry.acknowledged) continue;
-      m.retry.acknowledged = true;
+      m.retry.acknowledged = true; this.ticked(m);
       try { this.persist(instance); } catch (error) { delete m.retry.acknowledged; throw error; }
       return true;
     }
@@ -952,9 +1001,9 @@ export class WebChatHistory {
     if (!m) return null;
     const next = nextDeliveryState(m.delivery, state);
     if (next === m.delivery) return null;
-    // A message that waited and is now with the agent: its place in the thread is this moment (AGEND-279).
+    // A message that waited and is now with the agent: its place in the thread is this moment.
     if (m.delivery === "queued" && !m.sentAt && (next === "processing" || next === "delivered")) m.sentAt = new Date().toISOString();
-    m.delivery = next;
+    m.delivery = next; this.ticked(m);
     if (m.retry) {
       if (next === "failed") { m.retry.failedAt = Date.now(); delete m.retry.acknowledged; }
       if (next === "delivered") { delete m.retry.failedAt; delete m.retry.acknowledged; }
@@ -974,6 +1023,7 @@ export class WebChatHistory {
     if (!m || m.role !== "user" || m.delivery !== "queued") return null;
     m.steer = steer;
     if (!m.sentAt) m.sentAt = new Date().toISOString();
+    this.ticked(m);   // a page catching up since its last tick reads the move too
     this.persist(instance);
     return m;
   }
@@ -985,6 +1035,7 @@ export class WebChatHistory {
     for (let i = messages.length - 1; i >= 0 && !m; i--) if (messages[i]!.messageId === messageId) m = messages[i];
     if (!m || m.role !== "user" || m.steer === steer) return null;
     m.steer = steer;
+    this.ticked(m);
     this.persist(instance);
     return m;
   }
@@ -1000,13 +1051,23 @@ export class WebChatHistory {
    * the stream sends it on every (re)connect and each poll carries it (#1253 review). Ticks only move forward on
    * the page, so receiving it twice changes nothing.
    */
-  deliveries(): Array<{ instance: string; messageId: string; delivery: WebDeliveryState; sentAt?: string; steer?: WebSteerState; boot?: string; id?: number; retry?: WebChatRetry }> {
+  deliveries(since?: number | null): Array<{ instance: string; messageId: string; delivery: WebDeliveryState; sentAt?: string; steer?: WebSteerState; boot?: string; id?: number; retry?: WebChatRetry }> {
     const out: ReturnType<WebChatHistory["deliveries"]> = [];
     for (const [instance, slot] of this.byInstance) {
-      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined) out.push({ instance, messageId: m.messageId, delivery: m.delivery, ...(m.sentAt ? { sentAt: m.sentAt } : {}), ...(m.steer ? { steer: m.steer } : {}), ...(m.retry ? { boot: m.boot, id: m.id, retry: { ...m.retry } } : {}) });
+      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined && this.moved(m, since)) out.push({ instance, messageId: m.messageId, delivery: m.delivery, ...(m.sentAt ? { sentAt: m.sentAt } : {}), ...(m.steer ? { steer: m.steer } : {}), ...(m.retry ? { boot: m.boot, id: m.id, retry: { ...m.retry } } : {}) });
     }
     return out;
   }
+
+  /** S-354: the poll's tick cursor, `<boot>-<count>` — what the next poll hands back as `ticks`. */
+  tickCursor(): string { return `${this.boot}-${this.tickSeq}`; }
+  /** S-354: the count a page's tick cursor covers; null (none, another process's, one from the future) → every tick. */
+  ticksSince(cursor: string | null | undefined): number | null {
+    const c = cursor ? parseLastEventId(cursor) : null;
+    return c && c.boot === this.boot && c.id <= this.tickSeq ? c.id : null;
+  }
+  private ticked(m: WebChatMessage): void { this.tickAt.set(m, ++this.tickSeq); }
+  private moved(m: WebChatMessage, since: number | null | undefined): boolean { return since == null || (this.tickAt.get(m) ?? 0) > since; }
 
   cancelPending(instance: string): WebChatMessage[] {
     const changed: WebChatMessage[] = [];
@@ -1015,7 +1076,7 @@ export class WebChatHistory {
       const m = messages[i]!;
       if (m.messageId === undefined) continue;
       if (m.delivery !== undefined && m.delivery !== "queued") break;
-      m.delivery = "cancelled";
+      m.delivery = "cancelled"; this.ticked(m);
       changed.push(m);
     }
     if (changed.length) this.persist(instance);
@@ -1199,6 +1260,8 @@ interface RestoredFile { id?: string; path?: string; kind: "photo" | "document";
  */
 /** An anchor id: what a transcript can name a message by (web-…, a platform's digits, a tool result's id). */
 const ANCHOR_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+/** A Test Room character id, as a scene manifest declares one (scene-actions.ts). */
+const CHARACTER_ID = /^[a-z0-9_-]{1,40}$/;
 
 function restoredRow(raw: unknown, instance: string, thisBoot: string): { message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[]; retiredNativeIds: string[] } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -1237,6 +1300,7 @@ function restoredRow(raw: unknown, instance: string, thisBoot: string): { messag
   // #2085 (made the channel's late) and #1774 (recorded late): either way, where it stands in its boot's sequence.
   if (typeof r.seenSeq === "number" && Number.isSafeInteger(r.seenSeq) && r.seenSeq > r.id) message.seenSeq = r.seenSeq;
   if (typeof r.anchor === "string" && ANCHOR_ID.test(r.anchor)) message.anchor = r.anchor;
+  if ((role === "user" || role === "agent") && typeof r.character === "string" && CHARACTER_ID.test(r.character)) message.character = r.character;
   const replyTo = role === "user" || role === "agent" ? webChatReplyRefOf(r.replyTo) : undefined;
   if (replyTo) message.replyTo = replyTo;
   if (role === "user" && isWebSteerState(r.steer)) message.steer = r.steer;
@@ -1282,6 +1346,19 @@ export function catchUpWindow<T>(messages: readonly T[], max: { messages: number
     bytes += size; from--;
   }
   return from === 0 ? { messages: [...messages], truncated: false } : { messages: messages.slice(from), truncated: true };
+}
+
+/**
+ * S-354 (S-344 F5): a poll's ticks within the same budget as its messages — the newest of each list, a third of the bytes
+ * each (at least one entry). `truncated` when older ones were left out: the page then reads its chats' newest history,
+ * which carries their current state, as a reload would.
+ */
+export function tickWindow<T extends Record<string, readonly unknown[]>>(ticks: T, bytes: number = CATCH_UP_MAX.bytes): { ticks: T; truncated: boolean } {
+  const keys = Object.keys(ticks), share = Math.floor(bytes / Math.max(1, keys.length));
+  let truncated = false;
+  const out: Record<string, unknown[]> = {};
+  for (const key of keys) { const w = catchUpWindow(ticks[key]!, { messages: Number.MAX_SAFE_INTEGER, bytes: share }); out[key] = w.messages; truncated ||= w.truncated; }
+  return { ticks: out as unknown as T, truncated };
 }
 
 export function parseLastEventId(header: string | string[] | undefined): { boot: string; id: number } | null {

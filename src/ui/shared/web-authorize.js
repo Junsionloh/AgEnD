@@ -104,6 +104,11 @@ const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Ma
 // An answer of any kind counts as this page's read (one that isn't a state hides the line); only a network failure lets a
 // later mount try again. Signed out (401: the session ended, e.g. Not me), the line goes.
 let shared = null, answered = false, inflight = null, signedOut = false;
+// M-4312 (Prism #5043): a `live` reader hears every read of this page's status, not only its own — the composer's 📎 menu
+// offers Send a secret once this page is verified, from whichever line verified it (Authorize under the composer polls
+// in its own reader). Opt-in: the contact cards already tell each other (announceVerified) and read themselves once.
+const listeners = new Set();
+const tell = () => { for (const fn of [...listeners]) fn(signedOut ? null : shared); };
 async function readStatus() {
   inflight ??= (async () => {
     try {
@@ -112,6 +117,7 @@ async function readStatus() {
       if (r.status === 401) { signedOut = true; shared = null; }
       const body = r.ok ? await r.json().catch(() => null) : null;
       if (body && typeof body.state === "string") shared = body;
+      tell();
     } catch { /* the line stays as it was; a later mount may try again */ }
     finally { inflight = null; }
     return shared;
@@ -119,8 +125,33 @@ async function readStatus() {
   return inflight;
 }
 
-/** This browser's authorization, kept fresh while a card is pending (every 3 s, until it is decided or expires). */
-export function useWebAuthorization() {
+// S-356 (S-344 F10): one 3 s read and one 1 s countdown for the whole page, however many lines show a pending card (the
+// composer's, the session menu's, a contact card's), and neither while the tab is hidden; shown again, it reads at once.
+const watchers = new Set();
+let pollTimer = 0, tickTimer = 0;
+const pageHidden = () => typeof document !== "undefined" && document.hidden === true;
+const each = (fn) => { for (const w of [...watchers]) fn(w); };
+const onShown = () => { if (!pageHidden()) { const n = Date.now(); each((w) => { w.tick(n); w.poll(); }); } };
+function watchPending(w) {
+  watchers.add(w);
+  if (!pollTimer) {
+    pollTimer = setInterval(() => { if (!pageHidden()) each((w) => w.poll()); }, 3000);
+    tickTimer = setInterval(() => { if (!pageHidden()) { const n = Date.now(); each((w) => w.tick(n)); } }, 1000);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onShown);
+  }
+  return () => {
+    watchers.delete(w);
+    if (watchers.size || !pollTimer) return;
+    clearInterval(pollTimer); clearInterval(tickTimer); pollTimer = tickTimer = 0;
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onShown);
+  };
+}
+
+/**
+ * This browser's authorization, kept fresh while a card is pending (every 3 s, until it is decided or expires).
+ * `live`: also take every other line's read of it (M-4312: the composer's 📎 menu, verified from the line under it).
+ */
+export function useWebAuthorization({ live = false } = {}) {
   const [st, setSt] = useState(shared), [notice, setNotice] = useState(null);
   const [deadline, setDeadline] = useState(0), [now, setNow] = useState(() => Date.now());
   const alive = useRef(true);
@@ -138,9 +169,17 @@ export function useWebAuthorization() {
   };
   useEffect(() => { alive.current = true; if (!answered) load(); return () => { alive.current = false; }; }, []);
   useEffect(() => {
+    if (!live) return undefined;
+    const heard = (v) => { if (alive.current) setSt(v); };
+    listeners.add(heard);
+    // Prism #5043: a read that ended between this render and now told nobody here — take the page's copy at once.
+    if (answered) heard(signedOut ? null : shared);
+    return () => { listeners.delete(heard); };
+  }, []);
+  useEffect(() => {
     if (!st || st.state !== "pending") return undefined;
-    const tick = setInterval(() => setNow(Date.now()), 1000), poll = setInterval(load, 3000);
-    return () => { clearInterval(tick); clearInterval(poll); };
+    setNow(Date.now());
+    return watchPending({ poll: () => load(), tick: setNow });
   }, [st && st.state]);
   // "Verified · until X" is read again at X (a page left open must not keep saying verified after it ends).
   useEffect(() => {

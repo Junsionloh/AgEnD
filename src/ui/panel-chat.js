@@ -64,6 +64,31 @@ import { colorMenuItem } from "/assets/identity-color.js";
 import { brokenPictures, cardFoldable, IdentityCard, useCard } from "/assets/identity-card.js";
 import { AgentWidget, instanceBinds, widgetFor } from "/assets/agent-widget.js";
 import { assetUrl } from "/assets/asset-url.js";
+
+// M-4302 P2 (docs/design/agent-secrets.md §4.2): an agent's ask for a secret, drawn under its reply by chat-thread.js.
+// The person asked answers in a masked field (the server checks it is them); everyone else, and an ask made in Discord,
+// reads who it waits for. The value is read from the field at Save and sent once — never kept or put in a message.
+// M-4312: 📎's menu item that opens the system file picker (beside Send a secret).
+register("composerMenu", {
+  en: { attach: "Attach files" },
+  "zh-TW": { attach: "附加檔案" },
+});
+register("secretAsk", {
+  en: {
+    group: "Ask for a secret", value: "Secret value for {0}", save: "Save", forWho: "Only {0} can answer.",
+    waitDiscord: "Waiting for {0} to answer in Discord.", waitTelegram: "Waiting for {0} to answer in Telegram.", saved: "{0} saved \"{1}\".", ended: "This ask ended.",
+    done: "Saved. The agent was told where it is.", e_not_for_you: "This ask is for someone else.", e_gone: "This ask has ended.",
+    e_invalid_value: "The value must be 1 to 4,000 characters.", e_not_verified: "Only a verified administrator can answer.",
+    e_failed: "Couldn't save the secret. Try again.",
+  },
+  "zh-TW": {
+    group: "索取機密", value: "{0} 的機密內容", save: "儲存", forWho: "只有 {0} 可以回覆。",
+    waitDiscord: "等待 {0} 在 Discord 回覆。", waitTelegram: "等待 {0} 在 Telegram 回覆。", saved: "{0} 已儲存「{1}」。", ended: "這次索取已結束。",
+    done: "已儲存，並已告訴 Agent 檔案位置。", e_not_for_you: "這次索取的對象是其他人。", e_gone: "這次索取已結束。",
+    e_invalid_value: "內容須為 1 到 4,000 個字元。", e_not_verified: "只有已驗證的管理員可以回覆。",
+    e_failed: "無法儲存機密，請再試一次。",
+  },
+});
 // #1629 r4 §1: the identity card under the chat's header — hidden by default; shown or not is this device's choice.
 // #2217 (the user, 2026-10-19): no row of its own; its picture and bio can be folded away (the banner stays) — this
 // device's choice too, kept the same way. The user (2026-10-20): no control on the card — one card button in the header
@@ -210,6 +235,7 @@ import { createChatStore } from "./chat-store.js";
 import { ModeBadge } from "./adapter-mode.js";
 import { createThread, msgKey } from "/assets/chat-thread.js";
 import { ComposerInput, WorkBarView, touchScreen } from "/assets/chat-composer.js";
+import { SecretDialog, sx } from "./agent-secrets.js";
 import { installMessageActions } from "/assets/chat-msg-actions.js";
 import { composerCaret, insertQuote, installQuoteSelection, showCaret } from "./chat-quote.js";
 import { installTableSelection } from "/assets/chat-table-select.js";
@@ -496,9 +522,16 @@ function downloadHtml(code, name) {
 /** Re-render when the store changes for `name` (or for everyone). `kind` "msgs" is the thread's alone. */
 function useChatTick(name, kinds) {
   const [, tick] = useState(0);
-  useEffect(() => store.subscribe((instance, kind) => {
-    if ((instance === null || instance === name) && (!kinds || kinds.includes(kind || "state"))) tick(n => n + 1);
-  }), [name]);
+  // #4936 review: the store's revision this view was drawn at. It subscribes in an effect, after the paint: a change in
+  // between (a catch-up's prompts, under load) reaches no listener, so the subscription draws it if the store moved.
+  const drawnAt = useRef(0); drawnAt.current = store.rev ? store.rev() : 0;
+  useEffect(() => {
+    const off = store.subscribe((instance, kind) => {
+      if ((instance === null || instance === name) && (!kinds || kinds.includes(kind || "state"))) tick(n => n + 1);
+    });
+    if (store.rev && store.rev() !== drawnAt.current) tick(n => n + 1);
+    return off;
+  }, [name]);
 }
 
 // ── The panel ──
@@ -513,9 +546,11 @@ export function ChatPanel({ route, navKey }) {
   const pane = paneContext.usePane?.();
   const shown = useRef(null);
   const lease = useLease(navKey);
-  const app = useStore(appStore);
   const name = route.instance;
-  const inst = name ? app.instances.find(i => i.name === name) : null;
+  // S-356 (S-344 F3): only what this panel shows — a status frame that moves another agent doesn't draw it again.
+  const app = useStore(appStore, (s) => ({ ready: s.ready, none: !s.instances.length, inst: name ? s.instances.find(i => i.name === name) ?? null : null,
+    exec: name ? s.exec[name] : undefined, awaiting: name && Object.prototype.hasOwnProperty.call(s.awaiting, name) ? s.awaiting[name] : null }));
+  const inst = app.inst;
 
   useEffect(() => {
     if (store.show) {
@@ -531,7 +566,7 @@ export function ChatPanel({ route, navKey }) {
   if (!name) {
     // #1854 (rank 7): one instruction — pick an agent, or with none at all, the one way to make one. Connecting a chat
     // app (the first-run card, #1519 P7) is offered in Settings, not here: it competed with the first agent.
-    const none = app.ready && !app.instances.length;
+    const none = app.ready && app.none;
     return html`<div class="panel p-chat"><${PanelHeader} title=${t("app.chat")} />
       <div class="panel-body center">
         ${none ? html`<${Empty} icon="bot" title=${t("chat.noAgents")}
@@ -541,8 +576,8 @@ export function ChatPanel({ route, navKey }) {
   }
   if (!app.ready) return html`<div class="panel p-chat"><${PanelHeader} title=${name} /><div class="panel-body"><${Skeleton} lines=${5} /></div></div>`;
   if (!inst) return html`<${NotFound} name=${name} />`;
-  return html`<${ChatView} key=${name} name=${name} inst=${inst} lease=${lease} navKey=${navKey} exec=${app.exec[name]}
-    awaiting=${Object.prototype.hasOwnProperty.call(app.awaiting, name) ? app.awaiting[name] : null} />`;
+  return html`<${ChatView} key=${name} name=${name} inst=${inst} lease=${lease} navKey=${navKey} exec=${app.exec}
+    awaiting=${app.awaiting} />`;
 }
 
 function NotFound({ name }) {
@@ -807,6 +842,7 @@ function threadEntry(name, doc) {
     onEmpty: (v) => e.sink?.setEmpty(v && store.allHidden(name) ? "hidden" : v),
     setPreviewOptIn, copyText, download: downloadHtml, toggleWrap,
     clickReplyButton: (id, index) => store.clickReplyButton(name, id, index),      // #1266
+    answerSecretRequest: guestPage() ? undefined : (id, value) => store.answerSecretRequest(name, id, value),   // M-4302 P2
     contactBadge: (x) => { installBadgeRefresh(); return contactBadgeHtml(x); },   // M-3339: 聯絡申請 #R… / 已准轉交 #R… (kept current)
     canResend: (message) => store.canResend(name, message),
     resendMessage: (key) => store.resendMessage(name, key),
@@ -1444,6 +1480,11 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
   const app = useStore(appStore);
   const guestAllowed = guest ? (app.instances.find((i) => i.name === name)?.commands ?? []) : null;
   const attachmentsSupported = supportsInstanceFeature(inst,"attachments"), commandsSupported = supportsInstanceFeature(inst,"commands");
+  // M-4302: "Send a secret" — a verified administrator's, for an agent on this computer (the server decides; the item is
+  // offered only where it would be taken). M-4312: it is an item in 📎's menu, so phones (M-3115's one row) have it too.
+  const [secretOpen, setSecretOpen] = useState(false);
+  const webAuth = useWebAuthorization({ live: true });   // verified from the line under the composer: 📎 offers Send a secret at once
+  const secretsHere = !guest && webAuth.st?.state === "verified" && !inst?.machine_id && inst?.runtime !== "windows";
   const machineUnavailable = !!inst?.machine_id && inst.machine_status !== "online";
   const sendingBlocked = machineUnavailable || inst?.native_blocked || inst?.native_busy || (busy && !supportsInstanceFeature(inst,"send_while_busy"));
   const palette0 = !commandsSupported || files.length || closedFor === value || (guest && !guestAllowed.length) ? null : paletteFor(value, guestAllowed || undefined);
@@ -1687,11 +1728,13 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
     <${ComposerInput} inputRef=${input} ids=${ids} value=${value} placeholder=${t("chat.composerPlaceholder", label)} onValue=${setValue}
       onKeyDown=${onKeyDown} onPaste=${onPaste} controls=${palette ? paletteId : refOpen ? refListId : menLive ? menListId : undefined} expanded=${!!palette || refOpen || menLive}
       activeDescendant=${pick ? optId(pick) : refOpen ? refOptId(refItems[refPick]) : menLive ? menOptId(menRows[menPick]) : undefined}
-      attach=${attachmentsSupported ? { title: t("chat.attachTitle"), onFiles: (list) => store.addFiles(name, list) } : null}
+      attach=${attachmentsSupported ? { title: t("chat.attachTitle"), menuLabel: t("composerMenu.attach"), onFiles: (list) => store.addFiles(name, list) } : null}
+      secret=${secretsHere ? { title: sx("send"), onClick: () => setSecretOpen(true) } : null}
       stop=${HIDDEN_STOP}
       tools=${toolsHere && !narrow && !guestPage() ? html`<${ComposerTools} name=${name} inst=${inst} lease=${lease} short=${true} />` : null}
       send=${stopNow ? { hidden: false, stop: true, disabled: !!s.cancelling[name], label: t("chat.stopReply"), title: t("chat.stopReplyTitle"), onClick: () => store.cancelReply(name) }
         : { hidden: false, disabled: !content || sendingBlocked, label: t("chat.send"), onClick: () => submit() }} />
+    ${secretOpen ? html`<${SecretDialog} instance=${name} label=${label} onClose=${() => setSecretOpen(false)} />` : null}
     </div>`;
 }
 

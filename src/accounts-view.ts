@@ -23,6 +23,7 @@ import type { AccountIdentity } from "./claude-auth-status.js";
 import { cliUpdateView, versionOf, type CliUpdateView } from "./cli-audited.js";
 import type { SignInTarget } from "./web-backend-login.js";
 import { isSharedCredentialProfile } from "./backend/credential-profile.js";
+import { USAGE_KEYS_GENERATION, usageRefKnownTo } from "./usage/key-generation.js";
 
 /** The CLIs the Accounts view shows, in its order (cli-registry.ts: `host.accountCard`). */
 export const ACCOUNT_CLIS = Object.freeze(hostIdsByRank("accountCard"));
@@ -80,6 +81,8 @@ export interface AccountUsage { groups: AccountUsageGroup[]; stale?: true; stale
 export interface AccountRow {
   credential?: ClaudeCredentialMetadata;
   credentialUnavailable?: boolean;
+  /** M-4298: a setup-token profile's usage-only sign-in (claude-usage-signin.ts): its state, never a token. */
+  usageSignin?: import("./usage/claude-usage-signin.js").UsageSigninView;
   scope: AccountScope;
   /** AGEND-124: the computer's OWN login row of a CLI whose Runtime signs it out (Antigravity): the Sign out button is offered on it (never on Claude Code's, #3212 Q3). Only on such a row. */
   signOutOwn?: true;
@@ -118,6 +121,11 @@ export interface AccountRow {
   keepAlive?: AccountKeepAlive;
   /** M-2825: not signed in because the sign-in is over (its file says so): the badge says to reconnect. */
   reconnect?: true;
+  /**
+   * M-4297: a Team or Enterprise Claude login within 10 days of its stored end date (claude-login-ends.ts): it may end
+   * from `from` until `to` (ISO). Never set for a login Claude has recorded as ended (that is `reconnect`).
+   */
+  loginEnds?: { from: string; to: string };
 }
 /** Dates are ISO strings; `lastOutcome` is signin-keepalive.ts's Outcome. No token, path or output is in it. */
 export interface AccountKeepAlive { enabled: boolean; fallback?: boolean; expiresAt?: string; lastAt?: string; lastOutcome?: string; planType?: string }
@@ -387,6 +395,25 @@ export function accountUsage(backend: string, provider: { metrics?: ReadonlyArra
   }
   const staleInfo = provider.stale ? staleInfoOf(provider) : undefined;
   return groups.size ? { groups: [...groups.values()], ...(provider.stale ? { stale: true as const } : {}), ...(staleInfo ? { staleInfo } : {}) } : undefined;
+}
+
+/** #4957: the view as a page of key `generation` reads it (see usage/key-generation.ts): a stale row's reference that page has no
+ * text for is dropped, so it shows the row's own hint. A copy when anything is dropped; otherwise the view itself. */
+export function accountsViewForKeys(view: AccountsView, generation: number): AccountsView {
+  if (generation >= USAGE_KEYS_GENERATION) return view;
+  const unknown = (row: AccountRow) => !usageRefKnownTo(row.usageStaleInfo?.hintI18n, generation);
+  if (!view.clis.some(cli => cli.rows.some(unknown))) return view;
+  return {
+    ...view,
+    clis: view.clis.map(cli => !cli.rows.some(unknown) ? cli : {
+      ...cli,
+      rows: cli.rows.map(row => {
+        if (!unknown(row)) return row;
+        const { hintI18n: _dropped, ...info } = row.usageStaleInfo!;
+        return { ...row, usageStaleInfo: info };
+      }),
+    }),
+  };
 }
 
 /** The part of a stale usage row a page may show: its cause (one of the three words), when it was read (an ISO time) and what the read said (bounded text, and a reference into the panel's own words). */

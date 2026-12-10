@@ -1,3 +1,4 @@
+import { raiseLocalPaneLayoutFloor } from "../src/local-pane-layout-floor.js";
 import {RequestContextInstallationStore} from "../src/request-context-installation.js";
 import {requestContextGoBackAllowed} from "../src/request-context-activation.js";
 import {registerRequestContextDispatcher} from "../src/request-context-compatibility.js";
@@ -23,6 +24,9 @@ import { goBackChanges, readGoBackOffer, runGoBack, type GoBackGuard } from "../
 import { readRetained } from "../src/update-retained.js";
 import { dropInPath, removeRecoveryRoute, unwrapRecoveryRoute, wrapPlist } from "../src/update-recovery/route.js";
 import { parsePlist } from "../src/service-activation.js";
+import { SchedulerDb } from "../src/scheduler/db.js";
+import { Scheduler } from "../src/scheduler/scheduler.js";
+import { DEFAULT_SCHEDULER_CONFIG } from "../src/scheduler/types.js";
 
 
 const dirs: string[] = [];
@@ -160,9 +164,10 @@ const treeHash = (dir: string): Record<string, string> => {
 };
 
 /** 2.4.0 → 2.4.1 committed on a world whose home has a real outbox DB; then 2.4.1 runs and changes things. */
-function committed(opts: Opts = {}, prepareOutbox?: (db:Database.Database)=>void) {
+function committed(opts: Opts = {}, prepareOutbox?: (db:Database.Database)=>void, beforeUpdate?: (home: string) => void) {
   const w = world(opts);
   const db = new Database(join(w.home, "delivery-outbox.db")); db.exec("CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('before the update')"); prepareOutbox?.(db); db.close();
+  beforeUpdate?.(w.home);
   const r = runUpdate(w.home, w.attempt, PLAN, w.deps());
   if (!r.ok) throw new Error(r.reason);
   writeFileSync(join(w.home, "after-commit.json"), "{\"new\":true}");                             // written by 2.4.1 after its commit
@@ -189,6 +194,58 @@ const guardOf = (answers: boolean[]) => {
 const noNpm = { install: () => { throw new Error("npm must never run for a Go back"); } };
 
 describe("M-3770 2.5: Go back, end to end on a scratch world", () => {
+  it("S-314: a one-shot that fired after the update doesn't fire again after Go back and a fleet start; a pending one still does", async () => {
+    const P = { message: "m", source: "w", target: "w", reply_chat_id: "1", reply_thread_id: null, timezone: "UTC" };
+    let fired = "", pending = "";
+    const w = committed({}, undefined, home => {
+      const s = new SchedulerDb(join(home, "scheduler.db"));
+      fired = s.create({ ...P, at: new Date(Date.now() - 120_000).toISOString() }).id;
+      pending = s.create({ ...P, at: new Date(Date.now() - 30_000).toISOString() }).id;
+      s.close();
+    });
+    const s = new SchedulerDb(join(w.home, "scheduler.db")); s.recordRun(fired, "ok"); s.delete(fired); s.close();   // 2.4.1 ran and consumed it
+    const r = runGoBack(w.home, ID, goBackInit(w), { ...w.deps(noNpm), guard: guardOf([true, true, true]).guard });
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    expect(JSON.parse(readFileSync(join(attemptDir(w.home, GB), "go-back", "scheduler-carry.json"), "utf8"))).toMatchObject({ ok: true, removedOneShots: [fired], runsAdded: 0 });
+    const runs: string[] = [];
+    const sched = new Scheduler(join(w.home, "scheduler.db"), x => { runs.push(x.id); }, { ...DEFAULT_SCHEDULER_CONFIG, default_timezone: "UTC" }, () => true);
+    try { sched.init(); await new Promise(res => setTimeout(res, 300)); } finally { sched.shutdown(); }
+    expect(runs).toEqual([pending]);
+  });
+
+  it("S-368: an admin removed from fleet.yaml after the update stays removed after Go back; the rest of fleet.yaml is the old one", () => {
+    const w = committed({}, undefined, home => {
+      writeFileSync(join(home, "fleet.yaml"), "version: old\nchannel:\n  type: telegram\n  access:\n    mode: open\n    allowed_users: [owner, lost-laptop]\n");
+    });
+    writeFileSync(join(w.home, "fleet.yaml"), "version: new\nchannel:\n  type: telegram\n  access:\n    mode: locked\n    allowed_users: [owner]\n");
+    const r = runGoBack(w.home, ID, goBackInit(w), { ...w.deps(noNpm), guard: guardOf([true, true, true]).guard });
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    expect(readFileSync(join(w.home, "fleet.yaml"), "utf8")).toBe("version: old\nchannel:\n  type: telegram\n  access:\n    mode: locked\n    allowed_users: [ owner ]\n");
+    expect(JSON.parse(readFileSync(join(attemptDir(w.home, GB), "go-back", "fleet-access.json"), "utf8"))).toEqual({ ok: true, changed: ["channel.allowed_users", "channel.mode"] });
+  });
+
+  it("S-368: the access-filtered fleet.yaml can't be written: the Go back's install fails and rolls back (never the plain restore)", () => {
+    const w = committed({}, undefined, home => { writeFileSync(join(home, "fleet.yaml"), "version: old\nchannel:\n  access:\n    allowed_users: [owner, lost-laptop]\n"); });
+    const now = "version: new\nchannel:\n  access:\n    allowed_users: [owner]\n";
+    writeFileSync(join(w.home, "fleet.yaml"), now);
+    const r = runGoBack(w.home, ID, goBackInit(w), { ...w.deps(noNpm), guard: guardOf([true, true, true]).guard, fleetAccessWrite: () => { throw new Error("EROFS"); } });
+    expect(r).toMatchObject({ ok: false, reason: expect.stringContaining("who may use this fleet can't be kept as it is now: fleet.yaml can't be written: EROFS") });
+    expect(readFileSync(join(w.home, "fleet.yaml"), "utf8")).toBe(now);   // rolled back to the current version's
+  });
+
+  it("S-368: a current fleet.yaml that can't be compared refuses Go back before anything moves", () => {
+    const w = committed({}, undefined, home => { writeFileSync(join(home, "fleet.yaml"), "version: old\nchannel:\n  access:\n    allowed_users: [owner]\n"); });
+    writeFileSync(join(w.home, "fleet.yaml"), "version: new\nchannel: [unclosed\n");
+    const before = treeHash(w.home);
+    const r = runGoBack(w.home, ID, goBackInit(w), { ...w.deps(noNpm), guard: guardOf([true, true, true]).guard });
+    expect(r).toMatchObject({ ok: false, reason: expect.stringContaining("who may use this fleet can't be compared") });
+    expect(readFileSync(join(w.home, "fleet.yaml"), "utf8")).toBe("version: new\nchannel: [unclosed\n");
+    // Only the Go back's own journal is new; every other file of the home is as it was, byte for byte (fleet.lock is the
+    // runtime lock the rolled-back fleet takes again, outside the snapshot).
+    const outside = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).filter(([k]) => !k.startsWith(".update-journal/") && k !== "fleet.lock"));
+    expect(outside(treeHash(w.home))).toEqual(outside(before));
+  });
+
   it("refuses a pre-lease package before changing a disabled Hub's retained authority", () => {
     const w = committed();
     const floor = join(w.home, "hub", "floors", "transport");
@@ -452,6 +509,15 @@ describe("M-3770 2.5: what Go back sets aside", () => {
 });
 
 describe("M-3770 2.5: Go back review (Fable #4547)", () => {
+  it("refuses Go back before replacing a package that cannot read the selected Windows pane layout", () => {
+    const w = committed();
+    raiseLocalPaneLayoutFloor(w.home, "private");
+    expect(readGoBackOffer(w.home, Date.now(), undefined, { verify: false }).eligible).toEqual([]);
+    const result = runGoBack(w.home, ID, goBackInit(w), { ...w.deps(noNpm), guard: guardOf([true]).guard });
+    expect(result).toMatchObject({ ok: false, outcome: "refused", reason: expect.stringMatching(/private folder for Windows agents/) });
+    expect(tupleOf(w.o, "2.4.1").version).toBe("2.4.1");
+  });
+
   it("F1: a guard that throws refuses this time only — the offer stays, and the next Go back goes through; a guard's false is cached", () => {
     const w = committed();
     let calls = 0;

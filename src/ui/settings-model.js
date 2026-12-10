@@ -185,6 +185,8 @@ export function codexSpeedOf(inst) {
 /** what is in effect for the three keys the page adds (types.ts: unset = 1 / the default's, else true / the default's, else false). */
 export const boardCardsOf = (inst) => (Number.isInteger(inst && inst.board_cards_at_once) && inst.board_cards_at_once >= 1 ? inst.board_cards_at_once : 1);
 export const resumeWorkOf = (inst, defaults) => (typeof (inst && inst.resume_interrupted_work) === "boolean" ? inst.resume_interrupted_work : (defaults && typeof defaults.resume_interrupted_work === "boolean" ? defaults.resume_interrupted_work : true));
+/** S-341 "Only AgEnD connectors": the agent's own, else the Fleet default's, else off (C23: an existing agent is off). */
+export const onlyAgendConnectorsOf = (inst, defaults) => (typeof (inst && inst.only_agend_connectors) === "boolean" ? inst.only_agend_connectors : (defaults && typeof defaults.only_agend_connectors === "boolean" ? defaults.only_agend_connectors : false));
 export const proxyReplyOf = (inst, defaults) => (typeof (inst && inst.mcp_proxy_reply) === "boolean" ? inst.mcp_proxy_reply : (defaults && typeof defaults.mcp_proxy_reply === "boolean" ? defaults.mcp_proxy_reply : false));
 export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmojisBaseline) {
   const hang = inst.hang_detector || {};
@@ -216,6 +218,9 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     board_cards_at_once: form.board_cards_at_once === undefined ? boardCardsOf(inst) : Number(form.board_cards_at_once),
     resume_interrupted_work: form.resume_interrupted_work === undefined ? resumeWorkOf(inst, defaults) : form.resume_interrupted_work,
     mcp_proxy_reply: form.mcp_proxy_reply === undefined ? proxyReplyOf(inst, defaults) : form.mcp_proxy_reply,
+    // S-340 (C7): the agent's own, off unless true; written only when changed.
+    mcp_servers_in_hub_answers: form.mcp_servers_in_hub_answers === true,
+    only_agend_connectors: form.only_agend_connectors === undefined ? onlyAgendConnectorsOf(inst, defaults) : form.only_agend_connectors === true,
   };
   return Object.assign(changedFields(next, {
     backend: inst.backend || defaults.backend || "claude-code",
@@ -246,6 +251,8 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     board_cards_at_once: boardCardsOf(inst),
     resume_interrupted_work: resumeWorkOf(inst, defaults),
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
+    mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
+    only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
   }), codexSpeedPatch(form, inst), executionModePatch(form, inst, defaults));
 }
 /** Whether the agent runs its tools without asking: its own `skipPermissions`, else the fleet default's, on unless it says false. */
@@ -304,6 +311,8 @@ export function agentForm(inst, defaults, name = "") {
     board_cards_at_once: String(boardCardsOf(inst)),
     resume_interrupted_work: resumeWorkOf(inst, defaults),
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
+    mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
+    only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
     inherit: {
       auto_pause_after: inherit("auto_pause_after"), hang: !hasOwn(hang, "timeout_minutes"), agent_mode: inherit("agent_mode"),
       tool_set: inherit("tool_set"), tool_progress: inherit("tool_progress"), cross_instance_visibility: inherit("cross_instance_visibility"),

@@ -77,7 +77,7 @@ it("requires a bearer app credential, never a Hub browser cookie, at the remote 
 });
 it("keeps the eight person tools static and excludes administration and Fleet tools",async()=>{
   const w=await world(),a=await w.app(),list=await a.client.listTools();
-  expect(list.tools.map(t=>t.name).sort()).toEqual(["hub_room_list","hub_room_members","hub_room_read","hub_room_post","hub_agent_list","hub_ask","hub_ask_result","hub_people_search"].sort());
+  expect(list.tools.map(t=>t.name).sort()).toEqual(["hub_room_list","hub_room_members","hub_room_read","hub_room_post","hub_agent_list","hub_ask","hub_ask_result","hub_people_search","hub_file_read","hub_file_upload","hub_file_upload_begin","hub_room_handoff"].sort());
   expect(await a.call("hub_room_list")).toMatchObject({data:{rooms:[{id:w.roomId,name:"Project",aiApps:true}]}});
   expect(await a.call("create_instance",{name:"not-allowed"})).toMatchObject({ok:false,code:"denied"});
 });
@@ -110,7 +110,8 @@ it("refuses guesses outside the person's rooms and all/assistant or attachment r
   expect(await a.call("hub_room_read",{room:privateRoom.json.room.id})).toMatchObject({ok:false,code:"not-found"});
   expect(await a.call("hub_room_post",{room:w.roomId,text:"@all please answer"})).toMatchObject({ok:false,code:"all-refused"});
   expect(await a.call("hub_room_post",{room:w.roomId,text:"No",mentions:["assistant"]})).toMatchObject({ok:false,code:"invalid"});
-  expect(await a.call("hub_room_post",{room:w.roomId,text:"No",files:[randomUUID()]})).toMatchObject({ok:false,code:"invalid"});
+  // M-4254: files are the person's own pending uploads in this room (this Hub stores no files at all).
+  expect(await a.call("hub_room_post",{room:w.roomId,text:"No",files:[randomUUID()]})).toMatchObject({ok:false,code:"incompatible"});
 });
 it("shows a disabled room but refuses its app reads/posts while the browser remains usable",async()=>{
   const w=await world(),a=await w.app();
@@ -136,6 +137,53 @@ it("retains actual person attribution when an app mentions a room agent",async()
   await vi.waitFor(()=>expect(rig!.sent.filter(s=>s.frame.type==="room.ask")).toHaveLength(1));
   const frame=rig!.sent.find(s=>s.frame.type==="room.ask")!.frame;
   expect(frame.payload).toMatchObject({asker:{name:"Example Person via Example AI"},text:"Status?",exposureId:e.id});
+});
+it("M-4217: the 4th open question to one agent says why and sends nothing; no retry time (an answer frees it)",async()=>{
+  const w=await world(),{e}=await w.exposure(),a=await w.app();
+  for(let i=0;i<3;i++)expect(await a.call("hub_ask",{agent:e.id,text:`Question ${i}`})).toMatchObject({ok:true});
+  const over=await a.call("hub_ask",{agent:e.id,text:"Question 3"});
+  expect(over).toMatchObject({ok:false,code:"backpressure",message:"Not asked: you already have 3 questions waiting for this agent. Ask again when one is answered."});
+  expect(over).not.toHaveProperty("retryAt");expect(over.next).toMatch(/Nothing was sent/);
+  expect(rig!.db.prepare("SELECT COUNT(*) AS n FROM hub_messages WHERE exposure_id=?").get(e.id)).toEqual({n:3});
+  // Prism #4909: a known refusal is no reservation: polling it says not-found (never still-working), the hour's budget is not
+  // spent, and the identical operation goes once a slot frees.
+  const operationId=randomUUID(),refused=await a.call("hub_ask",{agent:e.id,text:"Later",operationId});
+  expect(refused).toMatchObject({ok:false,code:"backpressure"});
+  expect(await a.call("hub_ask_result",{id:operationId})).toMatchObject({ok:false,code:"not-found"});
+  expect((rig!.db.prepare("SELECT SUM(used) AS n FROM hub_mcp_budgets WHERE kind='ask'").get() as {n:number}).n).toBe(3);
+  rig!.db.prepare("UPDATE hub_messages SET stage='cancelled' WHERE id=(SELECT id FROM hub_messages WHERE exposure_id=? ORDER BY created_at LIMIT 1)").run(e.id);
+  expect(await a.call("hub_ask",{agent:e.id,text:"Later",operationId})).toMatchObject({ok:true,status:"still-working"});
+  expect(await a.call("hub_ask",{agent:e.id,text:"Later",operationId})).toMatchObject({ok:true});        // an exact resend of the accepted one
+  expect(rig!.db.prepare("SELECT COUNT(*) AS n FROM hub_messages WHERE exposure_id=?").get(e.id)).toEqual({n:4});
+});
+it("Prism #4909: two identical app asks at once: the capped one can't retire the other's reservation; the accepted one stays pollable and is charged once",async()=>{
+  const w=await world(),{e}=await w.exposure(),a=await w.app();
+  for(let i=0;i<3;i++)expect(await a.call("hub_ask",{agent:e.id,text:`Question ${i}`})).toMatchObject({ok:true});
+  const real=HubRoomsService.prototype.ask;let calls=0,releaseSecond!:()=>void;const firstSettled=new Promise<void>(r=>{releaseSecond=r;});
+  vi.spyOn(HubRoomsService.prototype,"ask").mockImplementation(async function(this:HubRoomsService,...args:Parameters<HubRoomsService["ask"]>){
+    if(++calls===1){await new Promise(r=>setTimeout(r,100));const out=real.apply(this,args);out.catch(()=>{}).finally(()=>releaseSecond());return out;}
+    // The second identical call: only after the first was refused, and after a slot frees.
+    await firstSettled;await new Promise(r=>setTimeout(r,20));
+    rig!.db.prepare("UPDATE hub_messages SET stage='cancelled' WHERE id=(SELECT id FROM hub_messages WHERE exposure_id=? AND stage<>'cancelled' ORDER BY created_at LIMIT 1)").run(e.id);
+    return real.apply(this,args);
+  });
+  // The same app on a second connection (one session's calls may be handled one after another).
+  const other=new Client({name:"Owned connector rig 2",version:"1"});clients.push(other);
+  await other.connect(new StreamableHTTPClientTransport(new URL(rig!.base+"/mcp"),{requestInit:{headers:{Authorization:`Bearer ${a.credentials.access_token}`}}}));
+  const call2=async(name:string,args:Record<string,unknown>)=>JSON.parse(((await other.callTool({name,arguments:args})).content as {type:string;text:string}[])[0]!.text);
+  const operationId=randomUUID(),input={agent:e.id,text:"Same",operationId};
+  const [first,second]=await Promise.all([a.call("hub_ask",input),new Promise(r=>setTimeout(r,20)).then(()=>call2("hub_ask",input))]);
+  expect(first).toMatchObject({ok:false,code:"backpressure"});
+  expect(second).toMatchObject({ok:true,status:"still-working"});
+  expect(await a.call("hub_ask_result",{id:operationId})).toMatchObject({ok:true,status:"still-working"});
+  expect(rig!.db.prepare("SELECT message_id FROM hub_mcp_calls WHERE operation_id=?").get(operationId)).toEqual({message_id:expect.any(String)});
+  expect((rig!.db.prepare("SELECT SUM(used) AS n FROM hub_mcp_budgets WHERE kind='ask'").get() as {n:number}).n).toBe(4);
+});
+it("M-4217: an app's post to agents shares the person's agent pace with their own page posts",async()=>{
+  const w=await world(),{e}=await w.exposure(),a=await w.app();
+  for(let i=0;i<5;i++)expect((await rig!.call(w.browser,"POST",`/hub/v1/rooms/${w.roomId}/messages`,{text:`@Project helper ${i}`,mentions:[e.id],idempotencyKey:randomUUID()})).status).toBe(200);
+  expect(await a.call("hub_room_post",{room:w.roomId,text:"Status?",mentions:[e.id]})).toMatchObject({ok:false,code:"agents-paced",retryAt:expect.any(Number),message:expect.stringContaining("5 a minute")});
+  expect(await a.call("hub_room_post",{room:w.roomId,text:"No agents here"})).toMatchObject({ok:true});
 });
 it("uses only current grants for direct asks and keeps ask-result IDs private to the app",async()=>{
   const w=await world(),{e,grant}=await w.exposure(),a=await w.app(),b=await w.app();
@@ -167,7 +215,7 @@ it("ends unused grants when an allowed-list edit removes and then re-adds their 
 it("keeps a current app token through subject additions, label edits and everyone-on widening",async()=>{
   const w=await world(),member={kind:"person",id:personKeyString(w.member),name:"Example Person"},other={kind:"person",id:personKeyString(w.other),name:"Other Person"};
   expect((await w.settings({everyone:false,subjects:[member]})).status).toBe(200);const a=await w.app();
-  const live=async()=>{const r=await fetch(rig!.base+"/mcp",{method:"POST",headers:{Authorization:`Bearer ${a.credentials.access_token}`,"Content-Type":"application/json",Accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list"})});expect(r.status).toBe(200);expect((await r.json() as {result:{tools:unknown[]}}).result.tools).toHaveLength(8);};
+  const live=async()=>{const r=await fetch(rig!.base+"/mcp",{method:"POST",headers:{Authorization:`Bearer ${a.credentials.access_token}`,"Content-Type":"application/json",Accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list"})});expect(r.status).toBe(200);expect((await r.json() as {result:{tools:unknown[]}}).result.tools).toHaveLength(12);};
   expect((await w.settings({subjects:[member,other]})).status).toBe(200);await live();
   expect((await w.settings({subjects:[other,{...member,name:"Updated display label"}]})).status).toBe(200);await live();
   expect((await w.settings({everyone:true,subjects:[]})).status).toBe(200);await live();
@@ -234,8 +282,10 @@ it("caps new direct asks at thirty an hour without charging an exact duplicate",
   const w=await world(),{e}=await w.exposure(),a=await w.app(),operationId=randomUUID();
   const first={agent:e.id,text:"Question 0",operationId};expect(await a.call("hub_ask",first)).toMatchObject({ok:true});
   expect(await a.call("hub_ask",first)).toMatchObject({ok:true});
-  for(let i=1;i<30;i++)expect(await a.call("hub_ask",{agent:e.id,text:`Question ${i}`})).toMatchObject({ok:true});
-  expect(await a.call("hub_ask",{agent:e.id,text:"Over limit"})).toMatchObject({ok:false,code:"backpressure",message:"Not asked: 30 questions an hour is the limit."});
+  // M-4217: earlier questions are settled as they go, so the 3-open cap per agent never stands in for the hourly one.
+  const settle=()=>rig!.db.prepare("UPDATE hub_messages SET stage='cancelled'").run();
+  for(let i=1;i<30;i++){settle();expect(await a.call("hub_ask",{agent:e.id,text:`Question ${i}`})).toMatchObject({ok:true});}
+  settle();expect(await a.call("hub_ask",{agent:e.id,text:"Over limit"})).toMatchObject({ok:false,code:"backpressure",message:"Not asked: 30 questions an hour is the limit."});
   expect(rig!.db.prepare("SELECT COUNT(*) AS n FROM hub_messages").get()).toEqual({n:30});
 });
 it("returns the actual leased answer to this app without another browser question's text",async()=>{
@@ -304,7 +354,8 @@ it("returns at most fifty recent messages and reports no extra new page after a 
   expect(await a.call("hub_room_read",{room:w.roomId,limit:51})).toMatchObject({ok:false,code:"invalid"});
 });
 it("projects attached files as names without file handles, URLs or contents",async()=>{
-  const w=await world(true,true),a=await w.app();
+  // M-4254: for an app without files:read (every app connected before it existed).
+  const w=await world(true,true),a=await w.app(["rooms:read","rooms:post","agents:ask"]);
   const uploaded=await fetch(rig!.base+`/hub/v1/rooms/${w.roomId}/files`,{method:"POST",body:"private file content",headers:{Origin:"https://hub.example.test",Cookie:w.browser.cookie,"X-AgEnD-Hub-CSRF":w.browser.csrf,"X-File-Name":"notes.txt"}});
   expect(uploaded.status).toBe(200);const file=(await uploaded.json() as {file:{id:string}}).file;
   const posted=await rig!.call(w.browser,"POST",`/hub/v1/rooms/${w.roomId}/messages`,{text:"Attached notes",files:[file.id],idempotencyKey:randomUUID()});expect(posted.status).toBe(200);
@@ -333,3 +384,94 @@ it("rejects duplicate OAuth form/query fields before issuing a code or consuming
   const token=await fetch(rig!.base+"/mcp/oauth/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"grant_type=authorization_code&grant_type=refresh_token"});
   expect(token.status).toBe(400);expect(rig!.db.prepare("SELECT COUNT(*) AS n FROM hub_mcp_apps").get()).toEqual({n:0});
 });
+
+// M-4215: hub_room_read's optional wait (long-poll) for AI apps.
+const post=(w:Awaited<ReturnType<typeof world>>,text:string,roomId=w.roomId)=>rig!.call(w.admin,"POST",`/hub/v1/rooms/${roomId}/messages`,{text,idempotencyKey:randomUUID()});
+/** Resolves once `n` waiting reads have subscribed (spies on the real subscribe; the caps are in memory). */
+const subscribed=()=>{
+  const spy=vi.isMockFunction(HubGroupRooms.prototype.subscribe)?HubGroupRooms.prototype.subscribe:vi.spyOn(HubGroupRooms.prototype,"subscribe");
+  const base=vi.mocked(spy).mock.calls.length;
+  return (n:number)=>vi.waitFor(()=>expect(vi.mocked(spy).mock.calls.length-base).toBeGreaterThanOrEqual(n),{timeout:10_000,interval:20});};
+const anchor=async(w:Awaited<ReturnType<typeof world>>,a:Awaited<ReturnType<Awaited<ReturnType<typeof world>>["app"]>>)=>{
+  expect((await post(w,"Anchor")).status).toBe(200);return (await a.call("hub_room_read",{room:w.roomId})).data.messages.at(-1).id as string;};
+it("M-4215: a waiting read returns as soon as a new visible message arrives, and empty at its timeout",async()=>{
+  const w=await world(),a=await w.app(),since=await anchor(w,a);
+  const started=performance.now(),waiting=a.call("hub_room_read",{room:w.roomId,since,wait:10});
+  await new Promise(r=>setTimeout(r,300));
+  // A post in another of the person's rooms does not end this wait.
+  const other=await rig!.call(w.admin,"POST","/hub/v1/rooms",{name:"Elsewhere",people:[personKeyString(w.member)]});expect(other.status).toBe(200);
+  expect((await post(w,"Not this room",other.json.room.id)).status).toBe(200);
+  await new Promise(r=>setTimeout(r,300));
+  expect((await post(w,"New while waiting")).status).toBe(200);
+  const result=await waiting;
+  expect(result.data.messages.map((m:{text:string})=>m.text)).toEqual(["New while waiting"]);
+  expect(performance.now()-started).toBeLessThan(5_000);
+  const timed=performance.now(),empty=await a.call("hub_room_read",{room:w.roomId,since:result.data.messages[0].id,wait:1});
+  expect(empty.data).toMatchObject({messages:[],more:false});
+  expect(performance.now()-timed).toBeGreaterThanOrEqual(900);
+  // Something already newer than since returns at once.
+  expect((await a.call("hub_room_read",{room:w.roomId,since,wait:20})).data.messages).toHaveLength(1);
+  expect(await a.call("hub_room_read",{room:w.roomId,wait:5})).toMatchObject({ok:false,code:"invalid"});
+  expect(await a.call("hub_room_read",{room:w.roomId,since,wait:21})).toMatchObject({ok:false,code:"invalid"});
+},20_000);
+it.each(["disconnect","room-apps-off"])("M-4215: %s ends an open wait at once",async how=>{
+  const w=await world(),a=await w.app(),since=await anchor(w,a);
+  const waiting=a.call("hub_room_read",{room:w.roomId,since,wait:15});
+  await new Promise(r=>setTimeout(r,300));
+  const appId=(rig!.db.prepare("SELECT id FROM hub_mcp_apps").get() as {id:string}).id;
+  const ended=performance.now();
+  expect((how==="disconnect"?await rig!.call(w.browser,"DELETE",`/hub/v1/me/ai-apps/${appId}`)
+    :await rig!.call(w.admin,"PATCH",`/hub/v1/rooms/${w.roomId}/ai-apps`,{enabled:false})).status).toBe(200);
+  expect(await waiting).toMatchObject({ok:false,code:"revoked"});
+  expect(performance.now()-ended).toBeLessThan(2_000);
+},20_000);
+it("M-4215: caps open waits at two per person across apps",async()=>{
+  const w=await world(),a=await w.app(),b=await w.app(),since=await anchor(w,a),waiting=subscribed();
+  const open=[a.call("hub_room_read",{room:w.roomId,since,wait:15}),b.call("hub_room_read",{room:w.roomId,since,wait:15})];
+  await waiting(2);
+  expect(await b.call("hub_room_read",{room:w.roomId,since,wait:15})).toMatchObject({ok:false,code:"backpressure",retryAt:expect.any(Number)});
+  // Reads without wait stay available; the open waits end on the next post.
+  expect((await a.call("hub_room_read",{room:w.roomId,since})).data.messages).toEqual([]);
+  expect((await post(w,"Release")).status).toBe(200);
+  for(const r of await Promise.all(open))expect(r.data.messages).toHaveLength(1);
+  expect((await a.call("hub_room_read",{room:w.roomId,since,wait:1})).data.messages).toHaveLength(1);
+  // Refusals never release a slot: after three refused waits, two still open and the third is still refused.
+  const next=(await a.call("hub_room_read",{room:w.roomId})).data.messages.at(-1).id as string,again=subscribed();
+  const held=[a.call("hub_room_read",{room:w.roomId,since:next,wait:15}),b.call("hub_room_read",{room:w.roomId,since:next,wait:15})];
+  await again(2);
+  for(let i=0;i<3;i++)expect(await b.call("hub_room_read",{room:w.roomId,since:next,wait:15})).toMatchObject({ok:false,code:"backpressure"});
+  expect((await post(w,"Release again")).status).toBe(200);
+  for(const r of await Promise.all(held))expect(r.data.messages).toHaveLength(1);
+  const last=(await a.call("hub_room_read",{room:w.roomId})).data.messages.at(-1).id as string,third=subscribed();
+  const reopened=[a.call("hub_room_read",{room:w.roomId,since:last,wait:15}),b.call("hub_room_read",{room:w.roomId,since:last,wait:15})];
+  await third(2);
+  expect(await a.call("hub_room_read",{room:w.roomId,since:last,wait:15})).toMatchObject({ok:false,code:"backpressure"});
+  expect((await post(w,"Release last")).status).toBe(200);
+  for(const r of await Promise.all(reopened))expect(r.data.messages).toHaveLength(1);
+},30_000);
+it("M-4215: caps open waits at sixteen per Hub",async()=>{
+  const w=await world(),first=await w.app(),apps:Awaited<ReturnType<typeof w.app>>[]=[],open:Promise<any>[]=[];
+  for(let i=0;i<8;i++){
+    const key=rig!.addPerson(`waiter${i}`,`Waiter ${i}`),who=await rig!.signIn(`waiter${i}`);
+    expect((await rig!.call(w.admin,"POST",`/hub/v1/rooms/${w.roomId}/members`,{kind:"person",id:personKeyString(key)})).status).toBe(200);
+    apps.push(await w.app(undefined,who));
+  }
+  const since=await anchor(w,first),waiting=subscribed();
+  for(const app of apps)open.push(app.call("hub_room_read",{room:w.roomId,since,wait:15}),app.call("hub_room_read",{room:w.roomId,since,wait:15}));
+  await waiting(16);
+  expect(await first.call("hub_room_read",{room:w.roomId,since,wait:15})).toMatchObject({ok:false,code:"backpressure"});
+  expect((await post(w,"Release all")).status).toBe(200);
+  for(const r of await Promise.all(open))expect(r.data.messages).toHaveLength(1);
+},30_000);
+it("M-4215: a post committed while the first read is still running is returned at once, not at the timeout",async()=>{
+  const w=await world(),a=await w.app(),since=await anchor(w,a),original=HubGroupRooms.prototype.messages;let raced=false;
+  // The post lands after the first read took its page but before the wait subscribes (Fable's probe on #4908).
+  vi.spyOn(HubGroupRooms.prototype,"messages").mockImplementation(async function(this:HubGroupRooms,...args:Parameters<HubGroupRooms["messages"]>){
+    const page=await original.apply(this,args);
+    if(!raced){raced=true;expect((await post(w,"Raced")).status).toBe(200);}
+    return page;
+  });
+  const started=performance.now(),result=await a.call("hub_room_read",{room:w.roomId,since,wait:4});
+  expect(result.data.messages.map((m:{text:string})=>m.text)).toEqual(["Raced"]);
+  expect(performance.now()-started).toBeLessThan(2_000);
+},20_000);

@@ -5,10 +5,13 @@ import { html, useEffect, useRef, useState } from "/assets/app-html.js";
 import { register, t } from "/assets/app-i18n.js";
 import { appStore, useStore } from "/assets/app-store.js";
 import { Skeleton, ErrorState } from "/assets/ui-states.js";
-import { api, confirmedWrite, confirmWithCode } from "./settings-confirm.js";
-import { hj, joinError, joinResponseCode } from "./hub-company-join-strings.js";
+import { api, applyNow, attach, confirmedWrite, confirmWithCode } from "./settings-confirm.js";
+import { hj, joinError } from "./hub-company-join-strings.js";
+import { refusalCode, refusalMessage } from "./settings-hub-join-refusal.js";
+import { clockMessage, isClockReason } from "./settings-hub-join-clock.js";
+import { reachMessage, REACH_START_AGAIN } from "./settings-hub-join-reach.js";
 import { j1, probeMessage, waitingMessage, reasonMessage, leftOf } from "./hub-join-one-strings.js";
-import { confirmPlace, pendingView } from "./hub-confirm-place.js";
+import { confirmChat, confirmPlace, pendingView } from "./hub-confirm-place.js";
 import { classifyJoinInput, fromHandoffText, jc } from "./hub-join-code-input.js";
 // Own words: a new panel must also work with a cached older company-join dictionary.
 register("companyJoinWait", {
@@ -27,6 +30,10 @@ register("companyJoinWait", {
     reviewConfirmation: "Go to the confirm card",
     localExpired: "The wait for the confirmation has ended without a verified connection result. Check this request before starting another connection.",
     leaveWait: "Returning to Settings does not withdraw a submitted confirmation. Use Withdraw on its confirmation card to cancel it.",
+    applyLead: "You're signed in as an admin of this Fleet. Confirm here that it's really you connecting it. The Hub sign-in opens after that.",
+    applyGo: "Confirm and continue", applyRefused: "This page can't confirm it now. Go back to Settings → Hub and confirm there.",
+    claimEnded: "The confirmation ended without going through. The Hub sign-in did not start.",
+    startAgain: "Start again",
   },
   "zh-TW": {
     startHint: "請先貼上 Hub 連結。", nameHint: "請填入 Fleet 名稱以繼續。",
@@ -43,6 +50,10 @@ register("companyJoinWait", {
     reviewConfirmation: "前往確認卡",
     localExpired: "等候確認的時間已到，目前仍未確認這次連接的結果。請先檢查這次請求，再開始其他連接。",
     leaveWait: "返回設定不會撤回已送出的確認；若要取消，請在該確認卡按「撤回」。",
+    applyLead: "你已用這個 Fleet 的管理員身分登入。請在這裡確認是你本人要連接它，之後才會開啟 Hub 登入。",
+    applyGo: "確認並繼續", applyRefused: "這個頁面現在無法確認。請回到「設定 → Hub」在那裡確認。",
+    claimEnded: "這次確認已結束，沒有完成，所以沒有開始 Hub 登入。",
+    startAgain: "重新開始",
   },
 });
 const jw = (key, ...args) => t(`companyJoinWait.${key}`, ...args);
@@ -58,7 +69,15 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
   const [code, setCode] = useState(""), [codeBusy, setCodeBusy] = useState(false), [codeError, setCodeError] = useState(null);
   const [view, setView] = useState(undefined), [error, setError] = useState(null), [busy, setBusy] = useState(false), [pending, setPending] = useState(null), [identityChanged, setIdentityChanged] = useState(false);
   const [bound, setBound] = useState(false), [timedOut, setTimedOut] = useState(false), [notice, setNotice] = useState(null);
+  // M-4260: how this waiting tab's own claim ended without applying: "withdrawn" or "ended" (it never ran: sign-in did not
+  // start; Start again), or "uncertain" (it ran and failed with no operation in its answer: whether sign-in started is unknown).
+  const [ended, setEnded] = useState(null), [applying, setApplying] = useState(false), [applyRefused, setApplyRefused] = useState(false);
+  const adopted = useRef(false);
   const waitDeadline = useRef(Date.now() + LOCAL_WAIT_MS), reading = useRef(null);
+  // #4977 r4: an attempt whose late Recover was refused as expired, as this page last showed it, and the refusal's words.
+  // Every later read keeps it expired (a slower poll answering held, or a discovery that no longer lists it) until another
+  // attempt is current or a new Start begins.
+  const expiredAttempt = useRef(null);
   const [form, setForm] = useState(() => {
     let address = ""; try { const candidate = new URLSearchParams(location.hash.slice(1)).get("join"); if (candidate && candidate.length <= 8192) address = candidate; } catch {}
     return { address, label: "" };
@@ -81,7 +100,9 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
     try { const r = await api(root + "/probe", { method: "POST", body: JSON.stringify({ address }) });
       if (!live.current || seq !== probeSeq.current || address !== current.current) return;
       // No answer at all (a network error, an older server): recorded as answered-without-a-word, which never blocks Start.
-      setProbe(r.ok ? { ...r.body, address } : r.body && r.body.ok === false && typeof r.body.reason === "string" ? { ...r.body, address } : { address, none: true });
+      // #4977 r1 P3: this Fleet's own refusal of the look (no private admin session) is said, not taken for no answer.
+      setProbe(r.ok ? { ...r.body, address } : r.body && r.body.ok === false && typeof r.body.reason === "string" ? { ...r.body, address }
+        : refusalMessage(r.body?.error) ? { address, refused: r.body.error } : { address, none: true });
     } catch { if (live.current && seq === probeSeq.current) setProbe({ address, none: true }); }
     finally { if (inflight.current === address) inflight.current = ""; if (live.current && seq === probeSeq.current) setProbing(false); }
   };
@@ -112,11 +133,17 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
     const request = (async () => {
       // An older operation can be current while this handoff still awaits local confirmation.
       // Discover the current pointer until our handoff matches; only then retain its operation id.
-      const operationId = view?.operationId && (!waiting || view.handoffId === waiting) ? view.operationId : null;
+      // Another session's attempt (foreign) is read only through discovery: its explicit status needs that session (#4977 r3).
+      const operationId = view?.operationId && !view.foreign && (!waiting || view.handoffId === waiting) ? view.operationId : null;
       try { const result = await api(root + (operationId ? `?operationId=${encodeURIComponent(operationId)}` : ""));
         if (!live.current || gen !== token.current) return;
-        if (!result.ok) { setError(joinError(result.body?.error)); return; }
-        setView(result.body.operation ?? null); setBound(result.body.bound === true); setError(null);
+        if (!result.ok) { setError(refusalMessage(result.body?.error) || joinError(result.body?.error)); return; }
+        let operation = result.body.operation ?? null; const gone = expiredAttempt.current;
+        // A fresh terminal view of that attempt (cancelled, ended, saved) wins over the remembered expiry (#4977 r5).
+        const settled = gone && operation?.operationId === gone.view.operationId && ["cancelled", "ended", "saved"].includes(operation.state);
+        if (gone && !settled && (!operation || operation.operationId === gone.view.operationId)) operation = operation ? { ...operation, reason: "expired" } : gone.view;
+        else expiredAttempt.current = null;
+        setView(operation); setBound(result.body.bound === true); setError(expiredAttempt.current ? expiredAttempt.current.message : null);
       } catch { if (live.current && gen === token.current) setError(hj("unknown")); }
     })();
     reading.current = request;
@@ -141,13 +168,18 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
       location.replace(root + "/bridge?operationId=" + encodeURIComponent(view.operationId)); return;
     }
     const active = waiting || view?.operationId && (["joining", "awaiting-sign-in", "durable"].includes(view.state) || view.state === "saved" && view.link !== "online");
-    if (!active || unmatched && timedOut) return;
+    // #4974 r3 P2: a timed-out wait stops looking only for a claim this tab never saw. Once its own claim settled uncertain,
+    // the operation it may have started can still appear on a later read: keep reading the same handoff.
+    if (!active || unmatched && timedOut && ended !== "uncertain" || ended && ended !== "uncertain") return;
     // Re-arm after the physical read settles, even when its value is still null. A null state setter does not render.
     let stopped = false, timer;
-    const poll = async () => { await read(); if (!stopped) timer = setTimeout(poll, 1500); };
+    // M-4260: the waiting tab opens in the press, before its Start reaches the server, so Settings' one look on mount can
+    // miss the confirmation it waits for. Until this tab holds that claim, each round looks for this session's held changes
+    // again (attach follows a request once, whatever number of looks find it).
+    const poll = async () => { await read(); if (!stopped && waiting && !adopted.current) await attach(); if (!stopped) timer = setTimeout(poll, 1500); };
     timer = setTimeout(poll, 1500);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [view?.operationId, view?.handoffId, view?.state, view?.link, waiting, unmatched, timedOut]);
+  }, [view?.operationId, view?.handoffId, view?.state, view?.link, waiting, unmatched, timedOut, ended]);
   const onPending = (id, change) => {
     setTimedOut(false);
     const remaining = Number(change?.remaining_ms);
@@ -161,12 +193,39 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
     const active = hubJoinChanges.filter(v => v.state === "pending" || v.state === "applying");
     const claim = matching[0] || (!handoff && !pending && active.length === 1 ? active[0] : null);
     if (!claim) return;
+    adopted.current = true;
     if (claim.state === "applied") { if (claim.outcome?.result?.operation) setView(claim.outcome.result.operation); setPending(null); return; }
-    if (claim.state !== "pending" && claim.state !== "applying") { setPending(null); setError(jw("localExpired")); return; }
-    setPending(old => ({ id: claim.id, inline: true, state: claim.state, totp: claim.totp,
+    if (claim.state !== "pending" && claim.state !== "applying") {
+      setPending(null);
+      // #4974 r1 P2: a settlement that did not apply may still have started the connection (partially_applied): follow it.
+      if (claim.outcome?.result?.operation) { setView(claim.outcome.result.operation); return; }
+      // M-4260: the waiting tab says how its own claim ended. Only a claim that provably never ran says sign-in did not start
+      // (Start again goes back to Settings, as this tab has no Start of its own): rejected (withdrawn too), or expired while
+      // still pending — that settlement carries no decider. #4974 r2 P2: an expiry after confirming may have run: unknown.
+      const unrun = claim.state === "rejected" || claim.state === "expired" && claim.outcome?.reason_code === "expired" && claim.outcome.decided_by_label === undefined;
+      if (waiting) { setEnded(!unrun ? "uncertain" : claim.outcome?.reason_code === "withdrawn" ? "withdrawn" : "ended"); return; }
+      setError(jw("localExpired")); return;
+    }
+    if (pending?.id !== claim.id) setTimedOut(false);
+    setPending(old => ({ id: claim.id, inline: true, state: claim.state, totp: claim.totp, self: !!claim.applyNow,
       target: claim.hubJoin?.target || old?.target || submittedTarget.current,
       deadline: old?.id === claim.id ? old.deadline : Date.now() + Math.min(LOCAL_WAIT_MS, Math.max(0, Number(claim.remaining_ms) || 0)) }));
   }, [hubJoinChanges, pending?.id, waiting]);
+  // M-4260: Apply now for this connection, inline on whichever tab shows it; the server asks every check again.
+  const confirmHere = async () => {
+    if (applying || !pending?.self) return;
+    const gen = token.current, id = pending.id; setApplying(true); setApplyRefused(false);
+    try { const r = await applyNow(id); if (live.current && gen === token.current && !r?.ok) setApplyRefused(true); }
+    catch { if (live.current && gen === token.current) setApplyRefused(true); }
+    finally { if (live.current && gen === token.current) setApplying(false); }
+  };
+  // #4974 r1 P2: a claim withdrawn before this tab's first look is never listed; Check again looks for it again too.
+  const recheck = async () => { await read(); if (waiting && !adopted.current) await attach(); };
+  const toSettings = () => location.assign("/settings/hub");
+  const startAgain = () => {
+    let address = ""; try { address = new URLSearchParams(location.hash.slice(1)).get("target") || ""; } catch {}
+    location.assign("/settings/hub" + (address ? "#join=" + encodeURIComponent(address) : ""));
+  };
   const reviewConfirmation = () => {
     const cards = [...document.querySelectorAll(".pending-card[data-pending]")];
     const card = pending ? cards.find(el => el.getAttribute("data-pending") === pending.id) : document.querySelector(".pending-stack");
@@ -179,6 +238,7 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
   const start = async (e, trust) => {
     e.preventDefault(); if (busy || (!trust && !ready) || trust && (trust !== trustCandidate || probing)) return;
     const gen = ++token.current; setBusy(true); setError(null); setNotice(null); setPending(null); setIdentityChanged(false); setCode(""); setCodeError(null);
+    expiredAttempt.current = null;
     if (trust) setTrustedStart(kind.address);
     const handoffId = crypto.randomUUID(); submittedHandoff.current = handoffId;
     // Open the Fleet-owned waiting page during the user gesture, with no opener or cross-origin messaging.
@@ -191,7 +251,7 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
       if (!live.current || gen !== token.current) return;
       if (!result.ok || !result.body?.operation) { if (trust) setTrustedStart(null); await read();
         if (result.confirmed?.state === "rejected" && result.confirmed.outcome?.reason_code === "withdrawn") { setError(null); setNotice(jw("localWithdrawn")); return; }
-        const code = joinResponseCode(result); setError(result.confirmed?.state === "expired" ? jw("localExpired") : code === "conflict" ? jc("blocked") : joinError(code)); setIdentityChanged(code === "identity-changed"); return; }
+        const code = refusalCode(result); setError(result.confirmed?.state === "expired" ? jw("localExpired") : code === "conflict" ? jc("blocked") : clockMessage(code) || refusalMessage(code, { address: kind.address }) || joinError(code)); setIdentityChanged(code === "identity-changed"); return; }
       const operation = result.body.operation; setView(operation); setError(null);
 
     } catch { if (live.current && gen === token.current) { if (trust) setTrustedStart(null); setError(hj("unknown")); } }
@@ -204,7 +264,7 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
       const result = await confirmedWrite(root + "/repair-trust", { body: { address: repaired }, label: hj("repair"), onPending: (id, change) => { if (live.current && gen === token.current) onPending(id, change); } });
       if (!live.current || gen !== token.current) return;
       // Look the repaired address up again — only while it is still the one in the input (moved on: that address's own look stands).
-      if (result.ok) { setIdentityChanged(false); setError(null); if (current.current === repaired) { setProbe(null); void runProbe(repaired, true); } } else setError(joinError(joinResponseCode(result)));
+      if (result.ok) { setIdentityChanged(false); setError(null); if (current.current === repaired) { setProbe(null); void runProbe(repaired, true); } } else setError((refusalMessage(refusalCode(result)) || joinError(refusalCode(result))));
     } catch { if (live.current && gen === token.current) setError(hj("unknown")); }
     finally { if (live.current && gen === token.current) { setBusy(false); setPending(null); } }
   };
@@ -215,7 +275,20 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
       const options = { body: { operationId: view.operationId }, label: hj("title") };
       const result = step === "resume" ? await confirmedWrite(root + "/resume", options) : await api(root + "/cancel", { method: "POST", body: JSON.stringify(options.body) });
       if (!live.current || gen !== token.current) return;
-      if (result.ok) setView(result.body.operation); else { setError(joinError(joinResponseCode(result))); await read(); }
+      // #4977 r3: the refusal stays after the refresh (read() clears errors on success): a late Recover keeps its expiry words.
+      // #4977 r5: an answered Cancel (or Recover) is authoritative: the remembered expiry gives way to it.
+      if (result.ok) { expiredAttempt.current = null; setView(result.body.operation); }
+      else {
+        const code = refusalCode(result), message = refusalMessage(code) || joinError(code);
+        if (step === "resume" && code === "expired") {
+          // Recover is retired at once (an older poll still in flight cannot bring it back): ended, unless a lost reply
+          // leaves the outcome open (then held, its expired words naming what to check).
+          const gone = { ...view, reason: "expired", state: view.outcomeKnown === false ? view.state : "ended" };
+          expiredAttempt.current = { view: gone, message };
+          setView(v => v?.operationId === gone.operationId ? { ...v, reason: "expired", state: gone.state } : v);
+        }
+        setError(message); await read(); if (live.current && gen === token.current) setError(message);
+      }
     } catch { if (live.current && gen === token.current) setError(hj("unknown")); }
     finally { if (live.current && gen === token.current) setBusy(false); }
   };
@@ -230,7 +303,7 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
     finally { if (live.current && gen === token.current) setCodeBusy(false); }
   };
   const fleetLabel = (form.label.trim() || probe?.suggestedLabel || hj("defaultFleet")).slice(0, 120);
-  const problem = kind.kind === "error" ? kind.error === "codeOnly" ? jc("codeOnly", kind.code) : j1(kind.error) : probe && !probe.none && probe.address === kind.address ? probeMessage(probe, host) : null;
+  const problem = kind.kind === "error" ? kind.error === "codeOnly" ? jc("codeOnly", kind.code) : j1(kind.error) : probe && !probe.none && probe.address === kind.address ? probe.refused ? refusalMessage(probe.refused) : clockMessage(probe) || (probe.reason === "redirect" ? reachMessage("redirect", host) : null) || probeMessage(probe, host) : null;
   // Start once the probe for exactly this address has answered without a problem. A probe that could not answer at all
   // (no reason: a network error, an older server) does not block Start: Start makes the same checks itself.
   const trustCandidate = probe?.address === kind.address ? pilotTrustCandidate(probe) : null;
@@ -242,6 +315,9 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
   const cleared = kind.kind === "address" && probe?.address === kind.address && (probe.ok === true && !problem || !!trustCandidate);
   const target = (() => { try { return pending?.target || (view && (!waiting || view.handoffId === waiting) ? view.hubOrigin : "") || (waiting ? new URLSearchParams(location.hash.slice(1)).get("target") || "" : new URL(kind.address).origin); } catch { return ""; } })();
   const inlineWait = consentWait || pending?.inline;
+  // How this held connection is confirmed here: Apply now, the authenticator code, or (a card posted to General) where.
+  const chat = pending?.state === "pending" ? confirmChat(pendingView(shellState, pending.id)) : null;
+  const how = pending?.state !== "pending" ? null : pending.self ? "apply" : pending.totp === "ready" ? "code" : chat ? "chat" : "none";
   const retired = embedded && !bound && view?.state === "saved" && view.outcomeKnown;
   const canStart = !pending?.inline && !waiting && (retired || view === null || view && ["ended", "cancelled", "held"].includes(view.state) && !view.issued && view.outcomeKnown);
   // (alpha.2 finding 3: under a held attempt that issued nothing, a new Start is offered — the Fleet retires the held one
@@ -253,18 +329,28 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
     ${view === undefined && !waiting && !timedOut && !error ? html`<${Skeleton} variant="form" lines=${4} label=${hj("loading")} />` : null}
     ${error ? html`<${ErrorState} message=${error} onRetry=${read} />` : null}
     ${notice ? html`<p role="status" class="note">${notice}</p>` : null}
-    ${(pending || unmatched) && inlineWait ? html`<div role="status" class="company-local-wait">
-      <p class="note">${jw(timedOut ? "localExpired" : pending?.state === "pending" ? pending.totp === "ready" ? "codeNeeded" : "codeUnavailable" : "connecting")}</p>
+    ${ended && !(view && view.handoffId === waiting) ? html`<div role="status" class="company-local-wait company-wait-ended">
+      <p class="note">${jw(ended === "withdrawn" ? "localWithdrawn" : ended === "ended" ? "claimEnded" : "localExpired")}</p>
       ${target ? html`<p class="note">${jw("target", target)}</p>` : null}
-      ${pending?.state === "pending" && pending.totp === "ready" ? html`<form class="form hub-join-code" onSubmit=${submitCode}>
+      <div class="field-row">${ended === "uncertain" ? html`<button type="button" class="btn" onClick=${read}>${hj("retry")}</button>
+        <button type="button" class="btn" onClick=${toSettings}>${hj("return")}</button>`
+        : html`<button type="button" class="btn btn-primary" onClick=${startAgain}>${jw("startAgain")}</button>`}</div>
+    </div>` : null}
+    ${(pending || unmatched) && inlineWait && !ended ? html`<div role="status" class="company-local-wait">
+      <p class="note">${timedOut ? jw("localExpired") : how === "apply" ? jw("applyLead") : how === "code" ? jw("codeNeeded") : how === "chat" ? confirmPlace("join", pendingView(shellState, pending.id)) : jw(how === "none" ? "codeUnavailable" : "connecting")}</p>
+      ${target ? html`<p class="note">${jw("target", target)}</p>` : null}
+      ${how === "apply" ? html`<div class="field-row hub-join-apply"><button type="button" class="btn btn-primary" disabled=${applying} onClick=${confirmHere}>${jw("applyGo")}</button></div>`
+      : how === "code" ? html`<form class="form hub-join-code" onSubmit=${submitCode}>
         <p class="note">${jw("codeLead")}</p><label class="field"><span>${jw("codeLabel")}</span><input value=${code} inputmode="numeric" autocomplete="one-time-code" maxlength="6" disabled=${codeBusy} onInput=${e => setCode(e.target.value)} /></label>
         <div class="field-row"><button type="submit" class="btn btn-primary" disabled=${codeBusy || !/^\d{6}$/.test(code)}>${jw("codeGo")}</button></div>
         ${codeError ? html`<p class="note" role="alert">${codeError}</p>` : null}
-      </form>` : pending?.state === "pending" ? html`<p class="note">${jw("codeUnavailable")}</p>` : null}
-      ${waiting ? html`<p class="note">${jw("codeInOriginal")}</p>` : null}
-      ${timedOut ? html`<button type="button" class="btn" onClick=${read}>${hj("retry")}</button>` : null}
+      </form>` : null}
+      ${applyRefused && how !== null ? html`<p class="note" role="alert">${jw("applyRefused")}</p>` : null}
+      ${waiting && how !== "apply" && how !== "chat" ? html`<p class="note">${jw("codeInOriginal")}</p>` : null}
+      ${timedOut ? html`<div class="field-row"><button type="button" class="btn" onClick=${recheck}>${hj("retry")}</button>
+        ${waiting ? html`<button type="button" class="btn" onClick=${toSettings}>${hj("return")}</button>` : null}</div>` : null}
     </div>` : null}
-    ${(pending || unmatched) && !inlineWait ? html`<div role="status" class="company-local-wait">
+    ${(pending || unmatched) && !inlineWait && !ended ? html`<div role="status" class="company-local-wait">
       <p class="note">${timedOut ? jw("localExpired") : !pending && (view === undefined || error) ? jw("checking") : pending ? confirmPlace("join", pendingView(shellState, pending.id)) : jw("pending")}</p>
       <p class="note">${jw("pendingNext")}</p>
       <div class="field-row"><button type="button" class="btn btn-sm btn-primary" onClick=${reviewConfirmation}>${jw("reviewConfirmation")}</button>
@@ -290,12 +376,15 @@ export function CompanyJoinSettings({ onSaved, memberEnabled = false, embedded =
     ${view && !retired && (!waiting || view.handoffId === waiting || blocking) ? html`<div role="status" class=${view.foreign ? "hub-join-foreign" : undefined}><strong>${hj(view.state === "saved" ? view.link === "online" ? "saved" : "joining" : view.state === "awaiting-sign-in" ? "awaiting" : view.state === "cancelled" ? "cancelled" : view.state === "held" || view.state === "ended" ? "held" : "joining")}</strong>
       ${view.state === "awaiting-sign-in" ? html`<p class="note hub-join-opened">${j1("opened", probe?.ok && probe.hubName || (() => { try { return new URL(view.hubOrigin).host; } catch { return view.hubOrigin || ""; } })())}${Number.isFinite(view.expiresAt) ? html` <span class="hub-join-left">${j1("left", leftOf(view.expiresAt, now))}</span>` : null}</p>` : null}
       ${view.state === "awaiting-sign-in" && waitingMessage(view.waiting) ? html`<p class="note" role="alert">${waitingMessage(view.waiting)}</p>` : null}
-      ${view.state === "saved" ? html`<p class="note">${hj(view.link === "online" ? "fleetDone" : "offline")}</p>` : view.reason && view.reason !== "cancelled" ? html`<p class="note">${view.reason === "code-denied" ? jc("codeDenied") : reasonMessage(view) || joinError(view.reason)}</p>` : null}
+      ${view.state === "saved" ? html`<p class="note">${hj(view.link === "online" ? "fleetDone" : "offline")}</p>` : view.reason && view.reason !== "cancelled" ? html`<p class="note">${view.reason === "code-denied" ? jc("codeDenied") : clockMessage(view.reason) || reasonMessage(view) || refusalMessage(view.reason, view) || joinError(view.reason)}</p>` : null}
       ${view.foreign ? html`<p class="note">${jc(view.state === "held" ? "foreignHeld" : "foreignBusy", Number.isFinite(view.expiresAt) ? leftOf(view.expiresAt, now) : "")}</p>` : null}
       ${view.issued && view.state !== "saved" ? html`<p class="note">${hj("issued")}</p>` : null}
-      <div class="field-row">${view.state === "awaiting-sign-in" && !view.foreign ? html`<a class="btn btn-sm" href=${root + "/bridge?operationId=" + encodeURIComponent(view.operationId)} target="_blank" rel="noopener">${j1("reopen")}</a>` : null}${view.state === "held" && !["authority", "expired", "denied", "code-denied"].includes(view.reason) ? html`<button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => action("resume")}>${hj("resume")}</button>` : null}
+      <div class="field-row">${view.state === "awaiting-sign-in" && !view.foreign ? html`<a class="btn btn-sm" href=${root + "/bridge?operationId=" + encodeURIComponent(view.operationId)} target="_blank" rel="noopener">${j1("reopen")}</a>` : null}${view.state === "held" && !["authority", "expired", "denied", "code-denied", "member-unreachable", ...REACH_START_AGAIN].includes(view.reason) && !isClockReason(view.reason) ? html`<button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => action("resume")}>${hj("resume")}</button>` : null}
         ${!["saved", "cancelled", "ended"].includes(view.state) && (!view.foreign || view.state === "held") ? html`<button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => action("cancel")}>${view.state === "awaiting-sign-in" ? j1("cancel") : hj("stop")}</button>` : null}
         ${view.state === "held" && !view.foreign && ["unknown", "uncertain"].includes(view.reason) ? html`<button type="button" class="btn btn-sm hub-join-check" disabled=${busy} onClick=${read}>${hj("retry")}</button>` : null}
+        ${waiting && view.handoffId === waiting && view.outcomeKnown === true && !view.issued && (["cancelled", "ended"].includes(view.state) || view.state === "held" && ["authority", "expired", "denied", "code-denied"].includes(view.reason))
+          // #4974 r4 P2: only a known, unissued outcome: a lost answer or an issued credential keeps its recovery, never a second Start.
+          ? html`<button type="button" class="btn btn-sm btn-primary hub-join-again" onClick=${startAgain}>${jw("startAgain")}</button>` : null}
         ${view.hubOrigin ? html`<a class="btn btn-sm" href=${view.hubOrigin + "/ui/hub"} target="_blank" rel="noopener noreferrer">${hj("inspect")}</a>` : null}</div>
     </div>` : null}
   </${Frame}>`;

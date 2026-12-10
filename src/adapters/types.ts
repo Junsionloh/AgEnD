@@ -119,6 +119,7 @@ type OptionalRunnerMembers = Partial<Pick<Daemon,
   | "registerHumanReceiptPreparation" | "hostFootprintRoot" | "setHostFootprintEnabled" | "requestContextCallsRequired"
   | "registerHubReplyInput" | "captureHubReplyCompletion" | "adoptFleetDeliveryEpoch" | "launchedModel" | "dismissMcpMissing"
   | "claudeSessionIssue" | "currentRemoteCardIdentity" | "staleAuthIssue" | "codexModelIssue" | "mcpMissing"
+  | "claudeSignInLostIssue" | "holdForEndedSignIn"
 >>;
 
 /** What the fleet holds per running instance. Events are the existing daemon events (`on`/`once`/`off`). */

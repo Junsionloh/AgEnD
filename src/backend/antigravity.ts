@@ -7,6 +7,7 @@ import { CANONICAL_EFFORT, EFFORT_CAPABILITIES, agyEffortLevels, readAgyCliEnv }
 import { flagEffort, readHelpText, resolveAgyLaunch } from "./launch-effort.js";
 import { dirname, join } from "node:path";
 import { ensureInstanceDir } from "../private-dir.js";
+import { LAUNCH_TOKEN_ENV, LAUNCH_TOKEN_FILE_ENV, writeLaunchTokenFile } from "../channel/launch-token.js";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import {
@@ -28,6 +29,7 @@ import {
   type CliBackend,
   type CliBackendConfig,
   type ErrorPattern,
+  type InputBox,
   type RuntimeDialog,
   type StartupDialog,
   cliBinaryIdentity,
@@ -189,6 +191,95 @@ function agyFeedbackSurveyActive(pane: string): boolean {
 const AGY_AUTO_MODE_COMPOSER = /^─{20,}[ \t]*\r?\n> Auto mode: edits & safe commands auto-approved \(shift\+tab to cycle\)[ \t]*\r?\n─{20,}[ \t]*(?:\r?\nContext \d+% used[ \t]*)?\s*(?![\s\S])/m;
 
 /**
+ * #4948: agy's live input box, read structurally, so a delivery's unique id seen OUTSIDE it is a human-receipt proof and
+ * one still INSIDE it is a strand. Captured live on agy 1.5.25 (two fleet panes, read-only) and on an isolated gateway rig
+ * (tests/fixtures/agy-1.5.25-input-4948):
+ *
+ *   ──────────────────────────────          the box's top rule (full width)
+ *   > first row of the draft                 `>` row: the draft, or a mode placeholder when empty
+ *     a wrapped or pasted continuation row   two-column indent
+ *   ──────────────────────────────          the bottom rule, as wide as the top one
+ *   ? for shortcuts            rig-model     at most one footer row, then only blank rows to the pane's end
+ *
+ * The transcript above also has rules (an echoed message opens with one), so the box is the LAST pair, with nothing but
+ * the one footer row below it. Anything else at the bottom — a picker, a survey, the retry prompt, an unknown row — is no
+ * box this reader can vouch for: null, and the daemon treats the screen as unreadable (never as proof).
+ */
+const AGY_RULE_ROW = /^─{20,}$/;
+/** The footer row under the box: agy's own hints (idle, busy, a held queue) or AgEnD's statusLine, with the model label
+ *  right-aligned after them, or the label alone. */
+const AGY_FOOTER_ROW = /^(?:(?:\? for shortcuts|esc to cancel| {0,2}Press up to edit queued messages|Context \d+% used)(?: {2,}\S.*)?| {20,}\S.*)$/;
+/** agy holds messages sent during a turn in its own queue (`▸ <first row>... (alt+m to send immediately)` above the box)
+ *  and says so in the box's footer. */
+const AGY_QUEUED_FOOTER_ROW = /^ {0,2}Press up to edit queued messages(?: {2,}\S.*)?$/;
+/** The empty composer's mode placeholders, from agy 1.5.25's string table. */
+const AGY_COMPOSER_PLACEHOLDERS = new Set([
+  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+  "Plan mode: research & plan only (shift+tab to cycle)",
+  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+  "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+]);
+/** A long paste shows collapsed in the box (1.5.25: `[Pasted text #1 +42 lines]`; the string table also has a chars form). */
+const AGY_COLLAPSED_PASTE = /\[Pasted text #\d+ (?:\+\d+ lines?|\d+ chars)\]/g;
+const AGY_BOX_MAX_ROWS = 40;
+
+function locateAgyInputBox(pane: string): { box: InputBox; rows: string[]; top: number } | null {
+  if (agyFeedbackSurveyActive(pane) || agyRetryPromptActive(pane)) return null;
+  const rows = pane.replace(/\r/g, "").split("\n").map(row => row.trimEnd());
+  let bottom = -1, footer: string | null = null;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row === "") continue;
+    if (AGY_RULE_ROW.test(row)) { bottom = i; break; }
+    if (footer !== null || !AGY_FOOTER_ROW.test(row)) return null;
+    footer = row;
+  }
+  if (bottom < 2) return null;
+  let top = -1;
+  for (let i = bottom - 1; i >= 0 && bottom - i <= AGY_BOX_MAX_ROWS + 1; i--) if (AGY_RULE_ROW.test(rows[i]!)) { top = i; break; }
+  if (top < 0 || bottom - top < 2 || rows[top]!.length !== rows[bottom]!.length) return null;
+  const lines: string[] = [];
+  for (let i = top + 1; i < bottom; i++) {
+    const row = rows[i]!;
+    if (i === top + 1) {
+      const prompt = /^>(?: (.*))?$/.exec(row);
+      if (!prompt) return null;
+      lines.push(prompt[1] ?? "");
+    } else if (row === "") lines.push("");
+    else if (row.startsWith("  ")) lines.push(row.slice(2));
+    else return null;
+  }
+  let text = lines.join("\n").trimEnd();
+  if (lines.length === 1 && AGY_COMPOSER_PLACEHOLDERS.has(text)) text = "";
+  const box: InputBox = { text, collapsedPastes: text.match(AGY_COLLAPSED_PASTE)?.length ?? 0 };
+  if (footer !== null && AGY_QUEUED_FOOTER_ROW.test(footer)) box.queued = true;
+  return { box, rows, top };
+}
+
+/** #4948: what agy's live input box holds, or null when the bottom of the screen is not that box. */
+export function readAgyInputBox(pane: string): InputBox | null {
+  return locateAgyInputBox(pane)?.box ?? null;
+}
+
+/**
+ * #4948 (as M-3098 for Grok): the AgEnD lead markers agy shows as TAKEN above its live box — the first row of its
+ * transcript echo (`> <marker>` at column 0; agy indents reply text two columns) or a queued message (`▸ <marker>...`).
+ * A queued envelope shows only its first row, so its trailing message_id never reaches the screen; its marker does.
+ * Empty when there is no readable box.
+ */
+export function readAgyTakenMarkers(pane: string): string[] {
+  const found = locateAgyInputBox(pane);
+  if (!found) return [];
+  const markers: string[] = [];
+  for (const row of found.rows.slice(0, found.top)) {
+    const m = AGY_TAKEN_ROW.exec(row);
+    if (m) markers.push(m[1]!);
+  }
+  return markers;
+}
+const AGY_TAKEN_ROW = /^(?:> |▸ )(\[(?:agend-(?:delivery|human)-id|hid):[^\]\s]+\])(?:\.\.\.)?(?: |$)/;
+
+/**
  * agy's trust prompt, bottom-anchored (captured live, 1.3.1):
  *
  *   Do you trust the contents of this project?
@@ -266,6 +357,8 @@ export class AntigravityBackend implements CliBackend {
   readonly binaryName = "agy";
   private binaryPath: string;
   private readonly mcpWrapperPath: string;
+  /** M-4232: the connector's launch token, 0600; agy's environment only names this file. */
+  private readonly launchTokenPath: string;
   /** Recorded by writeConfig, handed to the operator after the launch is built (consumeLaunchWarning). */
   private pendingLaunchWarning: string | null = null;
 
@@ -276,6 +369,7 @@ export class AntigravityBackend implements CliBackend {
   ) {
     this.binaryPath = resolveBinary("agy");
     this.mcpWrapperPath = join(instanceDir, "agy-mcp-env.sh");
+    this.launchTokenPath = join(instanceDir, "agy-launch-token");
   }
 
   /** #1811: what the last launch left out and why — the Log tab and daemon.log, never a channel. */
@@ -360,6 +454,7 @@ export class AntigravityBackend implements CliBackend {
       // An instance explicitly switched to CLI mode must not retain secrets from
       // an earlier MCP-mode launch.
       try { unlinkSync(this.mcpWrapperPath); } catch { /* absent */ }
+      writeLaunchTokenFile(this.launchTokenPath, undefined);
     }
 
     this.enableStatusLine(this.accountFolder(config));
@@ -390,7 +485,11 @@ export class AntigravityBackend implements CliBackend {
     const entry = Object.values(config.mcpServers)[0];
     if (!entry) return;
     ensureInstanceDir(this.instanceDir);
-    const exports = Object.entries({ ...entry.env, AGEND_INSTANCE_NAME: config.instanceName })
+    // M-4232: agy hands this environment to every child (the person's MCP servers, shell commands), so the launch
+    // token stays out of it: a 0600 file in the instance directory holds it and the connector reads it from there.
+    const { [LAUNCH_TOKEN_ENV]: token, ...env } = entry.env ?? {};
+    writeLaunchTokenFile(this.launchTokenPath, token);
+    const exports = Object.entries({ ...env, AGEND_INSTANCE_NAME: config.instanceName, ...(token ? { [LAUNCH_TOKEN_FILE_ENV]: this.launchTokenPath } : {}) })
       .map(([key, value]) => `export ${key}=${shellQuote(String(value))}`)
       .join("\n");
     writeFileSync(
@@ -545,6 +644,7 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
       } catch { /* best effort */ }
     }
     try { unlinkSync(this.mcpWrapperPath); } catch { /* absent */ }
+    try { writeLaunchTokenFile(this.launchTokenPath, undefined); } catch { /* best effort */ }
   }
 
   getReadyPattern(): RegExp {
@@ -590,6 +690,19 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
   // resulting footer is byte-for-byte identical on screen. A raw tmux %output
   // event is therefore not sufficient evidence that the agent started work.
   hasPeriodicPaneRedraw(): boolean { return true; }
+
+  /**
+   * #4948: the live input box, read structurally (readAgyInputBox). As for Claude Code and Grok, a delivery's unique id
+   * is a human-receipt proof only while this reader can see the box; a screen it cannot read proves nothing.
+   */
+  readInputRow(pane: string): InputBox | null {
+    return readAgyInputBox(pane);
+  }
+
+  /** #4948: the lead markers agy shows as taken (echoed, or held in its queue) above the live box. */
+  readTakenMarkers(pane: string): string[] {
+    return readAgyTakenMarkers(pane);
+  }
 
   getContextUsage(): number | null {
     return null;

@@ -4,6 +4,7 @@ import { HOST_MONITORING_PAGE_AVAILABLE, monitoringConfig, parseMonitoringSettin
 import { handleHubWebInitHttp } from "./hub/init/web-http.js";
 import { connectInstallInfo } from "./connect/install.js";
 import { handleHubWebAddressHttp } from "./hub/settings-web-address-http.js";
+import { handleHubWebAliasesHttp } from "./hub/settings-web-aliases-http.js";
 import { handleHubMemberAddressHttp } from "./hub/settings-member-address-http.js";
 import { handleHubDirectoryHostNoticeHttp } from "./hub/settings-directory-host-notice-http.js";
 import { handleHubDirectoryHostSettingsHttp } from "./hub/settings-directory-host-http.js";
@@ -19,9 +20,13 @@ import { isSettingsReplay, settingsRequestExecution, settingsRequestLocalAdmin, 
 import { noteSettingsWrite, settingsUndo, undoSettingsPaths, type SettingsExecution } from "./settings-transaction.js";
 import { readBoundedWebBody } from "./web-body.js";
 import { gatewayRequestContext } from "./web-request-context.js";
+import { clockPlan, hostClockSupported, readAutoSync, readWindowsOffset, realClockDeps, syncClock } from "./host-clock.js";
+import { LOCAL_PANE_ROOT_PATH, HOST_CLOCK_SYNC_PATH } from "./settings-effect.js";
 import { applyAppearanceChanges, applyGuestsPatch, applyVerifiedAuthorityPatch, guestsConversionFailure, guestsPreconditionFailure, parseAppearanceSettingsBody, parseWebSettingsBody } from "./web-settings-patch.js";
+import { mbText, servedCeilingBytes, uploadLimits } from "./web-upload.js";
 import { APPEARANCE_BOUNDS, APPEARANCE_DEFAULTS, effectiveAppearanceLimits } from "./web-appearance-limits.js";
 import { permitWebContinuation } from "./web-continuation.js";
+import { isConnectorMutation } from "./connector-settings.js";
 import { parseRuntimesSettingsBody, runtimeSettingsView } from "./runtime-switches.js";
 import { hubPilotTrustSettings } from "./hub-pilot-trust-settings.js";
 import { RUNNING_AGEND_VERSION } from "./web-update.js";
@@ -117,6 +122,98 @@ function guestSettingsCaller(req: IncomingMessage, url: URL, ctx: { webToken?: s
  * reaches Settings). The link's admin session is answered as on the local dashboard; this keeps the link's old refusal
  * for everyone else where a route has no admin check of its own.
  */
+/** S-362: a company-join refusal from the Hub (CompanyJoinRemoteError, matched by name so the lazily loaded join client stays
+ * out of this module), as a bounded wire code; anything else is null. */
+function remoteJoinCode(error: unknown): string | null {
+  // A clock too far from the Hub's (CompanyJoinClockError): `clock-behind-<s>` / `clock-ahead-<s>`, for the clock message.
+  if (error instanceof Error && error.name === "CompanyJoinClockError") {
+    const reason = (error as { reason?: unknown }).reason;
+    return typeof reason === "string" && /^clock-(?:behind|ahead)-[0-9]{1,9}$/.test(reason) ? reason : null;
+  }
+  // S-363: a Start that could not reach the Hub as itself (discovery: before anything was sent): `reach-<kind>`, the probe's words.
+  if (error instanceof Error && error.name === "CompanyJoinReachError") {
+    const kind = (error as { kind?: unknown }).kind;
+    return typeof kind === "string" && ["unreachable", "certificate", "not-hub", "redirect"].includes(kind) ? `reach-${kind}` : null;
+  }
+  // S-363: this computer could not write the attempt (its journal, the Hub's pin) before anything went to the Hub.
+  if (error instanceof Error && ["EACCES", "EPERM", "ENOSPC", "EROFS", "EDQUOT"].includes(String((error as NodeJS.ErrnoException).code))) return "local-write";
+  if (!(error instanceof Error) || error.name !== "CompanyJoinRemoteError") return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && /^[a-z-]{1,64}$/.test(code) ? code : null;
+}
+/**
+ * M-4266: a refused company-join route, for the Fleet log (hub_company_join.route): the route, HTTP status and code only.
+ * A page that keeps polling with the same refusal is logged once a minute, not on every read.
+ */
+const loggedJoinRoutes = new Map<string, number>();
+/** #4982 r1 P2: the confirmation gate's refusals (stage "confirmation") go through the same fold. Fixed fields only. */
+export function logJoinRoute(ctx: { logger: { warn(obj: object, msg: string): void } }, route: string, status: number, code: string, stage?: "confirmation"): void {
+  try {
+    const safeRoute = /^[a-z-]{1,32}$/.test(route) ? route : "?", safeCode = /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : "?";
+    const key = `${stage ?? "route"}:${safeRoute}:${status}:${safeCode}`, now = performance.now(), last = loggedJoinRoutes.get(key);
+    if (last !== undefined && now - last < 60_000) return;
+    loggedJoinRoutes.delete(key); loggedJoinRoutes.set(key, now); if (loggedJoinRoutes.size > 64) loggedJoinRoutes.delete(loggedJoinRoutes.keys().next().value!);
+    ctx.logger.warn({ event: "hub_company_join.route", route: safeRoute, ...(stage ? { stage } : {}), status, code: safeCode }, "Hub company join route refused");
+  } catch { /* logging only */ }
+}
+/**
+ * M-4267: Settings' "This computer's clock" row. GET: auto sync, the offsets from the Hub and (with ?windows=1, on WSL)
+ * from Windows, and whether Sync time now may run here. POST …/sync: a confirmed Settings change that runs the one
+ * command host-clock.ts chose, then answers the offsets before and after and logs it to the event log. Only an
+ * administrator on the AgEnD computer's own dashboard: never over the public link (nor on its allowlist).
+ */
+let hostClockSyncing = false;
+function handleHostClock(req: IncomingMessage, res: ServerResponse, url: URL, ctx: SettingsApiContext): void {
+  const method = req.method ?? "GET";
+  if (gatewayRequestContext(req)) { json(res, 403, { error: "not_over_public_link" }); return; }
+  const deps = ctx.hostClockDeps?.() ?? realClockDeps();
+  if (!hostClockSupported(deps.platform)) { json(res, 404, { error: "unavailable" }); return; }
+  const offsets = async (windows: boolean) => {
+    const hub = ctx.hubClockOffsetMs?.(), win = windows ? await readWindowsOffset(deps) : undefined;
+    return { ...(hub !== undefined ? { hubMs: hub } : {}), ...(win !== undefined ? { windowsMs: win } : {}) };
+  };
+  if (url.pathname === "/api/settings/host-clock") {
+    if (method !== "GET") { json(res, 405, { error: "method_not_allowed" }); return; }
+    if (!guestSettingsCaller(req, url, ctx)) { json(res, 403, { error: "admin_required" }); return; }
+    void (async () => {
+      const plan = await clockPlan(deps);
+      const [autoSync, offset] = await Promise.all([readAutoSync(deps), offsets(plan.platform === "wsl" && url.searchParams.get("windows") === "1")]);
+      json(res, 200, { platform: plan.platform, autoSync, method: plan.method, canSet: plan.canSet, command: plan.command, syncing: hostClockSyncing, ...offset });
+    })().catch(() => json(res, 503, { error: "unavailable" }));
+    return;
+  }
+  if (method !== "POST") { json(res, 405, { error: "method_not_allowed" }); return; }
+  const execution = settingsRequestExecution(req);
+  let allowed = false; try { allowed = !!execution && isSettingsReplay(req) && settingsRequestLocalAdmin(req); } catch { /* stale */ }
+  if (!allowed || !execution) { json(res, 403, { error: "admin_confirmation_required" }); return; }
+  readBody(req, 1024).then(async bytes => {
+    execution.assert();
+    if (!settingsRequestLocalAdminCurrent(req)) { json(res, 403, { error: "admin_confirmation_required" }); return; }
+    const confirmed = (JSON.parse(bytes.toString("utf8") || "{}") as { method?: unknown }).method;
+    if (hostClockSyncing) { json(res, 409, { ok: false, error: "busy" }); return; }
+    hostClockSyncing = true;
+    try {
+      const plan = await clockPlan(deps);
+      // #4991 r1: only the command that was confirmed; a plan that changed since (another time service now) is refused.
+      if (plan.method !== confirmed) { json(res, 409, { ok: false, error: "changed", command: plan.command }); return; }
+      if (!plan.canSet) { json(res, 409, { ok: false, error: "not_permitted", command: plan.command }); return; }
+      const wsl = plan.platform === "wsl", before = await offsets(wsl);
+      const result = await syncClock(deps, plan);
+      // The Hub's offset after: the one before less the step (the link measures it again once this computer's clock has
+      // jumped — src/hub/clock.ts — and may be between links now). Windows is read again.
+      const read = await offsets(wsl), hubAfter = before.hubMs !== undefined ? before.hubMs - result.stepMs : read.hubMs;
+      const after = { ...(hubAfter !== undefined ? { hubMs: hubAfter } : {}), ...(read.windowsMs !== undefined ? { windowsMs: read.windowsMs } : {}) };
+      try {
+        ctx.eventLog?.insert("fleet", "host_clock_synced", { method: result.method, ok: result.ok, stepMs: result.stepMs,
+          ...(before.hubMs !== undefined ? { hubBeforeMs: before.hubMs } : {}), ...(after.hubMs !== undefined ? { hubAfterMs: after.hubMs } : {}),
+          ...(before.windowsMs !== undefined ? { windowsBeforeMs: before.windowsMs } : {}), ...(after.windowsMs !== undefined ? { windowsAfterMs: after.windowsMs } : {}) });
+      } catch { /* the sync's answer stands */ }
+      ctx.logger.info({ event: "host_clock.synced", method: result.method, ok: result.ok, stepMs: result.stepMs, before, after }, "Settings: this computer's clock synced");
+      json(res, result.ok ? 200 : 409, { ok: result.ok, ...(result.ok ? {} : { error: "failed" }), method: result.method, stepMs: result.stepMs, before, after });
+    } finally { hostClockSyncing = false; }
+  }).catch(() => { if (!res.headersSent) json(res, 400, { ok: false, error: "unsaved" }); });
+}
+
 function linkNonAdmin(req: IncomingMessage, url: URL, ctx: { webToken?: string | null; webSessions?: import("./web-session.js").WebSessionStore | null }): boolean {
   return !!gatewayRequestContext(req) && !guestSettingsCaller(req, url, ctx);
 }
@@ -134,7 +231,14 @@ export interface SettingsApiContext extends AppShellContext {
   requestContextControl?: RequestContextControlHost;
   chatArchiveFiles?(): ChatArchiveFilesControl | null;
   hubFleetUpdates?(): import("./hub/member/updates.js").HubMemberUpdates | null;
+  /** M-4267: the Hub's time minus this computer's (ms), measured on the member link while it is up. */
+  hubClockOffsetMs?(): number | undefined;
+  /** M-4267: this computer's clock, as Settings reads and syncs it (tests: a fake host). Default: the real one. */
+  hostClockDeps?(): import("./host-clock.js").HostClockDeps;
+  eventLog?: { insert(instance: string, type: string, payload?: Record<string, unknown>): void } | null;
   hubWebAddress?():Promise<import("./hub/settings-web-address-control.js").HubWebAddressControl>;
+  /** M-4300: the Hub's other browser addresses (host owner only). */
+  hubWebAliases?():Promise<import("./hub/settings-web-aliases-http.js").HubWebAliasesControl>;
   hubMemberAddress?():Promise<import("./hub/settings-member-address-control.js").HubMemberAddressControl>;
   hubSetupSession?(req:IncomingMessage):import("./hub/init/types.js").HubInitHostOwner|null;
   hubSetup?():Promise<import("./hub/init/web.js").HubWebInitializer>;
@@ -156,6 +260,8 @@ export interface SettingsApiContext extends AppShellContext {
   hubMemberPairing?(): ReturnType<typeof import("./hub/member/pairing-api.js").createHubMemberPairingApi> | null;
   hubMemberPairingView?(): Promise<import("./hub-pairing-summary.js").HubPairingView>;
   generalLocations?(): unknown;
+  localPaneRootStatus?(): "private" | "restart-required" | null;
+  selectLocalPaneRoot?(authorized: () => boolean, execution: SettingsExecution): Promise<{ state: "private" | "restart-required" }>;
   switchGeneralLocation?(input: unknown, authorized: () => boolean, execution: SettingsExecution): Promise<{ started: boolean; message: string }>;
   retryAdapterNow?(id: string): { queued: boolean; already_running?: boolean };
   /** #2906: the fixed address's Test connection (closed step codes only; never the token). */
@@ -265,6 +371,10 @@ export interface SettingsApiContext extends AppShellContext {
   }): { job: SecretApplyJob; reused: boolean } | { busy: SecretApplyJob | null } | { error: string };
   getConnectionSecretApply?(jobId: string, sessionBinding: string): SecretApplyJob | null;
   /** Generic provider API-key verifier registry (#861). */
+  /** S-340: Settings → AgEnD connectors (connector-settings.ts); absent before the Fleet is loaded. */
+  connectors?(): import("./connector-settings.js").ConnectorSettings | null;
+  /** M-4291: a public-link request may use AgEnD connectors (the fixed link, a verified admin); asked at each check. */
+  connectorsOverLink?(req: IncomingMessage): boolean;
   providerSecretsEnabled?(): boolean;
   listProviderSecrets?(): ProviderSecretStatus[];
   verifyProviderSecret?(input: {
@@ -711,6 +821,7 @@ export function handleSettingsRequest(
       host_monitoring: ctx.hostMonitoringAvailable?.() === true,
       host_monitoring_page: HOST_MONITORING_PAGE_AVAILABLE,
       host_monitoring_agents: true,
+      host_clock: hostClockSupported(ctx.hostClockDeps?.().platform ?? process.platform),   // M-4267: Linux (WSL too) only
       ...(ctx.hostAlertSettings?{host_alert_defaults:hostAlertDefaults(monitorPlatform),host_monitoring_platform:monitorPlatform}:{}),
       reply_triggers_default: DEFAULT_REPLY_TRIGGERS,
       // Non-null means a restart cannot clear the fleet row, so the page shows
@@ -867,6 +978,66 @@ export function handleSettingsRequest(
       if ("busy" in result) return json(res, 409, { error: "test_running" }, true);
       json(res, 200, result, true);
     }).catch(() => { if (!res.headersSent) json(res, 400, { error: "bad request" }, true); });
+    return true;
+  }
+
+  // ── S-340: AgEnD connectors ──
+  // Reads, the typed-secret hold, Test and the import preview run at once (an administrator's). What changes fleet.yaml or
+  // the recorded tools is a held change (settings-effect.ts), replayed here. M-4291: over the public link, only on the
+  // fixed link and only for a verified admin (connectorsOverLink), asked again after the body and the work.
+  if (path === "/api/settings/connectors" || path.startsWith("/api/settings/connectors/")) {
+    const linkRefused = (): boolean => !!gatewayRequestContext(req) && ctx.connectorsOverLink?.(req) !== true;
+    if (linkRefused()) { json(res, 403, { error: "connectors_local_only" }, true); return true; }
+    if (linkNonAdmin(req, url, ctx)) { json(res, 403, { error: "admin_required" }, true); return true; }
+    const connectors = ctx.connectors?.() ?? null, fleet = ctx.fleetConfig;
+    if (!connectors || !fleet) { json(res, 503, { error: "connectors_unavailable" }, true); return true; }
+    const refused = (err: unknown) => {
+      const e = err as { status?: number; code?: string; problems?: string[] };
+      if (typeof e?.code !== "string" || typeof e.status !== "number") return json(res, 500, { ok: false, error: "connectors_failed" }, true);
+      json(res, e.status, { ok: false, error: e.code, ...(e.problems?.length ? { problems: e.problems } : {}) }, true);
+    };
+    // `recheck`: ask again after the work whether the caller may still see the answer (a read). A confirmed write's
+    // execution ends with its write, and the answer is the write's own.
+    const withBody = (max: number, run: (body: Record<string, unknown>) => unknown | Promise<unknown>, recheck = true) => {
+      readBody(req, max).then(async buf => {
+        if (!permitWebContinuation(req, res, ctx)) return;
+        if (linkRefused()) return json(res, 403, { ok: false, error: "connectors_local_only" }, true);
+        let body: unknown;
+        try { body = JSON.parse(buf.toString("utf-8") || "{}"); } catch { return json(res, 400, { ok: false, error: "invalid JSON" }, true); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { ok: false, error: "expected an object" }, true);
+        let value: unknown;
+        try { value = await run(body as Record<string, unknown>); } catch (err) { return refused(err); }
+        if (recheck && !permitWebContinuation(req, res, ctx)) return;
+        if (recheck && linkRefused()) return json(res, 403, { ok: false, error: "connectors_local_only" }, true);
+        json(res, 200, { ok: true, ...(value as object) }, true);
+      }).catch(() => json(res, 400, { ok: false, error: "bad request" }, true));
+      return true;
+    };
+    if (method === "GET" && path === "/api/settings/connectors") { json(res, 200, connectors.view(), true); return true; }
+    if (method === "GET" && path === "/api/settings/connectors/import") { json(res, 200, { servers: connectors.importable() }, true); return true; }
+    if (method === "POST" && path === "/api/settings/connectors/stage") return withBody(16 * 1024, body => connectors.stage(requestSessionBinding(req), body.value));
+    if (method === "POST" && path === "/api/settings/connectors/import/preview") return withBody(4096, body => connectors.preview(requestSessionBinding(req), body.key));
+    if (method === "POST" && path === "/api/settings/connectors/import/reveal") return withBody(4096, body => connectors.reveal(requestSessionBinding(req), body.import_id, body.position));
+    const test = path.match(/^\/api\/settings\/connectors\/servers\/([^/]+)\/test$/);
+    if (method === "POST" && test) return withBody(1024, () => connectors.test(decodeURIComponent(test[1]!)));
+    if (isConnectorMutation(method, path)) {
+      // Only as a confirmed Settings change (settings-effect.ts): a stdio server is a command run as the Fleet's account.
+      if (!isSettingsReplay(req)) { json(res, 403, { error: "admin_confirmation_required" }, true); return true; }
+      const review = path.match(/^\/api\/settings\/connectors\/servers\/([^/]+)\/review$/);
+      if (review) return withBody(1024, body => connectors.review(decodeURIComponent(review[1]!), body, write => settingsWrite(req, write)), false);
+      const write = (body: unknown) => {
+        const plan = connectors.plan(method, path, body, requestSessionBinding(req));
+        let warnings: string[] = [];
+        settingsWrite(req, () => { warnings = connectors.apply(plan, fleet, patches => ctx.saveFleetConfig(patches)).warnings; });
+        return { warnings, restart: true };
+      };
+      if (method === "DELETE") {
+        try { json(res, 200, { ok: true, ...write({}) }, true); } catch (err) { refused(err); }
+        return true;
+      }
+      return withBody(64 * 1024, write, false);
+    }
+    json(res, 404, { error: "not found" }, true);
     return true;
   }
 
@@ -1322,17 +1493,17 @@ export function handleSettingsRequest(
   // #3423: an original private cookie session owns each company-join operation. No header token or Hub identity is Fleet authority.
   const companyRoute = path.match(/^\/api\/hub\/member\/company-join(?:\/(start|resume|cancel|bridge|repair-trust|probe|reconnect|remove))?$/);
   if (companyRoute) {
-    if (linkNonAdmin(req, url, ctx)) { json(res, 403, { error: "hub_member_not_over_public_link" }); return true; }   // M-3278: its admin may
-    if (!ctx.hubCompanyJoin || !ctx.hubCompanySession) { json(res, 404, { error: "unavailable" }); return true; }
+    const route = companyRoute[1] ?? "read";
+    const refuse = (status: number, error: string) => { logJoinRoute(ctx, route, status, error); json(res, status, { error }); return true; };
+    if (linkNonAdmin(req, url, ctx)) return refuse(403, "hub_member_not_over_public_link");   // M-3278: its admin may
+    if (!ctx.hubCompanyJoin || !ctx.hubCompanySession) return refuse(404, "unavailable");
     const step = companyRoute[1], execution = settingsRequestExecution(req);
     const authority = settingsRequestJoinAuthority(req);
     const confirmed = step === "start" || step === "resume" || step === "repair-trust" || step === "reconnect" || step === "remove";
     const session = confirmed ? authority?.session : ctx.hubCompanySession(req);
-    if (!session?.current()) { json(res, 403, { error: "private_session_required" }); return true; }
-    if (confirmed && (!isSettingsReplay(req) || !execution || !authority?.confirmedCurrent())) {
-      json(res, 403, { error: "admin_confirmation_required" }); return true;
-    }
-    if ((!step || step === "bridge") ? method !== "GET" : method !== "POST") { json(res, 405, { error: "method_not_allowed" }); return true; }
+    if (!session?.current()) return refuse(403, "private_session_required");
+    if (confirmed && (!isSettingsReplay(req) || !execution || !authority?.confirmedCurrent())) return refuse(403, "admin_confirmation_required");
+    if ((!step || step === "bridge") ? method !== "GET" : method !== "POST") return refuse(405, "method_not_allowed");
     void (async () => {
       try {
         execution?.assert();
@@ -1387,8 +1558,12 @@ export function handleSettingsRequest(
           json(res, 200, { ok: true, operation: step === "resume" ? await api.resume(id, authority!) : await api.cancel(id, session) });
         }
       } catch (error) {
-        const code = error instanceof CompanyBrowserHostnameConflict ? "separate-hostnames" : error instanceof CompanyIdentityChanged ? "identity-changed" : error instanceof HubProtocolError ? error.code : "unavailable";
-        json(res, code === "denied" || code === "revoked" ? 403 : code === "invalid" ? 400 : 409, { ok: false, error: code });
+        // S-362: the Hub's own refusal (incompatible, not-found…) keeps its word instead of becoming "unavailable".
+        const code = error instanceof CompanyBrowserHostnameConflict ? "separate-hostnames" : error instanceof CompanyIdentityChanged ? "identity-changed"
+          : remoteJoinCode(error) ?? (error instanceof HubProtocolError ? error.code : "unavailable");
+        const status = code === "denied" || code === "revoked" ? 403 : code === "invalid" ? 400 : 409;
+        logJoinRoute(ctx, route, status, code);
+        json(res, status, { ok: false, error: code });
       }
     })();
     return true;
@@ -1441,6 +1616,27 @@ export function handleSettingsRequest(
       return true;
     }
     json(res, 405, { error: "method_not_allowed" }); return true;
+  }
+
+  if (path === "/api/settings/host-clock" || path === HOST_CLOCK_SYNC_PATH) { handleHostClock(req, res, url, ctx); return true; }
+
+  if (path === LOCAL_PANE_ROOT_PATH && (method === "GET" || method === "POST")) {
+    if (gatewayRequestContext(req)) { json(res, 403, { error: "not_over_public_link" }); return true; }
+    if (method === "GET") { json(res, 200, { state: ctx.localPaneRootStatus?.() ?? null }); return true; }
+    const execution = settingsRequestExecution(req);
+    let allowed = false;
+    try { allowed = !!execution && isSettingsReplay(req) && settingsRequestLocalAdmin(req); } catch { /* stale */ }
+    if (!allowed || !execution) { json(res, 403, { error: "admin_confirmation_required" }); return true; }
+    if (!ctx.selectLocalPaneRoot) { json(res, 503, { error: "local_pane_selection_unconfirmed" }); return true; }
+    void ctx.selectLocalPaneRoot(() => settingsRequestLocalAdminCurrent(req), execution).then(result => {
+      json(res, 200, { ok: true, local_pane_root: result.state });
+    }).catch(error => {
+      const reason = error instanceof Error ? error.message : "";
+      const known = ["local_pane_busy_start", "local_pane_workspace_overlap", "local_pane_workspace_unconfirmed", "local_pane_legacy_busy", "local_pane_legacy_exit_unconfirmed", "local_pane_layout_transition_unconfirmed"];
+      ctx.logger.warn({ err: error }, "Local Windows pane location change held");
+      json(res, 409, { error: known.includes(reason) ? reason : "local_pane_selection_unconfirmed" });
+    });
+    return true;
   }
 
   if (path === "/api/settings/general-location" && (method === "GET" || method === "POST")) {
@@ -1505,6 +1701,7 @@ export function handleSettingsRequest(
 
   if(handleHubWebInitHttp(req,res,url,ctx))return true;
   if(handleHubWebAddressHttp(req,res,url,ctx))return true;
+  if(handleHubWebAliasesHttp(req,res,url,ctx))return true;   // M-4300
   if(handleHubMemberAddressHttp(req,res,url,ctx))return true;
   if (handleHubDirectoryHostNoticeHttp(req, res, url, ctx)) return true;
   if (handleHubDirectoryHostSettingsHttp(req, res, url, ctx)) return true;
@@ -1828,6 +2025,24 @@ export function handleSettingsRequest(
         if (gb === null) { delete ca.files_max_gb; changes.push({ path: ["web", "chat_archive", "files_max_gb"], value: undefined, remove: true }); }
         else { ca.files_max_gb = gb; changes.push({ path: ["web", "chat_archive", "files_max_gb"], value: gb }); }
         if (Object.keys(ca).length) web.chat_archive = ca; else delete web.chat_archive;
+      }
+      // M-4244: the web chat's upload limits (null: back to the default); read on every upload, so the next one uses them.
+      if (parsed.uploads) {
+        // Prism on #4963: lowering the ceiling of files already served (judged on the live config, not the page's) waits
+        // for the page's confirmation, which named the new ceiling; refused with it otherwise, before anything is written.
+        const next = { ...web };
+        for (const [key, mb] of [["upload_max_file_mb", parsed.uploads.fileMb], ["upload_max_total_mb", parsed.uploads.totalMb]] as const) {
+          if (mb === null) delete next[key]; else if (mb !== undefined) next[key] = mb;
+        }
+        const ceiling = servedCeilingBytes(uploadLimits(next));
+        if (ceiling < servedCeilingBytes(uploadLimits(cfg.web)) && !parsed.uploads.confirmLower) {
+          return json(res, 409, { ok: false, error: "confirm_lower", ceiling_mb: Number(mbText(ceiling)) });
+        }
+        for (const [key, mb] of [["upload_max_file_mb", parsed.uploads.fileMb], ["upload_max_total_mb", parsed.uploads.totalMb]] as const) {
+          if (mb === undefined) continue;
+          if (mb === null) { delete web[key]; changes.push({ path: ["web", key], value: undefined, remove: true }); }
+          else { web[key] = mb; changes.push({ path: ["web", key], value: mb }); }
+        }
       }
       // #1939 S2a: web authority; loosening it is confirmed, tightening applies at once (settings-change.ts).
       if (parsed.verifiedAuthority) {

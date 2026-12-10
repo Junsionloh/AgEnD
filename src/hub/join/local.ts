@@ -3,7 +3,8 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, ra
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { CompanyJoinClient, CompanyJoinRemoteError, CompanyJoinReachError } from "./client.js";
+import { CompanyJoinClient, CompanyJoinClockError, CompanyJoinRemoteError, CompanyJoinReachError, type CompanyJoinRequestTrace } from "./client.js";
+import { HUB_CLOCK_WARN_MS } from "../clock.js";
 import { CompanyCertificateTrust, pilotTrustChoice, type PilotTrustChoice } from "./certificate-trust.js";
 import { hostname } from "node:os";
 import { readDisplay, saveStartDisplay, settleDisplay, type CompanyDisplay } from "./display.js";
@@ -28,9 +29,18 @@ const deliveredSchema = remoteSchema.extend({ owner: person, credential: token, 
   // M-2921 / S1.3: display only, sent when asked for (X-AgEnD-Join-Display); a Hub that predates them sends neither.
   ownerLabel: z.string().max(200).optional(), hubName: z.string().max(200).optional() });
 const pushedSchema = z.strictObject({ requestId: uuid, expiresAt: epoch, browserAction: z.string().max(2048) });
+/** #4982 r2: the client's shape check for a remote-state answer (the same validation the caller runs after). */
+const remote = (value: unknown) => validated(remoteSchema, value);
 interface Options {
   home: string; client?: Pick<CompanyJoinClient, "discover" | "command"> & Partial<Pick<CompanyJoinClient, "inspectCertificate">>; now?(): number; schedule?: false;
   pilotTrustEnabled?(): boolean;
+  /**
+   * M-4266 (S-362's held line, grown): one line per join step for the Fleet log, keyed by operationId — start (accepted or
+   * refused, with its code), each Hub request (client.ts trace; repeated status polls only when they change), the Hub's
+   * status, redeem, saved, held / expired, cancel, resume, retire. Words, numbers, host names and addresses only: never a
+   * key, token, verifier, proof, code, label, body or person.
+   */
+  log?(event: string, fields: Record<string, string | number | boolean | null>): void;
   /** Relevant membership/binding incarnation only; unrelated Settings edits do not revoke consent. */
   snapshot(): JoinLocalSnapshot;
   /** Synchronous, already-confirmed internal patch. accept() captures ONLY that owned write, before yielding. */
@@ -39,7 +49,9 @@ interface Options {
 }
 interface Operation { record: LocalJoinJournal; authority: JoinLocalAuthority; generation: number; busy?: Promise<void>; nextPollAt?: number;
   /** S1 (M-2921): what holds the pending request at the Hub right now (from its last status; not saved — the next poll says again). */
-  waiting?: JoinWaiting | null }
+  waiting?: JoinWaiting | null;
+  /** M-4266: the Hub status last logged (state, reason, issued), so the log says a change once, not every poll. */
+  logged?: string }
 /** S1: the Hub's nonterminal obstructions on a pending request (cleared once approved; the same request can go on after). */
 const JOIN_WAITING = ["offer-pending", "limit-reached", "denied", "backpressure"] as const;
 export type JoinWaiting = typeof JOIN_WAITING[number];
@@ -48,7 +60,7 @@ export class CompanyJoinController {
   private readonly client: NonNullable<Options["client"]>;
   private active: Operation | null = null; private generation = 0; private closed = false; private timer?: NodeJS.Timeout; private starting = false;
   constructor(private readonly options: Options) {
-    this.client = options.client ?? new CompanyJoinClient();
+    this.client = options.client ?? new CompanyJoinClient({ trace: entry => this.traced(entry) });
     if (options.schedule !== false) {
       const schedule = () => { this.timer = setTimeout(() => {
         if (this.closed) return; const op = this.active; if (op) void this.advance(op); schedule();
@@ -57,9 +69,33 @@ export class CompanyJoinController {
     }
   }
   private now() { return this.options.now?.() ?? Date.now(); }
+  /** M-4266: a log line, never failing the step it describes. Only bounded words reach it (see Options.log). */
+  private note(event: string, fields: Record<string, unknown>): void {
+    try {
+      const out: Record<string, string | number | boolean | null> = {};
+      for (const [k, v] of Object.entries(fields)) {
+        if (v === undefined) continue;
+        out[k] = typeof v === "number" || typeof v === "boolean" || v === null ? v : logWord(v) ?? "?";
+      }
+      this.options.log?.(event, out);
+    } catch { /* logging only */ }
+  }
+  private readonly polls = new Map<string, string>();
+  /** M-4266: a Hub request's trace (client.ts). A status poll every ~1.5 s is logged when its outcome changes, not each time. */
+  traced(entry: CompanyJoinRequestTrace): void {
+    if (entry.request === "status" || entry.request === "status.challenge") {
+      const id = `${entry.operationId ?? ""}:${entry.request}`, key = [entry.result, entry.status, entry.error, entry.hubCode, entry.ip, entry.phase,
+        Math.abs(entry.clockOffsetMs ?? 0) > HUB_CLOCK_WARN_MS].join("|");
+      if (this.polls.get(id) === key) return;
+      this.polls.delete(id); this.polls.set(id, key);
+      if (this.polls.size > 64) this.polls.delete(this.polls.keys().next().value!);
+    }
+    this.note("request", { ...entry });
+  }
   private pilotEnabled() { return this.options.pilotTrustEnabled?.() === true; }
-  private async discover(origin: string, current: () => boolean, display = false, choice?: PilotTrustChoice, descriptor = false) {
-    const extras = { ...(display ? { display: true } : {}), ...(descriptor ? { descriptor: true } : {}) };
+  private async discover(origin: string, current: () => boolean, display = false, choice?: PilotTrustChoice, descriptor = false, operationId?: string,
+    clock?: (offsetMs: number) => void) {
+    const extras = { ...(display ? { display: true } : {}), ...(descriptor ? { descriptor: true } : {}), ...(operationId ? { operationId } : {}), ...(clock ? { clock } : {}) };
     try { return { metadata: await this.client.discover(origin, current, extras), pilot: false }; }
     catch (error) {
       if (!(error instanceof CompanyJoinReachError) || error.kind !== "certificate" || !this.pilotEnabled()) throw error;
@@ -92,7 +128,8 @@ export class CompanyJoinController {
   private view(r: LocalJoinJournal) {
     const expired = this.expiredUnissued(r) && !["cancelled", "ended"].includes(r.stage);
     return { operationId: r.operationId, handoffId: r.handoffId, state: expired ? "ended" : r.stage === "active" ? "saved" : r.stage === "pending" ? "awaiting-sign-in" : r.stage === "preparing" ? "joining" : r.stage,
-      reason: expired ? "expired" : r.reason, hubOrigin: r.binding.hub.webOrigin, expiresAt: r.deadline, issued: r.issued, outcomeKnown: r.outcomeKnown,
+      // #4977: a held attempt past its deadline can no longer be recovered (resume answers "expired"): say so, not its old reason.
+      reason: expired || r.stage === "held" && this.now() >= r.deadline ? "expired" : r.reason, hubOrigin: r.binding.hub.webOrigin, memberOrigin: r.binding.hub.memberOrigin, expiresAt: r.deadline, issued: r.issued, outcomeKnown: r.outcomeKnown,
       fleetId: r.issued ? r.binding.fleetId : null, ...(r.stage === "active" ? { link: this.options.link() } : {}),
       waiting: r.stage === "pending" && !expired && this.active?.record.operationId === r.operationId ? this.active.waiting ?? null : null };
   }
@@ -151,13 +188,14 @@ export class CompanyJoinController {
     if (prior.stage !== "held" || prior.issued || !prior.outcomeKnown) return false;
     let patch: Partial<LocalJoinJournal>;
     try {
-      const result = validated(remoteSchema, await this.client.command(prior.binding, "cancel", {}, createPrivateKey(prior.privateKey), current));
-      if (result.issued) return false;
+      const result = validated(remoteSchema, await this.client.command(prior.binding, "cancel", {}, createPrivateKey(prior.privateKey), current, { check: remote }));
+      if (result.issued) { this.note("retire", { operationId: prior.operationId, outcome: "kept", code: "issued" }); return false; }
       patch = { stage: "cancelled", reason: "superseded", outcomeKnown: true, remoteState: result.state };
     } catch (error) {
-      if (!(error instanceof CompanyJoinRemoteError && error.code === "not-found")) return false;
+      if (!(error instanceof CompanyJoinRemoteError && error.code === "not-found")) { this.note("retire", { operationId: prior.operationId, outcome: "kept", code: this.logCode(error) }); return false; }
       patch = { stage: "cancelled", reason: "superseded" };
     }
+    this.note("retire", { operationId: prior.operationId, outcome: "retired" });
     if (!current() || currentLocalJoinId(this.options.home) !== prior.operationId) return false;
     if (this.active?.record.operationId === prior.operationId) this.active = null;
     ++this.generation;
@@ -196,10 +234,13 @@ export class CompanyJoinController {
    * minute. Answers the display name (an older Hub: null, and the page shows the host), whether the Hub takes company
    * joins, how its identity compares with the saved pin, whether the two host names differ, and this computer's name as
    * the suggested Fleet label. A Hub that cannot be read: { ok: false, reason: unreachable | certificate | not-hub }.
+   * `clockOffsetMs`: the Hub's time minus this computer's, when its answer said; past the limit, { ok: false, reason: clock }
+   * — said before any sign-in, with how far this computer's clock is off.
    */
   async probe(input: { address: string; fleetOrigin: string }, session: JoinLocalSession): Promise<
-    | { ok: true; hubName: string | null; webOrigin: string; companyJoin: boolean; identity: "new" | "known" | "changed"; separateHosts: boolean; suggestedLabel: string; features: string[]; pilotTrusted?: boolean }
-    | { ok: false; reason: "unreachable" | "certificate" | "not-hub" | "limited"; selfSigned?: boolean; trust?: { fingerprint: string; previous: string | null; expiresAt: number } }> {
+    | { ok: true; hubName: string | null; webOrigin: string; companyJoin: boolean; identity: "new" | "known" | "changed"; separateHosts: boolean; suggestedLabel: string; features: string[]; pilotTrusted?: boolean; clockOffsetMs?: number }
+    | { ok: false; reason: "unreachable" | "certificate" | "not-hub" | "redirect" | "limited"; selfSigned?: boolean; trust?: { fingerprint: string; previous: string | null; expiresAt: number } }
+    | { ok: false; reason: "clock"; clockOffsetMs: number }> {
     const body = validated(z.strictObject({ address: z.string().max(8192), fleetOrigin: z.string().max(2048) }), input);
     canonicalFleetOrigin(body.fleetOrigin);
     if (this.closed || !session.current()) throw new HubProtocolError("denied");
@@ -210,9 +251,10 @@ export class CompanyJoinController {
     const address = parseCompanyAddress(body.address);
     const current = () => !this.closed && session.current();
     const suggestedLabel = probeLabel();
-    let metadata, pilot = false;
-    try { ({ metadata, pilot } = await this.discover(address.webOrigin, current, true)); }
+    let metadata, pilot = false, clockOffsetMs: number | undefined;
+    try { ({ metadata, pilot } = await this.discover(address.webOrigin, current, true, undefined, false, undefined, ms => { clockOffsetMs = ms; })); }
     catch (error) {
+      if (error instanceof CompanyJoinClockError) return { ok: false, reason: "clock", clockOffsetMs: error.offsetMs };
       if (error instanceof CompanyJoinReachError) {
         if (error.kind === "certificate" && this.client.inspectCertificate) {
           try {
@@ -222,7 +264,8 @@ export class CompanyJoinController {
               ...certificate, previous: new CompanyCertificateTrust(this.options.home).read(address.webOrigin) } } : {}) };
           } catch { /* Expired, wrong-name and untrusted-chain failures retain the ordinary certificate message. */ }
         }
-        return { ok: false, reason: error.kind };
+        // Discovery never reads the member port (its kinds are the challenge's); a redirect is named (S-363).
+        return { ok: false, reason: error.kind === "member-unreachable" || error.kind === "member-certificate" || error.kind === "hub-unavailable" ? "unreachable" : error.kind };
       }
       if (error instanceof CompanyJoinRemoteError && error.code === "incompatible")
         return { ok: true, hubName: null, webOrigin: address.webOrigin, companyJoin: false, identity: "new", separateHosts: separateHosts(body.fleetOrigin, address.webOrigin), suggestedLabel, features: [] };
@@ -240,7 +283,8 @@ export class CompanyJoinController {
     const fingerprint = companyIdentityDigest(metadata.hub);
     const identity = address.expected !== null && address.expected !== fingerprint ? "changed" : new CompanyTrustStore(this.options.home).peek(metadata.hub, existing);
     return { ok: true, hubName: metadata.name ?? null, webOrigin: metadata.hub.webOrigin, companyJoin: true, identity,
-      separateHosts: separateHosts(body.fleetOrigin, metadata.hub.webOrigin), suggestedLabel, features: [...metadata.features], ...(pilot ? { pilotTrusted: true } : {}) };
+      separateHosts: separateHosts(body.fleetOrigin, metadata.hub.webOrigin), suggestedLabel, features: [...metadata.features], ...(pilot ? { pilotTrusted: true } : {}),
+      ...(clockOffsetMs !== undefined ? { clockOffsetMs } : {}) };
   }
   /** M-2921: what the connected card shows about the current Hub connection (display only), or null. */
   display(): CompanyDisplay | null {
@@ -374,13 +418,28 @@ export class CompanyJoinController {
   }
   async start(input: { address: string; label: string; fleetOrigin: string; handoffId?: string; code?: string; trust?: PilotTrustChoice }, authority: JoinLocalAuthority,
     internal: { expected?: string; supersedes?: { fleetId: string; credential: string }; anchor?: { hub: JoinIdentity; pin: string | null } } = {}) {
+    // M-4266: the attempt's operation id from the first step, so a refusal before its journal is keyed as its requests are.
+    const operationId = randomUUID(), via = internal.anchor ? "reconnect" : "start";
+    try {
+      const view = await this.startOnce(input, authority, internal, operationId);
+      this.note("start", { operationId: view.operationId, via, outcome: "accepted", state: view.state, reason: view.reason });
+      return view;
+    } catch (error) {
+      this.note("start", { operationId, via, outcome: "refused", code: this.logCode(error, true), kind: error instanceof CompanyJoinReachError ? error.kind : undefined });
+      throw error;
+    }
+  }
+  private async startOnce(input: { address: string; label: string; fleetOrigin: string; handoffId?: string; code?: string; trust?: PilotTrustChoice }, authority: JoinLocalAuthority,
+    internal: { expected?: string; supersedes?: { fleetId: string; credential: string }; anchor?: { hub: JoinIdentity; pin: string | null } }, operationId: string) {
 
     // M-2921 / Phase B: an enrolment code typed with the address goes to the Hub only when it takes one (enrolment-code-v1).
     const body = validated(z.strictObject({ address: z.string().max(8192), label: z.string().trim().min(1).max(120), fleetOrigin: z.string().max(2048), handoffId: uuid.optional(),
       code: z.string().regex(ENROLMENT_CODE).optional(), trust: pilotTrustChoice.optional() }), input);
     canonicalFleetOrigin(body.fleetOrigin);
     const code = body.code ? normalEnrolmentCode(body.code) : undefined;
-    if (this.closed || this.starting || !authority.session.current() || !authority.confirmedCurrent()) throw new HubProtocolError("denied");
+    // S-363: a Start while another is still starting (a second tab, a double press) is that attempt's conflict, not a refusal of the account.
+    if (!this.closed && this.starting) throw new HubProtocolError("conflict");
+    if (this.closed || !authority.session.current() || !authority.confirmedCurrent()) throw new HubProtocolError("denied");
     this.assertUnbound();
     const priorId = currentLocalJoinId(this.options.home);
     if (priorId) {
@@ -391,7 +450,8 @@ export class CompanyJoinController {
           const retired = await this.retireRefused(prior, () => !this.closed && authority.session.current() && authority.confirmedCurrent());
           if (!retired) throw new HubProtocolError("conflict");
         } finally { this.starting = false; }
-        if (this.closed || this.starting || !authority.session.current() || !authority.confirmedCurrent()) throw new HubProtocolError("denied");
+        if (!this.closed && this.starting) throw new HubProtocolError("conflict");
+        if (this.closed || !authority.session.current() || !authority.confirmedCurrent()) throw new HubProtocolError("denied");
         this.assertUnbound();
       }
     }
@@ -406,7 +466,7 @@ export class CompanyJoinController {
       const retry = internal.anchor ? undefined : this.memberState().retryReconnect;
       const trust = new CompanyTrustStore(this.options.home);
       const previousPin = retry ? trust.pinBytes(address.webOrigin) : null;
-      const { metadata, pilot } = await this.discover(address.webOrigin, current, false, body.trust, !!internal.anchor || !!retry);
+      const { metadata, pilot } = await this.discover(address.webOrigin, current, false, body.trust, !!internal.anchor || !!retry, operationId);
       if (!current()) throw new HubProtocolError("stale");
       requireSeparateJoinHosts(body.fleetOrigin, metadata.hub.webOrigin);
       if (code && !metadata.features.includes("enrolment-code-v1")) throw new CompanyJoinRemoteError("incompatible");   // before any pin or journal
@@ -450,7 +510,7 @@ export class CompanyJoinController {
       if (!current() || pilot && !this.pilotEnabled()) throw new HubProtocolError("stale");
       const folder = ensurePrivateDirectory(this.options.home, "hub-member/company-joins");
       if (readdirSync(folder).length >= 1024) throw new HubProtocolError("backpressure");
-      const key = generateKeyPairSync("ed25519"), verifier = randomBytes(32).toString("base64url"), operationId = randomUUID(), browserState = randomBytes(32).toString("hex");
+      const key = generateKeyPairSync("ed25519"), verifier = randomBytes(32).toString("base64url"), browserState = randomBytes(32).toString("hex");
       const record: LocalJoinJournal = { v: 1, operationId, handoffId: body.handoffId ?? randomUUID(), binding: { hub: metadata.hub, requestId: randomUUID(), operationId, fleetId: randomUUID(),
         publicKey: key.publicKey.export({ type: "spki", format: "pem" }).toString(), fleetOrigin: body.fleetOrigin, verifierS256: pkceChallenge(verifier) },
         privateKey: key.privateKey.export({ type: "pkcs8", format: "pem" }).toString(), verifier, browserState, certificatePem: metadata.certificatePem,
@@ -464,31 +524,61 @@ export class CompanyJoinController {
         const pushed = validated(pushedSchema, await this.client.command(record.binding, "push", { label: body.label, stateHash: sha256(browserState), invitation: address.invitation ?? null,
           ...(code ? { code } : {}),
           // S1.4: retire the old Fleet in the same issue — only when the Hub takes it (an older Hub's push is strict).
-          ...(supersedes && metadata.features.includes("join-supersedes-v1") ? { supersedes } : {}) }, key.privateKey, () => this.live(op)));
+          ...(supersedes && metadata.features.includes("join-supersedes-v1") ? { supersedes } : {}) }, key.privateKey, () => this.live(op), { check: v => validated(pushedSchema, v) }));
         if (pushed.requestId !== record.binding.requestId || pushed.browserAction !== metadata.hub.webOrigin + "/hub/join/open" || pushed.expiresAt <= this.now()) throw new HubProtocolError("denied");
         this.persist(op, { stage: "pending", deadline: Math.min(record.deadline, pushed.expiresAt) });
       } catch (error) {
         // alpha.2 finding 3: the Hub refusing the push of a join code is about the code (ended, mistyped) as much as the account.
-        this.hold(op, code && op.record.stage === "preparing" && error instanceof CompanyJoinRemoteError && error.code === "denied" ? new CompanyJoinRemoteError("code-denied") : error);
+        this.hold(op, code && op.record.stage === "preparing" && error instanceof CompanyJoinRemoteError && error.code === "denied" ? new CompanyJoinRemoteError("code-denied") : error,
+          op.record.stage === "preparing");
       }
       return this.view(op.record);
     } finally { this.starting = false; }
   }
-  private reason(error: unknown): string {
+  /** `initialPush`: the first push, which never sent its purpose request when its challenge failed (#4977 r1 P2). */
+  private reason(error: unknown, initialPush = false): string {
     if (error instanceof CompanyBrowserHostnameConflict) return "separate-hostnames";
     if (error instanceof CompanyIdentityChanged) return "identity-changed";
     if (error instanceof CompanyJoinRemoteError) return error.code;
+    // #4987 F1: as member-unreachable — the first push's challenge sent no proof (start again); a later command's clock
+    // (a clock that jumped while the Hub holds the request) keeps Recover once the time is corrected.
+    if (error instanceof CompanyJoinClockError) return initialPush ? error.reason : `${error.reason}-recover`;
+    // Only there is "nothing reached the Hub" known (cancel and start again); any later command (status, redeem, cancel…)
+    // keeps recovery as before.
+    // Later (#4977 r2): the address is still named, with Recover — the Hub may already hold the request.
+    if (error instanceof CompanyJoinReachError && error.kind === "member-unreachable") return initialPush ? "member-unreachable" : "member-unreachable-recover";
+    // S-363: the same for a member port answering with another certificate (TLS inspection) and the Hub's own 503 (restarting).
+    if (error instanceof CompanyJoinReachError && (error.kind === "member-certificate" || error.kind === "hub-unavailable")) return initialPush ? error.kind : `${error.kind}-recover`;
     if (error instanceof HubProtocolError) return error.code;
     return "unsaved";
   }
-  private hold(op: Operation, error: unknown): void {
+  /** M-4266: a refusal's word for the log: its reason, or an unexpected error's class instead of "unsaved". */
+  /**
+   * S-363: a refused Start sent no purpose request (`initialPush`: its clock code has no -recover), and a local write that
+   * failed (the journal, the pin: EACCES, ENOSPC…) logs its errno, not just "Error".
+   */
+  private logCode(error: unknown, initialPush = false): string {
+    const r = this.reason(error, initialPush);
+    if (r !== "unsaved" || !(error instanceof Error) || error instanceof HubProtocolError) return r;
+    const errno = (error as NodeJS.ErrnoException).code;
+    return typeof errno === "string" && /^E[A-Z0-9]{1,15}$/.test(errno) ? errno : error.constructor.name;
+  }
+  private hold(op: Operation, error: unknown, initialPush = false): void {
     if (this.closed || this.active !== op || op.generation !== this.generation || ["cancelled", "ended", "active"].includes(op.record.stage)) return;
     try { this.reconcileSettlement(op); } catch { /* Preserve the intent for a later exact recovery. */ }
     // Persist the fence even after authority loss. This only withdraws the existing operation; it never adds authority.
     const reason = !op.authority.session.current() || !op.authority.confirmedCurrent() || !sameSnapshot(op.record.snapshot, this.options.snapshot()) ? "authority"
-      : this.now() >= op.record.deadline ? "expired" : this.reason(error);
+      : this.now() >= op.record.deadline ? "expired" : this.reason(error, initialPush);
     try { this.persist(op, { stage: "held", reason }, () => !this.closed && this.active === op && op.generation === this.generation); }
     catch { op.record = { ...op.record, stage: "held", reason: "unsaved" }; }
+    // S-362: a held attempt was silent in daemon.log ("applied" was its last line); say why, never failing the hold.
+    // M-4266: one past its deadline is said as "expired".
+    try {
+      const e = error as { name?: unknown; kind?: unknown; code?: unknown } | null, word = (v: unknown) => typeof v === "string" && /^[A-Za-z_-]{1,64}$/.test(v) ? v : undefined;
+      const said = op.record.reason ?? reason;
+      this.note(said === "expired" ? "expired" : "held", { operationId: op.record.operationId, reason: said, stage: op.record.stage, error: (error instanceof Error && word(error.constructor.name)) || typeof error,
+        kind: word(e?.kind), code: word(e?.code) });
+    } catch { /* logging only */ }
   }
   private restore(id: string, session: JoinLocalSession): Operation {
     const r = readLocalJoin(this.options.home, id); this.own(r, session);
@@ -497,7 +587,10 @@ export class CompanyJoinController {
     const op: Operation = { record: r, authority: { session, confirmedCurrent: () => r.hostConfirmed && session.hostHere && session.current() }, generation: ++this.generation };
     this.active = op;
     if (r.stage !== "active" && (!r.hostConfirmed || !session.hostHere)) {
-      if (!["cancelled", "ended"].includes(r.stage) && r.reason !== "authority") this.persist(op, { stage: "held", reason: "confirmation-required" }, () => !this.closed && session.current());
+      if (!["cancelled", "ended"].includes(r.stage) && r.reason !== "authority" && !(r.stage === "held" && r.reason === "confirmation-required")) {
+        this.persist(op, { stage: "held", reason: "confirmation-required" }, () => !this.closed && session.current());
+        this.note("held", { operationId: id, reason: "confirmation-required" });
+      }
     } else this.reconcileSettlement(op);
     return op;
   }
@@ -514,7 +607,7 @@ export class CompanyJoinController {
     const op = this.restore(id, session);
     if (!op.record.outcomeKnown && ["held", "cancelled", "ended"].includes(op.record.stage)) {
       try {
-        const result = validated(remoteSchema, await this.client.command(op.record.binding, "tombstone", {}, createPrivateKey(op.record.privateKey), () => !this.closed && session.current()));
+        const result = validated(remoteSchema, await this.client.command(op.record.binding, "tombstone", {}, createPrivateKey(op.record.privateKey), () => !this.closed && session.current(), { check: remote }));
         this.persist(op, { issued: result.issued, outcomeKnown: true, remoteState: result.state }, () => !this.closed && session.current());
       } catch { /* Retain the unknown result; no fresh enrollment. */ }
     }
@@ -526,7 +619,25 @@ export class CompanyJoinController {
     return { action: op.record.binding.hub.webOrigin + "/hub/join/open", requestId: op.record.binding.requestId, state: op.record.browserState };
   }
   async resume(id: string, authority: JoinLocalAuthority) {
+    try {
+      const view = await this.resumeOnce(id, authority);
+      this.note("resume", { operationId: id, outcome: "accepted", state: view.state, reason: view.reason });
+      return view;
+    } catch (error) {
+      const code = this.logCode(error);
+      this.note(code === "expired" ? "expired" : "resume", { operationId: id, ...(code === "expired" ? { via: "resume" } : {}), outcome: "refused", code });
+      throw error;
+    }
+  }
+  private async resumeOnce(id: string, authority: JoinLocalAuthority) {
     if (!authority.confirmedCurrent()) throw new HubProtocolError("denied");
+    // #4977: Recover after the attempt's 10 minutes (opening a blocked port can take longer) says "expired" — its words name
+    // the next step — instead of a bare refusal (the member's 403). Nothing is resumed either way.
+    // Only for a row this session could recover: its own (not finished), or the current held one offered to any session (#4977 r3).
+    const late = readLocalJoin(this.options.home, id), session = authority.session;
+    const recoverable = late.sessionId === session.sessionId && late.authorityEpoch === session.authorityEpoch ? !["cancelled", "ended", "active"].includes(late.stage)
+      : currentLocalJoinId(this.options.home) === id && late.stage === "held";
+    if (recoverable && late.reason !== "authority" && this.now() >= late.deadline) throw new HubProtocolError("expired");
     this.adopt(id, authority.session, authority.session.hostHere);
     const r = readLocalJoin(this.options.home, id); this.own(r, authority.session);
     if (!authority.confirmedCurrent() || r.reason === "authority"
@@ -548,13 +659,15 @@ export class CompanyJoinController {
   private async step(op: Operation): Promise<void> {
     const current = () => this.live(op); if (!current()) throw new HubProtocolError("stale");
     const r = op.record, key = createPrivateKey(r.privateKey);
-    const status = validated(remoteSchema, await this.client.command(r.binding, "status", {}, key, current));
+    const status = validated(remoteSchema, await this.client.command(r.binding, "status", {}, key, current, { check: remote }));
     if (!current()) throw new HubProtocolError("stale");
     if (status.issued && (status.fleetId !== r.binding.fleetId || status.generation !== 1)) throw new HubProtocolError("denied");
     this.persist(op, { issued: status.issued, outcomeKnown: true, remoteState: status.state });
+    const said = `${status.state}|${status.reason}|${status.issued}`;
+    if (op.logged !== said) { op.logged = said; this.note("status", { operationId: r.operationId, state: status.state, reason: status.reason, issued: status.issued }); }
     op.waiting = status.state === "pending" && (JOIN_WAITING as readonly string[]).includes(status.reason ?? "") ? status.reason as JoinWaiting : null;
     if (["ended", "undeliverable", "revoked"].includes(status.state)) {
-      this.persist(op, { stage: "ended", reason: status.reason ?? status.state }); return;
+      this.persist(op, { stage: "ended", reason: status.reason ?? status.state }); this.note("ended", { operationId: r.operationId, reason: status.reason ?? status.state }); return;
     }
     if (status.state === "pending") return;
     if (status.state === "acknowledged") {
@@ -562,10 +675,11 @@ export class CompanyJoinController {
       return this.activate(op, current);
     }
     this.persist(op, { outcomeKnown: false }); // A dropped response may follow a completed Hub issuance.
-    const delivered = validated(deliveredSchema, await this.client.command(r.binding, "redeem", { verifier: r.verifier }, key, current, { display: true }));
+    const delivered = validated(deliveredSchema, await this.client.command(r.binding, "redeem", { verifier: r.verifier }, key, current, { display: true, check: v => validated(deliveredSchema, v) }));
     if (!current() || delivered.state !== "issued" || delivered.fleetId !== r.binding.fleetId || delivered.generation !== 1
       || companyIdentityDigest(delivered.hub) !== companyIdentityDigest(r.binding.hub)) throw new HubProtocolError("denied");
     this.persist(op, { issued: true, outcomeKnown: true, issuedHash: sha256(delivered.credential) });
+    this.note("redeem", { operationId: r.operationId, outcome: "issued" });
     const profile: HubMemberProfile = validateHubBinding(validated(profileSchema, { v: 1, hub: delivered.hub, owner: delivered.owner,
       fleetId: r.binding.fleetId, credential: delivered.credential, issuerKeyId: issuerKeyId(createPublicKey(delivered.hub.issuerPublicKey)), certificatePem: delivered.certificatePem }));
     const store = new HubMemberProfileStore(this.options.home, profile.hub.hubId), prior = store.profileDigest();
@@ -593,7 +707,7 @@ export class CompanyJoinController {
     this.options.enableMembership(current, () => { if (!op.authority.session.current() || !op.authority.confirmedCurrent()) throw new HubProtocolError("stale"); op.record = { ...op.record, snapshot: this.options.snapshot() }; });
     this.persist(op, {});
     const ack = validated(remoteSchema, await this.client.command(r.binding, "ack", { verifier: r.verifier, credentialHash: sha256(profile.credential),
-      profileDigest: expectedDigest, journalCommitId: r.journalCommitId }, key, current));
+      profileDigest: expectedDigest, journalCommitId: r.journalCommitId }, key, current, { check: remote }));
     if (ack.state !== "acknowledged" || !current()) throw new HubProtocolError("stale");
     this.activate(op, current);
   }
@@ -603,23 +717,30 @@ export class CompanyJoinController {
       throw new HubProtocolError("stale");
     syncJoinPrivate(this.options.home, `hub-member/${r.binding.hub.hubId}/pairing.json`);
     this.persist(op, { stage: "active", reason: null });
+    this.note("saved", { operationId: r.operationId });
     if (!current()) throw new HubProtocolError("stale");
     this.options.activate();
   }
   async cancel(id: string, session: JoinLocalSession) {
-    this.adopt(id, session, false);
+    try { this.adopt(id, session, false); }
+    catch (error) { this.note("cancel", { operationId: id, outcome: "refused", code: this.logCode(error) }); throw error; }
     const op = this.restore(id, session); this.own(op.record, session);
     if (op.record.stage === "active") throw new HubProtocolError("conflict");
     op.generation = ++this.generation;
     this.persist(op, { stage: "cancelled", reason: "cancelled" }, () => !this.closed && session.current());
     const current = () => !this.closed && session.current() && this.active === op && op.record.stage === "cancelled";
     try {
-      const result = validated(remoteSchema, await this.client.command(op.record.binding, "cancel", {}, createPrivateKey(op.record.privateKey), current));
+      const result = validated(remoteSchema, await this.client.command(op.record.binding, "cancel", {}, createPrivateKey(op.record.privateKey), current, { check: remote }));
       this.persist(op, { issued: result.issued, outcomeKnown: true, remoteState: result.state }, current);
-    } catch { /* Exact result may be unknown; retain this journal, key and cancellation. Never start another issuance. */ }
+      this.note("cancel", { operationId: id, outcome: "cancelled", remote: result.state, issued: result.issued });
+    } catch (error) {
+      // Exact result may be unknown; retain this journal, key and cancellation. Never start another issuance.
+      this.note("cancel", { operationId: id, outcome: "cancelled", remote: "unknown", code: this.logCode(error) });
+    }
     return this.view(op.record);
   }
   invalidate(): void { const op = this.active; if (op && op.record.stage !== "active") {
+    if (!["cancelled", "ended"].includes(op.record.stage) && op.record.reason !== "authority") this.note("held", { operationId: op.record.operationId, reason: "authority" });
     try { this.persist(op, { stage: "held", reason: "authority" }, () => !this.closed); } catch { op.record = { ...op.record, stage: "held", reason: "authority" }; }
     ++this.generation;
   } else if (!op && !this.closed) {
@@ -632,6 +753,10 @@ export class CompanyJoinController {
   close(): void { this.closed = true; ++this.generation; if (this.timer) clearTimeout(this.timer); }
 }
 
+/** M-4266: a log field's text: a bounded word, host name, address or content type (no spaces, quotes or @), else "?". */
+function logWord(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9_.:\[\]\/+-]{1,64}$/.test(value) ? value : undefined;
+}
 /** M-2921: this computer's name as the suggested Fleet label (its first label, at most 120 characters); "" when none. */
 export function probeLabel(name: string = hostname()): string {
   return (name.split(".")[0] ?? "").trim().slice(0, 120);

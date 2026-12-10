@@ -1,3 +1,4 @@
+import { effectiveExposureState, exposureShared } from "./exposure-state.js";
 import { ownerPreview, type OwnerMessagePreview } from "./rooms/owner-preview.js";
 import { sharingWaitReason, expiredSharingWait, type HubSharingWait } from "./sharing-wait-model.js";
 import { reopenDirectRoom, reopenMembershipRoom } from "./direct-room-regrant.js";
@@ -35,6 +36,7 @@ import { LEASE_MS, POSITIVE, QUESTION_LIFETIME_MS, TERMINAL, messageFacts, readM
 import { personFromString, type HubCore, type HubOperationPermit } from "./http/core.js";
 import { RoomReadPacer, ROOM_READ_BURST } from "./room-read-pacer.js";
 import { HubSharingPaused } from "./sharing.js";
+import { HubOpenQuestionsLimit, OPEN_QUESTIONS_PER_AGENT } from "./fairness.js";
 import type { PersonalQuestionAdapter } from "./personal/types.js";
 
 /** The normal client poll interval; the shared session allowance replenishes over this interval. */
@@ -74,7 +76,7 @@ function roomListItem(r: RoomViewRow, features: readonly string[]): HubRoomListI
   if (r.state !== "active") return { ...roomOf(r), ...(r.answer_only===1?{answerOnly:true as const}:{}), ...(r.fleet_id===null?{agentKind:"personal" as const}:{}), exposureName: r.exposure_name, ownerName: r.owner_name ?? "", exposureState: r.exposure_state,
     ...(r.owner_stopped ? { closureReason: "owner-stopped-sharing" as const } : {}), grantExpiresAt: 0, lastAt: r.last_at, waiting: false, features: [] };
   return { ...roomOf(r), ...(r.answer_only===1?{answerOnly:true as const}:{}), ...(r.fleet_id===null?{agentKind:"personal" as const}:{}), exposureName: r.exposure_name, ownerName: r.owner_name ?? "",
-    exposureState: r.exposure_state === "published" ? r.frozen_through >= r.exposure_revision ? "frozen" : r.sharing_paused ? "paused" : "published" : r.exposure_state,
+    exposureState: effectiveExposureState({ state: r.exposure_state, revision: r.exposure_revision, frozen_through: r.frozen_through, sharing_paused: r.sharing_paused }),
     grantExpiresAt: r.grant_expires_at ?? 0, lastAt: r.last_at, waiting: !!r.waiting, features };
 }
 const roomOf = (r: RoomRow): HubRoom => ({ id: r.id, asker: personFromString(r.asker), exposureId: r.exposure_id, ownerAtCreation: personFromString(r.owner_at_creation), grantId: r.grant_id, state: r.state });
@@ -114,25 +116,11 @@ export class HubRoomsService {
     if (!old || old.linkEpoch <= link.linkEpoch) this.links.set(link.fleetId, link);
   }
 
-  /** Settles already queued/in-flight questions when this Fleet reports that consent lapsed. */
-  shareLapsesChanged(fleetId: string): void {
-    this.core.atomic((db, tx) => {
-      const rows = db.prepare("SELECT * FROM hub_messages WHERE fleet_id=? AND stage IN ('queued','delivered','consumed')").all(fleetId) as MessageRow[];
-      for (const msg of rows) if (this.core.shareLapsed(db, msg.exposure_id)) this.cancelLapsed(db, tx, msg);
-    });
-  }
-  private cancelLapsed(db: Database.Database, tx: HubTx, msg: MessageRow): HubReceipt {
-    const now = this.core.now();
-    db.prepare("UPDATE hub_messages SET stage='cancelled',reason_code='share-needs-reshare',stage_at=? WHERE id=?").run(now, msg.id);
-    this.core.audit(tx, { requestId: randomUUID(), actor: { kind: "local-host" }, action: "question.cancelled", result: "held",
-      reasonCode: "share-needs-reshare", messageId: msg.id, roomId: msg.room_id, fleetId: msg.fleet_id ?? undefined, exposureId: msg.exposure_id });
-    return receiptOf({ ...msg, stage: "cancelled", reason_code: "share-needs-reshare", stage_at: now });
-  }
   forget(): void { this.links.clear(); this.polls.clear(); }
-  presence(exposureId: string): "idle" | "working" | "paused" | "offline" | "later" {
-    const exposure = this.core.atomic(db => readExposure(db, exposureId));
-    if (!exposure || exposure.state !== "published" || exposure.frozen_through >= exposure.revision) return "offline";
-    if (exposure.sharing_paused) return "paused";
+  presence(exposureId: string, batchDb?: Database.Database): "idle" | "working" | "paused" | "offline" | "later" {
+    const exposure = batchDb ? readExposure(batchDb, exposureId) : this.core.atomic(db => readExposure(db, exposureId));
+    if (!exposure || !exposureShared(exposure)) return "offline";
+    if (effectiveExposureState(exposure) === "paused") return "paused";
     if(exposure.source_kind==="personal")return this.core.deps.personal?.presence(exposureId)??"offline";
     return exposure.fleet_id&&this.links.get(exposure.fleet_id)?.current() ? "idle" : "offline";
   }
@@ -322,10 +310,13 @@ export class HubRoomsService {
       const subject = await this.core.grantAccess(rows.filter(r => r.state === "active").map(r => r.grant_id), asker, context);
       pages.push(subject);
       this.core.atomic(db => {
+        // S-346 F7: each distinct exposure proof once per transaction (rows of one exposure share its proof; nothing
+        // else writes while this synchronous transaction runs).
+        const asserted = new Set<object>();
         for (const row of rows) {
           const proof = proofs.get(row.exposure_id);
           if (!proof) continue;
-          proof.assertCurrent();
+          if (!asserted.has(proof)) { proof.assertCurrent(); asserted.add(proof); }
           const fresh = db.prepare(`SELECT v.*, EXISTS(SELECT 1 FROM hub_hidden_direct_chats h
             WHERE h.room_id=v.id AND h.grant_id=v.grant_id) AS hidden FROM (${ROOM_VIEW_SQL}) v
             WHERE v.id=? AND v.asker=?`).get(row.id, me) as (RoomViewRow & { hidden: number }) | undefined;
@@ -414,14 +405,14 @@ export class HubRoomsService {
     const permit = await this.core.exposureGrant(room.exposure_id, room.grant_id, asker, this.core.groupContext(ctx));
     const out = this.core.atomic((db, tx) => this.insertQuestion(db, tx, {
       roomId, asker, idempotencyKey, text, requestId: ctx.requestId, actor: { kind: "person", person: asker }, grantProof: permit.grant,
-    }, fileIds,ctx.application), permit);
+    }, fileIds,ctx.application,true), permit);
     if (out.fleet) void this.flush(out.fleet);
     this.core.deps.personal?.wake();
     return out.receipt;
   }
 
   /** One queue/receipt/audit path for typed asks, button clicks and authorized automatic poll results. */
-  private insertQuestion(db: Database.Database, tx: HubTx, input: HubButtonQuestion, fileIds: readonly string[] = [],application?:{readonly id:string;readonly name:string}): { receipt: HubReceipt; fleet: string | null } {
+  private insertQuestion(db: Database.Database, tx: HubTx, input: HubButtonQuestion, fileIds: readonly string[] = [],application?:{readonly id:string;readonly name:string},typed=false): { receipt: HubReceipt; fleet: string | null } {
     const { roomId, asker, idempotencyKey, text } = input, now = this.core.now(), me = personKeyString(asker), store = this.core.deps.attachments;
     // M-4144: words, or files (a typed ask with an image alone); a button click or a poll result never comes without words.
     if ((!text.trim() && !fileIds.length) || Buffer.byteLength(text, "utf8") > HUB_LIMITS.question || !scalarString(text) || !/^[a-f0-9-]{36}$/.test(idempotencyKey)) throw new HubProtocolError("invalid");
@@ -434,6 +425,14 @@ export class HubRoomsService {
       if (dup.content_digest !== messageContentDigest("question", text, { attachments: bound }) || bound.map(f => f.id).join() !== fileIds.join()) throw new HubProtocolError("conflict");
       return { receipt: receiptOf(dup), fleet: null };
     }
+    // M-4217: a typed question (the page's or an AI app's) waits behind the person's own open ones: at most 3 per shared
+    // agent. A button click or a poll result answers the agent's own question, so it is never held. A retry of an
+    // accepted question returned above, so it is never refused here.
+    // Prism #4909: from the person's rooms with this agent (hub_rooms(asker,exposure_id,…)), then their messages by room
+    // (hub_messages(room_id,…)): never a scan of all direct history inside the write.
+    if (typed && (db.prepare(`SELECT COUNT(*) AS n FROM hub_rooms r JOIN hub_messages m ON m.room_id=r.id
+      WHERE r.asker=? AND r.exposure_id=? AND m.answer_id IS NULL AND m.stage IN ('queued','delivered','consumed') AND m.expires_at>?`)
+      .get(me, exposure.id, now) as { n: number }).n >= OPEN_QUESTIONS_PER_AGENT) throw new HubOpenQuestionsLimit();
     const files = fileIds.length ? (this.requireFiles(exposure.fleetId), store!.pending(db, roomId, me, fileIds)) : [];
     const digest = messageContentDigest("question", text, { attachments: files });
     const sequence = nextDirectSequence(db,roomId);
@@ -449,7 +448,6 @@ export class HubRoomsService {
     if(exposure.kind==="personal"){
       const port=this.core.deps.personal;if(!port)throw new HubProtocolError("unavailable");port.enqueue(db,exposure,{direct:id});
     }
-    if (this.core.shareLapsed(db, exposure.id)) return { receipt: this.cancelLapsed(db, tx, readMessage(db, id)!), fleet: null };
     return { receipt: { messageId: id, contentDigest: digest, stage: "queued", sequence: 0, at: now }, fleet: exposure.fleetId };
   }
 
@@ -795,7 +793,6 @@ export class HubRoomsService {
         const frame = this.core.atomic((db, tx): HubServerFrame | null => {
           const msg = readMessage(db, first.id);
           if (!msg || msg.stage !== "queued" || msg.sent_epoch === link.linkEpoch || !link.current()) return null;
-          if (this.core.shareLapsed(db, msg.exposure_id)) { this.cancelLapsed(db, tx, msg); return null; }
           const facts = eligible ? messageFacts(db, msg, now, permit) : { ok: false as const, reason: "revoked" as const };
           if (!facts.ok) {
             const stage = facts.reason === "expired" ? "failed" : "cancelled";

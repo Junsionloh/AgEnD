@@ -445,7 +445,7 @@ describe.skipIf(process.platform === "win32")("Hub server factory (S5b) over a r
 
     // S3's deps: the sealed config (frozen), exact bind secret, live transport, issuer that really signs.
     const deps = http.state.deps!;
-    expect(deps.config).toEqual({ hubId: hub.config.hub.hubId, name: "Compose Hub", memberOrigin: hub.plan.memberOrigin, webOrigin: hub.plan.webOrigin, administrator: ADMIN.key });
+    expect(deps.config).toEqual({ hubId: hub.config.hub.hubId, name: "Compose Hub", memberOrigin: hub.plan.memberOrigin, webOrigin: hub.plan.webOrigin, webAliases: [], administrator: ADMIN.key });
     expect(Object.isFrozen(deps.config)).toBe(true);
     expect(f.directories).toEqual([{ bindPassword: BIND }]);
     expect(deps.transport()).not.toBeNull();
@@ -770,6 +770,26 @@ describe.skipIf(process.platform === "win32")("S5b PR 2: the real Hub web servic
     expect(unknown.status).toBe(404);
     await runtime.close();
     expect(await refused(hub.webPort)).toBe(true);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("Hub start clears stale agent catalogs (S-345 / S-347)", () => {
+  it("a row an earlier build left in hub_agent_catalogs is deleted when the factory starts, and logged once", async () => {
+    const hub = await initializedHub(), real = await import("../src/hub/runtime.js").then(m => m.S3B_HTTP_ENTRY());
+    const logs: string[] = [];
+    const boot = async () => {
+      const f = factory(hub.home, real, { log: (_level, message) => { logs.push(message); } });
+      const service = await f.create(hub.config.hub, () => true); await service.start(); await service.close();
+    };
+    await boot();
+    expect(logs).not.toContain("Hub agent catalogs: cleared rows from an earlier version");
+    const db = new Database(join(hub.home, "hub/hub.sqlite"));
+    try { db.prepare("INSERT INTO hub_agent_catalogs VALUES(?,?,?,?,?,?)").run(randomUUID(), "corp:owner", 1, "r1", "{}", 1); } finally { db.close(); }
+    await boot();
+    expect(logs.filter(m => m === "Hub agent catalogs: cleared rows from an earlier version")).toHaveLength(1);
+    expect(logs).not.toContain("Hub agent catalogs: clearing skipped");
+    const after = new Database(join(hub.home, "hub/hub.sqlite"));
+    try { expect(after.prepare("SELECT COUNT(*) n FROM hub_agent_catalogs").get()).toEqual({ n: 0 }); } finally { after.close(); }
   });
 });
 

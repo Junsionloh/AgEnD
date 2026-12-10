@@ -1,4 +1,5 @@
 import { prepareManagedClaudeLaunch, type ManagedClaudeLaunch, type ManagedClaudeBinding, type ManagedClaudeRuntime } from "../claude-credential-launch.js";
+import { writeClaudeDangerGuard } from "./claude-danger-guard.js";
 import { claudeUsageCreditsPrompt } from "./claude-usage-credits.js";
 import { staticBackendVersion } from "../backend-version-static.js";
 import { CLAUDE_MESSAGE_MARK, CLAUDE_MINIMUM_ERROR } from "../claude-model-minimum.js";
@@ -9,11 +10,13 @@ import { classicGuardStatus, classicOwnerMcpServers, classicPlanDigest, stageCla
 import type { ContactGuardStatus } from "../contact-auth-types.js";
 import { basename, dirname, join, resolve } from "node:path";
 import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { connectorsOnlyStatus, type ConnectorsOnlyStatus } from "../agend-connectors-only.js";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { credentialHomeSpec, credentialProfileHome, prepareCredentialProfileHome, resolveCredentialProfile } from "./credential-profile.js";
 import { getAgendHome } from "../paths.js";
 import { t } from "../locale.js";
+import { clearClaudeAccountSwitch, readClaudeAccountSwitch } from "./claude-account-switch.js";
 import { selectedGeneralHostSession } from "../general-binding.js";
 import { ResumeBlockedError, UnsupportedCliError } from "./types.js";
 import { claudeOneMillionOffered } from "./claude-context.js";
@@ -179,6 +182,34 @@ export function claudeLaunchPermissionMode(configDir: string, workingDirectory: 
  */
 export function claudeKeychainService(configDir: string): string {
   return `Claude Code-credentials-${createHash("sha256").update(configDir.normalize("NFC")).digest("hex").slice(0, 8)}`;
+}
+
+/** S-341: where Claude Code reads an enterprise managed-mcp.json on this platform (managed MCP docs); null elsewhere. */
+export function claudeManagedMcpPath(platform: NodeJS.Platform = process.platform): string | null {
+  if (platform === "darwin") return "/Library/Application Support/ClaudeCode/managed-mcp.json";
+  if (platform === "linux") return "/etc/claude-code/managed-mcp.json";
+  if (platform === "win32") return "C:\\Program Files\\ClaudeCode\\managed-mcp.json";
+  return null;
+}
+
+/**
+ * S-341: the names of the person's own Claude Code MCP servers this agent would load without the switch: user scope
+ * and this project's local scope in `.claude.json`, and the workspace `.mcp.json`. Names only; best effort (plugins and
+ * claude.ai connectors are not listed here, and are left out the same way).
+ */
+export function claudeOwnMcpServerNames(claudeJson: string, cwd: string): string[] {
+  const keys = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v as Record<string, unknown>) : []);
+  const out = new Set<string>();
+  try {
+    const root = JSON.parse(readFileSync(claudeJson, "utf8")) as Record<string, unknown>;
+    for (const name of keys(root.mcpServers)) out.add(name);
+    const projects = root.projects as Record<string, { mcpServers?: unknown }> | undefined;
+    if (projects && typeof projects === "object" && Object.hasOwn(projects, cwd)) for (const name of keys(projects[cwd]?.mcpServers)) out.add(name);
+  } catch { /* none readable */ }
+  try { for (const name of keys((JSON.parse(readFileSync(join(cwd, ".mcp.json"), "utf8")) as Record<string, unknown>).mcpServers)) out.add(name); }
+  catch { /* none */ }
+  for (const name of [...out]) if (name === "agend" || name.startsWith("agend-")) out.delete(name);
+  return [...out].sort();
 }
 
 /** Claude Code's top-level config file: `<profile dir>/.claude.json` for a profile, else honoring CLAUDE_CONFIG_DIR. */
@@ -838,6 +869,144 @@ export function claudeAutoModeGatewayActive(pane: string): boolean {
 }
 
 /**
+ * M-4238: 2.1.339 binds a conversation to the Claude account that started it (a `session-owner` row in the transcript).
+ * Resumed under another account — a credential-profile switch carries the transcript over (claude-carry.ts) — it asks
+ * at once, before any message. Captured on 2.1.339 (two accounts of one org; tests/fixtures/claude-2.1.339-account-m4238):
+ *
+ *      ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+ *        This session belongs to another account
+ *        Started as    another account
+ *        Logged in as  <email> (<organization>)
+ *        ❯ Exit Claude Code                                   ← the cursor starts here
+ *          Change login
+ *          Copy to <email> (<organization>) and continue
+ *        Enter to confirm · Esc to exit                       ← Esc exits too
+ *
+ * The options are not numbered. "Copy to … and continue" opens a second step, with the cursor on Go Back:
+ *
+ *        Copy this session to <email> (<organization>)?
+ *        Continuing this conversation in a new account shares its history, … Its organization's admins may be able to read it.
+ *          Continue
+ *        ❯ Go Back
+ *        Enter to confirm · Esc to cancel
+ *
+ * Continue forks the conversation into a new session owned by the current account ("Copied to <email> (<organization>).
+ * The original stays with the account that started it."); the next `--continue` resumes the copy with no question.
+ *
+ * Both steps are held for a person (Needs you): no delivery types into them and no AgEnD Enter or Escape reaches them.
+ * The one exception (claudeAccountCopyEntries) is a switch AgEnD itself made for this instance, to exactly the account the
+ * screen names. Recognised by its rows near the bottom of the pane, with no composer below them: a quote is followed by
+ * the real composer. The labels the binary also holds ("Continue this session as …", "Continue, and don't ask again for
+ * …", the long Exit row) count too, in case another variant draws them.
+ */
+const ACCOUNT_OWNER_TITLE = /^[ \t]*This session belongs to another account[ \t]*$/;
+const ACCOUNT_OWNER_OPTION = /^[ \t]*(?:[❯›>][ \t]*)?(?:\d+\.[ \t]+)?(Copy to \S.* and continue[ \t]*$|Continue this session as \S|Continue, and don't ask again for \S|Change login[ \t]*$|Exit Claude Code(?:[ \t]*$|\. You won't be asked again about sessions started as\b))/;
+const ACCOUNT_COPY_TITLE = /^[ \t]*Copy this session to (\S.*)\?[ \t]*$/;
+const ACCOUNT_COPY_OPTION = /^[ \t]*(❯[ \t]+)?(Continue|Go Back)[ \t]*$/;
+export const CLAUDE_ACCOUNT_OWNER_PATTERN = /This session belongs to another account|Copy to \S.* and continue|Continue this session as |Continue, and don't ask again for |Copy this session to /;
+
+export type ClaudeAccountOwnerState =
+  /** The first step. `cursor` is the option the `❯` is on (null: none, or more than one); `account` the "Logged in as" text. */
+  | { step: "choose"; cursor: "exit" | "change" | "copy" | null; account: string | null; copyTarget: string | null }
+  /** The second step: "Copy this session to <target>?". */
+  | { step: "confirm"; cursor: "continue" | "back" | null; target: string };
+
+function accountOwnerChoose(rows: readonly string[]): ClaudeAccountOwnerState | null {
+  const kinds = new Set<string>();
+  let last = -1, cursor: "exit" | "change" | "copy" | null = null, cursors = 0, copyTarget: string | null = null;
+  rows.forEach((row, i) => {
+    const m = ACCOUNT_OWNER_OPTION.exec(row);
+    if (!m) return;
+    const label = m[1]!.trim();
+    const kind = label.startsWith("Copy to ") ? "copy" : label.startsWith("Change login") ? "change" : label.startsWith("Exit Claude Code") ? "exit" : "continue";
+    kinds.add(kind);
+    last = i;
+    if (kind === "copy") copyTarget = /^Copy to (\S.*) and continue$/.exec(label)?.[1] ?? null;
+    if (/^[ \t]*❯/.test(row)) { cursors++; cursor = kind === "continue" ? null : kind; }
+  });
+  if (last < 0 || kinds.size < 2 || !(kinds.has("copy") || kinds.has("continue"))) return null;
+  if (rows.slice(last + 1).some(composerRow)) return null;
+  let title = -1;
+  for (let i = last - 1; i >= 0; i--) if (ACCOUNT_OWNER_TITLE.test(rows[i]!)) { title = i; break; }
+  const logged = title >= 0 ? rows.slice(title + 1, last).map(r => /^[ \t]*Logged in as[ \t]+(\S.*?)[ \t]*$/.exec(r)?.[1]).find(Boolean) ?? null : null;
+  return { step: "choose", cursor: cursors === 1 ? cursor : null, account: logged, copyTarget };
+}
+
+function accountOwnerConfirm(rows: readonly string[]): ClaudeAccountOwnerState | null {
+  let title = -1;
+  for (let i = rows.length - 1; i >= 0; i--) if (ACCOUNT_COPY_TITLE.test(rows[i]!)) { title = i; break; }
+  if (title < 0 || rows.length - title > 12) return null;
+  const below = rows.slice(title + 1);
+  if (below.some(composerRow)) return null;
+  const options = below.map(r => ACCOUNT_COPY_OPTION.exec(r)).filter((m): m is RegExpExecArray => m !== null);
+  if (options.length !== 2 || options[0]![2] !== "Continue" || options[1]![2] !== "Go Back") return null;
+  const on = options.filter(m => m[1]);
+  return { step: "confirm", cursor: on.length === 1 ? (on[0]![2] === "Continue" ? "continue" : "back") : null, target: ACCOUNT_COPY_TITLE.exec(rows[title]!)![1]! };
+}
+
+/** The account question's state, either step; null when neither is the live screen. */
+export function claudeAccountOwnerState(pane: string): ClaudeAccountOwnerState | null {
+  const rows = claudeRows(pane).slice(-30);
+  return accountOwnerConfirm(rows) ?? accountOwnerChoose(rows);
+}
+export function claudeAccountOwnerDialogActive(pane: string): boolean {
+  return claudeAccountOwnerState(pane) !== null;
+}
+
+/**
+ * M-4238: the user's choice (12-08) for a switch AgEnD made: copy the conversation to the new account and continue. Only
+ * while this instance's switch record is live (claude-account-switch.ts) and the screen names exactly that record's
+ * account — "Logged in as" and the "Copy to … and continue" option on the first step, the title on the second. One key
+ * per screen, each on a verified cursor: Down from Exit / Change login, Enter on Copy; Up from Go Back, Enter on Continue.
+ * Never Escape (it exits on the first step), never Enter on any other row. The last Enter spends the record and puts the
+ * choice on the agent's Log tab. Anything else falls through to the hold below them.
+ */
+function claudeAccountCopyEntries(instanceDir: () => string | null): StartupDialog[] {
+  const live = (pane: string): { state: ClaudeAccountOwnerState; account: string } | null => {
+    const state = claudeAccountOwnerState(pane);
+    if (!state) return null;
+    const record = readClaudeAccountSwitch(instanceDir());
+    if (!record) return null;
+    const named = state.step === "choose" ? state.account === record.account && state.copyTarget === record.account : state.target === record.account;
+    return named ? { state, account: record.account } : null;
+  };
+  const at = (step: "choose" | "confirm", cursors: readonly string[]) => (pane: string): boolean => {
+    const s = live(pane)?.state;
+    return s !== undefined && s.step === step && s.cursor !== null && cursors.includes(s.cursor);
+  };
+  // #4958 review F1: each step is its own one-shot claim (verifyAfterKeys + autoResolutionKey). The question shows while
+  // Claude is still loading the carried transcript, so a frame can lag behind a key: without a claim the same frame got
+  // the same key again — a second Down wraps the list onto Exit, a second Enter on Copy lands on Go Back.
+  const base = { pattern: CLAUDE_ACCOUNT_OWNER_PATTERN, blocksDelivery: true, inputBlocked: true, verifyAfterKeys: true } as const;
+  return [
+    { ...base, isActive: at("choose", ["exit"]), keys: ["Down"], autoResolutionKey: "claude-account-copy-from-exit",
+      description: "Claude account question after AgEnD's own profile switch — moving from Exit toward \"Copy to … and continue\"" },
+    { ...base, isActive: at("choose", ["change"]), keys: ["Down"], autoResolutionKey: "claude-account-copy-from-change",
+      description: "Claude account question after AgEnD's own profile switch — moving from Change login to \"Copy to … and continue\"" },
+    { ...base, isActive: at("choose", ["copy"]), keys: ["Enter"], autoResolutionKey: "claude-account-copy-choose",
+      description: "Claude account question after AgEnD's own profile switch — choosing \"Copy to … and continue\"" },
+    { ...base, isActive: at("confirm", ["back"]), keys: ["Up"], autoResolutionKey: "claude-account-copy-to-continue",
+      description: "Claude account copy confirmation after AgEnD's own profile switch — moving to Continue" },
+    {
+      ...base, isActive: at("confirm", ["continue"]), keys: ["Enter"], autoResolutionKey: "claude-account-copy-confirm",
+      description: "Claude account copy confirmation after AgEnD's own profile switch — confirming the copy",
+      answerLog: {
+        event: "claude_account_copied",
+        detail: () => { const r = readClaudeAccountSwitch(instanceDir()); return r ? { from: r.from ?? "default", to: r.to ?? "default", account: r.account } : {}; },
+      },
+      onAnswered: () => { const dir = instanceDir(); if (dir) clearClaudeAccountSwitch(dir); },
+    },
+  ];
+}
+
+/**
+ * M-4238: Claude's own notice in the transcript when a message under another account was not sent
+ * ("This session belongs to another account, so nothing was sent. …" / "Nothing was sent: this session can't continue on
+ * your current sign-in. …"). Anchored to the start of a row so prose quoting it mid-sentence does not match.
+ */
+const CLAUDE_ACCOUNT_OWNER_NOT_SENT = /^[ \t]*(?:\S[ \t]+)?(?:This session belongs to another account, so nothing was sent\.|Nothing was sent: this session can't continue on your current sign-in\.)/m;
+
+/**
  * M-4111: 2.1.335 in Auto mode, at the first tool call its classifier checks, when the session cannot have the unbilled
  * server-side check (API billing; behind ANTHROPIC_BASE_URL the gateway's host is named):
  *
@@ -1125,6 +1294,8 @@ export function claudeDangerousCommandPromptState(pane: string): ClaudeDangerous
   return { active: true, cursor: firstCursor ? "yes" : "no" };
 }
 
+/** The Bash permission prompt's last row: its two hints in either order (2.1.339 swapped them), and any hint after them. */
+const CLAUDE_BASH_PERMISSION_FOOTER = /^[ \t]*(?:Esc to cancel · Tab to amend|Tab to amend · Esc to cancel)(?: · \S.*)?$/;
 /** Native 2.1.287 four-choice Bash permission, observed but never approved. */
 export function claudeBashPermissionActive(pane: string): boolean {
   const rows = pane.replace(/\r/g, "").split("\n").filter(row => row.trim() !== "");
@@ -1133,7 +1304,8 @@ export function claudeBashPermissionActive(pane: string): boolean {
     if (/^[ \t]*Do you want to proceed\?[ \t]*$/.test(rows[i])) { question = i; break; }
   }
   // M-4130: while background agents run, the footer adds their hint ("· ctrl+x ctrl+k twice to stop background agents").
-  if (question < 0 || !/^[ \t]*Esc to cancel · Tab to amend(?: · \S.*)?$/.test(rows[rows.length - 1])) return false;
+  // M-4263: 2.1.339 puts the hints the other way round ("Tab to amend · Esc to cancel").
+  if (question < 0 || !CLAUDE_BASH_PERMISSION_FOOTER.test(rows[rows.length - 1])) return false;
   const before = rows.slice(Math.max(0, question - 20), question);
   if (!before.some(row => SHELL_TITLE.test(row))) return false;                                    // M-4130: a subagent's too
   // An option too long for the pane wraps onto indented rows below it (#1239):
@@ -1145,11 +1317,19 @@ export function claudeBashPermissionActive(pane: string): boolean {
     else if (options.length) options[options.length - 1] += ` ${row.trim()}`;
     else return false;
   }
-  return options.length === 4
-    && /^[ \t]*[❯›]?[ \t]*1\.[ \t]+Yes$/.test(options[0])
-    && /^[ \t]*[❯›]?[ \t]*2\.[ \t]+Yes, and always allow access to .+ from this project$/.test(options[1])
-    && /^[ \t]*[❯›]?[ \t]*3\.[ \t]+Yes, and switch to auto mode · auto mode handles these prompts for you$/.test(options[2])
-    && /^[ \t]*[❯›]?[ \t]*4\.[ \t]+No$/.test(options[3]);
+  // M-4290: three options when auto mode is off (`disableAutoMode: "disable"`, captured from 2.1.340): no "switch to auto
+  // mode" row, and No is option 3. With it: four, No is option 4.
+  const auto = options.length === 4;
+  if (!auto && options.length !== 3) return false;
+  // Three options carry no auto-mode row to mark them as Bash's: the shell title must be the current card's own, below its
+  // opening rule, never one borrowed from above it, and the card no MCP/Tool use one (#5031 review).
+  if (!auto && !claudeShellCommandCardProven(pane)) return false;
+  return /^[ \t]*[❯›]?[ \t]*1\.[ \t]+Yes$/.test(options[0])
+    // M-4285: or a command-prefix rule ("Yes, and don’t ask again for: mv *"), which 2.1.340 shows for every `mv` under
+    // acceptEdits (a mode AgEnD keeps from the person's own settings, M-4112).
+    && /^[ \t]*[❯›]?[ \t]*2\.[ \t]+Yes, and (?:always allow access to .+ from this project|don[’']t ask again for: \S.*)$/.test(options[1])
+    && (!auto || /^[ \t]*[❯›]?[ \t]*3\.[ \t]+Yes, and switch to auto mode · auto mode handles these prompts for you$/.test(options[2]))
+    && (auto ? /^[ \t]*[❯›]?[ \t]*4\.[ \t]+No$/ : /^[ \t]*[❯›]?[ \t]*3\.[ \t]+No$/).test(options[options.length - 1]);
 }
 
 /**
@@ -1327,7 +1507,8 @@ export const CLAUDE_MCP_TOOL_PROMPT_PATTERN = /Do\s+you\s+want\s+to\s+proceed\?/
 export function claudeMcpToolPrompt(pane: string): ClaudeMcpToolPrompt | null {
   const rows = claudeRows(pane);
   const footer = rows.length - 1;
-  if (footer < 4 || !/^[ \t]*Esc(?:ape)? to cancel\b/.test(rows[footer])) return null;
+  // M-4263: 2.1.339 puts the amend hint first ("Tab to amend · Esc to cancel"; option 1 only).
+  if (footer < 4 || !/^[ \t]*(?:Tab to amend · )?Esc(?:ape)? to cancel\b/.test(rows[footer])) return null;
   let question = -1;
   for (let i = footer - 1; i >= Math.max(0, footer - 16); i--) {
     if (/^[ \t]*Do you want to proceed\?[ \t]*$/.test(rows[i])) { question = i; break; }
@@ -1497,7 +1678,7 @@ const dangerPromptUnknown = (pane: string): boolean => {
 
 /** This text is code-owned and intentionally never includes the command. */
 export const CLAUDE_DANGEROUS_COMMAND_BLOCKED_NOTICE =
-  "[system:dangerous-command-blocked]\nThe previous command was classified as dangerous and was automatically denied. Do not retry it. Use a safe form instead (for example `${VAR:?}` validation, a literal path, or skip the destructive operation).";
+  "[system:dangerous-command-blocked]\nAgEnD's safety guard automatically denied your last dangerous command. The person did not decline it, and it did not run. Do not retry it or rewrite it to get past the guard: a literal path is denied as well. If the files still need to go, move them to the trash or recycle bin, or ask the person to run the command themselves.";
 
 /**
  * Entries for one two-option confirm dialog (trust, Bypass Permissions): one per
@@ -1605,6 +1786,11 @@ export class ClaudePaneDetectors {
    * known here (a native pane's detectors).
    */
   protected launchRepositoryScope = false;
+  /**
+   * M-4238: where this instance's Claude profile-switch record is (claude-account-switch.ts); null where none is known
+   * (a native pane's detectors), so the account question is only ever held there.
+   */
+  protected accountSwitchDir(): string | null { return null; }
 
   /**
    * Resuming needs the conversation back from the backend before anything
@@ -1748,6 +1934,11 @@ export class ClaudePaneDetectors {
       // it can never answer. The pause is lifted by /login's post-success
       // restart, and the lifecycle double-checks with the token-free probe first.
       { pattern: /Login expired|Not logged in|Please run \/login/i, type: "auth_error", action: "pause", message: "Claude login expired — needs re-login (/login)" },
+      // M-4238 (2.1.339): a message sent under another account than the conversation's own was not sent. A notice only:
+      // the account dialog itself is held for a person (claudeAccountOwnerDialogActive).
+      { pattern: CLAUDE_ACCOUNT_OWNER_NOT_SENT, type: "config_error", action: "notify",
+        message: "Claude Code didn't send the message: this conversation belongs to another Claude account. Open the agent's View to choose which account to use.",
+        notice: () => t("notice.claude_account_not_sent") },
       { pattern: /API Error: Authentication/i, type: "auth_error", action: "pause", message: "Authentication error" },
       // A bad /model choice previously failed silently (live-reported): the CLI
       // prints these and idles without answering. notify (not restart): the
@@ -1870,6 +2061,11 @@ export class ClaudePaneDetectors {
       // blind Enter on "No, exit" quits the CLI. Whatever the strict entries above
       // do not recognise is held for a human instead.
       { pattern: CLAUDE_CONFIRM_IDENTITY_PATTERN, isActive: claudeUnrecognisedConfirmActive, keys: [], holdOnly: true, blocksDelivery: true, description: "Claude trust/Bypass Permissions screen (unrecognised shape) — holding for a human, never auto-selecting" },
+      // M-4238: a resume after a profile switch shows the account question at once, before the prompt (captured on 2.1.339).
+      ...claudeAccountCopyEntries(() => this?.accountSwitchDir() ?? null),
+      { pattern: CLAUDE_ACCOUNT_OWNER_PATTERN, isActive: claudeAccountOwnerDialogActive, keys: [], holdOnly: true, blocksDelivery: true, inputBlocked: true,
+        parkedAdvice: "claude-account-owner", remoteCard: claudeSelectionCard,
+        description: "Claude account dialog: this session belongs to another account" },
       { pattern: /Resume Session/i, keys: ["Escape"], description: "Claude resume session picker — start fresh" },
     ];
   }
@@ -2039,6 +2235,12 @@ export class ClaudePaneDetectors {
       ...CLAUDE_AUTO_MODE_NUDGE_ENTRIES,
       { pattern: CLAUDE_AUTO_MODE_GATEWAY_PATTERN, isActive: claudeAutoModeGatewayActive, keys: [], holdOnly: true, blocksDelivery: true, inputBlocked: true,
         description: "Claude Auto mode can't check actions (gateway) — waiting for a person, never auto-answered" },
+      // M-4238: 2.1.339's account question (this conversation belongs to another account). Answered only after AgEnD's own
+      // profile switch, to the account it switched to; otherwise held: its default row and Esc both exit Claude Code.
+      ...claudeAccountCopyEntries(() => this?.accountSwitchDir() ?? null),
+      { pattern: CLAUDE_ACCOUNT_OWNER_PATTERN, isActive: claudeAccountOwnerDialogActive, keys: [], holdOnly: true, blocksDelivery: true, inputBlocked: true,
+        parkedAdvice: "claude-account-owner", remoteCard: claudeSelectionCard,
+        description: "Claude account dialog: this session belongs to another account" },
       // M-4111: 2.1.335's classifier-billing notice at a checked tool call. A person answers it from the card's buttons.
       { pattern: CLAUDE_CLASSIFIER_BILLING_PATTERN, isActive: claudeClassifierBillingActive, keys: [], holdOnly: true, blocksDelivery: true, inputBlocked: true,
         remoteCard: claudeClassifierBillingCard,
@@ -2134,6 +2336,8 @@ export class ClaudeCodeBackend extends ClaudePaneDetectors implements CliBackend
   credentialObservationLaunch(){return this.managedLaunch&&this.managedLaunch.binding.kind!=="subscription"?{launch:this.modelObservationLaunch(),binding:this.managedLaunch.binding,sourceCurrent:()=>this.managedLaunch?.sourceCurrent()===true}:null;}
 
 
+  protected override accountSwitchDir(): string | null { return this.instanceDir; }
+
   constructor(private instanceDir: string, private readonly managedRuntime?: ManagedClaudeRuntime) {
     super();
     this.binaryPath = resolveBinary("claude");
@@ -2194,6 +2398,8 @@ export class ClaudeCodeBackend extends ClaudePaneDetectors implements CliBackend
     if (ttl) { managedEnv.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl; managedEnv.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL = ttl; }
     if (guard) Object.assign(managedEnv, { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "0", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", ENABLE_TOOL_SEARCH: "false", NODE_OPTIONS: "", NODE_PATH: "" });
     let cmd = `${envPrefix.join(" ")} ${guard ? shellQuote(this.binaryPath) : this.binaryPath} --settings ${guard ? shellQuote(settingsPath) : settingsPath} --mcp-config ${guard ? shellQuote(mcpConfigPath) : mcpConfigPath}`;
+    // S-341: "Only AgEnD connectors", where checkOnlyAgendConnectors found it can apply (no managed-mcp.json).
+    if (!guard && config.onlyAgendConnectors && this.connectorsOnlyApplied) { cmd += " --strict-mcp-config"; args.push("--strict-mcp-config"); }
     if (guard) {
       cmd += ` --strict-mcp-config --setting-sources '' --disable-slash-commands --no-chrome --permission-mode dontAsk --tools ${shellQuote(guard.tools.join(","))}`;
       args.push("--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk", "--tools", guard.tools.join(","));
@@ -2265,6 +2471,25 @@ export class ClaudeCodeBackend extends ClaudePaneDetectors implements CliBackend
     }
   }
 
+  /** S-341: this launch adds --strict-mcp-config for "Only AgEnD connectors" (set by checkOnlyAgendConnectors). */
+  private connectorsOnlyApplied = false;
+  /** S-341: where this platform's managed-mcp.json would be (a test points it elsewhere). */
+  managedMcpPath: string | null = claudeManagedMcpPath();
+  /**
+   * S-341 "Only AgEnD connectors": --strict-mcp-config leaves out user, local and project servers, plugin servers and
+   * claude.ai connectors, so this launch loads only the AgEnD config it is given. Under a managed-mcp.json Claude Code
+   * refuses to start with that flag (managed MCP docs), so there it is not applied and the reason says so.
+   */
+  async checkOnlyAgendConnectors(config: CliBackendConfig, cwd: string): Promise<ConnectorsOnlyStatus> {
+    this.connectorsOnlyApplied = false;
+    const managed = this.managedMcpPath;
+    if (managed && existsSync(managed)) {
+      return connectorsOnlyStatus("claude-code", "not-applied", { code: "managed_mcp", detail: "this computer has a managed MCP setup (managed-mcp.json), and under it Claude Code can't start with only AgEnD's servers." });
+    }
+    this.connectorsOnlyApplied = true;
+    return connectorsOnlyStatus("claude-code", "active", { leftOut: claudeOwnMcpServerNames(claudeJsonPath(claudeProfileConfigDir(config.backendOptions)), cwd) });
+  }
+
   writeConfig(config: CliBackendConfig): void {
     this.assertManagedSelection(config);
     this.observationLaunchId = randomUUID();
@@ -2284,6 +2509,10 @@ export class ClaudeCodeBackend extends ClaudePaneDetectors implements CliBackend
         command: statusLineCommand,
       },
     };
+    // M-4269: AgEnD's own Bash guard (find -delete / -exec rm, cd on a variable that may be empty). This --settings
+    // file only: the person's ~/.claude and project settings are untouched, and their own hooks still run beside it.
+    const dangerGuard = writeClaudeDangerGuard(this.instanceDir);
+    if (dangerGuard) settings.hooks = dangerGuard;
     // The Bypass Permissions warning appears on a first run (and whenever the
     // user's own settings have not recorded the acceptance) for every launch
     // with --dangerously-skip-permissions. AgEnD passes that flag deliberately,

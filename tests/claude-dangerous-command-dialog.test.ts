@@ -181,24 +181,143 @@ describe("runtime dangerous-command self-heal", () => {
     } finally { daemon.freezeRuntimeMonitors(); }
   });
 
-  it.each(["transcript input", "managed input", "respawn"])("drops the notice after %s", async (event) => {
+  // M-4268 (field, 12-08 22:08): Claude took a queued user message the moment the No interrupted the turn. The transcript
+  // read right after the keys saw that prompt and the notice was retired without a log line: the agent saw only
+  // "user doesn't want to proceed" and told the person they had stopped it.
+  const newerPrompt = (daemon: any, text = "[user:p@web#1] queued while the command was pending") => claudeTranscriptRecord({
+    type: "user",
+    isSidechain: false,
+    timestamp: new Date().toISOString(),
+    message: { role: "user", content: [{ type: "text", text }] },
+  }, (...record) => { if (record[0] === "user_prompt") daemon.noteClaudePrompt(record[1]); });
+
+  it("delivers the notice once when Claude takes a queued message at the denial (first scan)", async () => {
+    vi.useFakeTimers();
+    const { daemon, keys, logger } = makeDaemon();
+    daemon.transcriptMonitor = {
+      pollIncrement: vi.fn(async () => {
+        if (daemon.transcriptMonitor.pollIncrement.mock.calls.length === 1) {
+          newerPrompt(daemon, "[Request interrupted by user for tool use]");
+          newerPrompt(daemon);
+        }
+        return true;
+      }),
+      stop: vi.fn(),
+    };
+    daemon.startErrorMonitor();
+    try {
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(keys).toEqual(["Down", "Enter"]);
+      expect(daemon.submitSystemPaste).toHaveBeenCalledOnce();
+      expect(daemon.submitSystemPaste.mock.calls[0][0]).toContain("[system:dangerous-command-blocked]");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(daemon.submitSystemPaste).toHaveBeenCalledOnce();
+      expect(keys).toEqual(["Down", "Enter"]);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.anything(), "Safety dialog notice dropped");
+    } finally { daemon.freezeRuntimeMonitors(); }
+  });
+
+  it.each(["transcript input", "managed input"])("still delivers the notice once after %s", async (event) => {
     vi.useFakeTimers();
     const { daemon, keys } = repaintAfterDenial();
     try {
       await vi.advanceTimersByTimeAsync(5_500);
-      if (event === "transcript input") {
-        claudeTranscriptRecord({
-          type: "user",
-          isSidechain: false,
-          timestamp: new Date().toISOString(),
-          message: { role: "user", content: [{ type: "text", text: "A newer request" }] },
-        }, (...record) => { if (record[0] === "user_prompt") daemon.noteClaudePrompt(record[1]); });
-      }
+      expect(daemon.submitSystemPaste).not.toHaveBeenCalled();
+      if (event === "transcript input") newerPrompt(daemon, "A newer request");
       if (event === "managed input") daemon.rememberPaste("New request", daemon.spawnGeneration);
-      if (event === "respawn") daemon.spawnGeneration++;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(daemon.submitSystemPaste).toHaveBeenCalledOnce();
+      expect(keys).toEqual(["Down", "Enter"]);
+    } finally { daemon.freezeRuntimeMonitors(); }
+  });
+
+  it("waits while the box holds a draft, then delivers the notice once", async () => {
+    vi.useFakeTimers();
+    const { daemon, keys, state, tmux, logger, submitSystemPaste } = repaintAfterDenial();
+    daemon.submitSystemPaste = submitSystemPaste;
+    daemon.confirmSubmitted = vi.fn(async () => "submitted");
+    let pastes = 0;
+    tmux.pasteBuffer = vi.fn(async (text = "") => { pastes++; state.pane = READY.replace("❯", `❯ ${text.replaceAll("\n", "\n  ")}`); return true; });
+    try {
+      await vi.advanceTimersByTimeAsync(5_500);
+      state.pane = READY.replace("❯", "❯ the person is typing");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(pastes).toBe(0);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.objectContaining({ reason: "composer-not-empty" }), expect.any(String));
+      // M-4270: the wait is said once, not every scan.
+      expect(logger.info.mock.calls.filter(([, msg]) => msg === "Safety dialog notice waiting for an empty input box")).toHaveLength(1);
+      state.pane = READY;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pastes).toBe(1);
+      expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({ ageMs: expect.any(Number), submitted: true }), "Safety dialog notice delivered after a wait");
+      expect(keys).toEqual(["Down", "Enter", "Enter"]);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(pastes).toBe(1);
+    } finally { daemon.freezeRuntimeMonitors(); }
+  });
+
+  // M-4270 (Fable on #4986): a pane that stays busy fails every 5 s scan the same way: one warn per reason per notice.
+  it("warns once per reason while a busy pane holds the notice, then delivers it", async () => {
+    vi.useFakeTimers();
+    const { daemon, keys, state, tmux, logger, submitSystemPaste } = repaintAfterDenial();
+    daemon.submitSystemPaste = submitSystemPaste;
+    daemon.confirmSubmitted = vi.fn(async () => "submitted");
+    let pastes = 0;
+    tmux.pasteBuffer = vi.fn(async (text = "") => { pastes++; state.pane = READY.replace("❯", `❯ ${text.replaceAll("\n", "\n  ")}`); return true; });
+    const followUps = () => logger.warn.mock.calls.filter(([, msg]) => msg === "Safety dialog notice follow-up failed");
+    try {
+      await vi.advanceTimersByTimeAsync(5_500);
+      let busy = true;
+      tmux.capturePane.mockImplementation(async () => {
+        if (busy) daemon.instanceStateLastOutputAt = Date.now() + 1_000;
+        return state.pane;
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(pastes).toBe(0);
+      expect(followUps()).toHaveLength(1);
+      expect(followUps()[0][0]).toEqual(expect.objectContaining({ reason: "capture-watermark", ageMs: expect.any(Number) }));
+      busy = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pastes).toBe(1);
+      expect(keys).toEqual(["Down", "Enter", "Enter"]);
+      expect(followUps()).toHaveLength(1);
+      expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({ submitted: true }), "Safety dialog notice delivered after a wait");
+    } finally { daemon.freezeRuntimeMonitors(); }
+  });
+
+  // #4995 review: a possibly-sent paste after an earlier paste-failed of the same reason still gets its own warn.
+  it("warns about a possibly-sent paste even after the same reason was logged", async () => {
+    vi.useFakeTimers();
+    const { daemon, logger, tmux, submitSystemPaste } = repaintAfterDenial();
+    let pasteCount = 0;
+    Object.assign(tmux, { lastInputWasNotSent: () => pasteCount === 1 });
+    tmux.pasteBuffer = vi.fn(async (_text = "", opts?: { guard?: () => boolean }) => {
+      if (opts?.guard && !opts.guard()) return false;
+      pasteCount++;
+      return false;
+    });
+    daemon.submitSystemPaste = submitSystemPaste;
+    const followUps = () => logger.warn.mock.calls.filter(([, msg]) => msg === "Safety dialog notice follow-up failed").map(([f]) => f);
+    try {
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(pasteCount).toBe(2);
+      expect(followUps()).toEqual([
+        expect.objectContaining({ reason: "paste-failed", mayHavePasted: false }),
+        expect.objectContaining({ reason: "paste-failed", mayHavePasted: true }),
+      ]);
+    } finally { daemon.freezeRuntimeMonitors(); }
+  });
+
+  it("drops the notice after a respawn, and says so in the log", async () => {
+    vi.useFakeTimers();
+    const { daemon, keys, logger } = repaintAfterDenial();
+    try {
+      await vi.advanceTimersByTimeAsync(5_500);
+      daemon.spawnGeneration++;
       await vi.advanceTimersByTimeAsync(10_000);
       expect(daemon.submitSystemPaste).not.toHaveBeenCalled();
       expect(keys).toEqual(["Down", "Enter"]);
+      expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ reason: "pane-replaced" }), "Safety dialog notice dropped");
     } finally { daemon.freezeRuntimeMonitors(); }
   });
 

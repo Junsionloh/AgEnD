@@ -50,7 +50,7 @@
 // pins — an agent's pinned messages changed ({ instance, rev }, M-3271; SSE only: its open chat reads /ui/pins again).
 // contact-auth — an agent's contact permissions or one of its contact requests changed ({ instance, ticketId?, revision },
 // M-3339; SSE only: an open Permissions tab or Authorizations page reads its own scoped route again).
-const EVENTS = ["status", "message", "agent_reply_live", "delivery", "deliveries", "prompt", "prompts", "prompt_resolved", "activity", "needs", "reply_buttons", "reactions", "steps_tick", "clock", "traffic", "delegation", "backend_login", "models", "tasks", "task_wakes", "offices", "office_skins", "office_acts", "office_pack_changes", "agent_proposals", "pins", "contact-auth", "request-context-control", "notice"];
+const EVENTS = ["status", "message", "agent_reply_live", "delivery", "deliveries", "prompt", "prompts", "prompt_resolved", "activity", "needs", "reply_buttons", "secret_request", "reactions", "steps_tick", "clock", "traffic", "delegation", "backend_login", "models", "tasks", "task_wakes", "offices", "office_skins", "office_acts", "office_pack_changes", "agent_proposals", "pins", "contact-auth", "request-context-control", "notice"];
 const MAX_HELD = 1000;                    // live events held during one catch-up read; more → read again afterwards
 const RETRY_DELAYS = [1000, 2000, 4000];  // after the first failed catch-up read; then it waits for Retry
 const POLL_LIMIT_MS = 10000;              // a poll that has not answered by then counts as failed
@@ -66,7 +66,8 @@ export function reconnectDelay(step, random = Math.random) {
 export function createStream(opts) {
   const env = opts.env || globalThis;
   const listeners = new Map();          // event name → Set of handlers
-  const state = { connection: "connecting", cursor: "", hydration: "none" };
+  // S-354: `ticks` is the server's tick cursor from the last applied poll — the next one carries only the ticks moved since.
+  const state = { connection: "connecting", cursor: "", ticks: "", hydration: "none" };
   let sse = null, pollTimer = null, silentTimer = null, closed = false, started = false;
   // #1580: the reconnect step waiting, how many failed in a row, a step waiting for the tab to be shown, a page that left.
   let reconnectTimer = null, attempts = 0, waitingVisible = false, suspended = false, ended = false, retryAt = 0;
@@ -149,7 +150,8 @@ export function createStream(opts) {
     let limit = null;
     const read = (async () => {
       try {
-        const r = await env.fetch(`/ui/poll?after=${encodeURIComponent(state.cursor)}`, { cache: "no-store" });
+        const ticks = state.ticks ? `&ticks=${encodeURIComponent(state.ticks)}` : "";
+        const r = await env.fetch(`/ui/poll?after=${encodeURIComponent(state.cursor)}${ticks}`, { cache: "no-store" });
         status = r.status | 0;
         if (closed || mine !== pollSeq || !r.ok) return false;
         const d = await r.json();
@@ -167,6 +169,7 @@ export function createStream(opts) {
         if (Array.isArray(d.reactions)) for (const u of d.reactions) emit("reactions", u);               // #2305
         if (Array.isArray(d.needs)) emit("needs", { items: d.needs });
         if (Object.hasOwn(d, "requestContextCutover")) emit("request-context-control", d.requestContextCutover);
+        if (typeof d.tickCursor === "string") state.ticks = d.tickCursor;
         emit("poll-applied", {});
         return true;
       } catch { return false; /* the next tick, or the catch-up's retry, tries again */ }

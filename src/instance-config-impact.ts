@@ -90,6 +90,12 @@ const INSTANCE_FIELDS = [
   "dashboard", "office_access", "office_pack_access", "scene_access",
   // M-2446: the agent dialog's Codex speed (backend_options.codex.speed) — read at launch, so an agent restart.
   "backend_options",
+  // S-338: the AgEnD connectors this agent uses — read at launch, so an agent restart.
+  "mcp_servers",
+  // S-341: "Only AgEnD connectors" — applied when the agent's CLI starts: an agent restart.
+  "only_agend_connectors",
+  // S-339 (C7): read by the agent's daemon, which keeps the config it started with: an agent restart.
+  "mcp_servers_in_hub_answers",
 ] as const;
 
 /** ClassicBot channel fields the settings page renders. */

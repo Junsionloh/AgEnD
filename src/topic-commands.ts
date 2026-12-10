@@ -4,10 +4,9 @@ import { sanitizeInstanceName } from "./instance-names.js";
 import { LOGIN_BACKEND_ALIASES } from "./login-flows.js";
 import { measureSyncWork } from "./sync-work-attribution.js";
 import { LOOPBACK_HOST_NAMES } from "./web-host-guard.js";
-import { closeSync, readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { exec, spawn } from "./child-process.js";
-import { UPDATE_CHAT_LAUNCH_ENV } from "./update-selection-preflight.js";
 import { promisify } from "node:util";
 import { join, basename } from "node:path";
 import { homedir, release } from "node:os";
@@ -17,7 +16,7 @@ const execAsync = promisify(exec);
 import type { FleetContext } from "./fleet-context.js";
 import type { ChannelAdapter, InboundMessage, SendOpts } from "./channel/types.js";
 import { ReplyTargetGoneError, StrictReplyRefusedError } from "./channel/message-edit-errors.js";
-import { DEFAULT_INSTANCE_CONFIG, newInstanceKiroUi } from "./config.js";
+import { DEFAULT_INSTANCE_CONFIG, newInstanceKiroUi, NEW_INSTANCE_CONNECTORS_ONLY } from "./config.js";
 import { discordGeneralChannelId } from "./discord-general.js";
 import { formatCents } from "./cost-guard.js";
 import { truncateDisplay, MODEL_DISPLAY_WIDTH_MAX } from "./ls-rows.js";
@@ -38,9 +37,7 @@ import { isGeneralInstance } from "./general-instance.js";
 import { instanceSupportsSteer } from "./steer-capability.js";
 import { compareSemver } from "./update-check.js";
 import { SYSINFO_BACKEND_IDS, type BackendCliVersionSnapshot, type SysInfoBackendId } from "./backend/types.js";
-import { recordInternalRequest, withOrigin } from "./fleet-control-audit.js";
-import { resolveInstalledAgend } from "./update-dispatch.js";
-import { joinSentences, resolveUpdateLaunch, openUpdateLog, updateLogPath, watchUpdateLaunch } from "./update-launch.js";
+import { recordInternalRequest } from "./fleet-control-audit.js";
 import { selfCommand } from "./cli-entry.js";
 import { GENERAL_POINTING_REFUSALS, placeSuffix } from "./topic-link.js";
 
@@ -210,56 +207,6 @@ function disambiguateLabel(
 /** Allowed filename for /save and /load (no path separators, no shell/inject chars). */
 export const SAVE_FILENAME_RE = /^[\w.-]+$/;
 
-/**
- * #1809: resolve a display label (as shown by `agend ls`) back to a real instance name.
- * Returns the real name on a unique match, `null` when the query does not match any label,
- * or `{ ambiguous: true, realNames }` when two labels are identical under case-folding
- * (e.g. display_names "Prism" and "prism" both fold to "prism").
- * Always case-insensitive. Real names are NOT resolved here — callers must try real names first.
- */
-export function resolveByLabel(
-  query: string,
-  entries: { name: string; displayName?: string | null }[],
-): string | null | { ambiguous: true; realNames: string[] } {
-  const labelMap = assignDisplayLabels(entries);
-  const q = query.toLowerCase();
-  const matches: string[] = [];
-  for (const [realName, label] of labelMap) {
-    if (label.toLowerCase() === q) matches.push(realName);
-  }
-  if (matches.length === 0) return null;
-  if (matches.length === 1) return matches[0];
-  return { ambiguous: true, realNames: matches };
-}
-
-/**
- * #1809: full label/name resolution pipeline without process.exit or readline — suitable for
- * unit testing and for callers that want to decide what to do on each outcome.
- *
- * Resolution order:
- * 1. Exact match on real name (case-insensitive) — always wins.
- * 2. Exact match on the display label `agend ls` shows (via `resolveByLabel`).
- * 3. No match → `{ kind: "none" }`.
- *
- * Returns `{ kind: "name", realName }` on success,
- *         `{ kind: "ambiguous", realNames }` when two labels are case-identical,
- *         or `{ kind: "none" }` when nothing matched.
- */
-export function resolveName(
-  query: string,
-  entries: { name: string; displayName?: string | null }[],
-): { kind: "name"; realName: string } | { kind: "ambiguous"; realNames: string[] } | { kind: "none" } {
-  // Step 1: exact real-name match wins.
-  const q = query.toLowerCase();
-  const exactReal = entries.find(e => e.name.toLowerCase() === q);
-  if (exactReal) return { kind: "name", realName: exactReal.name };
-  // Step 2: label match.
-  const labelResult = resolveByLabel(query, entries);
-  if (labelResult === null) return { kind: "none" };
-  if (typeof labelResult === "string") return { kind: "name", realName: labelResult };
-  return { kind: "ambiguous", realNames: labelResult.realNames };
-}
-
 /** Backends with a native side-question command that does not steer the active turn. */
 export const BTW_SUPPORTED_BACKENDS = new Set(["claude-code"]);
 
@@ -280,8 +227,6 @@ export function parseSaveFilename(text: string): string {
 }
 
 /** Shared message when a backend doesn't support /save. */
-/** @deprecated Prefer t("save.unsupported") at the user-facing call site. */
-export const SAVE_UNSUPPORTED_MSG = "⚠️ /save is not supported for this backend (only Kiro CLI and Claude Code).";
 
 export function parsePauseWakeCommand(text: string): { action: "pause" | "wake"; instance?: string } | null {
   const match = text.match(/^\/(pause|wake)(?:@\S+)?(?:\s+(\S+))?$/);
@@ -443,6 +388,22 @@ export function readStatuslineJson(dataDir: string, instanceName: string): unkno
   // One call: a missing file is the read's ENOENT (no existsSync first).
   try { return JSON.parse(readFileSync(join(dataDir, "instances", instanceName, "statusline.json"), "utf-8")); }
   catch { return undefined; }
+}
+const statuslineHeld = new Map<string, { id: string; value: unknown }>();
+/**
+ * S-351 (S-342 F2): readStatuslineJson for the fleet status build — parsed again only when the file changed (its inode,
+ * size and change times), so a build of N instances is N stats, not N reads and parses. The value is shared: read only.
+ */
+export function readStatuslineJsonCached(dataDir: string, instanceName: string): unknown {
+  const path = join(dataDir, "instances", instanceName, "statusline.json");
+  let id: string;
+  try { const st = statSync(path, { bigint: true }); id = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`; }
+  catch { statuslineHeld.delete(path); return undefined; }
+  const held = statuslineHeld.get(path);
+  if (held && held.id === id) return held.value;
+  const value = readStatuslineJson(dataDir, instanceName);
+  statuslineHeld.set(path, { id, value });
+  return value;
 }
 /** The context percentage a parsed statusline reports (readStatuslineContextPct's rule). */
 export function statuslineContextPct(data: unknown): number | null {
@@ -1846,44 +1807,27 @@ export class TopicCommands {
       return;
     }
 
+    // S-315 (Prism #5000 P2-1): another update holds the machine: said, and nothing posted as this one's progress.
+    if (this.ctx.chatUpdateBusy?.()) {
+      await adapter.sendText(chatId, t("update.failure.busy"), { threadId });
+      return;
+    }
     const sent = await adapter.sendText(chatId, t("update.progress.preparing", 0), { threadId });
-    this.ctx.beginUpdateProgress?.(adapter, chatId, threadId, sent.messageId);
-
-    // The CLI picks the channel from the installed version it replaces; see UPDATE_COMMAND. #1450 C5: the INSTALLED
-    // agend, verified by identity, by absolute path — or a refusal, never whatever `agend` is first on PATH.
-    // M-3770 (#4480 §4): the machine's pre-flight, proven again now, before the installed agend is resolved or run.
-    const preflightRefusal = await this.ctx.updatePreflightGate?.("press");
-    if (preflightRefusal) { this.ctx.failUpdateProgress?.(preflightRefusal); return; }
-    const installed = await resolveInstalledAgend();
-    if (!installed.ok) {
-      this.ctx.failUpdateProgress?.(joinSentences(t("update.failure.shell"), t("update.failure.installed", installed.reason)));
-      return;
-    }
-    const { spawn } = await import("./child-process.js");
-    const origin = `command /update by ${msg.adapterId}:${msg.userId}`;
-    recordInternalRequest(this.ctx.dataDir, "update", origin);
-    const launch = await resolveUpdateLaunch(installed.agend, undefined, installed.npmDir);
-    if (!launch.ok) {
-      this.ctx.failUpdateProgress?.(joinSentences(t("update.failure.shell"), t("update.failure.independent", launch.reason)));
-      return;
-    }
     await this.ctx.refreshUpdateOffer?.({ forRun: true });   // M-3964: the run's label is what it installs; M-4041: no card under it
-    if (!this.ctx.hasFleetAdmins(msg.adapterId) || !this.ctx.isFleetAdmin(msg.userId, msg.adapterId) || this.ctx.isFleetStopping()) {
-      this.ctx.failUpdateProgress?.(t("not_authorized"));
+    const allowed = () => this.ctx.hasFleetAdmins(msg.adapterId) && this.ctx.isFleetAdmin(msg.userId, msg.adapterId) && !this.ctx.isFleetStopping();
+    const place = { adapter, chatId, ...(threadId ? { threadId } : {}), messageId: sent.messageId };
+    if (!allowed() || !this.ctx.launchChatUpdate) {
+      // Prism #5000 P2-1: refused here (the right lost during the re-check, or no fleet launch), it says so on its own
+      // message — no receipt is written, so an update another start published meanwhile is never touched.
+      try { await adapter.editMessage(chatId, sent.messageId, t(allowed() ? "update.failure.launch" : "not_authorized"), threadId); }
+      catch { /* best effort: the refusal is the absence of a launch */ }
       return;
     }
     this.ctx.beginUpdateRun?.();
-    const logPath = updateLogPath(this.ctx.dataDir);
-    const ts = new Date().toISOString();
-    const logFd = openUpdateLog(logPath, `--- /update ${ts} ---`);
-    // S-252 (Prism #4854 r2/r3): typed /update launches with no claim and no launch key, marked as a chat launch: it keeps
-    // today's updater (Phase 1), deliberately, until S-315 — with or without its progress marker.
-    const child = spawn(launch.command, launch.args, {
-      detached: true, stdio: ["ignore", logFd ? logFd.fd : "ignore", logFd ? logFd.fd : "ignore"], env: { ...withOrigin(origin), [UPDATE_CHAT_LAUNCH_ENV]: "1" },
-    });
-    if (logFd) closeSync(logFd.fd);
-    watchUpdateLaunch(child, message => this.ctx.failUpdateProgress?.(message), logFd ? logPath : undefined, logFd?.offset, installed.agend);
-    child.unref();
+    // S-315: through the fleet, as slash /update and the Hub notice: it claims the machine when free (a launch key, so
+    // selection may choose Phase 2), proves the pre-flight again, resolves the INSTALLED agend (#1450 C5: verified, by
+    // absolute path, never whatever `agend` is first on PATH) and launches it independently with its log.
+    await this.ctx.launchChatUpdate(`command /update by ${msg.adapterId}:${msg.userId}`, place, allowed);
   }
 
   /** #1302: `/visibility [full|summary|hidden]` in the General topic. */
@@ -1990,6 +1934,7 @@ export class TopicCommands {
     };
     const newKiroUi = newInstanceKiroUi(undefined, this.ctx.fleetConfig.defaults);   // #2598
     if (newKiroUi) this.ctx.fleetConfig.instances[instanceName].kiro_ui = newKiroUi;
+    Object.assign(this.ctx.fleetConfig.instances[instanceName], NEW_INSTANCE_CONNECTORS_ONLY);   // S-341, C23
 
     this.ctx.saveFleetConfig();
     this.ctx.routingTable.set(String(topicId), { kind: "instance", name: instanceName });

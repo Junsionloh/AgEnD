@@ -23,6 +23,7 @@ const CLI_WORDS = Object.keys(CLI_CAPS).flatMap((id) => [id, id.split("-")[0]]);
 const ROWS = [
   ["request.context", "access", "#request-context", null, null, ["contact", "approval", "request", "permissions"], ["聯絡", "核准", "請求", "權限"], L("Request-based contact approvals", "依請求核准聯絡")],
   ["host.monitoring", "notifications", "#host-monitoring", null, "monitoring.enabled", ["host", "health", "monitoring", "disk", "memory", "cpu", "agent footprint"], ["主機", "監測", "磁碟", "記憶體", "資源用量"], L("Host monitoring", "主機監測")],
+  ["host.clock", "notifications", "#host-clock", null, null, ["clock", "time", "time sync", "ntp", "hwclock", "skew"], ["時鐘", "時間", "校時"], L("This computer's clock", "這台電腦的時鐘")],   // M-4267
   ["general.location", "agent-defaults", "#general-location", null, null, ["general", "windows", "paired PC", "host", "location"], ["General", "Windows", "電腦", "主機", "執行位置"], L("Run General on", "General 執行位置")],
   // alpha.6 feedback (#2): "hub" found nothing — Settings → Hub's cards. Connect to a Hub is drawn once membership is on.
   ["hub.membership", "hub", "#hubMemberEnabled", null, "hub_member.enabled", ["hub", "team hub", "membership", "connect", "join", "pair", "share agents"], ["Hub", "團隊 Hub", "成員", "連線", "加入", "配對", "分享"], L("Allow this fleet to connect to a Hub", "允許這個 Fleet 連線至 Hub")],
@@ -115,6 +116,7 @@ const ROWS = [
   ["dash.office-level-titles", "web-dashboard", ".s-level-titles", "settings.levelTitlesTitle", null, ["office", "level titles", "rank", "title", "badge"], ["辦公室", "等級頭銜", "頭銜", "稱號", "階級"]],
   // M-3281: the archived chat files' size limit (settings-archive-files.js; its card is drawn before its field loads).
   ["dash.archive-files", "web-dashboard", "#webArchiveFiles", null, null, ["archive", "archived files", "chat files", "pictures", "disk", "storage", "size limit", "files_max_gb"], ["封存", "封存檔案", "聊天檔案", "圖片", "磁碟", "空間", "大小上限"], L("Archived chat files", "封存的聊天檔案")],
+  ["dash.upload-limits", "web-dashboard", "#webUploadLimits", null, null, ["upload", "uploads", "file size", "attachment", "too large", "MB", "upload_max_file_mb", "upload_max_total_mb"], ["上傳", "檔案大小", "附件", "太大", "上限"], L("Chat uploads", "聊天上傳")],
   ["dash.app-icon", "web-dashboard", ".s-app-icon", "settings.appIconTitle", null, ["app icon", "favicon", "home screen", "icon"], ["App 圖示", "圖示", "主畫面"]],
   ["dash.card-limits", "web-dashboard", ".s-card-limits", "settings.cardLimitsTitle", "web.appearance", ["upload limits", "portrait", "banner", "card limits"], ["上傳限制", "身分卡上傳限制"]],
   // Fleet · Access & security
@@ -172,6 +174,7 @@ export function searchSettings(query, schema = null) {
   for (const entry of SETTINGS_REGISTRY) {
     if (entry.id === "host.monitoring" && !hostMonitoringVisible(schema)) continue;
     if (entry.id === "request.context" && schema?.request_context_control !== true) continue;
+    if (entry.id === "host.clock" && (schema?.host_clock !== true || typeof document !== "undefined" && document.body?.dataset.publicLink === "1")) continue;
     const names = [settingLabel(entry, "en"), settingLabel(entry, "zh-TW")].map(fold);
     const keys = fold(entry.key || "");
     const words = [...(entry.words.en || []), ...(entry.words["zh-TW"] || [])].map(fold);

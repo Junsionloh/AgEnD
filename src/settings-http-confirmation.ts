@@ -3,10 +3,11 @@ import { ServerResponse as Response } from "node:http";
 import { readBoundedWebBody } from "./web-body.js";
 import { requestSessionBinding } from "./connection-secrets.js";
 import { cacheSettingsBody, createSettingsReplay, settingsRequestExecution } from "./settings-request-capability.js";
-import { prepareSettingsEffect, isSettingsMutation, isCliInstallPath, type SettingsEffectContext } from "./settings-effect.js";
+import { prepareSettingsEffect, isSettingsMutation, isCliInstallPath, LOCAL_PANE_ROOT_PATH, HOST_CLOCK_SYNC_PATH, type SettingsEffectContext } from "./settings-effect.js";
 import { SettingsConfirmationStore, SettingsConfirmationError, type SettingsPendingView } from "./settings-confirmation.js";
 import { SettingsExecution, settingsFingerprint } from "./settings-transaction.js";
 import { gatewayRequestContext } from "./web-request-context.js";
+import { isConnectorMutation } from "./connector-settings.js";
 import {basename} from "node:path";
 import { prepareRequestContextControlReplay, type RequestContextControlHost } from "./request-context-control-api.js";
 import { REQUEST_CONTEXT_BLOCKED } from "./settings-confirmation.js";
@@ -66,6 +67,8 @@ export class SettingsHttpConfirmation {
     directCreationPolicy?(req: IncomingMessage): boolean;
     /** AGEND-122: this page is a remote one (not the browser on the AgEnD computer): words only, no authority. */
     remote?(req: IncomingMessage): boolean;
+    /** M-4291: a public-link request may propose an AgEnD connectors change (the fixed link, a verified admin). */
+    connectorsOverLink?(req: IncomingMessage): boolean;
     /** A running Fleet may admit an ordinary New Agent request from its current local-dashboard admin.
      * Still uses the store's exact request claim, replay and execution fences; never grants this to agent requests. */
     directAgentCreation?: boolean;
@@ -73,6 +76,8 @@ export class SettingsHttpConfirmation {
     directHostInstall?: boolean;
     /** Only Fleet company Start: a signed-in Fleet administrator folds consent into Start, subject to their code policy. */
     directCompanyJoin?: boolean;
+    /** M-4266: a company-join request this gate refused (its route, HTTP status and code), for the Fleet log. */
+    companyJoinRefused?(route: string, status: number, code: string): void;
     /** Fresh Fleet role and this admin’s own enforced-code policy, independent of message authority. */
     companyJoinPolicy?(req: IncomingMessage): boolean;
   }) {}
@@ -146,8 +151,12 @@ export class SettingsHttpConfirmation {
     // Runtime (M-2255), the Hub's settings and membership and General's location are proposed over the public link too, by
     // its admin session — the handlers ask for an admin as anywhere else; what may be confirmed there is the settings
     // role's (the leader's (a): a change that opens a link too, by Apply now or the code).
-    void this.prepare(req, res, url, next, installPrincipal).catch(err => json(res, err instanceof SettingsConfirmationError ? err.status : 409,
-      { error: err instanceof SettingsConfirmationError ? err.code : "settings_confirmation_unavailable" }));
+    void this.prepare(req, res, url, next, installPrincipal).catch(err => {
+      const status = err instanceof SettingsConfirmationError ? err.status : 409, error = err instanceof SettingsConfirmationError ? err.code : "settings_confirmation_unavailable";
+      // M-4266: a company join refused before it is even proposed (private_session_required…) is said in the Fleet log.
+      if (url.pathname.startsWith("/api/hub/member/company-join/")) { try { this.options.companyJoinRefused?.(url.pathname.slice("/api/hub/member/company-join/".length), status, error); } catch { /* logging only */ } }
+      json(res, status, { error });
+    });
     return true;
   }
   private async prepare(req: IncomingMessage, res: ServerResponse, url: URL, next: SettingsRequestHandler, installPrincipal?: SettingsPrincipal | null): Promise<void> {
@@ -175,6 +184,15 @@ export class SettingsHttpConfirmation {
     // M-4183 S-322 (G1): only an administrator proposes a change to who may ask this Fleet's shared agents — no summary
     // (it names this Fleet's agents) and no pending change for anyone else, before the route's own replay check.
     if (url.pathname === "/api/hub/member/agents/changes" && (!principal?.current() || localAdmin?.() !== true))
+      throw new SettingsConfirmationError(403, "admin_required");
+    // M-4291: an AgEnD connectors change over the public link is proposed only on the fixed link by a verified admin (the
+    // handler asks the same; a stdio connector is a command run as the Fleet's account). Locally, as before.
+    if (isConnectorMutation(method, url.pathname) && gatewayRequestContext(req) && this.options.connectorsOverLink?.(req) !== true)
+      throw new SettingsConfirmationError(403, "connectors_local_only");
+    // M-4267: Sync time now sets this computer's clock — an administrator on its own dashboard only, never over the public link.
+    if (url.pathname === LOCAL_PANE_ROOT_PATH && (gatewayRequestContext(req) || principal?.source !== "web_session" || localAdmin?.() !== true))
+      throw new SettingsConfirmationError(403, "admin_required");
+    if (url.pathname === HOST_CLOCK_SYNC_PATH && (principal?.source !== "web_session" || localAdmin?.() !== true))
       throw new SettingsConfirmationError(403, "admin_required");
     if (companyStart && (principal?.source !== "web_session" || localAdmin?.() !== true || !principal.localSession?.current()))
       throw new SettingsConfirmationError(403, "private_session_required");
@@ -214,6 +232,7 @@ export class SettingsHttpConfirmation {
       ...(companyStart ? { codePolicy: { kind: "company-start" as const, current: (session: string) => session === principal.id
         && principal.current() && localAdmin?.() === true && principal.localSession?.current() === true } } : {}),
       ...(effect.diff.opensLink ? { opensLink: true as const } : {}),
+      ...(effect.diff.stdioCommand ? { stdioCommand: true as const } : {}),
       bytes: raw.length, remainingMs: effect.proof?.remainingMs,
       current: () => principal.current(), snapshot: () => this.options.snapshot(),
       unchanged: async () => (await this.options.baseline()).fingerprint === baseline.fingerprint && settingsFingerprint(this.options.snapshot()) === snapshot,

@@ -20,6 +20,8 @@ import { fire } from "./helpers/mini-dom.js";
 // @ts-expect-error — a JS module of the app, with no types
 import * as R from "../src/ui/fleet-test-room.js";
 // @ts-expect-error — a JS module of the app, with no types
+import { characterThread, gestureOf, pageEnd, SceneDockedDialogue } from "../src/ui/fleet-test-room-dialogue.js";
+// @ts-expect-error — a JS module of the app, with no types
 import * as TK from "../src/ui/fleet-office-talk.js";
 // @ts-expect-error — a JS module of the app, with no types
 import * as SM from "../src/ui/settings-model.js";
@@ -129,7 +131,7 @@ describe("helpers", () => {
       .toEqual([{ name: "atlas", display: "Atlas" }, { name: "pip", display: "pip" }]);
     expect(R.agentsOf(undefined)).toEqual([]);
   });
-  it("a pack set: the shared pack first, each student pack once, every member pinned at its sha; no shared pack, no set", () => {
+  it("a pack set: the shared pack first, each character pack once, every member pinned at its sha; no shared pack, no set", () => {
     const shared = { id: "class", sha: "a".repeat(8) };
     const kids = [{ id: "mika", sha: "b" }, { id: "class", sha: "a" }, { id: "mika", sha: "b" }, { id: "yona", sha: "c" }];
     expect(R.packSetMembers(shared, kids)).toEqual([
@@ -194,6 +196,40 @@ describe("helpers", () => {
     } finally {
       (globalThis as any).location = had;
     }
+  });
+});
+
+describe("agent signals and re-pinning (#4567)", () => {
+  const room = new Set(["atlas", "bo"]);
+  it("signalOf: traffic between two in the room, heard/answered of one in the room; names and times only", () => {
+    expect(R.signalOf({ type: "heard", agent: "atlas", at: 5, n: 1, text: "x" }, room)).toEqual({ type: "heard", agent: "atlas", at: 5 });
+    expect(R.signalOf({ type: "answered", agent: "bo", at: 6 }, room)).toEqual({ type: "answered", agent: "bo", at: 6 });
+    expect(R.signalOf({ type: "traffic", from: "atlas", to: "bo", kind: "task", state: "delivered", at: 7, id: "x" }, room))
+      .toEqual({ type: "traffic", from: "atlas", to: "bo", kind: "task", state: "delivered", at: 7 });
+    for (const bad of [
+      { type: "heard", agent: "stranger", at: 1 }, { type: "heard", agent: "atlas" }, { type: "heard", agent: "atlas", at: "1" },
+      { type: "traffic", from: "atlas", to: "stranger", kind: "send", state: "queued", at: 1 },
+      { type: "traffic", from: "atlas", to: "bo", kind: "Hello world", state: "queued", at: 1 }, { type: "act", agent: "atlas", at: 1 }, null,
+    ]) expect(R.signalOf(bad, room)).toBeNull();
+  });
+  it("repinSummary: names the changed members with both versions, says a deleted one stays, and confirms exactly the versions shown", () => {
+    const s = R.repinSummary({ changed: [{ pack: "mina", name: "Mina", from: "aaaaaaaaaaaaaaaa", to: "bbbbbbbbbbbbbbbb" }], deleted: ["bo"] });
+    expect(s.canRepin).toBe(true);
+    expect(s.confirm).toEqual([{ pack: "mina", sha: "bbbbbbbbbbbbbbbb" }]);
+    expect(s.lines.join(" ")).toContain("Mina (aaaaaaaaaaaa → bbbbbbbbbbbb)");
+    expect(s.lines.join(" ")).toContain("bo");
+    const none = R.repinSummary({ changed: [], deleted: ["bo"] });
+    expect(none.canRepin).toBe(false);
+    expect(none.confirm).toEqual([]);
+    expect(R.repinSummary({ changed: "x" })).toBeNull();
+  });
+  it("the strings: the switch and the re-pin action, in English and Traditional Chinese", () => {
+    const text = src("src/ui/fleet-test-room.js");
+    for (const k of ["signals:", "signalsHint:", "repin:", "repinTitle:", "repinChanged:", "repinDeleted:", "repinNothing:", "repinDone:", "err_confirm:"]) {
+      expect(text.split(`${k} "`).length - 1, k).toBe(2);   // one English, one Traditional Chinese
+    }
+    expect(text).toContain('signals: "Agent signals"');
+    expect(text).toContain('repin: "改用目前的版本"');
   });
 });
 
@@ -280,7 +316,8 @@ describe("the page renders (the view mounted in the app harness, the API answere
       "/ui/scenes": { scenes: [{ id: "a1b2c3d4e5f6", name: "Demo room", bytes: 10, sha256: "f".repeat(64), updatedAt: 1, actions: false, packSet: null, manifest: { actions: [], state: [], interactions: [] }, persists: false }],
         limits: {}, packSets: [], agents: [{ name: "atlas", display_name: "Atlas" }], preview: { origin: "https://p.example", bootId: "b".repeat(32) } },
       "/ui/office-skins": { packs: [{ id: "class", name: "Class", sha: "a".repeat(8) }] },
-      "/ui/office-pack-sets": { sets: [] },
+      "/ui/office-pack-sets": { sets: [{ id: "old", name: "Old set", members: [], ok: false, problem: "Member \"mina\" is at version b, not a." },
+        { id: "fine", name: "Fine set", members: [], ok: true }] },
     };
     (globalThis as any).fetch = async (url: string) => ({ ok: true, status: 200, json: async () => answers[url] ?? {} });
     const app = { ready: true, instances: [{ name: "atlas", state: "idle" }], needs: [], awaiting: {} };
@@ -295,6 +332,10 @@ describe("the page renders (the view mounted in the app harness, the API answere
     expect(text).toContain("Pack sets");
     expect(text).toContain("Dialogue");
     expect(text).toContain("Upload a scene");
+    // #4567: the scene's Agent signals switch beside Scene actions, off; "Use the current versions" only on the set that is not ok
+    const signals = [...p.root.querySelectorAll(".tr-settings label.check")].find((l: any) => l.textContent.includes("Agent signals")) as any;
+    expect(signals?.querySelector("input")?.checked).toBe(false);
+    expect([...p.root.querySelectorAll(".tr-set-list li")].map((li: any) => li.textContent.includes("Use the current versions"))).toEqual([true, false]);
     expect(text).not.toContain("undefined");
   });
 });
@@ -321,7 +362,10 @@ describe("a run, end to end over the protocol (fake frame, fake server, real Mes
           { n: 1, type: "act", agent: "atlas", action: "follow", args: {}, label: "Follow me", activity: { action: "follow", remaining_s: 600 } },
           { n: 2, type: "read", agent: "atlas", text: "the envelope" },
           { n: 3, type: "act", agent: "stranger", action: "follow" },
-        ], next: 3 });
+          { n: 4, type: "heard", agent: "atlas", at: 1000, text: "never forwarded" },
+          { n: 5, type: "heard", agent: "stranger", at: 1001 },
+          { n: 6, type: "traffic", from: "atlas", to: "stranger", kind: "send", state: "queued", at: 1002 },
+        ], next: 6 });
         await wait(400);            // the session stays open while the scene talks; then the server says it ended
         return reply({ error: "session_ended" }, 410);
       }
@@ -345,7 +389,7 @@ describe("a run, end to end over the protocol (fake frame, fake server, real Mes
     try {
       for (const fn of [...listeners]) fn({ source: frame.contentWindow, origin: "null", data: { v: 1, type: "ready", ch: null, boot: "boot-1" } });
       await wait(60);
-      expect(calls[0]).toMatchObject({ url: "/ui/scene-sessions", method: "POST", body: { scene: "scene-1", boot: "boot-1" } });
+      expect(calls[0]).toMatchObject({ url: "/ui/scene-sessions", method: "POST", body: { scene: "scene-1", boot: "boot-1", members: ["atlas"] } });
       expect(handoff).toMatchObject({ v: 1, type: "scene", html: "<p>demo</p>" });
       expect(handoff.ch).toMatch(/^[0-9a-f]{32}$/);
       // the scene's side of the port: what the host sends it arrives here
@@ -365,8 +409,12 @@ describe("a run, end to end over the protocol (fake frame, fake server, real Mes
       expect(calls.find((c) => c.url.endsWith("/activity"))?.body).toEqual({ agent: "atlas", end: "done" });
       expect(calls.filter((c) => c.method === "POST")).toHaveLength(3);
       // host → scene: init first (the members and the saved state), then the act; never the label or the activity
-      expect(fromHost[0]).toMatchObject({ v: 1, type: "init", saved: { mood: "happy" }, members: [{ id: "atlas", name: "Atlas", state: "idle" }] });
+      expect(fromHost[0]).toEqual({ v: 1, type: "init", scene: { id: "scene-1", name: "Demo" },
+        manifest: { interactions: [{ id: "pat", label: "Pat" }] }, saved: { mood: "happy" },
+        members: [{ id: "atlas", name: "Atlas", state: "idle" }] });
       expect(fromHost.find((m) => m.type === "act")).toEqual({ v: 1, type: "act", agent: "atlas", action: "follow", args: {} });
+      // agent signals: the room's agent only, names and the time (the stray text and the stranger's go nowhere)
+      expect(fromHost.filter((m) => m.type === "heard" || m.type === "traffic")).toEqual([{ v: 1, type: "heard", agent: "atlas", at: 1000 }]);
       // the end: the server says the session is gone, the frame goes, and nothing is closed (a 410 needs no close)
       await wait(500);
       expect(seen.at(-1)).toMatchObject({ type: "status", status: "ended" });
@@ -376,5 +424,931 @@ describe("a run, end to end over the protocol (fake frame, fake server, real Mes
       run.stop();
       g.addEventListener = saved.add; g.removeEventListener = saved.remove; g.fetch = saved.fetch;
     }
+  });
+});
+
+describe("optional startup and live changes", () => {
+  it("sends startup fields, only admitted members, membership changes and visibility changes", async () => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener, document: g.document };
+    const win = new EventTarget(), doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    g.document = doc;
+    const fromHost: any[] = [];
+    let port: MessagePort | undefined;
+    const contentWindow = { postMessage(_msg: unknown, _origin: string, [scenePort]: MessagePort[]) {
+      port = scenePort;
+      port!.onmessage = ({ data }) => fromHost.push(data);
+    } };
+    const agent = { id: "atlas", name: "Atlas", state: "idle" };
+    const stranger = { id: "other", name: "Other", state: "idle" };
+    const pack = { id: "shared", files: ["one.webp"] };
+    const completePolls: Array<(body: unknown) => void> = [];
+    const run = R.createRun({
+      scene: { id: "scene-1", name: "Demo", html: "<p>Demo</p>", manifest: {},
+        features: { startupContext: true, startupSave: true, memberUpdates: true, visibilityUpdates: true } },
+      members: [agent, stranger],
+      preview: { mountScene: () => ({ contentWindow, remove() {} }) },
+      fetch: async (url: string) => {
+        if (url.startsWith("/ui/scene-sessions/") && url.includes("/events?")) return new Promise(resolve =>
+          completePolls.push(body => resolve({ ok: true, json: async () => body })));
+        return { ok: true, json: async () => ({ session: "sess-abcdefgh", members: ["atlas"], roster: [agent, stranger], saved: { mood: "calm" }, pack }) };
+      },
+      mount() {}, emit() {}, gate: { offer: () => true, poll() {} },
+    });
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source: contentWindow, origin: "null",
+        data: { v: 1, type: "ready", ch: null, boot: "boot-1" } }));
+      await expect.poll(() => fromHost[0]).toMatchObject({
+        type: "init", mode: "live", visible: true, pack, caps: ["members", "state", "env"],
+        save: { mood: "calm" }, saved: { mood: "calm" }, members: [agent],
+      });
+      for (const roster of [[{ ...agent, state: "working" }, stranger], [{ ...agent, state: "working" }, stranger], [stranger]]) {
+        await expect.poll(() => completePolls.length).toBe(1);
+        completePolls.shift()!({ roster, events: [] });
+      }
+      await expect.poll(() => fromHost.at(-1)?.type).toBe("members");
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      await expect.poll(() => fromHost.slice(1)).toEqual([
+        { v: 1, type: "state", id: "atlas", state: "working" },
+        { v: 1, type: "members", members: [] },
+        { v: 1, type: "env", visible: false },
+      ]);
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+describe("opt-in scene message compatibility", () => {
+  it("accepts the ID request and face hint without relaxing other shapes", () => {
+    const d = { v: 1, type: "talk.open", id: "atlas", req: "open-1",
+      dock: { mode: "face", left: 0, top: .4, width: 1, height: .3 } };
+    expect(R.parseSceneMessage(d)).toBeNull();
+    const enabled = { talkOpenId: true };
+    expect(R.parseSceneMessage(d, enabled)).toEqual({ type: "talk.open", agent: "atlas", compatibility: true, req: "open-1" });
+    expect(R.parseSceneMessage({ ...d, agent: "other" }, enabled)).toBeNull();
+    expect(R.parseSceneMessage({ ...d, dock: { ...d.dock, height: Infinity } }, enabled)).toBeNull();
+    expect(R.parseSceneMessage({ ...d, dock: { ...d.dock, mode: "phone" } }, enabled)).toBeNull();
+    expect(R.parseSceneMessage({ v: 1, type: "scene.action", id: "atlas" }, enabled)).toBeNull();
+    expect(R.parseSceneMessage({ v: 1, type: "talk.open", agent: "atlas" }, enabled)).toEqual({ type: "talk.open", agent: "atlas" });
+  });
+
+  it("maps scoped action events and picture responses and checks who may open dialogue", async () => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener };
+    const win = new EventTarget();
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    const fromHost: any[] = [], emitted: any[] = [];
+    let port: MessagePort | undefined;
+    let sent = false;
+    let gesture = false;
+    let time = 1_000;
+    const contentWindow = { postMessage(_msg: unknown, _origin: string, [scenePort]: MessagePort[]) {
+      port = scenePort;
+      port!.onmessage = ({ data }) => fromHost.push(data);
+    } };
+    const request = (url: string) => {
+      if (url === "/ui/scene-sessions") return Promise.resolve({ ok: true, json: async () =>
+        ({ session: "sess-abcdefgh", scene: { actions: true }, members: ["atlas"] }) });
+      if (url.includes("/events?") && !sent) {
+        sent = true;
+        return Promise.resolve({ ok: true, json: async () => ({ next: 4, events: [
+          { type: "act", agent: "atlas", action: "stay", args: {} },
+          { type: "act", agent: "atlas", action: "emote", args: { kind: "wave" } },
+          { type: "act", agent: "atlas", action: "errand", args: { where: "hall", duration: 30 } },
+          { type: "act", agent: "stranger", action: "stay" },
+        ] }) });
+      }
+      if (url.includes("/asset?")) return Promise.resolve({ ok: url.endsWith("diagram.png"),
+        arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer });
+      if (url.endsWith("/close")) return Promise.resolve({ ok: true });
+      return new Promise(() => {});
+    };
+    const run = R.createRun({
+      scene: { id: "example", name: "Demo", html: "<p>Demo</p>", manifest: {},
+        features: { talkOpenId: true, actionMessage: true, assetBytes: true } },
+      members: [{ id: "atlas", name: "Atlas", state: "idle" }],
+      preview: { mountScene: () => ({ contentWindow, remove() {} }) },
+      fetch: request, mount() {}, emit: (event: unknown) => emitted.push(event),
+      gate: { offer: () => gesture, poll() {} }, now: () => time,
+    });
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source: contentWindow, origin: "null",
+        data: { v: 1, type: "ready", ch: null, boot: "boot-1" } }));
+      await expect.poll(() => fromHost.length).toBe(4);
+      expect(fromHost[0].caps).toEqual(["talk.open", "asset.get", "scene.actions"]);
+      expect(fromHost[0]).not.toHaveProperty("mode");
+      const actions = fromHost.slice(1);
+      expect(actions.map(({ type, id, action, arg }) => ({ type, id, action, arg }))).toEqual([
+        { type: "scene.action", id: "atlas", action: "stay", arg: undefined },
+        { type: "scene.action", id: "atlas", action: "emote", arg: "wave" },
+        { type: "scene.action", id: "atlas", action: "errand", arg: { where: "hall", duration: 30 } },
+      ]);
+      expect(new Set(actions.map(v => v.request)).size).toBe(3);
+      for (const action of actions) expect(action.request).toMatch(/^[0-9a-f-]{36}$/);
+      port!.postMessage({ v: 1, type: "asset.get", name: "diagram.png", req: "image-1" });
+      port!.postMessage({ v: 1, type: "asset.get", name: "unknown.png", req: "image-2" });
+      port!.postMessage({ v: 1, type: "talk.open", id: "atlas", req: "open-1" });
+      await expect.poll(() => fromHost.find(m => m.req === "open-1")).toMatchObject({ ok: false, reason: "gesture" });
+      gesture = true;
+      port!.postMessage({ v: 1, type: "talk.open", id: "stranger", req: "open-2" });
+      port!.postMessage({ v: 1, type: "talk.open", id: "atlas", req: "open-3" });
+      await expect.poll(() => fromHost.find(m => m.req === "open-3")).toMatchObject({ ok: true, id: "atlas" });
+      port!.postMessage({ v: 1, type: "talk.open", id: "atlas", req: "open-4" });
+      await expect.poll(() => fromHost.find(m => m.req === "open-4")).toMatchObject({ ok: false, reason: "rate" });
+      time += 1_001;
+      expect(fromHost.find(m => m.req === "open-2")).toMatchObject({ ok: false, id: null, reason: "unknown" });
+      expect(emitted.filter(e => e.type === "talk.open")).toEqual([{ type: "talk.open", agent: "atlas" }]);
+      const found = fromHost.find(m => m.req === "image-1");
+      expect(found).toMatchObject({ name: "diagram.png", type: "asset" });
+      expect(Array.from(new Uint8Array(found.bytes))).toEqual([1, 2, 3]);
+      expect(fromHost.find(m => m.req === "image-2")).toEqual({
+        v: 1, type: "asset", name: "unknown.png", req: "image-2", bytes: null, missing: "unavailable",
+      });
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+describe("compatibility switches can be enabled independently", () => {
+  const switches = [undefined, "startupContext", "startupSave", "memberUpdates", "visibilityUpdates",
+    "talkOpenId", "assetBytes", "actionMessage"] as const;
+  it.each(switches.map(flag => ({ flag, label: flag ?? "all off" })))("$label only", async ({ flag }) => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener, document: g.document };
+    const win = new EventTarget(), doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    g.document = doc;
+    const inbox: any[] = [];
+    let port: MessagePort | undefined;
+    let answerPoll: (value: unknown) => void;
+    const atlas = { id: "atlas", name: "Atlas", state: "idle" };
+    const contentWindow = { postMessage(_message: unknown, _origin: string, [channel]: MessagePort[]) {
+      port = channel;
+      channel.onmessage = ({ data }) => inbox.push(data);
+    } };
+    const run = R.createRun({
+      scene: { id: "sample", name: "Example", html: "<p>Example</p>", manifest: {},
+        features: flag ? { [flag]: true } : {} },
+      members: [atlas],
+      preview: { mountScene: () => ({ contentWindow, remove() {} }) },
+      fetch: async (url: string) => {
+        if (url.includes("/events?")) return new Promise(resolve => {
+          answerPoll = payload => resolve({ ok: true, json: async () => payload });
+        });
+        if (url.includes("/asset?")) {
+          const size = 4 * 1024 ** 2 + (url.endsWith("oversize.png") ? 1 : 0);
+          return { ok: true, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => new ArrayBuffer(size) };
+        }
+        return { ok: true, json: async () => ({
+          session: "sess-abcdefgh", scene: { actions: true }, members: ["atlas"], roster: [atlas],
+          saved: { points: 2 }, pack: { id: "sample", files: [] },
+        }) };
+      },
+      mount() {}, emit() {}, gate: { offer: () => true, poll() {} },
+    });
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source: contentWindow, origin: "null",
+        data: { v: 1, type: "ready", ch: null, boot: "boot-1" } }));
+      await expect.poll(() => inbox[0]?.type).toBe("init");
+      const init = inbox[0];
+      if (flag === "startupContext") expect(init).toMatchObject({ mode: "live", visible: true, pack: { id: "sample" } });
+      else for (const key of ["mode", "visible", "pack"]) expect(init).not.toHaveProperty(key);
+      if (flag === "startupSave") expect(init).toHaveProperty("save", { points: 2 });
+      else expect(init).not.toHaveProperty("save");
+      expect(init.saved).toEqual({ points: 2 });
+      const capability = flag === "memberUpdates" ? ["members", "state"] : flag === "visibilityUpdates" ? ["env"] :
+        flag === "talkOpenId" ? ["talk.open"] : flag === "assetBytes" ? ["asset.get"] : flag === "actionMessage" ? ["scene.actions"] : [];
+      expect(init.caps ?? []).toEqual(capability);
+      answerPoll!({ next: 1, roster: [{ ...atlas, state: "working" }], events: [
+        { type: "act", agent: "atlas", action: "wave", args: {} },
+      ] });
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      port!.postMessage({ v: 1, type: "talk.open", id: "atlas", req: "talk" });
+      for (const name of ["within.png", "oversize.png"]) port!.postMessage({ v: 1, type: "asset.get", name, req: name });
+      await expect.poll(() => inbox.some(msg => msg.req === "oversize.png")).toBe(true);
+      const mode = flag === "actionMessage" ? "scene.action" : "act";
+      expect(inbox.find(msg => msg.type === mode)?.action).toBe("wave");
+      expect(inbox.filter(msg => ["act", "scene.action"].includes(msg.type))).toHaveLength(1);
+      expect(inbox.filter(msg => ["state", "members"].includes(msg.type))).toEqual(flag === "memberUpdates"
+        ? [{ v: 1, type: "state", id: "atlas", state: "working" }] : []);
+      expect(inbox.filter(msg => msg.type === "env").map(msg => msg.visible)).toEqual(flag === "visibilityUpdates" ? [true, false] : []);
+      expect(inbox.find(msg => msg.req === "talk")?.ok).toBe(flag === "talkOpenId" ? true : undefined);
+      const within = inbox.find(msg => msg.req === "within.png");
+      const oversize = inbox.find(msg => msg.req === "oversize.png");
+      if (flag === "assetBytes") {
+        expect(within.bytes.byteLength).toBe(4 * 1024 ** 2);
+        expect(oversize).toMatchObject({ bytes: null, missing: "unavailable" });
+      } else {
+        expect(within).toMatchObject({ ok: true, mime: "image/png" });
+        expect(within.data.byteLength).toBe(4 * 1024 ** 2);
+        expect(oversize).toMatchObject({ ok: false, error: "unavailable" });
+      }
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+
+describe("private save bridge", () => {
+  it.each([0, 256 * 1024])("limit %i leaves legacy behavior alone or passes save and saved", async saveBytes => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener };
+    const win = new EventTarget();
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    const received: any[] = [];
+    const writes: unknown[] = [];
+    let port: MessagePort | undefined;
+    const contentWindow = { postMessage(_msg: unknown, _origin: string, [scenePort]: MessagePort[]) {
+      port = scenePort;
+      scenePort.onmessage = ({ data }) => received.push(data);
+    } };
+    const run = R.createRun({
+      scene: { id: "example", name: "Example", html: "", manifest: {} },
+      members: [],
+      preview: { mountScene: () => ({ contentWindow, remove() {} }) },
+      fetch: async (url: string, options: { body?: string } = {}) => {
+        if (url.includes("/events?")) return new Promise(() => {});
+        if (url.endsWith("/save")) {
+          writes.push(JSON.parse(options.body!));
+          return { ok: true, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, json: async () => ({ session: "example-session", saved: { mood: "calm" },
+          ...(saveBytes ? { scene: { saveBytes }, save: { progress: [2, 3] } } : {}) }) };
+      },
+      mount() {}, emit() {}, gate: { offer: () => true, poll() {} },
+    });
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source: contentWindow, origin: "null",
+        data: { v: 1, type: "ready", ch: null, boot: "boot-1" } }));
+      await expect.poll(() => received[0]?.type).toBe("init");
+      if (saveBytes) expect(received[0]).toMatchObject({ save: { progress: [2, 3] }, saved: { mood: "calm" }, caps: ["save"] });
+      else expect(received[0]).toEqual({ v: 1, type: "init", scene: { id: "example", name: "Example" }, members: [],
+        manifest: {}, saved: { mood: "calm" } });
+      port!.postMessage({ v: 1, type: "save", data: { progress: [4] }, req: "write-1" });
+      port!.postMessage({ v: 1, type: "save", data: { text: "桌".repeat(90_000) }, req: "oversize" });
+      if (saveBytes) {
+        await expect.poll(() => received.find(message => message.req === "write-1")).toEqual({ v: 1, type: "saved", req: "write-1", ok: true });
+        await expect.poll(() => received.find(message => message.req === "oversize")).toEqual({ v: 1, type: "saved", req: "oversize", ok: false });
+        expect(writes).toEqual([{ data: { progress: [4] } }]);
+      } else {
+        await settle(30);
+        expect(received).toHaveLength(1);
+        expect(writes).toHaveLength(0);
+      }
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+describe("opt-in scene events and larger state", () => {
+  it("parses declared events only with their flag and exact fields", () => {
+    const event = { v: 1, type: "scene.event", id: "atlas", event: "ready", period: "game/2026-12-07", value: "card" };
+    expect(R.parseSceneMessage(event)).toBeNull();
+    expect(R.parseSceneMessage(event, { actionReceipt: true })).toBeNull();
+    expect(R.parseSceneMessage({ ...event, text: "new turn" }, { sceneEvents: true })).toBeNull();
+    expect(R.parseSceneMessage(event, { sceneEvents: true })).toMatchObject({ id: "atlas", event: "ready", value: "card" });
+  });
+
+  it("checks the configured state limit using bytes", () => {
+    const message = { v: 1, type: "state", data: { text: "語".repeat(2000) } };
+    expect(R.parseSceneMessage(message, {}, false, 4000)).toBeNull();
+    expect(R.parseSceneMessage(message, {}, false, 7000)).toMatchObject({ type: "state" });
+  });
+});
+
+describe("scene dialogue compatibility messages", () => {
+  const face = { mode: "face", left: .2, top: .7, width: .49, height: .2 };
+  const phone = { mode: "phone", left: .4, top: .1, width: .4, height: .8, speaker: "Participant", canWrite: true,
+    card: { key: "invite", kind: "invitation", title: "Invitation", lines: ["Meet me"], accept: true, reply: "" },
+    report: { key: "work-10", ref: "turn.1", pending: true, unread: true } };
+
+  it("keeps the old receipt shape and gates each new command", () => {
+    const open = { v: 1, type: "talk.open", id: "atlas", req: "r1", dock: face };
+    expect(R.parseSceneMessage(open)).toBeNull();
+    expect(R.parseSceneMessage(open, { talkOpenId: true })).toEqual({ type: "talk.open", agent: "atlas", compatibility: true, req: "r1" });
+    expect(R.parseSceneMessage(open, { talkDock: true })).toMatchObject({ dock: face, invalidDock: false });
+    expect(R.parseSceneMessage({ ...open, dock: phone }, { talkPhone: true })).toMatchObject({
+      dock: { mode: "phone", canWrite: true, card: { key: "invite", canDefer: true }, report: { key: "work-10", pending: true } }
+    });
+    expect(R.parseSceneMessage({ ...open, dock: phone }, { talkResult: true })).toMatchObject({ dock: null, invalidDock: true });
+    const anchor = { v: 1, type: "talk.anchor", id: "atlas", dock: face };
+    const close = { v: 1, type: "talk.close", id: "atlas" };
+    expect(R.parseSceneMessage(anchor, { talkDock: true })).toBeNull();
+    expect(R.parseSceneMessage(anchor, { talkDock: true, talkAnchor: true })).toMatchObject({ agent: "atlas", dock: face });
+    expect(R.parseSceneMessage(close, { talkAnchor: true })).toBeNull();
+    expect(R.parseSceneMessage(close, { talkClose: true })).toEqual({ type: "talk.close", agent: "atlas" });
+    expect(R.parseSceneMessage({ ...close, message: "Injected" }, { talkClose: true })).toBeNull();
+    expect(R.parseSceneMessage({ ...close, type: "talk.phone-action" }, { talkPhoneActions: true })).toBeNull();
+  });
+
+  it("uses neutral decisions and retains legacy labels as presentation", () => {
+    const open = (reply: string) => R.parseSceneMessage({ v:1, type:"talk.open", id:"atlas",
+      dock:{ ...phone, card:{ ...phone.card, reply, canDefer:true } } }, { talkPhone:true });
+    expect(open("accept").dock.card).toMatchObject({ reply:"accept", replyText:"", canDefer:true });
+    expect(open("later").dock.card).toMatchObject({ reply:"later", replyText:"", canDefer:true });
+    expect(open("See you there").dock.card).toMatchObject({ reply:null, replyText:"See you there" });
+  });
+
+  it("rejects offscreen or nonfinite geometry and drops invalid avatar/card fields", () => {
+    for (const dock of [{ ...face, left: .9 }, { ...face, height: NaN }, { ...face, top: 0 }, { ...face, text: "hello" }]) {
+      expect(R.parseSceneMessage({ v:1, type:"talk.open", id:"atlas", dock }, { talkDock: true })).toMatchObject({ invalidDock: true });
+    }
+    expect(R.parseSceneMessage({ v: 1, type: "talk.open", id: "atlas", dock: {
+      ...phone, avatar: { name:"../../unowned.png", x:0,y:0,width:10,height:10,atlasWidth:20,atlasHeight:20 },
+      card: { ...phone.card, key: "no / valid" },
+    } }, { talkPhone: true })).toMatchObject({ dock: { avatar: null, card: null } });
+  });
+});
+
+describe("plain dialogue compatibility", () => {
+  it("keeps a second draft while a send is pending, and restores a failed draft", async () => {
+    let draft = "First";
+    let pending = false;
+    let finish!: (ok: boolean) => void;
+    const messages: string[] = [];
+    const begin = () => {
+      if (pending) return null;
+      pending = true;
+      return () => { pending = false; };
+    };
+    const submit = () => R.sendPlainSceneDraft({
+      talk: { send(_agent: string, text: string) {
+        messages.push(text);
+        return new Promise<boolean>(resolve => { finish = resolve; });
+      } },
+      agent: "atlas", draft, session: "session", begin,
+      setDraft: (value: string | ((previous: string) => string)) => {
+        draft = typeof value === "function" ? value(draft) : value;
+      },
+    });
+    const first = submit();
+    expect(draft).toBe("");
+    draft = "Second";
+    await expect(submit()).resolves.toBe(false);
+    expect(draft).toBe("Second");
+    finish(true);
+    await expect(first).resolves.toBe(true);
+    const second = submit();
+    finish(false);
+    await expect(second).resolves.toBe(false);
+    expect(draft).toBe("Second");
+    expect(messages).toEqual(["First", "Second"]);
+  });
+
+  it("pages at a sentence or a fitting break and always advances", () => {
+    const words = Array.from("先等等，還有下一句。再試一次。");
+    expect(pageEnd(words, 0, () => true)).toBe(10);
+    expect(pageEnd(words, 0, (line: string) => line.length <= 7)).toBe(4);
+    expect(pageEnd(words, 4, () => false)).toBe(5);
+  });
+
+  it.each([
+    ["all off", {}, false],
+    ["legacy id only", { talkOpenId: true }, false],
+    ["receipt only", { talkResult: true }, true],
+    ["dock only", { talkDock: true }, true],
+    ["phone only", { talkPhone: true }, true],
+    ["anchor only", { talkAnchor: true }, false],
+    ["close only", { talkClose: true }, false],
+    ["phases only", { dialoguePhases: true }, true],
+    ["phone actions only", { talkPhoneActions: true }, false],
+    ["phases and close", { talkResult: true, dialoguePhases: true, talkClose: true }, true],
+  ] as const)("keeps the legacy open path and uses the server roster in %s mode", async (label, features, enhanced) => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener };
+    const win = new EventTarget();
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    const messages: any[] = [], events: any[] = [], requests: string[] = [];
+    const atlas = { id:"atlas", name:"Atlas", state:"idle" };
+    const other = { id:"other", name:"Other", state:"idle" };
+    const revoked = { id:"revoked", name:"Revoked", state:"idle" };
+    let port!: MessagePort;
+    let gesture = false;
+    let gestureCalls = 0;
+    let currentTime = 10_000;
+    const frameWindow = { postMessage(_msg: unknown, _origin: string, [scenePort]: MessagePort[]) {
+      port = scenePort;
+      port.onmessage = ({ data }) => messages.push(data);
+    } };
+    const run = R.createRun({
+      scene: { id:"example", name:"Example", html:"", manifest:{}, features },
+      members: [atlas, other, revoked],
+      preview: { mountScene: () => ({ contentWindow:frameWindow, remove() {} }) },
+      fetch: async (url: string, options: { body?: string } = {}) => {
+        if (url.includes("/events?")) return new Promise(() => {});
+        if (url.endsWith("/dialogue")) {
+          requests.push(JSON.parse(options.body!).agent);
+          return { ok:true, json: async () => ({ ok:true }) };
+        }
+        return { ok:true, json: async () => ({ session:"example-session", members:["atlas","other"], roster:[{ ...atlas, name:"Server Atlas" },other] }) };
+      },
+      mount() {}, emit(e: unknown) { events.push(e); }, now: () => currentTime,
+      gate: { offer() { gestureCalls++; return gesture; }, poll() {} },
+    });
+    const post = (fields: Record<string, unknown>) => port.postMessage({ v:1, type:"talk.open", ...fields });
+    const response = (req: string) => messages.find(message => message.req === req);
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source:frameWindow, origin:"null",
+        data: { v:1, type:"ready", ch:null, boot:"boot-1" } }));
+      await expect.poll(() => messages[0]?.type).toBe("init");
+      const caps = [...(enhanced || "talkOpenId" in features ? ["talk.open"] : []),
+        ...("talkAnchor" in features ? ["talk.anchor"] : []),
+        ...("talkPhone" in features ? ["talk.phone"] : [])];
+      expect(messages[0]).toEqual({
+        v:1, type:"init", scene:{ id:"example", name:"Example" }, manifest:{}, saved:null,
+        members: enhanced ? [{ ...atlas, name:"Server Atlas" }, other] : "talkOpenId" in features ? [atlas, other] : [atlas, other, revoked],
+        ...("talkPhone" in features ? { mode:"live" } : {}),
+        ...(caps.length ? { caps } : {}),
+      });
+      if (enhanced) {
+        gesture = true;
+        post({ id:"revoked", req:"revoked" });
+        if ("talkResult" in features) await expect.poll(() => response("revoked")).toMatchObject({ ok:false, reason:"unknown" });
+        post({ id:"atlas", req:"first" });
+        await expect.poll(() => events.at(-1)?.dialogue).toMatchObject({ agent:"atlas" });
+        if ("talkResult" in features) await expect.poll(() => response("first")).toMatchObject({ ok:true, reason:"opened" });
+        currentTime += 1050;
+        post({ id:"other", req:"switch" });
+        await expect.poll(() => events.at(-1)?.dialogue).toMatchObject({ agent:"other" });
+        if ("talkResult" in features) await expect.poll(() => response("switch")).toMatchObject({ ok:true, reason:"opened" });
+        expect(requests).toEqual(["atlas", "other"]);
+        if (label === "phases and close") {
+          port.postMessage({ v:1, type:"talk.close", id:"other" });
+          await expect.poll(() => messages.filter(m => m.type === "dialogue").map(m => [m.id, m.phase])).toEqual([
+            ["atlas","open"], ["atlas","closed"], ["other","open"], ["other","closed"],
+          ]);
+        }
+        currentTime += 1050;
+      }
+      gesture = false;
+      const before = gestureCalls;
+      const n = events.length;
+      post({ agent:"atlas" });
+      await expect.poll(() => events.slice(n).find(e => e.type === "talk.open")).toEqual({ type:"talk.open", agent:"atlas" });
+      expect(gestureCalls).toBe(before);
+      expect(requests).toEqual(enhanced ? ["atlas","other"] : []);
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+describe("docked dialogue bridge", () => {
+  it("fences open, anchor, action, send and close to the authorized active contact", async () => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener };
+    const win = new EventTarget();
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    const received: any[] = [], emitted: any[] = [], admitted: unknown[] = [];
+    const atlas = { id: "atlas", name: "Atlas", state: "idle" }, other = { id: "other", name: "Other", state: "idle" };
+    let port: MessagePort | undefined;
+    const contentWindow = { postMessage(_msg: unknown, _origin: string, [scenePort]: MessagePort[]) {
+      port = scenePort;
+      scenePort.onmessage = ({ data }) => received.push(data);
+    } };
+    let userActivated = false;
+    const run = R.createRun({
+      scene: { id: "example", name: "Example", html: "", manifest: {}, features: {
+        talkDock: true, talkPhone: true, talkAnchor: true, talkClose: true, dialoguePhases: true, talkResult: true, talkPhoneActions: true,
+      } },
+      members: [atlas, other],
+      preview: { mountScene: () => ({ contentWindow, remove() {} }) },
+      fetch: async (url: string, options: { body?: string } = {}) => {
+        if (url.includes("/events?")) return new Promise(() => {});
+        if (url.endsWith("/dialogue")) {
+          admitted.push(JSON.parse(options.body!));
+          return { ok: true, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, json: async () => ({ session: "example-session", members: ["atlas", "other"], roster:[atlas, other] }) };
+      },
+      mount() {}, emit(e: unknown) { emitted.push(e); }, gate: { offer: () => userActivated, poll() {} },
+    });
+    const phone = { mode:"phone", top:.1, left:.37, width:.4, height:.84, canWrite:true,
+      card:{ key:"daily-card", kind:"task", title:"Request", lines:["One request."], accept:true, reply:"" },
+      report:{ key:"work-10", ref:"message.10", pending:true, unread:true } };
+    const post = (type: string, fields: Record<string, unknown>) => port!.postMessage({ v:1, type, ...fields });
+    const phases = () => received.filter(m => m.type === "dialogue").map(m => m.phase);
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source: contentWindow, origin: "null",
+        data: { v:1, type:"ready", ch:null, boot:"boot-1" } }));
+      await expect.poll(() => received[0]?.type).toBe("init");
+      expect(received[0].caps).toEqual(["talk.open", "talk.anchor", "talk.phone"]);
+      post("talk.open", { id:"atlas", dock:phone, req:"without-gesture" });
+      await expect.poll(() => received.find(m => m.req === "without-gesture")).toMatchObject({ ok:false, reason:"gesture" });
+      expect(admitted).toEqual([]);
+      userActivated = true;
+      post("talk.open", { id:"atlas", dock:phone, req:"open" });
+      await expect.poll(() => received.find(m => m.req === "open")).toMatchObject({ ok:true, reason:"opened" });
+      expect(admitted).toEqual([{ agent:"atlas", mode:"phone" }]);
+      const view = emitted.find(e => e.type === "dialogue.view").dialogue;
+      post("talk.open", { id:"other", dock:phone, req:"second" });
+      await expect.poll(() => received.find(m => m.req === "second")).toMatchObject({ ok:false, reason:"busy" });
+      post("talk.anchor", { id:"other", dock:{ ...phone, left:.27 } });
+      post("talk.anchor", { id:"atlas", dock:{ ...phone, left:.31 } });
+      await expect.poll(() => emitted.at(-1).dialogue.dock.left).toBe(.31);
+      run.phoneAction(view.token, "accept", "daily-card", false);
+      run.phoneAction(view.token, "accept", "other-card", true);
+      run.phoneAction(view.token, "accept", "daily-card", true);
+      run.phoneAction(view.token, "collect-report", "work-11", true);
+      run.phoneAction(view.token, "collect-report", "work-10", true);
+      await expect.poll(() => received.filter(m => m.type === "talk.phone-action")).toEqual([
+        { v:1, type:"talk.phone-action", id:"atlas", action:"accept", key:"daily-card" },
+        { v:1, type:"talk.phone-action", id:"atlas", action:"collect-report", key:"work-10" },
+      ]);
+      const failed = run.beginDialogueSend(view.token);
+      failed(false);
+      expect(phases()).toEqual(["open"]);
+      const sent = run.beginDialogueSend(view.token);
+      expect(run.beginDialogueSend(view.token)).toBeNull();
+      post("talk.close", { id:"other" });
+      await settle(20);
+      expect(emitted.at(-1).dialogue.agent).toBe("atlas");
+      run.closeDialogue(view.token);
+      expect(phases()).toEqual(["open"]);
+      sent(true);
+      await expect.poll(phases).toEqual(["open","sent","closed"]);
+      expect(run.beginDialogueSend(view.token)).toBeNull();
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+describe("a conversation with one of an agent's characters (talkCharacter, off by default)", () => {
+  const phone = { mode: "phone", left: .4, top: .1, width: .4, height: .8, canWrite: true };
+
+  it("a talk.open may name a character only with the switch on, as an id", () => {
+    const open = { v: 1, type: "talk.open", id: "atlas", req: "r1", dock: phone, character: "clerk" };
+    expect(R.parseSceneMessage(open, { talkPhone: true })).toBeNull();
+    expect(R.parseSceneMessage(open, { talkOpenId: true })).toBeNull();
+    expect(R.parseSceneMessage(open, { talkPhone: true, talkCharacter: true })).toMatchObject({ agent: "atlas", character: "clerk", dock: { mode: "phone" } });
+    for (const character of ["Clerk", "a b", 3, "", "x".repeat(41)]) {
+      expect(R.parseSceneMessage({ ...open, character }, { talkPhone: true, talkCharacter: true })).toBeNull();
+    }
+    const { character: _none, ...plain } = open;
+    expect(R.parseSceneMessage(plain, { talkPhone: true, talkCharacter: true })).not.toHaveProperty("character");
+  });
+
+  it("a thread is split by character only for a dialogue opened with the switch on", () => {
+    const thread = { loaded: true, loading: false, error: false, msgs: [
+      { key: "1", role: "user", text: "hi" }, { key: "2", role: "user", text: "bread?", character: "clerk" },
+      { key: "3", role: "agent", text: "coins", character: "clerk" }, { key: "4", role: "agent", text: "halt", character: "guard" },
+    ] };
+    expect(characterThread(thread, null)).toBe(thread);
+    expect(characterThread(thread, { agent: "atlas", name: "Atlas" })).toBe(thread);
+    expect(characterThread(thread, { byCharacter: true, character: "clerk" }).msgs.map((m: { key: string }) => m.key)).toEqual(["2", "3"]);
+    expect(characterThread(thread, { byCharacter: true, character: null }).msgs.map((m: { key: string }) => m.key)).toEqual(["1"]);
+  });
+
+  it("the talk keeps a row's character, its own pending send's too, and sends it in the scene field", async () => {
+    const bodies: any[] = [];
+    const f = async (url: string, o: any) => {
+      if (url.startsWith("/ui/history")) return { ok: true, json: async () => ({ messages: [{ boot: "b", id: 1, role: "agent", text: "coins", ts: "t", character: "clerk" }] }) };
+      bodies.push(JSON.parse(o.body)); return { ok: true, json: async () => ({ sent: true }) };
+    };
+    const talk = TK.createTalk({ fetch: f, rid: () => "c1" });
+    await talk.open("atlas");
+    expect(talk.thread("atlas").msgs[0]).toMatchObject({ text: "coins", character: "clerk" });
+    await talk.send("atlas", "bread?", R.sceneSendOf("s-1", "clerk"));
+    await talk.send("atlas", "hi", R.sceneSendOf("s-1", null));
+    expect(bodies).toEqual([
+      { scene: { session: "s-1", character: "clerk" }, instance: "atlas", message: "bread?", clientId: "c1" },
+      { scene: { session: "s-1" }, instance: "atlas", message: "hi", clientId: "c1" },
+    ]);
+    expect(talk.thread("atlas").msgs.slice(1).map((m: any) => m.character ?? null)).toEqual(["clerk", null]);
+    talk.take({ instance: "atlas", boot: "b", id: 9, role: "agent", text: "halt", ts: "t", character: "guard" });
+    expect(talk.recent("atlas")).toMatchObject({ text: "halt", character: "guard" });
+  });
+
+  it("a gesture's line is shown only in the conversation with the character it was to", () => {
+    const msgs = [{ key: "a", role: "user", text: "bread?", character: "clerk" }];
+    const log = [{ kind: "line", agent: "atlas", text: "pat clerk", of: "m-c", character: "clerk" },
+      { kind: "line", agent: "atlas", text: "pat guard", of: "m-g", character: "guard" },
+      { kind: "line", agent: "atlas", text: "pat atlas", of: "m-a" }, { kind: "read", agent: "atlas", text: "page" }];
+    const shown = (dialogue: unknown) => R.transcriptRows("atlas", msgs, log, undefined, dialogue).map((r: any) => r.kind === "msg" ? r.m.text : r.it.text);
+    expect(shown(null)).toEqual(["bread?", "pat clerk", "pat guard", "pat atlas", "page"]);   // switch off: as before
+    expect(shown({ byCharacter: true, character: "clerk" })).toEqual(["bread?", "pat clerk", "page"]);
+    expect(shown({ byCharacter: true, character: null })).toEqual(["bread?", "pat atlas", "page"]);
+  });
+
+  it("a send refused because the agent is still answering another character says so", async () => {
+    const f = async (url: string) => url.startsWith("/ui/history") ? { ok: true, json: async () => ({ messages: [] }) }
+      : { ok: false, status: 409, json: async () => ({ error: "character_busy" }) };
+    const talk = TK.createTalk({ fetch: f, rid: () => "c1" });
+    await talk.open("atlas");
+    expect(await talk.send("atlas", "halt", R.sceneSendOf("s-1", "guard"))).toBe(false);
+    expect(talk.thread("atlas").msgs.at(-1)).toMatchObject({ text: "halt", failed: true, reason: "character_busy", character: "guard" });
+    expect(R.errorTextOf({ error: "character_busy" }, 409)).toBe("Still answering another character. Try again when that reply is done.");
+    expect(R.errorTextOf({ error: "character" }, 400)).toBe("The scene does not have that character.");
+  });
+
+  it("the plain composer sends its dialogue's character", async () => {
+    const sent: unknown[] = [];
+    await R.sendPlainSceneDraft({ talk: { send: async (...a: unknown[]) => { sent.push(a); return true; } }, agent: "atlas", draft: "hi ",
+      session: "s-1", setDraft() {}, begin: () => () => {}, character: "clerk" });
+    expect(sent).toEqual([["atlas", "hi", { scene: { session: "s-1", character: "clerk" } }]]);
+  });
+
+  for (const on of [false, true]) it(`the bridge ${on ? "opens a declared character's dialogue and names it" : "with the switch off ignores a character, as before"}`, async () => {
+    const g = globalThis as any;
+    const restore = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener };
+    const win = new EventTarget();
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    const received: any[] = [], emitted: any[] = [], admitted: unknown[] = [], gestures: any[] = [];
+    const atlas = { id: "atlas", name: "Atlas", state: "idle" };
+    let polled = false;
+    let port: MessagePort | undefined;
+    const contentWindow = { postMessage(_msg: unknown, _origin: string, [scenePort]: MessagePort[]) {
+      port = scenePort;
+      scenePort.onmessage = ({ data }) => received.push(data);
+    } };
+    const run = R.createRun({
+      scene: { id: "example", name: "Example", html: "", manifest: { characters: [{ id: "clerk", label: "Shop clerk" }, { id: "guard", label: "Gate guard" }], interactions: [{ id: "pat", label: "Pat" }] },
+        features: { talkPhone: true, dialoguePhases: true, talkResult: true, ...(on ? { talkCharacter: true } : {}) } },
+      members: [atlas],
+      preview: { mountScene: () => ({ contentWindow, remove() {} }) },
+      fetch: async (url: string, options: { body?: string } = {}) => {
+        if (url.includes("/events?")) {
+          if (polled) return new Promise(() => {});
+          polled = true;   // a gesture's line names a character the manifest declares; any other is dropped
+          return { ok: true, json: async () => ({ next: 3, roster: [atlas], events: [
+            { type: "line", agent: "atlas", gesture: "Pat", messageId: "m1", character: "guard" },
+            { type: "line", agent: "atlas", gesture: "Pat", messageId: "m2", character: "thief" },
+            { type: "line", agent: "atlas", gesture: "Pat", messageId: "m3" },
+          ] }) };
+        }
+        if (url === "/ui/send") { gestures.push(JSON.parse(options.body!).scene); return { ok: true, json: async () => ({ sent: true }) }; }
+        if (url.endsWith("/dialogue")) { admitted.push(JSON.parse(options.body!)); return { ok: true, json: async () => ({ ok: true }) }; }
+        return { ok: true, json: async () => ({ session: "example-session", members: ["atlas"], roster: [atlas] }) };
+      },
+      mount() {}, emit(e: unknown) { emitted.push(e); }, gate: { offer: () => true, poll() {} },
+    });
+    const post = (fields: Record<string, unknown>) => port!.postMessage({ v: 1, type: "talk.open", id: "atlas", dock: phone, ...fields });
+    const views = () => emitted.filter(e => e.type === "dialogue.view").map(e => e.dialogue);
+    try {
+      win.dispatchEvent(Object.assign(new Event("message"), { source: contentWindow, origin: "null", data: { v: 1, type: "ready", ch: null, boot: "boot-1" } }));
+      await expect.poll(() => received[0]?.type).toBe("init");
+      post({ character: "thief", req: "unknown" });
+      post({ character: "clerk", req: "clerk" });
+      if (!on) {
+        await settle(30);
+        expect([received.filter(m => m.type === "talk.result"), admitted, views()]).toEqual([[], [], []]);
+        post({ req: "plain" });
+        await expect.poll(() => received.find(m => m.req === "plain")).toMatchObject({ ok: true, reason: "opened" });
+        expect(admitted).toEqual([{ agent: "atlas", mode: "phone" }]);
+        expect(views().at(-1)).toEqual({ agent: "atlas", name: "Atlas", dock: expect.any(Object), token: expect.any(Number) });
+        return;
+      }
+      await expect.poll(() => received.find(m => m.req === "clerk")).toMatchObject({ ok: true, reason: "opened" });
+      await expect.poll(() => emitted.filter(e => e.type === "line").length).toBe(3);
+      expect(emitted.filter(e => e.type === "line").map(e => [e.messageId, e.character ?? null, e.characterName ?? null]))
+        .toEqual([["m1", "guard", "Gate guard"], ["m2", null, null], ["m3", null, null]]);
+      // A gesture while the clerk's dialogue is open is to the clerk.
+      port!.postMessage({ v: 1, type: "interact", agent: "atlas", id: "pat" });
+      await expect.poll(() => gestures.length).toBe(1);
+      expect(gestures[0]).toEqual({ session: "example-session", interaction: "pat", character: "clerk" });
+      expect(received.find(m => m.req === "unknown")).toMatchObject({ ok: false, reason: "character" });
+      expect(admitted).toEqual([{ agent: "atlas", mode: "phone", character: "clerk" }]);
+      const view = views().at(-1);
+      expect(view).toMatchObject({ agent: "atlas", name: "Shop clerk", character: "clerk", byCharacter: true });
+      expect(received.filter(m => m.type === "dialogue")).toEqual([{ v: 1, type: "dialogue", id: "atlas", phase: "open", character: "clerk" }]);
+      post({ character: "clerk", req: "again" });
+      await expect.poll(() => received.find(m => m.req === "again")).toMatchObject({ ok: true, reason: "open" });
+      // Another character of the same agent is another conversation: the dock must close first, as for another agent.
+      post({ character: "guard", req: "guard" });
+      await expect.poll(() => received.find(m => m.req === "guard")).toMatchObject({ ok: false, reason: "busy" });
+      run.closeDialogue(view.token);
+      await settle(1_050);   // one new dialogue a second
+      post({ req: "none" });
+      await expect.poll(() => received.find(m => m.req === "none")).toMatchObject({ ok: true, reason: "opened" });
+      expect(views().at(-1)).toMatchObject({ name: "Atlas", character: null, byCharacter: true });
+      port!.postMessage({ v: 1, type: "interact", agent: "atlas", id: "pat" });
+      await expect.poll(() => gestures.length).toBe(2);
+      expect(gestures[1]).toEqual({ session: "example-session", interaction: "pat" });
+    } finally {
+      run.stop();
+      port?.close();
+      Object.assign(g, restore);
+    }
+  });
+});
+
+describe("a character's conversation, rendered (talkCharacter)", () => {
+  let p: AppPage;
+  const g = globalThis as any;
+  const saved = { getComputedStyle: g.getComputedStyle, matchMedia: g.matchMedia };
+  beforeAll(() => {
+    p = page({ url: "http://127.0.0.1:19280/ui/fleet/org" });
+    g.getComputedStyle = () => ({ lineHeight: "20" });
+    g.matchMedia = () => ({ matches: true });   // reduced motion: a face reply is shown whole at once
+  });
+  afterAll(async () => { await p.unmount(); p.restore(); Object.assign(g, saved); });
+  const thread = { loaded: true, loading: false, error: false, msgs: [
+    { key: "1", role: "user", text: "hi there" }, { key: "2", role: "user", text: "bread?", character: "clerk" },
+    { key: "3", role: "agent", text: "two coins", character: "clerk" }, { key: "4", role: "agent", text: "halt!", character: "guard" },
+  ] };
+  const talk = { thread: () => thread, open: async () => {}, subscribe: () => () => {}, recent: () => null };
+  const members = [{ id: "atlas", name: "Atlas" }];
+  const log = [{ kind: "line", agent: "atlas", text: "(pat to Gate guard)", character: "guard" }];
+  const dialogueOf = (dialogue: unknown) => p.mount(h(R.Dialogue, { members, focus: "atlas", setFocus() {}, talk, log, canWrite: true,
+    draft: "", setDraft() {}, onSend() {}, dialogue }));
+
+  it("the plain dialogue: everything with the switch off; with it on, one character's conversation under that character's name", async () => {
+    await dialogueOf(null);
+    let text = p.root.querySelector(".tr-log").textContent;
+    for (const said of ["hi there", "bread?", "two coins", "halt!", "(pat to Gate guard)"]) expect(text).toContain(said);
+    await dialogueOf({ agent: "atlas", name: "Shop clerk", byCharacter: true, character: "clerk" });
+    text = p.root.querySelector(".tr-log").textContent;
+    expect(text).toContain("bread?"); expect(text).toContain("two coins"); expect(text).toContain("Shop clerk");
+    for (const other of ["hi there", "halt!", "(pat to Gate guard)"]) expect(text).not.toContain(other);
+    await dialogueOf({ agent: "atlas", name: "Atlas", byCharacter: true, character: null });
+    text = p.root.querySelector(".tr-log").textContent;
+    expect(text).toContain("hi there");
+    for (const other of ["bread?", "two coins", "halt!", "(pat to Gate guard)"]) expect(text).not.toContain(other);
+  });
+
+  it("a face dialogue shows a live reply only from its own character's conversation", async () => {
+    let latest: any = null;
+    const subscribers = new Set<(agent: string) => void>();
+    const live = { ...talk, recent: () => latest, subscribe: (fn: (agent: string) => void) => { subscribers.add(fn); return () => subscribers.delete(fn); } };
+    const say = async (reply: unknown) => { latest = reply; for (const fn of subscribers) fn("atlas"); await settle(30); };
+    await p.unmount();
+    await p.mount(h(SceneDockedDialogue, { talk: live, onSend: async () => true, onClose() {},
+      dialogue: { agent: "atlas", name: "Shop clerk", byCharacter: true, character: "clerk", token: 1,
+        dock: { mode: "face", left: .2, top: .7, width: .49, height: .2 } } }));
+    await say({ key: "g", role: "agent", text: "Halt, who goes there?", character: "guard" });
+    expect(p.root.textContent).not.toContain("Halt, who goes there?");
+    await say({ key: "c", role: "agent", text: "Fresh bread today.", character: "clerk" });
+    expect(p.root.textContent).toContain("Fresh bread today.");
+  });
+});
+
+describe("the phone dock draws an agent's message as the chat does (Markdown, escaped first)", () => {
+  let p: AppPage;
+  beforeAll(() => { p = page({ url: "http://127.0.0.1:19280/ui/fleet/org" }); });
+  afterAll(async () => { await p.unmount(); p.restore(); });
+  const phone = { mode: "phone", left: .4, top: .1, width: .4, height: .8, canWrite: true };
+  const mountPhone = async (msgs: unknown[], dock: Record<string, unknown> = {}) => {
+    const thread = { loaded: true, loading: false, error: false, msgs };
+    const talk = { thread: () => thread, open: async () => {}, subscribe: () => () => {}, recent: () => null };
+    await p.mount(h(SceneDockedDialogue, { talk, onSend: async () => true, onClose() {}, canAct: true,
+      dialogue: { agent: "atlas", name: "Atlas", token: 1, dock: { ...phone, ...dock } } }));
+    await settle(30);
+    return [...p.root.querySelectorAll(".tr-phone-bubble, .tr-phone-note")];
+  };
+
+  it("bold, a list and inline code are drawn; HTML in the text stays text", async () => {
+    const [, said] = await mountPhone([
+      { key: "1", role: "user", text: "hello" },
+      { key: "2", role: "agent", text: "**Ready** with `npm test`\n\n- first\n- second\n\n<img src=x onerror=alert(1)> <script>alert(1)</script>" },
+    ]);
+    const md = said.querySelector(".tr-md .md");
+    expect(md).not.toBeNull();
+    expect(md.querySelector("strong").textContent).toBe("Ready");
+    expect(md.querySelector("code").textContent).toBe("npm test");
+    expect(md.querySelectorAll("li").map((li: any) => li.textContent.trim())).toEqual(["first", "second"]);
+    expect(md.querySelector("img")).toBeNull();
+    expect(md.querySelector("script")).toBeNull();
+    expect(md.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(md.textContent).toContain("<script>alert(1)</script>");
+    expect(md.textContent).not.toContain("**");
+  });
+
+  it("the person's own message, the scene's offer lines and a report's summary stay plain text", async () => {
+    const bubbles = await mountPhone([{ key: "1", role: "user", text: "**mine** <b>bold?</b>" }],
+      { card: { key: "offer", lines: ["**an offer**"], accept: false }, });
+    expect(bubbles.map((b: any) => b.querySelector(".tr-md"))).toEqual([null, null]);
+    expect(bubbles[0].textContent).toContain("**mine** <b>bold?</b>");
+    expect(bubbles[1].textContent).toContain("**an offer**");
+  });
+
+  it("a gesture's sentence for the agent is shown as the narration, as in the dialogue, never in English as written", async () => {
+    const told = '(In the Test Room, the person did "Pat" to you.)';
+    const bubbles = await mountPhone([
+      { key: "1", role: "user", text: told }, { key: "2", role: "agent", text: "Thanks!" },
+      { key: "3", role: "user", text: "(In the Test Room, the person did \"Pat\" to you.) and more" },
+    ], { speaker: "Clerk" });
+    expect(bubbles).toHaveLength(3);
+    expect(bubbles[0].textContent.trim()).toBe("(You did “Pat” to Clerk.)");
+    expect(bubbles[2].textContent).toContain("and more");   // only the exact sentence is narration
+    for (const b of bubbles.slice(0, 2)) expect(b.textContent).not.toContain("In the Test Room");
+    expect(bubbles[0].className).toBe("tr-phone-note");
+    expect(bubbles[1].textContent).toContain("Thanks!");
+    expect(bubbles[1].querySelector(".tr-phone-speaker")).not.toBeNull();   // the agent's reply after it names its speaker
+    // The face box's history shows the same narration.
+    await p.mount(h(SceneDockedDialogue, { talk: { thread: () => ({ loaded: true, loading: false, error: false, msgs: [{ key: "1", role: "user", text: told }] }),
+      open: async () => {}, subscribe: () => () => {}, recent: () => null }, onSend: async () => true, onClose() {},
+      dialogue: { agent: "atlas", name: "Clerk", token: 2, dock: { mode: "face", left: .2, top: .7, width: .49, height: .2 } } }));
+    await settle(30);
+    fire(p.root.querySelector(".tr-face-tools button"), "click");
+    await settle(30);
+    const note = p.root.querySelector(".tr-dock-history li");
+    expect(note.textContent.trim()).toBe("(You did “Pat” to Clerk.)");
+    expect(p.root.textContent).not.toContain(told);
+    expect(gestureOf({ role: "agent", text: told })).toBeNull();
+    expect(gestureOf({ role: "user", text: told })).toBe("Pat");
+  });
+
+  it("the stylesheet keeps a drawn message inside the box: its own white space, wrapped code, a wide bubble for code and tables", () => {
+    const css = src("src/ui/shared/test-room.css");
+    for (const rule of [".tr-md { white-space: normal; min-width: 0; }", ".tr-md .msg { font-size: inherit; line-height: inherit; }",
+      ".tr-md .codeblock pre { white-space: pre-wrap; overflow-wrap: anywhere; }",
+      ".tr-phone-bubble:has(.tr-md pre, .tr-md table) { justify-self: stretch; }"]) expect(css).toContain(rule);
+    // This module writes no markup itself: chat-thread.js drawMarkdown does (web-csp-1268).
+    const dialogue = src("src/ui/fleet-test-room-dialogue.js");
+    expect(dialogue).toContain('import { drawMarkdown } from "/assets/chat-thread.js";');
+    expect(dialogue).not.toMatch(/innerHTML|dangerouslySetInnerHTML/);
+  });
+});
+
+describe("the stage on a phone held sideways (fitStage, test-room.css)", () => {
+  // A stand-in page: the scrolling area under the header (overflow auto) holds the stage; nothing else scrolls.
+  const setup = (touch: boolean) => {
+    const props = new Map<string, string>(), scrolled: unknown[] = [], listeners = new Set<() => void>();
+    let observed: (() => void) | null = null, disconnected = false;
+    const scroller: any = { clientHeight: 286, parentElement: null };
+    const card: any = { parentElement: scroller };
+    const holder: any = { parentElement: card, scrollIntoView: (o: unknown) => scrolled.push(o),
+      style: { setProperty: (k: string, v: string) => props.set(k, v), removeProperty: (k: string) => props.delete(k) } };
+    const win: any = {
+      getComputedStyle: (el: unknown) => ({ overflowY: el === scroller ? "auto" : "visible" }),
+      matchMedia: (q: string) => ({ matches: touch && q === R.SHORT_TOUCH }),
+      ResizeObserver: class { constructor(cb: () => void) { observed = cb; } observe() {} disconnect() { disconnected = true; } },
+      addEventListener: (_: string, fn: () => void) => listeners.add(fn), removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+    };
+    return { props, scrolled, listeners, scroller, holder, win, resize: () => observed?.(), disconnected: () => disconnected };
+  };
+
+  it("keeps --tr-fit at what the scrolling area shows, and brings the stage under the header only on a phone held sideways", () => {
+    const phone = setup(true);
+    const undo = R.fitStage(phone.holder, phone.win);
+    expect(phone.props.get("--tr-fit")).toBe("286px");
+    expect(phone.scrolled).toEqual([{ block: "start" }]);
+    expect(phone.listeners.size).toBe(0);   // the scrolling area is observed; the window is not
+    phone.scroller.clientHeight = 250.6;   // the browser's own bars came back
+    phone.resize();
+    expect(phone.props.get("--tr-fit")).toBe("250px");
+    undo();
+    expect([phone.props.has("--tr-fit"), phone.disconnected()]).toEqual([false, true]);
+
+    // No scrolling area: the window's height, kept on its resizes.
+    const bare = setup(true);
+    bare.holder.parentElement = null;
+    Object.assign(bare.win, { innerHeight: 390, visualViewport: { height: 371.5 } });
+    const undoBare = R.fitStage(bare.holder, bare.win);
+    expect([bare.props.get("--tr-fit"), bare.listeners.size]).toEqual(["371px", 1]);
+    bare.win.visualViewport.height = 300;
+    for (const fn of bare.listeners) fn();
+    expect(bare.props.get("--tr-fit")).toBe("300px");
+    undoBare();
+    expect(bare.listeners.size).toBe(0);
+
+    const desk = setup(false);
+    R.fitStage(desk.holder, desk.win);
+    expect(desk.props.get("--tr-fit")).toBe("286px");   // set, but the stylesheet uses it only on a phone held sideways
+    expect(desk.scrolled).toEqual([]);
+    expect(R.fitStage(null)).toBeTypeOf("function");
+  });
+
+  it("the stylesheet caps the stage with it only on a phone held sideways; the desktop and upright sizes stay", () => {
+    const css = src("src/ui/shared/test-room.css");
+    // The Focus view (test-room-views.test.ts) sizes its running stage by the same height; every other use is the phone's.
+    const uses = [...css.matchAll(/var\(--tr-fit/g)].map(m => m.index!)
+      .filter(i => !css.slice(css.lastIndexOf("\n", i), i).startsWith("\n.tr-view-focus "));
+    expect(uses).toHaveLength(1);
+    const query = css.lastIndexOf("@media", uses[0]);
+    expect(css.slice(query, css.indexOf("{", query)).trim()).toBe(`@media ${R.SHORT_TOUCH}`);
+    expect(css).toContain(".tr-frame .scene-frame { max-height: var(--tr-fit, none); }");
+    expect(css).toContain(".scene-frame { display: block; width: 100%; height: min(70vh, 560px);");
+    expect(css).toContain(".scene-frame { height: min(60vh, 420px); }");
+    // Measured from the start of a run (Focus sizes the busy stage by it), and undone when the run ends.
+    expect(src("src/ui/fleet-test-room.js")).toContain('const staged = status.kind === "starting" || status.kind === "running";');
+    expect(src("src/ui/fleet-test-room.js")).toContain("useEffect(() => (staged ? fitStage(holder.current) : undefined), [staged]);");
   });
 });

@@ -10,6 +10,15 @@
 import "/assets/chat-render.js";
 import { createLiveAgentReplies } from "./chat-live-replies.js";
 import { usageCreditsActions } from "./usage-credits-card.js";
+import { register } from "/assets/app-i18n.js";
+
+// #4979: its own namespace (a tab kept open across an update keeps the release's chat dictionary).
+register("chatUpload", {
+  en: { fileUnreadable: "the attached copy can't be read any more (the file was changed, moved or deleted, or access to it was lost) — choose Put back, remove this file, then attach the current one" },
+  "zh-TW": { fileUnreadable: "附加的這份檔案已無法讀取（檔案在附加後被變更、移動或刪除，或失去存取權限）。請按「放回輸入框」，移除這個檔案，再附加目前的檔案" },
+});
+/** #4979 review: the longest the one-byte read after a failed upload may take; past it, the connection's words. */
+const UNREADABLE_PROBE_MS = 2000;
 /** A message's identity on this page (ids restart with each fleet process; the boot makes them unique). */
 const msgKeyOf = (m) => `${m.boot}-${m.id}`;
 
@@ -87,8 +96,10 @@ export function createChatStore(deps) {
   const t = deps.t, tf = deps.t;
   const liveReplies = createLiveAgentReplies(now);
 
-  /** Tell subscribers what changed: `kind` "msgs" (the thread redraws) or "state" (everything else). */
-  function changed(instance, kind = "state") { for (const fn of [...subs]) fn(instance, kind); }
+  /** Tell subscribers what changed: `kind` "msgs" (the thread redraws) or "state" (everything else). `rev` counts the
+   *  changes, so a view that subscribes after it was drawn can tell whether it missed one (#4936 review). */
+  let rev = 0;
+  function changed(instance, kind = "state") { rev++; for (const fn of [...subs]) fn(instance, kind); }
   async function api(method, path, body, signal) {
     const o = { method, headers: { "Content-Type": "application/json" } };
     if (body) o.body = JSON.stringify(body);
@@ -171,6 +182,24 @@ export function createChatStore(deps) {
     const before = s.msgs[u.instance];
     s.msgs[u.instance] = R().applyReplyButtons(before, u.buttons);
     if (s.msgs[u.instance] !== before) changed(u.instance, "msgs");
+  }
+  /** M-4302 P2: an ask for a secret ended (saved or expired) — its reply shows how. Never back to open. */
+  function applySecretRequest(u) {
+    if (!u || typeof u.instance !== "string" || !u.request || typeof u.request.id !== "string") return;
+    const list = s.msgs[u.instance];
+    if (!Array.isArray(list)) return;
+    const i = list.findIndex((m) => m && m.secretRequest && m.secretRequest.id === u.request.id);
+    if (i < 0 || list[i].secretRequest.state !== "open" || (u.request.state !== "saved" && u.request.state !== "expired")) return;
+    const out = list.slice();
+    out[i] = { ...list[i], secretRequest: { ...list[i].secretRequest, state: u.request.state } };
+    s.msgs[u.instance] = out; changed(u.instance, "msgs");
+  }
+  /** M-4302 P2: this page's answer to an ask — `{ ok }` or `{ error }` (the server's code). The value is not kept. */
+  async function answerSecretRequest(instance, id, value) {
+    let r;
+    try { r = await api("POST", "/ui/secret-request", { instance, id, value }); }
+    catch { return { error: "failed" }; }
+    return r && r.saved === true ? { ok: true } : { error: r && typeof r.error === "string" ? r.error : "failed" };
   }
   /** #2305: the instance reacted to a message — its bubble shows it. */
   function applyReactions(u) {
@@ -255,8 +284,10 @@ export function createChatStore(deps) {
     // only refreshes its text and buttons (#1463 review).
     if (!had) s.prompts[p.nonce] = { ...p, resolved: false, busy: false };
     else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, view: p.view, expiresAt: p.expiresAt });
-    if (shown().has(p.instance)) changed(p.instance);
-    else if (fresh) deps.toast(tf("chat.promptFor", p.instance, p.text), false);
+    // #4936 review: its chat redraws whenever the prompt changed — also in the moment a chat is drawn but not yet counted as
+    // shown (store.show runs in an effect, after the first render). A chat elsewhere also gets the toast.
+    if (fresh || !had.resolved) changed(p.instance);
+    if (fresh && !shown().has(p.instance)) deps.toast(tf("chat.promptFor", p.instance, p.text), false);
   }
   /** The open prompts, on every stream (re)connect and with every poll: a prompt answered or expired while this page
    *  was not listening is caught up here, and no timer ever re-reads anything. */
@@ -356,6 +387,21 @@ export function createChatStore(deps) {
     const rows = out && out.length ? (s.msgs[name] || []).concat(out) : (s.msgs[name] || []);
     return s.resendBusy.size ? rows.map(m => s.resendBusy.has(msgKeyOf(m)) ? { ...m, resending: true } : m) : rows;
   }
+  /**
+   * #4979: whether the browser can no longer read a file the person attached (changed, moved or deleted on disk since,
+   * or access lost). Bounded (review P2): a read that does not settle in UNREADABLE_PROBE_MS counts as readable, so a
+   * failed upload always ends and the chat's later sends are not held behind it.
+   */
+  function fileUnreadable(file) {
+    if (!file || typeof file.slice !== "function") return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = (deps.setTimeout || setTimeout)(() => resolve(false), UNREADABLE_PROBE_MS);
+      const settle = (v) => { try { clearTimeout(timer); } catch { /* a test's timer */ } resolve(v); };
+      let read;
+      try { read = Promise.resolve(file.slice(0, 1).arrayBuffer()); } catch { settle(true); return; }
+      read.then(() => settle(false), () => settle(true));
+    });
+  }
   /** Upload one file, its progress told as it goes (XHR: fetch cannot report an upload's progress). */
   async function uploadFile(target, file, onProgress) {
     const url = `/ui/upload?instance=${encodeURIComponent(target)}`;
@@ -384,8 +430,12 @@ export function createChatStore(deps) {
         if (xhr.status >= 200 && xhr.status < 300 && body && typeof body.id === "string") resolve(body);
         else reject(new Error(body && body.error ? `${file.name}: ${body.error}` : `${file.name}: upload failed (${xhr.status})`));
       };
-      xhr.onerror = () => reject(new Error(`${file.name}: ${t("chat.uploadNoConnection")}`));
-      xhr.onabort = () => reject(new Error(`${file.name}: ${t("chat.uploadNoConnection")}`));
+      // #4979: a browser does not send a file it can no longer read (changed after it was attached, moved, deleted); its
+      // request fails as a dropped connection would. Reading one byte of it tells the two apart. Retry sends the same
+      // copy, so the words point to Put back and attaching the current file.
+      const cutOff = () => { fileUnreadable(file).then((changedFile) => reject(new Error(`${file.name}: ${t(changedFile ? "chatUpload.fileUnreadable" : "chat.uploadNoConnection")}`))); };
+      xhr.onerror = cutOff;
+      xhr.onabort = cutOff;
       xhr.send(file);
     });
   }
@@ -848,6 +898,7 @@ export function createChatStore(deps) {
     stream.on("prompts", applyPrompts);
     stream.on("prompt_resolved", resolvePrompt);
     stream.on("reply_buttons", applyReplyButtons);
+    stream.on("secret_request", applySecretRequest);   // M-4302 P2
     stream.on("reactions", applyReactions);                              // #2305
     stream.on("clock", noteServerClock);                                  // #1823
     stream.on("models", reloadModelMenu);
@@ -856,12 +907,13 @@ export function createChatStore(deps) {
   return {
     state: s,
     subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    rev: () => rev,
     setCurrent(name) { focused = null; s.current = name; },
     show,
     onAgentReply: liveReplies.subscribe,
     attach, applyStatus, applyActivity, ingest, applyDeliveries, openHistory, onGap,
     onPrompt, applyPrompts, resolvePrompt, answerPrompt, answerByNonce, holdPrompt, releasePrompt, promptsFor,
-    applyReplyButtons, clickReplyButton,
+    applyReplyButtons, clickReplyButton, applySecretRequest, answerSecretRequest,
     uploadFile, send, sendNow, retryOutgoing, resendMessage, canResend, deleteOutgoing, putBackOutgoing, threadRows, addFiles, removeFile, attachPastedText, fileBackAsText, isPasted, setDraft,
     startReply, clearReply, findQuoted, loadOlder, loadNewer, loadAround, backToLatest, pagingState, addToDraft, captureDraft, draftCurrent, clearCapturedDraft, acceptDraft,
     cancelReply, isUser, runCommand, dismissCommand, commandFree, reloadModelMenu,

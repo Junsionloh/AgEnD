@@ -10,7 +10,7 @@ import {HUB_ROOM_MEMBERS_CAPABILITY} from "./room-members-model.js";
 import {HUB_ROOM_BRIEF_CAPABILITY} from "./room-brief-model.js";
 import {HUB_AGENT_INTRO_CAPABILITY} from "./agent-intro-model.js";
 import { HUB_AGENT_CHARACTERS_CAPABILITY, HUB_AGENT_PICTURES_CAPABILITY } from "./agent-pictures-model.js";
-import { HUB_AGENT_CATALOG_CAPABILITY, HUB_AGENT_CATALOG_LAPSE_CAPABILITY, HUB_EXPOSURE_REQUEST_CAPABILITY } from "./agent-catalog-model.js";
+import { HUB_EXPOSURE_REQUEST_CAPABILITY } from "./agent-catalog-model.js";
 import { HUB_ROOM_MENTION_FEEDBACK_CAPABILITY } from "./room-mention-feedback-model.js";
 import { HUB_ROOM_CONTEXT_CAPABILITY } from "./room-context-model.js";
 import { HUB_OWNER_MANAGE_CAPABILITY, OWNER_REQUEST_TIMEOUT_MS } from "./owner-manage-model.js";
@@ -24,6 +24,7 @@ import { HUB_FLEET_INFO_CAPABILITY } from "./fleet-info.js";
 import { HubProtocolError } from "./validation.js";
 import { pinnedHubAgent, HubTlsIdentityError } from "./tls.js";
 import { verifyLease, LEASE_SKEW_ALLOWANCE_MS, sha256, canonicalArguments } from "./identity.js";
+import { hubTimeOf, HUB_CLOCK_LIMIT_MS, HUB_CLOCK_WARN_MS, type HubClock } from "./clock.js";
 import { HubMemberProfileStore, type HubMemberProfile } from "./profile.js";
 import { HUB_WEB_ORIGIN_CAPABILITY, type HubWebOriginStatement } from "./web-origin.js";
 import { HUB_MEMBER_RELOCATION_CAPABILITY } from "./member-origin.js";
@@ -56,12 +57,10 @@ export interface HubClientOptions {
   /** Explicit opt-in without another hello capability name. */
   roomContext?: boolean;
   agentIntro?: boolean;
-  agentCatalog?: boolean;
   /** M-3533 R2b: report shared agents' pictures (agent-pictures-v1) when the Hub offers it. */
   agentPictures?: boolean;
   /** M-3533 R2c: this member sends its agents' own characters when the Hub offers agent-characters-v1. */
   agentCharacters?: boolean;
-  exposureRequests?: boolean;
   roomMentionFeedback?: boolean;
   /** M-4183 S-322: manage this Fleet's shared agents on the Hub (owner-manage-v1) when the Hub offers it; no hello slot. */
   ownerManage?: boolean;
@@ -74,6 +73,8 @@ export interface HubClientOptions {
   receive(frame: Exclude<HubServerFrame, { type: "welcome" }>, link: HubMemberLink): Promise<void>;
   hold(code: "unavailable" | "invalid" | "backpressure" | "replaced" | "revoked" | "key-changed" | "rejected"): void;
   now?: () => number; random?: () => number;
+  /** The Hub's clock as this Fleet sees it (src/hub/clock.ts): measured on each link's upgrade; leases are judged in it. */
+  clock?: HubClock;
   /** The optional features this member offers (tests use a smaller list to stand in for an older member). */
   capabilities?: readonly string[];
   /**
@@ -118,6 +119,13 @@ export class HubMemberClient implements HubMemberTransport {
     // M-3942: the hello carries at most 32 names (protocol.ts); a longer offer would fail every connect, so fail at mount.
     const hello = HUB_CAPABILITIES.length + (options.capabilities ?? HUB_OPTIONAL_CAPABILITIES).length;
     if (hello > HUB_HELLO_MAX) throw new Error(`Hub hello capabilities: ${hello} names, a Hub reads at most ${HUB_HELLO_MAX}`);
+    // This computer's clock jumped (a time sync, a suspend) since the upgrade measured the Hub's: end the link, so the next
+    // upgrade measures again. Until then this computer's own clock judges (src/hub/clock.ts).
+    options.clock?.onJump(() => {
+      const link = this.link; if (!link) return;
+      try { this.options.log?.("info", "Hub link reconnects to measure the Hub's clock again", { phase: "clock-jump" }); } catch { /* diagnostics only */ }
+      link.end("unavailable");
+    });
   }
   private current(): boolean { return !this.stopped && this.options.current(); }
   async start(): Promise<void> {
@@ -173,6 +181,16 @@ export class HubMemberClient implements HubMemberTransport {
       response.destroy(); ws.terminate();
     });
     ws.once("error", failed); ws.once("close", () => failed());
+    // The Hub's time on the upgrade (an older Hub sends none): the offset its leases and envelopes are judged with.
+    ws.once("upgrade", response => {
+      try {
+        const hub = hubTimeOf(response.headers), local = this.options.now?.() ?? Date.now();
+        if (!hub || !hub.exact || !this.current()) return;
+        const offsetMs = hub.at - local; this.options.clock?.measured(offsetMs);
+        if (Math.abs(offsetMs) > HUB_CLOCK_WARN_MS) this.options.log?.("warn", "Hub clock differs from this computer's", {
+          clockOffsetMs: Math.round(offsetMs), applied: Math.abs(offsetMs) <= HUB_CLOCK_LIMIT_MS });
+      } catch { /* this computer's own clock */ }
+    });
     ws.once("open", () => {
       if (!this.current()) { ws.terminate(); return; } this.opening = null; connected = true; this.connecting = false;
       let link!: HubSocket<HubServerFrame, HubMemberFrame>;
@@ -228,12 +246,8 @@ export class HubMemberClient implements HubMemberTransport {
       const features = new Set(offered.includes("welcome-caps-v1") ? offered.filter(c => frame.payload.capabilities?.includes(c)) : []);
       if(!features.has("welcome-caps-v1")||!features.has(HUB_ROOM_ASK_CAPABILITY))features.delete(HUB_ROOM_ASKER_IDENTITY_CAPABILITY);
       if(this.options.agentIntro && features.has("welcome-caps-v1") && frame.payload.capabilities?.includes(HUB_AGENT_INTRO_CAPABILITY))features.add(HUB_AGENT_INTRO_CAPABILITY);
-      if (this.options.agentCatalog && features.has("welcome-caps-v1") && frame.payload.capabilities?.includes(HUB_AGENT_CATALOG_CAPABILITY)) features.add(HUB_AGENT_CATALOG_CAPABILITY);
       if (this.options.agentPictures && features.has("welcome-caps-v1") && frame.payload.capabilities?.includes(HUB_AGENT_PICTURES_CAPABILITY)) features.add(HUB_AGENT_PICTURES_CAPABILITY);
       if (this.options.agentCharacters && features.has(HUB_AGENT_PICTURES_CAPABILITY) && frame.payload.capabilities?.includes(HUB_AGENT_CHARACTERS_CAPABILITY)) features.add(HUB_AGENT_CHARACTERS_CAPABILITY);
-      if (this.options.exposureRequests && features.has(HUB_AGENT_CATALOG_CAPABILITY) && frame.payload.capabilities?.includes(HUB_EXPOSURE_REQUEST_CAPABILITY)) features.add(HUB_EXPOSURE_REQUEST_CAPABILITY);
-      // M-3543: the Hub takes a lapsed row and a Share again of a published agent (only with exposure requests).
-      if (features.has(HUB_EXPOSURE_REQUEST_CAPABILITY) && frame.payload.capabilities?.includes(HUB_AGENT_CATALOG_LAPSE_CAPABILITY)) features.add(HUB_AGENT_CATALOG_LAPSE_CAPABILITY);
       if (this.options.roomContext && features.has(HUB_ROOM_ASK_CAPABILITY) && frame.payload.capabilities?.includes(HUB_ROOM_CONTEXT_CAPABILITY)) features.add(HUB_ROOM_CONTEXT_CAPABILITY);
       if(features.has(HUB_ROOM_ASK_CAPABILITY)&&frame.payload.capabilities?.includes(HUB_ROOM_ANSWER_STATUS_CAPABILITY))features.add(HUB_ROOM_ANSWER_STATUS_CAPABILITY);
       if(features.has(HUB_ROOM_ASK_CAPABILITY)&&features.has(HUB_ROOM_REACT_CAPABILITY)&&frame.payload.capabilities?.includes(HUB_ROOM_REACT_ACK_CAPABILITY))features.add(HUB_ROOM_REACT_ACK_CAPABILITY);
@@ -252,8 +266,7 @@ export class HubMemberClient implements HubMemberTransport {
           if(value.type === "agent.intro" && !features.has(HUB_AGENT_INTRO_CAPABILITY))return Promise.reject(new HubProtocolError("incompatible"));
           if (value.type === "owner.request" && !features.has(HUB_OWNER_MANAGE_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if ((value.type === "agent.pictures" || value.type === "agent.picture") && !features.has(HUB_AGENT_PICTURES_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
-          if (value.type === "agent.catalog" && !features.has(HUB_AGENT_CATALOG_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
-          if (value.type === "agent.catalog" && value.payload.requests && !features.has(HUB_EXPOSURE_REQUEST_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
+          if (value.type === "agent.catalog") return Promise.reject(new HubProtocolError("incompatible"));   // S-345: never negotiated
           if ((value.type === "exposure.request-result" || value.type === "exposure.undo") && !features.has(HUB_EXPOSURE_REQUEST_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if(value.type==="room.answer"&&value.payload.notAnswered&&!features.has(HUB_ROOM_ANSWER_STATUS_CAPABILITY))return Promise.reject(new HubProtocolError("incompatible"));
           if(value.type==="room.history"&&!features.has(HUB_ROOM_HISTORY_CAPABILITY))return Promise.reject(new HubProtocolError("incompatible"));
@@ -327,7 +340,7 @@ export class HubMemberClient implements HubMemberTransport {
     if(frame.type==="room.ask"&&frame.payload.brief&&!view.features.has(HUB_ROOM_BRIEF_CAPABILITY))throw new HubProtocolError("incompatible");
     if ((frame.type === "room.context-state-result" || frame.type === "room.context-input-result"
       || frame.type === "room.ask" && !!frame.payload.contextState) && !view.features.has(HUB_ROOM_CONTEXT_CAPABILITY)) throw new HubProtocolError("incompatible");
-    if (frame.type === "agent.catalog-refresh" && !view.features.has(HUB_AGENT_CATALOG_CAPABILITY)) throw new HubProtocolError("incompatible");
+    if (frame.type === "agent.catalog-refresh") throw new HubProtocolError("incompatible");   // S-345: agent-catalog-v1 is never negotiated
     if (frame.type === "exposure.request" && !view.features.has(HUB_EXPOSURE_REQUEST_CAPABILITY)) throw new HubProtocolError("incompatible");
     if (frame.type === "pairing.notice" && (!view.features.has("pairing-notices-v1") || !view.features.has("welcome-caps-v1"))) throw new HubProtocolError("incompatible");
     if (frame.type === "pairing.notice-v2" && (!view.features.has("pairing-notices-v2") || !view.features.has("pairing-notices-v1") || !view.features.has("welcome-caps-v1"))) throw new HubProtocolError("incompatible");
@@ -391,7 +404,7 @@ export class HubMemberClient implements HubMemberTransport {
             this.link?.end(error instanceof HubProtocolError && error.code === "backpressure" ? "backpressure" : "invalid"); return;
           }
           const delay = [1_000, 5_000][attempts - 1];
-          const now = this.options.now?.() ?? Date.now();
+          const now = this.hubNow();
           if (error.retryable && delay !== undefined && now + delay < question.payload.identity.expiresAt) {
             // Keep the same frame/operation and reserved count/bytes, but never block other questions during backoff.
             timer = setTimeout(() => { timer = undefined; if (current()) enqueue(); else finish(); }, delay);
@@ -443,20 +456,22 @@ export class HubMemberClient implements HubMemberTransport {
       return true;
     } catch { return false; }
   }
+  /** Now in the Hub's time: this computer's clock plus the offset measured on the link (none measured: this computer's). */
+  private hubNow(): number { return this.options.clock?.now() ?? this.options.now?.() ?? Date.now(); }
   async authorize(request: HubAuthorizationRequest): Promise<HubAuthorizationLease> {
     const view = this.view;
     if (!this.ready || !view?.current()) throw new HubAuthorizationError("unavailable", "unavailable");
     const result = await this.exchange({ v: 1, type: "authorize.request", requestId: randomUUID(), linkEpoch: this.epoch, payload: request }, "authorize.result", view);
     if (!view.current() || result.type !== "authorize.result") throw new HubAuthorizationError("stale", "stale");
     if (!result.payload.ok) throw new HubAuthorizationError("denied", result.payload.reasonCode);
-    const now = this.options.now?.() ?? Date.now();
+    const now = this.hubNow();
     try { return verifyLease(result.payload.lease, request, { linkEpoch: this.epoch, revocationVersion: this.revocation, now }); }
     catch {
       const expiresOffsetMs = result.payload.lease.expiresAt - now;
       if (expiresOffsetMs <= 0 || expiresOffsetMs > 5_000 + LEASE_SKEW_ALLOWANCE_MS) {
         try { this.options.log?.("warn", "Hub lease clock bound refused", {
           bound: expiresOffsetMs <= 0 ? "expired" : "future", expiresOffsetMs,
-          maximumFutureMs: 5_000 + LEASE_SKEW_ALLOWANCE_MS,
+          maximumFutureMs: 5_000 + LEASE_SKEW_ALLOWANCE_MS, ...(this.options.clock?.offsetMs !== undefined ? { clockOffsetMs: this.options.clock.offsetMs } : {}),
         }); } catch { /* Diagnostics cannot change the refusal. */ }
       }
       throw new HubAuthorizationError("stale", "stale");

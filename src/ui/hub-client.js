@@ -307,7 +307,7 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
     if (r.status === 401 && mine === generation) { retireReads(); csrf = null; codeNotices = false; roomsLive = false; teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; for (const fn of ended) { try { fn(); } catch { /* a listener's own failure */ } } }
     if (!r.ok) return { ok: false, status: r.status, code: (json && typeof json.code === "string" && json.code) || "failed", retryAfter: Number(r.headers.get("Retry-After")) || 0,
       ...(method === "POST" && path === "/hub/v1/admin/enrolment-codes" && r.status === 429 && json?.code === "backpressure"
-        && ["live-code-limit", "hourly-code-limit"].includes(json.reason) ? { reason: json.reason } : {}), ...roomRefusal(json), ...hubUpdateRefusal(method, path, json) };
+        && ["live-code-limit", "hourly-code-limit"].includes(json.reason) ? { reason: json.reason } : {}), ...roomRefusal(json), ...hubUpdateRefusal(method, path, json), ...addressRefusal(json) };
     return { ok: true, ...(json && typeof json === "object" ? json : {}) };
   }
   const id = (v) => encodeURIComponent(String(v));
@@ -322,6 +322,11 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
   const hubUpdateRefusal = (method, path, json) => method !== "POST" || path !== "/hub/v1/admin/hub-update/answer" || !json || typeof json !== "object" ? {}
     : { ...(["pinned", "nothing_offered", "not_installable"].includes(json.error) ? { error: json.error } : {}),
       ...(json.code === "preflight" && json.preflight && typeof json.preflight === "object" ? { preflight: json.preflight } : {}) };
+  // M-4300: a page address the Hub does not accept is told the Hub's own address (a bare https origin, else nothing).
+  const addressRefusal = (json) => {
+    if (json?.code !== "cross-site" || typeof json.webOrigin !== "string") return {};
+    try { const u = new URL(json.webOrigin); return u.protocol === "https:" && u.origin === json.webOrigin ? { webOrigin: json.webOrigin } : {}; } catch { return {}; }
+  };
   const roomRefusal = (json) => json?.code === "people-limit" && Number.isSafeInteger(json.people)
     ? { people: json.people, limit: Number.isSafeInteger(json.limit) ? json.limit : 100 }
     : json?.code === "group-unavailable" && typeof json.group === "string" ? { group: json.group }
@@ -438,6 +443,26 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
     introNotice: () => call("GET", "/hub/v1/me/intro-notice"),
     acknowledgeIntroNotice: () => call("DELETE", "/hub/v1/me/intro-notice"),
     catalog() { return call("GET", "/hub/v1/exposures"); },
+    /**
+     * M-4225: who may ask an agent the signed-in owner already shared (f2d263d6 amended 12-07): allow, extend, revoke,
+     * pause/resume, recent questions. Sharing itself stays in the Fleet's Settings → Hub; the Hub refuses what isn't yours.
+     */
+    ownerWhoMayAskV1: true,
+    sharingPauseV1: true,
+    sharing(exposureId, revision, sharingEpoch, paused) { return call("POST", `/hub/v1/exposures/${id(exposureId)}/sharing`, { revision, sharingEpoch, paused }); },
+    previewGroupGrant(input, signal) { return call("POST", "/hub/v1/grants/preview", input, signal); },
+    grant(input) { return call("POST", "/hub/v1/grants", input); },
+    grantSubjectsV1: true,
+    async searchGrantSubjects(exposureId, exposureRevision, kind, q, signal) {
+      const out = await call("POST", `/hub/v1/exposures/${id(exposureId)}/grant-subjects/search`, { exposureRevision, kind, q }, signal);
+      return signal?.aborted ? { ok: false, status: 0, code: "unreachable" } : out;
+    },
+    // M-3975: a pasted list of people, resolved by each place's own route → { resolved: [{ entry, match, candidates }] }
+    // or { resolved: null, reason: "people-search-off" } while the administrator's People search is off.
+    resolveGrantSubjects(exposureId, exposureRevision, entries) { return call("POST", `/hub/v1/exposures/${id(exposureId)}/grant-subjects/search`, { exposureRevision, kind: "person", entries }); },
+    revokeGrant(grantId, revision) { return call("DELETE", `/hub/v1/grants/${id(grantId)}?revision=${id(revision)}`); },
+    extendGrant(grantId, revision, days) { return call("POST", `/hub/v1/grants/${id(grantId)}/extend`, { revision, days }); },
+    activity(exposureId) { return call("GET", `/hub/v1/exposures/${id(exposureId)}/activity`); },
     freeze(exposureId, revision) { return call("POST", `/hub/v1/admin/exposures/${id(exposureId)}/freeze`, { revision }); },
     rooms() { return call("GET", "/hub/v1/rooms"); },
     openRoom(exposureId, grantId) { return call("POST", "/hub/v1/rooms", { exposureId, grantId }); },

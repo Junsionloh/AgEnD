@@ -37,7 +37,9 @@ import { settingsFingerprint } from "./settings-transaction.js";
 import { parseHubBrowserCertificateApply, type HubBrowserCertificateProposal } from "./hub-browser-certificate-policy.js";
 import { parseHubRetention } from "./hub-retention-policy.js";
 import { parseHubMembership } from "./hub-membership-settings.js";
-import { settingsSummary, summaryLine, summaryMessage, translatedSummary, type SettingsSummaryPresentation } from "./settings-summary.js";
+import { CLOCK_COMMANDS, hostClockSupported, isClockMethod } from "./host-clock.js";
+import { settingsSummary, summaryLine, summaryMessage, translatedSummary, type SettingsSummaryLine, type SettingsSummaryPresentation } from "./settings-summary.js";
+import { isConnectorMutation } from "./connector-settings.js";
 import { hostUpdateAckError, hostUpdatePlan } from "./web-host-install.js";
 import { LATEST_ACK_FIELD } from "./cli-audited.js";
 import { runtimeFacts } from "./cli-registry.js";
@@ -70,8 +72,13 @@ export interface SettingsEffectContext {
   hubPairing?(action: "connect" | "confirm" | "disconnect", input: unknown): { summary: string[]; summary_i18n?: SettingsSummaryPresentation };
   /** M-3734: each guest's derived agents now (#1920's access while no grants are saved), for Start from today's guests. */
   guestDerivedScopes?(): Record<string, string[]>;
+  /** S-340: a held AgEnD connectors change's summary and fingerprint (connector-settings.ts). Throws ConnectorSettingsError. */
+  connectorChange?(method: string, path: string, body: unknown, binding: string): { summary: SettingsSummaryLine[]; fingerprint: unknown; stdioCommand?: true };
 }
 /** The dashboard's host CLI installs (web-host-install.ts): the change this gate holds is "install <CLI>" — only its id is ever in the request. */
+/** M-4267: Settings' Sync time now (src/host-clock.ts). */
+export const LOCAL_PANE_ROOT_PATH = "/api/settings/local-pane-root";
+export const HOST_CLOCK_SYNC_PATH = "/api/settings/host-clock/sync";
 export const HOST_CLI_PATHS: ReadonlySet<string> = new Set(["/ui/host-install", "/ui/host-update", "/ui/host-native-switch", "/ui/host-npm-remove"]);
 /**
  * AGEND-148 (Prism R3 on #3539): installing — and so Updating — an AI CLI on a paired Windows computer from the dashboard (runtime-api.ts). The Update button reuses this route, and Install
@@ -89,10 +96,13 @@ export function isSettingsMutation(method: string, path: string): boolean {
   if (method === "PUT" && path === "/api/settings/hub/retention") return true;
   if (method === "PUT" && (path === "/api/settings/hub/run" || path === "/api/settings/hub/preview")) return true;   // #3451 (M-2682)
   if (method === "POST" && path === "/api/settings/general-location") return true;
+  if (method === "POST" && path === LOCAL_PANE_ROOT_PATH) return true;
+  if (method === "POST" && path === HOST_CLOCK_SYNC_PATH) return true;   // M-4267: sets this computer's clock (as root)
   if (method === "POST" && path === "/api/hub/member/exposures") return true;      // S3c: an owner's publish/revise
   if (method === "POST" && path === "/api/hub/member/agents/changes") return true;   // M-4183 S-322: widening who may ask (G2)
   if (method === "POST" && /^\/api\/hub\/member\/pairing\/(?:connect|confirm|disconnect)$/.test(path)) return true;   // S3c PR B
   if (method === "POST" && path === "/api/settings/public-tunnel-token/apply") return true;
+  if (isConnectorMutation(method, path)) return true;   // S-340: AgEnD connectors (a server, its agents, a tools review)
   // AGEND-144 (Prism on #3536/#3539): installing an AI CLI on the AgEnD computer from the dashboard is a held change like any other that acts on the host.
   if (method === "POST" && HOST_CLI_PATHS.has(path)) return true;
   // AGEND-148: and on a paired Windows computer (Install, and the Runtime's Update which is that install over an older copy). The computer's owner's own switch is asked there, separately.
@@ -179,6 +189,16 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     const diff=settingsChangeDiff({}, {}, {operation,force:true})!;
     const summary=[`Host alerts: Needs you ${next.needsYou?'on':'off'}; General ${next.general?'on':'off'}`,...Object.entries(next.rules).map(([key,r])=>`${key}: ${r.kind}; warning ${r.warning}; urgent ${r.urgent}; clear ${r.clear}; holds ${r.warningMs}/${r.urgentMs}/${r.clearMs} ms; samples ${r.warningSamples}/${r.urgentSamples}${r.kind==='memory'?`; critical only ${r.criticalOnly===true?'on':'off'}`:''}`)];
     return {diff:{...diff,fingerprint,summary,affectedConnections:[]}};
+  }
+  // M-4267: Sync time now runs one of two fixed commands (src/host-clock.ts). The body names only which one the page was
+  // shown ({ method }); the route runs it only if this computer's plan is still that one (#4991 r1).
+  if (path === HOST_CLOCK_SYNC_PATH) {
+    const input = record(body);
+    if (method !== "POST" || Object.keys(input).length !== 1 || !isClockMethod(input.method)) throw new SettingsConfirmationError(400, "host_clock_args");
+    if (!hostClockSupported(process.platform)) throw new SettingsConfirmationError(404, "host_clock_unavailable");
+    const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    return { diff: { ...diff, section: "access", fingerprint: settingsFingerprint([operation, input.method]),
+      ...settingsSummary([translatedSummary("host_clock.sync", CLOCK_COMMANDS[input.method])]), affectedConnections: [], authority: HUB_AUTHORITY } };
   }
   if (path === "/ui/host-install") {
     const input = record(body);
@@ -294,6 +314,28 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     ? { ...diff, authority: authority ?? settingsEffectAuthority(before.fleet, after.fleet, before.classic, after.classic), ...(opensPublicLink() ? { opensLink: true as const } : {}) } : null;
   const secret = (path === "/api/settings/public-tunnel-token/apply" ? `/api/settings/secrets/${PUBLIC_TUNNEL_SECRET_ID}/apply` : path).match(/^\/api\/settings\/(?:provider-secrets|secrets)\/([^/]+)\/apply$/);
   const connection = path.match(/^\/api\/settings\/connections\/([^/]+)\/(secret|binding)\/apply$/);
+  // S-340: an AgEnD connectors change. A stdio server is a command run as the Fleet's account, so like every Fleet setting
+  // it is confirmed; the plan is the handler's own (connector-settings.ts), and no secret value is in the request.
+  if (isConnectorMutation(method, path)) {
+    if (!cfg || !context.connectorChange || !binding) throw new SettingsConfirmationError(503, "connectors_unavailable");
+    let plan: { summary: SettingsSummaryLine[]; fingerprint: unknown; stdioCommand?: true };
+    try { plan = context.connectorChange(method, path, body, binding); }
+    catch (err) {
+      const e = err as { status?: number; code?: string };
+      throw new SettingsConfirmationError(typeof e.status === "number" ? e.status : 400, typeof e.code === "string" ? e.code : "invalid_connector_change");
+    }
+    const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    return { diff: { ...diff, fingerprint: settingsFingerprint([operation, plan.fingerprint]), ...settingsSummary(plan.summary),
+      affectedConnections: [], authority: { connections: [], primaryGeneral: true, unknown: false }, ...(plan.stdioCommand ? { stdioCommand: true as const } : {}) } };
+  }
+  if (path === LOCAL_PANE_ROOT_PATH) {
+    if (method !== "POST" || !cfg || !body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) {
+      throw new SettingsConfirmationError(400, "invalid_local_pane_root");
+    }
+    const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    return { diff: { ...diff, ...settingsSummary([translatedSummary("local_pane_root.confirm")]),
+      affectedConnections: [], authority: { connections: [], primaryGeneral: true, unknown: false } } };
+  }
   if (path === "/api/settings/general-location") {
     if (method !== "POST" || !cfg || !context.generalLocation) throw new SettingsConfirmationError(400, "general_location_unavailable");
     const input = parseGeneralSwitchInput(body), preview = context.generalLocation(input);
@@ -430,6 +472,9 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
       const ca: Record<string, any> = { ...cfg.web?.chat_archive };
       if (parsed.chatArchive.filesMaxGb === null) delete ca.files_max_gb; else ca.files_max_gb = parsed.chatArchive.filesMaxGb;
       if (Object.keys(ca).length) after.fleet.web.chat_archive = ca; else delete after.fleet.web.chat_archive;
+    }
+    for (const [key, mb] of [["upload_max_file_mb", parsed.uploads?.fileMb], ["upload_max_total_mb", parsed.uploads?.totalMb]] as const) {   // M-4244
+      if (mb === null) delete after.fleet.web[key]; else if (mb !== undefined) after.fleet.web[key] = mb;
     }
     if (parsed.publicLink && Object.keys(parsed.publicLink).length) after.fleet.web.public_link = { ...cfg.web?.public_link, ...parsed.publicLink };
     if (sessionPatch) {

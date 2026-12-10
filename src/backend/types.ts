@@ -119,6 +119,11 @@ export interface CliBackendConfig {
   instanceDir: string;
   instanceName: string;
   mcpServers: Record<string, McpServerEntry>;
+  /**
+   * S-341: "Only AgEnD connectors" (`instances.<name>.only_agend_connectors`): the CLI loads only `mcpServers`, none
+   * of its own. A backend that supports it applies it after `checkOnlyAgendConnectors` (src/agend-connectors-only.ts).
+   */
+  onlyAgendConnectors?: boolean;
   skipPermissions?: boolean;
   model?: string;
   /** Reasoning effort for backends that take it as a launch flag. */
@@ -411,6 +416,11 @@ export interface RemoteQuestionCard {
    * own options say every choice there is (selection-card.ts).
    */
   noSkip?: true;
+  /**
+   * M-4287: typing reaches the typed answer only with the cursor on its row (Muse's "Tell Muse what to do instead"):
+   * a typed answer first walks there. Elsewhere any typed character starts it (Kiro, Claude).
+   */
+  typeOnRow?: true;
   /** Legacy CLI-dialog marker (#2910 D4). #3334 also posts it in chat, with owning-adapter fleet-admin authority. */
   webOnly?: true;
   /**
@@ -481,6 +491,12 @@ export interface RuntimeDialog {
    */
   onAnswered?(): void;
   /**
+   * M-4238: an answer worth a line on the agent's Log tab. When the last of `keys` was accepted, the daemon emits
+   * `dialog_answer_logged` with this code-owned event type and `detail()` (read before `onAnswered`); the fleet writes it
+   * to the event log. Only for answers that make a choice a person would want to see.
+   */
+  answerLog?: { event: "claude_account_copied"; detail: () => Record<string, unknown> };
+  /**
    * WHICH request the dialog is showing — the text that identifies it (what is being asked, about which path or
    * command), verbatim, excluding anything that merely ticks (a spinner, a timer, a status line). Two screens with
    * equal identity are the same request; different identities are different requests. Return null when the dialog is
@@ -535,7 +551,7 @@ export interface RuntimeDialog {
    */
   literalKeys?: boolean;
   /** #2872: the parked notice adds this advice (Claude's session-resume prompt only). */
-  parkedAdvice?: "claude-resume" | "claude-repo-trust";
+  parkedAdvice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review";
   /**
    * A held dialog that a sibling entry could have answered automatically: why it didn't, as log fields (daemon.log, once
    * per hold). Log only, never shown in a channel; null when there is nothing to add.
@@ -1016,6 +1032,13 @@ export interface CliBackend {
    * `buildCommand` never forks. Must not throw; a failed probe means "unknown", not a failed launch.
    */
   prepareLaunch?(config?: CliBackendConfig): Promise<void>;
+  /**
+   * S-341: with `config.onlyAgendConnectors`, after `writeConfig` and before `buildCommand`: check the MCP server set
+   * this launch's CLI will load (in `cwd`), arrange what `buildCommand` needs to leave the others out, and say what
+   * was found. Must not throw and must stay bounded: a check that cannot finish is "not-verified", never a failed
+   * launch. A backend without it: the daemon records "unsupported".
+   */
+  checkOnlyAgendConnectors?(config: CliBackendConfig, cwd: string): Promise<import("../agend-connectors-only.js").ConnectorsOnlyStatus>;
   /** Read-only admission, before any launch preparation or configuration writes. Throws to refuse. */
   assertLaunchSupported?(config: CliBackendConfig): void;
 

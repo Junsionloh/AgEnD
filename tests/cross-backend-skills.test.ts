@@ -254,9 +254,11 @@ describe("cross-backend skill publishing", () => {
       .filter(name => !name.startsWith("."))
       .sort();
     expect(published).toEqual([
+      "browser",    // M-4231: a web browser through Playwright MCP
       "concepts",   // concepts and definitions: the agents' built-in role reference
       "cross-instance-messaging",
       "hub",              // the AgEnD Hub from the user's side (experimental)
+      "hub-answering",    // M-4280: how an agent answers a Hub question well
       "hub-sharing-policy", // M-4097 P3: settle the Hub sharing policy with the owner
       "model-discovery",
       "persona-emoji",

@@ -29,6 +29,8 @@ import { shellStore } from "/assets/app-shell.js";
 import { AddAccountDialog, RemoveAccountDialog, SignOutDialog, SIGN_OUT_CLIS, manageWords } from "./accounts-manage.js";   // #3212 PR 2, PR 3
 import { machineSignInStore, openMachineSignIn } from "./machine-signin.js";   // #3190 Part 3c
 import { KeepAliveControl } from "./accounts-keepalive.js";   // #3292
+import { UsageSigninLine } from "./accounts-usage-signin.js";   // M-4298
+import { dateTimeText } from "/assets/clock-text.js";   // M-4297
 // AGEND-133 (#3521). AGEND-144 (Prism on #3539, P2-5): `VersionLine` is new in #3539's host-install.js. A static named import of it fails to LINK against a retained older host-install.js (a tab or
 // cache that still holds #3536's module: "does not provide an export named 'VersionLine'") and takes the whole page with it. A namespace import links with either; the names both modules
 // have are read as before, and a copy of host-install.js without the version line simply shows no version line (the Install button and the run are all it ever had).
@@ -139,6 +141,9 @@ export function listenAccountsEvent() {
   accountsEventOff = on("backend_login", () => { if (accountsStore.get().loaded) { void refreshAccounts({ fresh: true }); void refreshHostInstall(); } }) || (() => {});
 }
 let reading = null, started = 0, applied = 0;
+/** #4957: the usage key generation this page has text for — src/usage/key-generation.ts USAGE_KEYS_GENERATION (a test pins them equal). Its own
+ * constant, not an import: a tab that kept an older shared module would fail to link a new named import (#3321). */
+const USAGE_KEYS = 1;
 /**
  * Read GET /ui/accounts. A read already running is joined — unless `fresh` (#3291 review, Prism P2-4: after a write, the
  * view must come from a read that began after it): then a new read starts, and an older one that answers later never
@@ -149,7 +154,7 @@ export function refreshAccounts({ fresh = false } = {}) {
   if (reading && !fresh) return reading;
   const mine = ++started;
   const apply = (next) => { if (mine > applied) { applied = mine; accountsStore.set(next); return true; } return false; };
-  const p = fetch("/ui/accounts", { credentials: "same-origin", cache: "no-store" })
+  const p = fetch(`/ui/accounts?keys=${USAGE_KEYS}`, { credentials: "same-origin", cache: "no-store" })   // #4957: the usage keys this page has text for
     .then(async (r) => { const v = r.ok ? await r.json() : null; return apply({ loaded: true, failed: !v, view: v }) && !!v; })
     .catch(() => { apply({ loaded: true, failed: true, view: accountsStore.get().view }); return false; })
     .finally(() => { if (reading === p) reading = null; });
@@ -211,6 +216,23 @@ register("accounts", {
   en: { onHost: "On this AgEnD host" },
   "zh-TW": { onHost: "在這台 AgEnD 主機上" },
 });
+// M-4297: a Team or Enterprise Claude login near its stored end date, in the CLI's words (never that it ended).
+register("accounts", {
+  en: {
+    endsBetween: "This sign-in may end between {0} and {1}. Renewing it does not move those dates. Connect the account again before then.",
+    endsUntil: "This sign-in can end at any time until {0}. Renewing it does not move that date. Connect the account again before then.",
+  },
+  "zh-TW": {
+    endsBetween: "這個登入可能在 {0} 到 {1} 之間結束。續期不會改變這些日期。請在那之前重新連接帳號。",
+    endsUntil: "這個登入隨時可能結束，最晚在 {0}。續期不會改變這個日期。請在那之前重新連接帳號。",
+  },
+});
+/** M-4297: the row's "may end" note: between the two dates, then (once the first has passed) at any time until the second. */
+function loginEndsText(ends, now = Date.now()) {
+  const from = new Date(ends?.from), to = new Date(ends?.to);
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || now >= to.getTime()) return "";
+  return now >= from.getTime() ? tx("endsUntil", dateTimeText(to)) : tx("endsBetween", dateTimeText(from), dateTimeText(to));
+}
 
 export function AccountsView({ instances, stageAgent, stageDefault, openAgent, rooms, stageClassic, openRoom }) {
   const { loaded, failed, view } = useStore(accountsStore);
@@ -432,8 +454,10 @@ function Row({ cli, row, onMove, onRemove, onSignIn = openSignIn, onSignOut, ope
       <${UsedBy} row=${row} label=${usedText(row)} openAgent=${openAgent} />
       ${machine ? html`<small class="s-account-usage is-none" title=${tx("machineNoUsageHint")}>${tx("machineNoUsage")}</small>` : null}
     </div>
+    ${!managed && !machine && !row.reconnect && row.loginEnds && loginEndsText(row.loginEnds) ? html`<p class="note s-account-ends" data-login-ends>${loginEndsText(row.loginEnds)}</p>` : null}
     ${managed?html`<p class="note">${credentialText("usage")}</p>`:null}
     ${managed&&credentialRequestHint(row.credential)?html`<p class="note" data-credential-request-hint>${credentialRequestHint(row.credential)}</p>`:null}
+    ${managed && !readOnly && row.usageSignin ? html`<${UsageSigninLine} row=${row} blocked=${running} onSaved=${() => refreshAccounts({ fresh: true })} />` : null}
     ${usageGroups.length ? html`<${UsageBlock} groups=${usageGroups} stale=${row.usageStale === true} staleInfo=${row.usageStaleInfo} tagOf=${usageTag} label=${tx("usageLabel")} staleText=${tx("winStale")} />` : null}
     ${why ? html`<p class="note s-account-why">${why}</p>` : null}
     ${canInstall && !installRun ? html`<p class="note s-account-why">${hostInstallText("notInstalled")}</p>` : null}

@@ -27,6 +27,7 @@ import { uuid, plain, validated, HubProtocolError } from "../validation.js";
 import { HUB_ROOM_POST_CAPABILITY, roomListSchema, roomPostSchema, roomMembersSchema, peopleSearchSchema } from "../protocol.js";
 import type { HubLinkContext } from "../server.js";
 import { RoomAutomation } from "./automation.js";
+import { PersonAgentPacer } from "../fairness.js";
 import { resolveRoomMentions, type MentionMember } from "./mentions.js";
 import type { HubRoomListResult, HubRoomPostResult, HubRoomMembersResult, HubPeopleSearchResult, HubRequestContext, HubTx } from "../types.js";
 import type { RoomEvent, RoomMessage, RoomSystemEvent } from "./types.js";
@@ -50,6 +51,8 @@ interface RoomCreationHint { wall: number; elapsed: number; provider: HubCore["d
 interface RoomRow { id: string; name: string; purpose:string; created_by: string; created_at: number; archived: number; all_mention: number; members_add_own_agents: number; history_for_new: "since-join" | "all"; assistant_for: string | null; office_enabled: number | null; office_style: string }
 interface MemberRow { id: string; room_id: string; kind: "person" | "agent" | "assistant"; subject: string; role: "manager" | "member"; joined_sequence: number; read_sequence: number; owner_at_join: string | null }
 type PostRow = RoomPostRow;
+/** M-4254 S-360: steps an AI app's handoff runs inside a room post's own transaction (HubGroupRooms.post). */
+type PostHooks = { before?: (db: DB, tx: HubTx, me: string) => void; after?: (db: DB, post: PostRow) => void; assertCurrent?: () => void };
 type UnreadMember = Pick<MemberRow, "id" | "subject" | "joined_sequence" | "read_sequence">;
 type UnreadSnapshot = UnreadMember & { count: number };
 type RoomListener = (event: RoomEvent, unread?: UnreadSnapshot) => void;
@@ -114,6 +117,8 @@ export class HubRoomRefusal extends Error {
 /** People chat first; direct agent conversations remain in HubRoomsService. No timers or I/O on import. */
 export class HubGroupRooms {
   private readonly appPosts: boolean;
+  /** M-4217: a person's messages that reach agents, at the AI app's pace (5 a minute); agents' own pace is automation.admit. */
+  private readonly agentPace = new PersonAgentPacer(() => this.core.now());
   /** Display hints only: never retain or reuse an operation permit. */
   private readonly creationHints = new Map<string, RoomCreationHint>();
   private readonly listeners = new Map<string, Set<RoomListener>>();
@@ -448,17 +453,19 @@ export class HubGroupRooms {
       return e && e.owner === m.owner_at_join ? [{ ...m, name: e.display_name }] : [];
     }) as MentionMember[];
   }
-  private agentMentions(db: DB, tx: HubTx, post: PostRow): void {
+  /** Routes a post's @s; returns how many agents it reached. */
+  private agentMentions(db: DB, tx: HubTx, post: PostRow): number {
     const operation = db.prepare("SELECT exposure_id,receipt_id FROM hub_room_agent_operations WHERE post_id=?").get(post.id) as { exposure_id: string; receipt_id: string | null } | undefined;
     const sourceId = operation?.exposure_id ?? post.author_id, onBehalf = !!operation?.receipt_id;
     const source = db.prepare("SELECT * FROM hub_room_members WHERE room_id=? AND kind='agent' AND subject=? AND owner_at_join=?").get(post.room_id, sourceId, post.author_subject) as MemberRow | undefined;
-    if (!source) return;
+    if (!source) return 0;
     const members = this.mentionMembers(db, post.room_id);
     const resolved = resolveRoomMentions(this.core.deps.content.get(post.content_ref)?.question ?? "", members, onBehalf ? "" : sourceId), accepted: string[] = [],refusedPersonal:string[]=[];
     if (resolved.all && !onBehalf) this.stop(db, tx, post, "all");
     const targets = resolved.all && onBehalf ? members.filter(m => m.kind === "agent"
       && (readExposure(db,m.subject)?.source_kind!=="personal"||resolved.agents.includes(m.subject))).map(m => m.subject) : resolved.all ? [] : resolved.agents;
     for (const name of resolved.ambiguous) this.stop(db, tx, post, "ambiguous", name);
+    let paceChecked = false;
     for (const target of [...resolved.people, ...targets]) {
       const agent = targets.includes(target);
       if(agent&&readExposure(db,target)?.source_kind==="personal"&&!onBehalf){refusedPersonal.push(readExposure(db,target)!.display_name);continue;}
@@ -466,7 +473,15 @@ export class HubGroupRooms {
       if (recipient && (db.prepare("SELECT joined_sequence FROM hub_room_members WHERE id=?").get(recipient.id) as { joined_sequence: number }).joined_sequence > this.automation.lineage(db, post).audience_sequence) continue;
       if (agent && (db.prepare("SELECT COUNT(*) n FROM hub_room_deliveries WHERE state IN ('queued','sent')").get() as { n: number }).n + accepted.filter(id => targets.includes(id)).length >= 4096) { this.stop(db, tx, post, "capacity"); continue; }
       if (agent && this.automation.depth(db, post) >= 3) { this.stop(db, tx, post, "depth"); continue; }
-      const retryAt = this.automation.admit(db, post.room_id, sourceId);
+      // M-4239: a person's own message, posted by their agent, spent the agent's action when it was posted: who it
+      // @-mentions is theirs to choose, each target bounded by the room's 30 a minute only. Each target of an agent's own
+      // post is one of the agent's actions too (the loop guard). Prism on #4954: the first agent it would reach takes the
+      // person's M-4217 turn (shared with their browser and AI-app posts); it is charged only when one is reached.
+      if (agent && onBehalf && !paceChecked) {
+        paceChecked = true; const paced = this.agentPace.admit(post.author_subject);
+        if (paced !== null) { this.stop(db, tx, post, "rate", post.author_name, paced); break; }
+      }
+      const retryAt = this.automation.admit(db, post.room_id, sourceId, onBehalf);
       if (retryAt !== null) { this.stop(db, tx, post, "rate", post.author_name, retryAt); break; }
       accepted.push(target);
     }
@@ -474,6 +489,7 @@ export class HubGroupRooms {
     recordPersonalMentionRefusals(this.core,db,tx,post,sourceId,[...new Set(refusedPersonal)]);
     db.prepare("UPDATE hub_room_posts SET mentions=? WHERE id=?").run(JSON.stringify(accepted), post.id);
     this.agents.enqueue(db, tx, { ...post, mentions: JSON.stringify(accepted.filter(id => id !== "all")) }, source.id);
+    return accepted.filter(id => targets.includes(id)).length;
   }
   private agentEffects(id: string): void {
     this.agents.publishQueued(id);
@@ -591,7 +607,7 @@ export class HubGroupRooms {
     if(body.direct||body.attachments)throw new HubProtocolError("incompatible");
     if(body.mentionFeedback&&!link.features.has(HUB_ROOM_MENTION_FEEDBACK_CAPABILITY))throw new HubProtocolError("incompatible");
     const {mentionFeedback:_feedback,...operation}=body;
-    const digest = createHash("sha256").update(JSON.stringify(operation)).digest("hex"); let added = false; let refusedEffects: string | undefined;
+    const digest = createHash("sha256").update(JSON.stringify(operation)).digest("hex"); let added = false, paced = false; let refusedEffects: string | undefined;
     const result = this.core.atomic((db, tx): HubRoomPostResult => {
       const old = db.prepare("SELECT * FROM hub_room_agent_operations WHERE exposure_id=? AND idempotency_key=?").get(source.id, body.idempotencyKey) as { digest: string; room_id: string; post_id: string; owner: string; fleet_id: string; at: number; member_id: string } | undefined;
       if (old) {
@@ -613,7 +629,8 @@ export class HubGroupRooms {
       if (retryAt !== null) {
         const prior = db.prepare("SELECT * FROM hub_room_posts WHERE room_id=? AND author_kind='agent' AND author_id=? AND stage IS NULL ORDER BY sequence DESC LIMIT 1").get(room.id, source.id) as PostRow | undefined;
         const notice = prior ?? { id: `rate:${source.id}:${room.id}:${retryAt}`, room_id: room.id, author_id: source.id, author_name: source.display_name, author_subject: source.owner } as PostRow;
-        this.stop(db, tx, notice, "rate", source.display_name, retryAt); refusedEffects = notice.id;
+        // M-4239: on a person's behalf, the notice names them as their posts read ("<person> via <agent>").
+        this.stop(db, tx, notice, "rate", body.onBehalfOf ? `${this.name(db, source.owner)} via ${source.display_name}` : source.display_name, retryAt); refusedEffects = notice.id;
         return { ok: false, code: "rate-limited", retryAt };
       }
       const humanName = body.onBehalfOf ? this.name(db, source.owner) : null;
@@ -624,9 +641,11 @@ export class HubGroupRooms {
         membership.id, body.onBehalfOf?.receiptId ?? null, humanName, body.onBehalfOf ? source.display_name : null);
       if (body.onBehalfOf) this.automation.onBehalf(db, post, source.owner, body.onBehalfOf.receiptId, source.id); else this.automation.proactive(db, post);
       this.core.audit(tx, { requestId: post.id, actor: { kind: "person", person: link.owner }, action: "room.agent-post", result: "completed", roomId: room.id, messageId: post.id, exposureId: source.id, fleetId: link.fleetId, contentRef: post.content_ref });
-      this.agentMentions(db, tx, post); added = true;
+      paced = this.agentMentions(db, tx, post) > 0 && !!body.onBehalfOf; added = true;
       return { ok: true, roomId: room.id, messageId: post.id, at: post.created_at };
     }, fence);
+    // M-4239: the person's turn, counted once committed (Prism #4909) and only when it reached an agent.
+    if (added && paced) this.agentPace.record(source.owner);
     if (added && result.ok) {
       const row = this.core.atomic(db => db.prepare("SELECT * FROM hub_room_posts WHERE id=?").get(result.messageId) as PostRow);
       this.emit({ type: "message.added", roomId: row.room_id, data: { roomId: row.room_id, message: this.projection(row) }, sequence: row.sequence, includeUnread: true });
@@ -907,11 +926,37 @@ export class HubGroupRooms {
       try { const permit = await this.core.exposureGrant(g.exposure_id, g.id, personFromString(me), this.core.groupContext(ctx)); permit.assertCurrent(); directProofs.push(permit); canAsk.add(g.exposure_id); }
       catch { /* A room member may still read the room when a separate direct-chat allowance is held. */ }
     }
+    // M-4250: the owner of a published agent in this room may ask it with no grant, as New chat offers (#4728): one
+    // groupAsker permit for all the viewer's own agents, as the catalog's canAskAsOwner (catalog.ts). Only a hint: the
+    // projection below rechecks it and each agent's row, a stale one drops the hint, never the reply (Prism #4968), and
+    // the owner chat's open() checks the exact exposure again.
+    let ownerPermit: HubOperationPermit | null = null;
+    const ownsAny = this.core.atomic(db => !!db.prepare(`SELECT 1 FROM hub_room_members m JOIN hub_exposures e ON e.id=m.subject
+      WHERE m.room_id=? AND m.kind='agent' AND e.owner=? LIMIT 1`).get(id, me));
+    if (ownsAny && await this.core.eligible(personFromString(me))) {
+      try { ownerPermit = await this.core.groupAsker(personFromString(me), this.core.groupContext(ctx)); }
+      catch { /* Not offered: group policy does not let this person ask. */ }
+    }
     return this.core.atomic(db => {
       const own = this.member(db, id, me), room = this.room(db, id);
       // M-3533 R2a: each shared agent's look (its owner's catalog colour and emoji), each Fleet's catalog read once.
       const catalogs = new Map<string, Map<string, RoomOfficeLook> | null>();
       const transportState = this.core.deps.store.read();
+      // M-4250: the owner's hint as of this projection: still theirs, published (not paused, frozen or withdrawn), its
+      // Fleet not removed now, and the asker permit still current.
+      const removedFleets = new Set(transportState.fleets.filter(f => f.status === "revoked").map(f => f.id));
+      // The shared asker permit is asserted once for this reply (Prism #4968: a configured Hub's assertion rereads its
+      // operational policy), the first time an owned agent needs it; each agent's row and Fleet are checked on their own.
+      let ownerCurrent: boolean | undefined;
+      const ownerAsks = (exposureId: string): boolean => {
+        if (!ownerPermit) return false;
+        try {
+          const row = readExposure(db, exposureId);
+          if (!row || row.owner !== me || exposureOf(row).state !== "published" || (row.fleet_id !== null && removedFleets.has(row.fleet_id))) return false;
+        } catch { return false; }
+        if (ownerCurrent === undefined) { try { ownerPermit.assertCurrent(); ownerCurrent = true; } catch { ownerCurrent = false; } }
+        return ownerCurrent;
+      };
       const lookOf = (fleetId: string, exposureId: string) => {
         if (!catalogs.has(fleetId)) catalogs.set(fleetId, this.looks ? this.looks(fleetId, db, transportState) : null);
         return catalogs.get(fleetId)?.get(exposureId) ?? null;
@@ -920,7 +965,7 @@ export class HubGroupRooms {
         if (m.kind === "assistant") return { id: "assistant", kind: m.kind, name: "Hub assistant", role: m.role, presence: this.assistant.presence(id) };
         if (m.kind === "agent") { const e = readExposure(db, m.subject), look = memberLook(e?.fleet_id ? lookOf(e.fleet_id, m.subject) : null); return { id: m.subject, kind: m.kind, name: e?.display_name ?? m.subject, ...(look ? { look } : {}), ...agentIntro(db,m.subject), role: m.role,
           ...(e ? { agentKind: e.source_kind === "personal" ? "personal" as const : "fleet" as const } : {}),
-          ...(e?.answer_only===1?{answerOnly:true}:{}), owner: { name: this.name(db, m.owner_at_join ?? ""), ...(m.owner_at_join ? { id: m.owner_at_join } : {}), ...(m.owner_at_join === me ? { mine: true } : {}) }, ...this.agents.presence(m.subject, db), canAsk: canAsk.has(m.subject) }; }
+          ...(e?.answer_only===1?{answerOnly:true}:{}), owner: { name: this.name(db, m.owner_at_join ?? ""), ...(m.owner_at_join ? { id: m.owner_at_join } : {}), ...(m.owner_at_join === me ? { mine: true } : {}) }, ...this.agents.presence(m.subject, db), canAsk: canAsk.has(m.subject) || ownerAsks(m.subject) }; }
         return { id: m.id, kind: m.kind, name: this.name(db, m.subject), role: m.role,
           signedIn: !!db.prepare("SELECT 1 FROM hub_people WHERE person=?").get(m.subject),
           presence: db.prepare("SELECT 1 FROM hub_sessions WHERE person=? AND state='active' AND expires_at>?").get(m.subject, this.core.now()) ? "online" : "offline" };
@@ -1093,12 +1138,17 @@ export class HubGroupRooms {
     }
   }
 
-  async post(ctx: HubRequestContext, id: string, input: unknown): Promise<RoomMessage> {
+  /**
+   * `hooks` (M-4254 S-360, an AI app's handoff): `before` runs in the post's transaction after its replay check and before
+   * mentions are routed; `after` once the post and its deliveries are written; `assertCurrent` joins the fence. A throw in
+   * either undoes the whole post.
+   */
+  async post(ctx: HubRequestContext, id: string, input: unknown, hooks?: PostHooks): Promise<RoomMessage> {
     const body = validated(postSchema, input), me = await this.who(ctx);
     const files = body.files ?? [];
     const digest = createHash("sha256").update(JSON.stringify(files.length ? { text: body.text, mentions: body.mentions, replyTo: body.replyTo ?? null, files }
       : { text: body.text, mentions: body.mentions, replyTo: body.replyTo ?? null })).digest("hex");
-    let added = false;
+    let added = false, counted = false;
     const row = this.core.atomic((db, tx) => {
       const member = this.member(db, id, me), room = this.room(db, id);
       if (room.archived) throw new HubRoomRefusal(409, "archived");
@@ -1108,6 +1158,7 @@ export class HubGroupRooms {
       const old = db.prepare("SELECT * FROM hub_room_posts WHERE room_id=? AND author_subject=? AND idempotency_key=?").get(id, me, body.idempotencyKey) as PostRow | undefined;
       if (old) { if (old.digest !== digest || old.sequence < member.joined_sequence) throw new HubRoomRefusal(409, "conflict"); return old; }
       if (body.replyTo && !db.prepare("SELECT 1 FROM hub_room_posts WHERE id=? AND room_id=? AND sequence>=?").get(body.replyTo, id, member.joined_sequence)) throw new HubRoomRefusal(404, "not-found");
+      hooks?.before?.(db, tx, me);
       const refs = files.length ? this.store().pending(db, id, me, files) : [];
       // M-3298: an "@Name" a person types reminds that person (the room list's @, their page's ping). The Hub alone says who:
       // the people the text names, resolved as an agent post's are (agentMentions) — not oneself; an ambiguous name, code and
@@ -1116,6 +1167,11 @@ export class HubGroupRooms {
       // people, or a crafted id the text does not name, would remind someone the text did not).
       const agentIds = new Set((db.prepare("SELECT subject FROM hub_room_members WHERE room_id=? AND kind='agent'").all(id) as { subject: string }[]).map(m => m.subject));
       const routed = body.mentions.filter(m => m === "all" || m === "assistant" || agentIds.has(m));
+      // M-4217: one person can't keep the room's agents working: a message that reaches an agent waits its turn (a retry of
+      // an accepted one returned above). The Hub's own assistant and posts without agents are not counted.
+      const reachesAgents = routed.some(m => agentIds.has(m)) || (routed.includes("all") && agentIds.size > 0);
+      const paced = reachesAgents ? this.agentPace.admit(me) : null;
+      if (paced !== null) throw new HubRoomRefusal(429, "agents-paced", { retryAt: paced });
       const people = resolveRoomMentions(body.text, this.mentionMembers(db, id), "").people.filter(p => p !== member.id);
       const post = this.insert(db, tx, id, { kind: "person", id: member.id, subject: me, name: this.name(db, me) }, body.text, [...new Set([...routed, ...people])], body.idempotencyKey, digest, body.replyTo ?? null);
       if(ctx.application)db.prepare("INSERT INTO hub_mcp_room_posts VALUES(?,?,?)").run(post.id,ctx.application.id,ctx.application.name);
@@ -1126,12 +1182,47 @@ export class HubGroupRooms {
       this.agents.enqueue(db, tx, { ...post, mentions: JSON.stringify(body.mentions.filter(m => m !== "assistant")) }, member.id,
         ctx.application?{asker:me,name:`${post.author_name} via ${ctx.application.name}`,text:body.text}:undefined);
       if(!ctx.application)this.assistant.enqueue(db, tx, post, member.id, room.assistant_for !== null);
+      hooks?.after?.(db, post);
+      counted = reachesAgents;
       added = true; return post;
-    }, this.fence(ctx));
+    }, hooks?.assertCurrent ? { assertCurrent: () => { this.fence(ctx).assertCurrent(); hooks.assertCurrent!(); } } : this.fence(ctx));
+    // Prism #4909: counted only once it is committed (a failed fence or commit spends nothing), before any await.
+    if (added && counted) this.agentPace.record(me);
     const message = this.projection(row);
     if (added) { this.emit({ type: "message.added", roomId: id, data: { roomId: id, message }, sequence: row.sequence, includeUnread: true }); }
     if (added) { this.agents.publishQueued(row.id); this.assistant.publishQueued(row.id); }
     this.agents.wake(); this.assistant.wake(); return message;
+  }
+  /**
+   * M-4254 S-360: an AI app hands the room to one of the person's own Fleet agents. One transaction: the agent joins (under
+   * the room's own rule, if not a member), it must be online and not paused at that moment, the brief is posted mentioning
+   * it, its delivery must be written, and `settle` records the app's receipt. Any refusal leaves nothing behind.
+   */
+  async handoff(ctx: HubRequestContext, id: string, exposureId: string, text: string, idempotencyKey: string, settle: (db: DB, postId: string) => void) {
+    const me = await this.who(ctx);
+    const permit = await this.core.groupExposure(exposureId, null, this.core.groupContext(ctx));
+    let joined = false;
+    const message = await this.post(ctx, id, { text, mentions: [exposureId], idempotencyKey }, { assertCurrent: () => permit.assertCurrent(),
+      before: (db, tx) => {
+        joined = false;
+        const presence = this.agents.presence(exposureId, db).presence;
+        if (presence === "offline" || presence === "paused") throw new HubRoomRefusal(409, presence === "offline" ? "agent-offline" : "agent-paused");
+        if (!db.prepare("SELECT 1 FROM hub_room_members WHERE room_id=? AND kind='agent' AND subject=?").get(id, exposureId)) {
+          // Fable #4980: the add rule's own refusal is told apart from the post's (room setting, @all), which keep their own codes.
+          try { this.memberAgentAddition(db, id, me); this.addAgentMember(db, tx, id, exposureId, me); }
+          catch (error) { if (error instanceof HubRoomRefusal && error.status === 403) throw new HubRoomRefusal(403, "add-agent-denied"); throw error; }
+          this.core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person: personFromString(me) }, action: "room.agent-added", result: "completed", roomId: id, exposureId,
+            ...(ctx.application ? { codeId: ctx.application.id } : {}) });
+          joined = true;
+        }
+      },
+      after: (db, post) => {
+        if (!db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND exposure_id=? AND state IN ('queued','sent')").get(post.id, exposureId))
+          throw new HubRoomRefusal(409, "not-delivered");
+        settle(db, post.id);
+      } });
+    if (joined) this.emit({ type: "member.changed", roomId: id, data: { roomId: id } });
+    return message;
   }
   /** A quiet, coalesced line after the third rejected app post; no question or agent delivery. */
   async appRateLimited(ctx:HubRequestContext,id:string):Promise<void> {
@@ -1545,14 +1636,19 @@ export class HubGroupRooms {
     const me = await this.who(ctx), store = this.store();
     this.core.atomic(db => { this.member(db, id, me); if (this.room(db, id).archived) throw new HubRoomRefusal(409, "archived"); store.admit(db, { uploader: me }, declaredBytes); }, this.fence(ctx));
   }
-  /** M-3125: a member's file for a later post in this room, pending one hour (as in a 1:1 chat). */
-  async upload(ctx: HubRequestContext, id: string, name: string, bytes: Buffer): Promise<GroupRoomFileView> {
+  /**
+   * M-3125: a member's file for a later post in this room, pending one hour (as in a 1:1 chat). M-4254: `settle` runs in the
+   * same transaction (an AI app's operation receipt), so the file and its receipt commit together or not at all.
+   */
+  async upload(ctx: HubRequestContext, id: string, name: string, bytes: Buffer, settle?: (db: DB, fileId: string) => void): Promise<GroupRoomFileView> {
     const me = await this.who(ctx), store = this.store();
     return this.core.atomic((db, tx) => {
       this.member(db, id, me); if (this.room(db, id).archived) throw new HubRoomRefusal(409, "archived");
       const ref = store.createUpload(db, { roomId: id, uploader: me, name, bytes });
       this.core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person: personFromString(me) }, action: "file.upload", result: "allowed",
-        reasonCode: `question:${ref.size}:${ref.mime}:${ref.sha256}`, contentRef: this.core.deps.content.put(tx, { question: ref.name }), roomId: id });
+        reasonCode: `question:${ref.size}:${ref.mime}:${ref.sha256}`, contentRef: this.core.deps.content.put(tx, { question: ref.name }), roomId: id,
+        ...(ctx.application ? { codeId: ctx.application.id } : {}) });   // M-4254: an upload through an AI app names the app
+      settle?.(db, ref.id);
       return groupFileView(id, ref);
     }, this.fence(ctx));
   }
@@ -1563,21 +1659,35 @@ export class HubGroupRooms {
   async download(ctx: HubRequestContext, id: string, fileId: string): Promise<{ name: string; mime: string; image: boolean; bytes: Buffer }> {
     const me = await this.who(ctx), store = this.store(), now = this.core.now();
     return this.core.atomic((db, tx) => {
-      const member = this.member(db, id, me), row = store.row(db, fileId);
-      if (!row || row.room_id !== id) throw new HubProtocolError("not-found");
-      // The listing's own visibility rule (Ridge, M-3118): the post at or after the floor, its lineage's audience at or after it, and the
-      // post it answers too — a chained answer after a viewer joined does not reveal a hidden question's files, nor its own.
-      const visible = row.state === "bound" && !!row.message_id && !!db.prepare(`SELECT 1 FROM hub_room_posts p WHERE p.id=? AND p.room_id=? AND p.sequence>=?
-        AND (p.stage IS NULL OR p.stage='answered')
-        AND COALESCE((SELECT audience_sequence FROM hub_room_post_lineage l WHERE l.post_id=p.id),p.sequence)>=?
-        AND (p.answer_to IS NULL OR EXISTS(SELECT 1 FROM hub_room_posts o WHERE o.id=p.answer_to AND o.sequence>=?))`).get(row.message_id, id, member.joined_sequence, member.joined_sequence, member.joined_sequence);
-      const own = row.state === "pending" && row.uploader === me && (row.expires_at ?? 0) > now;
-      if (!own && !visible) throw new HubProtocolError("not-found");
+      const row = this.readableFile(db, store, id, me, fileId, now);
       const bytes = store.read(db, row.sha256);
+      // M-4254: a read through an AI app names the app (its grant id) in the record.
       this.core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person: personFromString(me) }, action: "file.read", result: "allowed",
-        reasonCode: `${row.direction}:${row.size}:${row.mime}:${row.sha256}`, ...(row.message_id ? { messageId: row.message_id } : {}), roomId: id });
+        reasonCode: `${row.direction}:${row.size}:${row.mime}:${row.sha256}`, ...(row.message_id ? { messageId: row.message_id } : {}), roomId: id,
+        ...(ctx.application ? { codeId: ctx.application.id } : {}) });
       return { name: row.name, mime: row.mime, image: isInlineImage(row.mime), bytes };
     }, this.fence(ctx));
+  }
+  /** M-4254: what `download` would serve this person (same visibility rule), without reading or auditing the bytes. */
+  async fileInfo(ctx: HubRequestContext, id: string, fileId: string): Promise<{ id: string; name: string; size: number; mime: string; image: boolean; shared: boolean }> {
+    const me = await this.who(ctx), store = this.store(), now = this.core.now();
+    return this.core.atomic(db => {
+      const row = this.readableFile(db, store, id, me, fileId, now);
+      return { id: fileId, name: row.name, size: row.size, mime: row.mime, image: isInlineImage(row.mime), shared: row.state === "bound" };
+    }, this.fence(ctx));
+  }
+  private readableFile(db: DB, store: HubAttachmentStore, id: string, me: string, fileId: string, now: number) {
+    const member = this.member(db, id, me), row = store.row(db, fileId);
+    if (!row || row.room_id !== id) throw new HubProtocolError("not-found");
+    // The listing's own visibility rule (Ridge, M-3118): the post at or after the floor, its lineage's audience at or after it, and the
+    // post it answers too — a chained answer after a viewer joined does not reveal a hidden question's files, nor its own.
+    const visible = row.state === "bound" && !!row.message_id && !!db.prepare(`SELECT 1 FROM hub_room_posts p WHERE p.id=? AND p.room_id=? AND p.sequence>=?
+      AND (p.stage IS NULL OR p.stage='answered')
+      AND COALESCE((SELECT audience_sequence FROM hub_room_post_lineage l WHERE l.post_id=p.id),p.sequence)>=?
+      AND (p.answer_to IS NULL OR EXISTS(SELECT 1 FROM hub_room_posts o WHERE o.id=p.answer_to AND o.sequence>=?))`).get(row.message_id, id, member.joined_sequence, member.joined_sequence, member.joined_sequence);
+    const own = row.state === "pending" && row.uploader === me && (row.expires_at ?? 0) > now;
+    if (!own && !visible) throw new HubProtocolError("not-found");
+    return row;
   }
   /** Read through `upTo` (a post id), or through the room's newest post when `upTo` is absent (M-4116: Mark as read). */
   async markRead(ctx: HubRequestContext, id: string, upTo: unknown) {

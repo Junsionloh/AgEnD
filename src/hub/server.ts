@@ -29,10 +29,11 @@ import { HUB_RECOMMENDATION_CAPABILITY } from "./recommendation-model.js";
 import { HUB_DISPLAY_NAME_PATH, hubDisplayNameSchema } from "./display-name.js";
 import { HUB_FLEET_INFO_CAPABILITY, warnFleetDiagnostics } from "./fleet-info.js";
 import { HubProtocolError, parseStrictJson, validated } from "./validation.js";
+import { HUB_TIME_HEADER } from "./clock.js";
 import { HubPairingService } from "./pairing.js";
 import { readHubMemberTls } from "./tls.js";
 import { personKeyString } from "./identity.js";
-import { handleCompanyJoin } from "./join/http.js";
+import { handleCompanyJoin, logCompanyJoinRefusal } from "./join/http.js";
 import type { HubCompanyJoin } from "./join/service.js";
 import { HubPublicationRefusal } from "./catalog.js";
 import { HUB_WEB_ORIGIN_CAPABILITY, type HubWebOriginStatement } from "./web-origin.js";
@@ -75,12 +76,8 @@ export function assertHubLinkCapabilities(list: readonly string[]): void {
 interface Connection { link: HubSocket<HubMemberFrame, HubServerFrame>; context: HubLinkContext; ready: boolean; hello: boolean; timer: NodeJS.Timeout;
   introOffered?: boolean;
   briefOffered?:boolean;
-  catalogOffered?: boolean;
   picturesOffered?: boolean;
   charactersOffered?: boolean;
-  requestsOffered?: boolean;
-  /** M-3543: agent-catalog-lapse-v1 offered to this member (its catalog rows may say `lapsed`). */
-  lapseOffered?: boolean;
   /** M-4183: owner-manage-v1 offered to this member; its first owner.request is the opt-in. */
   ownerOffered?: boolean;
   /** owner.request calls still running (they run beside the link's ordered frames, at most OWNER_IN_FLIGHT). */
@@ -94,6 +91,8 @@ export interface HubServerOptions {
   ready?(link: HubLinkContext): void;
   log?(level: "info" | "warn", message: string, meta?: Record<string, unknown>): void;
   home: string; hubId: string; memberOrigin: string; listen: { host: string; port: number }; pairing: HubPairingService;
+  /** The Hub's clock (its leases, envelopes and pairings use it), stamped as X-AgEnD-Hub-Time on answers and the link's upgrade. */
+  now?(): number;
   current(): boolean;
   /** S3/S5 authorize and atomically audit before returning a reply. Throwing never falls through to fleet tools. */
   receive(frame: Exclude<HubMemberFrame, { type: "hello" }>, context: HubLinkContext): Promise<HubServerFrame | void>;
@@ -130,6 +129,7 @@ export class HubServer {
   private handshakes = 0;
   constructor(private readonly options: HubServerOptions) { if (options.capabilities) assertHubLinkCapabilities(options.capabilities); }
   private current(): boolean { return !this.stopped && this.options.current(); }
+  private hubTime(): number { return Math.trunc(this.options.now?.() ?? Date.now()); }
   address(): AddressInfo | null { const x = this.server?.address(); return x && typeof x !== "string" ? x : null; }
   async start(): Promise<void> {
     if (!this.current() || this.server) throw new HubProtocolError("unavailable");
@@ -138,6 +138,8 @@ export class HubServer {
     const server = createServer({ key: material.keyPem, cert: material.certificatePem, minVersion: "TLSv1.2", maxHeaderSize: 8 * 1024 },
       (req, res) => { void this.http(req, res).catch(() => this.response(res, 503, { code: "unavailable" })); });
     this.server = server; this.wss = new WebSocketServer({ noServer: true, maxPayload: HUB_LIMITS.frame, perMessageDeflate: false });
+    // The Hub's time on the link's upgrade: a Fleet judges this Hub's leases and envelopes in it (src/hub/clock.ts).
+    this.wss.on("headers", headers => { try { headers.push(`X-AgEnD-Hub-Time: ${this.hubTime()}`); } catch { /* the Fleet's own clock */ } });
     server.requestTimeout = server.headersTimeout = 5_000; server.keepAliveTimeout = 5_000; server.maxHeadersCount = 16;
     server.on("connection", socket => { this.sockets.add(socket); socket.once("close", () => this.sockets.delete(socket)); if (this.sockets.size > 256) socket.destroy(); });
     server.on("upgrade", (req, socket, head) => { void this.upgrade(req, socket, head).catch(() => socket.destroy()); });
@@ -152,7 +154,7 @@ export class HubServer {
   }
   private response(res: ServerResponse, code: number, body: unknown): void {
     if (res.writableEnded || res.destroyed) return;
-    res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }); res.end(JSON.stringify(body));
+    res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", [HUB_TIME_HEADER]: String(this.hubTime()) }); res.end(JSON.stringify(body));
   }
   private async body(req: IncomingMessage): Promise<unknown> {
     if (req.headers["content-type"] !== "application/json" || req.headers["content-encoding"] !== undefined) throw new HubProtocolError();
@@ -168,9 +170,13 @@ export class HubServer {
     }
     if (this.options.companyJoin && this.machine(req) && req.headers.authorization === undefined
       && req.method === "POST" && /^\/hub\/v1\/join\/(challenge|push|status|redeem|ack|cancel|tombstone)$/.test(req.url ?? "")) {
-      if (++this.accepting > HUB_LIMITS.pending) { this.accepting--; this.response(res, 429, { code: "backpressure" }); return; }
+      if (++this.accepting > HUB_LIMITS.pending) {
+        this.accepting--; this.response(res, 429, { code: "backpressure" });
+        logCompanyJoinRefusal(this.options.log, { step: /\/join\/([a-z]+)$/.exec(req.url ?? "")?.[1] ?? "other", status: 429, code: "backpressure" });
+        return;
+      }
       res.once("close", () => { this.accepting--; });
-      handleCompanyJoin(req, res, this.options.companyJoin, "machine"); return;
+      handleCompanyJoin(req, res, this.options.companyJoin, "machine", this.options.log); return;
     }
     if (!this.machine(req) || req.headers.authorization !== undefined || req.method !== "POST" || ![HUB_PATHS.pair, HUB_PATHS.claim].includes(req.url as typeof HUB_PATHS.pair)) { this.response(res, 404, { code: "not-found" }); return; }
     if (++this.accepting > HUB_LIMITS.pending) { this.accepting--; this.response(res, 429, { code: "backpressure" }); return; }
@@ -233,11 +239,8 @@ export class HubServer {
       if(features.has(HUB_ROOM_POST_CAPABILITY)&&offered.includes(HUB_ROOM_MEMBERS_CAPABILITY))features.add(HUB_ROOM_MEMBERS_CAPABILITY);
       connection.briefOffered=features.has("welcome-caps-v1")&&offered.includes(HUB_ROOM_BRIEF_CAPABILITY);
       connection.introOffered = features.has("welcome-caps-v1") && offered.includes(HUB_AGENT_INTRO_CAPABILITY);
-      connection.catalogOffered = features.has("welcome-caps-v1") && offered.includes(HUB_AGENT_CATALOG_CAPABILITY);
       connection.picturesOffered = features.has("welcome-caps-v1") && offered.includes(HUB_AGENT_PICTURES_CAPABILITY);
       connection.charactersOffered = connection.picturesOffered && offered.includes(HUB_AGENT_CHARACTERS_CAPABILITY);
-      connection.requestsOffered = connection.catalogOffered && offered.includes(HUB_EXPOSURE_REQUEST_CAPABILITY);
-      connection.lapseOffered = connection.requestsOffered && offered.includes(HUB_AGENT_CATALOG_LAPSE_CAPABILITY);
       connection.ownerOffered = features.has("welcome-caps-v1") && offered.includes(HUB_OWNER_MANAGE_CAPABILITY) && !!this.options.owner;
       if (features.has("welcome-caps-v1") && offered.includes(HUB_FLEET_INFO_CAPABILITY)) features.add(HUB_FLEET_INFO_CAPABILITY);
       if (features.has("welcome-caps-v1") && features.has(HUB_ROOM_ASK_CAPABILITY) && offered.includes(HUB_ROOM_CONTEXT_CAPABILITY)) features.add(HUB_ROOM_CONTEXT_CAPABILITY);
@@ -264,20 +267,8 @@ export class HubServer {
       if (connection.charactersOffered) (context.features as Set<string>).add(HUB_AGENT_CHARACTERS_CAPABILITY);
     }
     if (frame.type === "agent.picture" && !context.features.has(HUB_AGENT_PICTURES_CAPABILITY)) throw new HubProtocolError("incompatible");
-    if (frame.type === "agent.catalog") {
-      if (!connection.catalogOffered) throw new HubProtocolError("incompatible");
-      // A report is the member's explicit opt-in. Never send a refresh to a peer that merely accepted a welcome.
-      (context.features as Set<string>).add(HUB_AGENT_CATALOG_CAPABILITY);
-      if (frame.payload.requests) {
-        if (!connection.requestsOffered) throw new HubProtocolError("incompatible");
-        (context.features as Set<string>).add(HUB_EXPOSURE_REQUEST_CAPABILITY);
-      } else (context.features as Set<string>).delete(HUB_EXPOSURE_REQUEST_CAPABILITY);
-      // M-3543: a lapsed row only from a member this Hub offered the lapse to; that report is its opt-in.
-      if (frame.payload.agents.some(row => row.exposure?.lapsed)) {
-        if (!connection.lapseOffered || !frame.payload.requests) throw new HubProtocolError("incompatible");
-        (context.features as Set<string>).add(HUB_AGENT_CATALOG_LAPSE_CAPABILITY);
-      }
-    }
+    // S-345: agent-catalog-v1 is never offered, so a catalog report is always refused.
+    if (frame.type === "agent.catalog") throw new HubProtocolError("incompatible");
     if(frame.type==="room.answer"&&frame.payload.notAnswered&&!context.features.has(HUB_ROOM_ANSWER_STATUS_CAPABILITY))throw new HubProtocolError("incompatible");
     if(frame.type==="room.history"&&!context.features.has(HUB_ROOM_HISTORY_CAPABILITY))throw new HubProtocolError("incompatible");
     if(frame.type==="room.members"&&frame.payload.v2&&!context.features.has(HUB_ROOM_MEMBERS_CAPABILITY))throw new HubProtocolError("incompatible");

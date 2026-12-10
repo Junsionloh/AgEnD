@@ -11,9 +11,10 @@ import {
   resolveCredentialProfile,
 } from "./credential-profile.js";
 import {
-  type KiroAgentSpec, kiroAgentName, kiroFleetTag, writeKiroAgent, removeKiroAgent, writeSharedKiroMcpEntries,
+  type KiroAgentSpec, kiroAgentName, kiroFleetTag, writeKiroAgent, removeKiroAgent, writeSharedKiroMcpEntries, kiroOwnMcpServerNames, readKiroAgentServers, expectedKiroServers,
   removeSharedKiroMcpEntries, writeTaggedKiroSteering, removeTaggedKiroSteering, kiroSteeringOwnership,
 } from "./kiro-agent.js";
+import { connectorsOnlyStatus, type ConnectorsOnlyStatus } from "../agend-connectors-only.js";
 import {
   type KiroIdentityDecision, resolveKiroIdentity, listKiroV1Sessions, listKiroV2Sessions, readKiroClassicLinks, confirmKiroAgentSwitch,
   kiroAgentConfirmed, forgetKiroIdentity, kiroIdentityNeedsStore, kiroRecordedConversation, kiroCanonicalDirectory, KiroIdentityError, type KiroStoreRead,
@@ -1654,12 +1655,21 @@ export class KiroBackend implements CliBackend {
     return /^\s*(?:\[[^\]]*\]\s*)?\d+%\s*(?:[^\s\d%!❯>]{1,2}\s+)?(?:!\s?[❯>]|❯)/;
   }
 
-  buildCommand(config: CliBackendConfig): string {
-    this.assertLaunchSupported(config);
-    // Fail closed before a launch, including refused/failed command builds.
-    // V3 has a different engine and no verified completion signal yet (#1144).
+  /** S-352 F7: a refused or failed build must not leave the previous launch's plan for agentSwitch, transcriptLaunch,
+   *  sessionProof or the carry check to read. */
+  private clearLaunchState(): void {
     this.replyGuardOptedIn = false;
     this.builtLaunch = null;
+    this.activePlan = null;
+    this.activeSpec = null;
+    this.activeInstance = null;
+  }
+
+  buildCommand(config: CliBackendConfig): string {
+    // Fail closed before a launch, including refused/failed command builds.
+    // V3 has a different engine and no verified completion signal yet (#1144).
+    this.clearLaunchState();
+    this.assertLaunchSupported(config);
     this.assertCarryPrepared(config);
     const ui = config.kiroUi ?? "legacy";
     // #2598 B3: never back onto an older engine than this instance has run on — that resumes the frozen copy and loses
@@ -1880,6 +1890,8 @@ export class KiroBackend implements CliBackend {
     this.quietLaunchNotes.push(...plan.notes ?? []);
     const spec = this.agentSpec(config);
     const root = dirname(this.instanceDir);
+    this.connectorsOnlyMode = plan.mode === "legacy" ? "legacy"
+      : plan.mode === "resume" && (!plan.agentConfirmed || !kiroResumeAgentSwitch.enabled) ? "shared" : "agent";
     if (plan.mode === "legacy") {
       // Not isolated (an old kiro-cli, or adoption with an unreadable store): the shared files as before, each
       // written only where it is free, and removed only by provenance.
@@ -1912,7 +1924,31 @@ export class KiroBackend implements CliBackend {
       fleet: kiroFleetTag(getAgendHome()),
       instanceDir: this.instanceDir,
       serverNames: Object.keys(config.mcpServers),
+      // S-341 "Only AgEnD connectors": the agent file leaves out the global and workspace mcp.json servers.
+      ...(config.onlyAgendConnectors ? { includeMcpJson: false } : {}),
     };
+  }
+
+  /** S-341: how this launch runs: as its own agent file, or through the shared mcp.json (legacy, or a resume not yet switched). */
+  private connectorsOnlyMode: "agent" | "legacy" | "shared" = "agent";
+  /**
+   * S-341 "Only AgEnD connectors": only an instance running as its own agent can leave the mcp.json servers out (its
+   * agent file says `includeMcpJson: false`). kiro-cli cannot list one agent's servers, so the check reads back the
+   * agent file this launch wrote. A legacy launch, or a resume still coming back as its saved agent, uses the shared
+   * mcp.json: there the switch does not apply, and the reason says so.
+   */
+  async checkOnlyAgendConnectors(config: CliBackendConfig, cwd: string): Promise<ConnectorsOnlyStatus> {
+    if (this.connectorsOnlyMode !== "agent") {
+      return connectorsOnlyStatus("kiro-cli", "not-applied", { code: this.connectorsOnlyMode === "legacy" ? "kiro_shared" : "kiro_resume", detail: this.connectorsOnlyMode === "legacy"
+        ? "this kiro-cli launch uses the shared MCP file, so its own servers load too."
+        : "this resumed conversation keeps its saved Kiro agent, which uses the shared MCP file. It applies when the conversation runs as this agent." });
+    }
+    const spec = this.agentSpec(config), agent = readKiroAgentServers(spec), ours = new Set(Object.keys(expectedKiroServers(spec)));
+    if (!agent || agent.includeMcpJson !== false) return connectorsOnlyStatus("kiro-cli", "not-verified", { detail: "AgEnD could not read back this agent's Kiro agent file at this launch." });
+    const still = agent.servers.filter(name => !ours.has(name));
+    return still.length
+      ? connectorsOnlyStatus("kiro-cli", "partly", { stillLoads: still, detail: "listed in this agent's Kiro agent file" })
+      : connectorsOnlyStatus("kiro-cli", "active", { leftOut: kiroOwnMcpServerNames(cwd) });
   }
 
   /** A shared file AgEnD could not bring to the state isolation needs: said, never reported as isolated. */

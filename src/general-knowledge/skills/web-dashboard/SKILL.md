@@ -216,7 +216,8 @@ only acknowledges ("OK", "thanks") with an emoji under the person's bubble inste
 reload, also on the message's Discord/Telegram copy when the fleet posted one; it counts as the turn's answer.
 
 **Files.** 📎, drag and drop ("Drop files to attach them") or paste. Up to 5 files, 50 MB each, 100 MB per message
-(`web.upload_max_file_mb` / `web.upload_max_total_mb`, 1–500; over a public link at most 95 MB per file). The type is
+(`web.upload_max_file_mb` / `web.upload_max_total_mb`, 1–500, in **Settings → Web dashboard → Chat uploads**; over a public
+link at most 95 MB per file; lowering asks first, as files already in the chat above it may stop opening). The type is
 read from the bytes: PNG/JPEG/GIF/WebP are photos, PDF a document, UTF-8 a text file; anything else (archives,
 binaries, `.html`/`.svg` and other markup) is stored as **download-only**. The agent receives the path in its
 workspace `inbox/`; an unused upload is deleted after 30 minutes.
@@ -602,10 +603,14 @@ as the host's own words, shown as a host-drawn line). An interaction needs a rea
 other agents, Hub questions, the ordinary chat and other people's turns get `no_lease`. 3 accepted actions a turn; 6
 calls a minute and 12 reads a minute per agent, refusals counted; the person's messages and interactions there 12 a
 minute. A long action runs on the host's timer with a host-drawn **Cancel**; its end starts no turn. The chip over the
-scene expands to the exact state text the agent read; state kept between visits has **Reset**. A scene may draw its
+scene expands to the exact state text the agent read; state kept between visits has **Reset**. The stage's bar has three views: **Normal**, **Focus** (the scene fills the Fleet panel; the scene list, settings, intro and Fleet bars hide) and **Full screen** (only the scene; Esc or Normal leaves it; offered only where the browser allows full screen). Switching never reloads the scene. A scene may draw its
 pictures from a **pack set** (`GET`/`POST /ui/office-pack-sets`, `DELETE /ui/office-pack-sets/<id>`: one shared pack
-plus per-student packs at saved versions, checked when saved and on every use — a replaced member's files are
-unavailable). Each action is in the Log (agent, scene sha256, action, arguments — never the state). Removing a person
+plus per-character packs at saved versions, checked when saved and on every use — a replaced member's files are
+unavailable; a set that is no longer ok has **Use the current versions**, `GET`/`POST /ui/office-pack-sets/<id>/repin`,
+which names the members whose pack was replaced and re-pins them only when you confirm those exact versions, checked as
+a save is; a deleted member cannot be re-pinned and stays). A scene's own **Agent signals** switch (off by default) lets
+it hear when the agents in its room messaged each other (`traffic`) and when one was talked to or answered (`heard` /
+`answered`): names and times only, never what was said, and never a hidden agent. Each action is in the Log (agent, scene sha256, action, arguments — never the state). Removing a person
 from a connection's allowed users or their guest grant deletes their scenes and saved state.
 
 The Office fills the Fleet panel and moves like the Canvas (#2540): drag to pan, the wheel or a pinch to zoom,
@@ -933,13 +938,17 @@ chosen) and **Reasoning effort** under the model (「推理強度」; **Model de
 | General topic (fleet dispatcher) | `general_topic` | AgEnD |
 | Status emojis (Received, Queued, Processing, Delivered, Failed, …) | `status_emojis` | agent |
 
-**Runtime** (alpha; Windows computers, #2936/#2953) — **Use this PC's Windows CLIs** (`runtimes.windows_cli`), **Allow
-other Windows PCs to pair** (`runtimes.remote_runtime`), **Agents at once on each Windows PC** (1–16, default 4);
-**Connect a computer** shows a one-time PowerShell install command (15 minutes, one use; treat it like a password) and,
+**Runtime** (alpha; Windows computers, #2936/#2953) — **Use this PC's Windows CLIs** (`runtimes.windows_cli`) is first on
+the page (all this computer's own Windows needs; then **This PC → Detect again**); **Runtime policies** hold **Allow
+other Windows PCs to pair** (`runtimes.remote_runtime`) and **Agents at once on each Windows PC** (1–16, default 4);
+**Connect a computer** (for another Windows PC; over a public or named link it says to use this computer's dashboard) shows a one-time PowerShell install command (15 minutes, one use; treat it like a password) and,
 under **Manual options**, a pairing code. Each computer: its CLIs (**Install a CLI**, **Update to *version***, only while
-that PC's owner allowed it there), its accounts, and its update status. See docs/remote-runtime.md. **This PC → Detect again** needs AgEnD on Windows or WSL with interop; elsewhere it says why and what to do (pair a computer, turn interop on, mount `/mnt/c`).
+that PC's owner allowed it there), its accounts, and its update status. See docs/remote-runtime.md. **This PC → Detect again** needs AgEnD on Windows or WSL with interop; elsewhere it says why and what to do (pair a computer, turn interop on, mount `/mnt/c`). If detection fails, the card shows the reason and keeps the last list when one is available.
+If AgEnD refuses to create a persistent local Windows Agent because another Windows account can modify the folder where it keeps the Agent's files, leave the permissions in place and choose **Run once per message (default)** or use WSL.
 
 **Notifications → Host monitoring** (「主機監測」): **Monitor this computer** and **Include agent footprint** are off by default; off is explicitly saved as false. On a supported computer, **View host health** opens Fleet → Host health. Sampling runs every 30–60 seconds; local history is capped at 64 MiB. It uses a background history worker; memory and write costs vary by computer. Agent footprint is a separate opt-in: one bounded process snapshot per minute. The administrator page shows CPU as a share of total computer capacity, descendant RSS estimates, known output-file sizes, and shared service overhead separately. Workspaces are not scanned. Turning monitoring off asks before deleting its history, then waits for physical close and cleanup; a failed cleanup is not a clean Off state. Off starts no monitoring collector, timer, worker or history file.
+
+**Notifications → This computer's clock** (「這台電腦的時鐘」; Linux and WSL, on this computer's own dashboard only, shown whether or not monitoring is on): Automatic time sync on/off, and how far the clock is from the Hub (while connected) and, on WSL, from Windows. **Sync time now** (「立即校時」) is a confirmed change that runs `hwclock -s` on WSL (on other Linux, restarts systemd-timesyncd when it is the active time service, else `hwclock -s`), offered only when AgEnD runs as root or with CAP_SYS_TIME; otherwise the row shows the `sudo` command to copy. It shows the offsets before and after, and each sync goes to the event log.
 
 Under **Host alert settings → Resource → Memory**, **Alert only at critical** (「只在嚴重時警示」) defaults on for a new macOS memory rule and off on Linux/WSL. An explicitly saved choice wins; an older saved memory rule without this option keeps it off. Turn it on to suppress Elevated warnings; Critical still needs its usual one-minute hold and Normal still needs two minutes to recover. Applying it retires an existing Elevated warning and its queued notice without sending a recovery message; an existing Critical incident stays open until normal recovery. The choice is saved with that memory rule in the separate alert-settings sidecar, not fleet.yaml. It changes alerts, not memory collection or the computer's pressure state. Reading the page does not rewrite saved rules. Saved rules also apply next time monitoring starts.
 
@@ -1005,7 +1014,7 @@ Alpha (#3570): the section opens on an **overview** — who is signed in (sign a
 Shown read-only ("Set in fleet.yaml"): `web.allowed_hosts`, `view_access`, `preview`, `preview_port`,
 `preview_origin`, `preview_on_public_link`, `usage_panel`, `search` (`retention_days`: unset and 0 = no age limit,
 300,000-row cap), `provider_secrets`, `upload_max_file_mb`,
-`upload_max_total_mb`, `web_terminal.bind`, `web_terminal.tunnel`.
+`upload_max_total_mb` (changed in Web dashboard → Chat uploads), `web_terminal.bind`, `web_terminal.tunnel`.
 
 **Advanced** — on top, **Version and update** (「版本與更新」): **Current version**, **Update line**, **Latest**,
 **Last checked**, **Check for updates**, the update card with its buttons, **Updates on this machine**, **Don't update

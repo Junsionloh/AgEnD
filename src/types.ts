@@ -162,6 +162,8 @@ export interface InstanceConfig {
   /** Which channel adapter this instance is bound to (matches channel `id` field). Used for multi-channel general routing. */
   channel_id?: string;
   general_topic?: boolean;
+  /** M-4283 (H2): the agent whose deploy_template made this instance. Written only by deploy_template, never from tool args. */
+  deployed_by?: string;
   restart_policy: {
     max_retries: number;
     backoff: "exponential" | "linear";
@@ -191,6 +193,23 @@ export interface InstanceConfig {
    * fleet default's, else "general" for a General, else "worker".
    */
   tool_set?: string;
+  /**
+   * AgEnD connectors (docs/design/agend-connector.md §4.1): ids from the fleet's `mcp_servers` this agent uses through
+   * AgEnD. Unset: the fleet default's (`defaults.mcp_servers`); `[]` uses none. Read at launch (an agent restart).
+   */
+  mcp_servers?: string[];
+  /**
+   * S-341 "Only AgEnD connectors" (docs/design/agend-connector.md §4.1, C23): the agent's CLI loads AgEnD's connector
+   * and none of its own MCP servers, where its backend can do so and AgEnD has checked it at launch. All or nothing: a
+   * working-directory server kept in the CLI (C24) is left out too. Written true for agents created from S-341 on;
+   * unset (an existing agent) is off. Read at launch (an agent restart).
+   */
+  only_agend_connectors?: boolean;
+  /**
+   * S-339, C7 (docs/design/agend-connector.md §11): whether this agent may use its MCP servers while it answers a Hub
+   * question for someone it is shared with. Unset or false: off (the administrator's token is not usable by a Hub asker).
+   */
+  mcp_servers_in_hub_answers?: boolean;
   /**
    * Tool-progress detail shown in the channel processing bubble.
    * "standard" shows semantic labels with no shell arguments;
@@ -717,6 +736,12 @@ export interface FleetConfig {
    * `pause` days are 0 (Sunday) through 6. `pin` set means nothing is offered. `maxIdleWait` is hours (default 24).
    */
   updates?: import("./update-settings.js").UpdatesSettings;
+  /**
+   * AgEnD connectors (S-338, docs/design/agend-connector.md §4.1): MCP servers an administrator set up once, keyed by
+   * id. Definitions and the names of their secrets only; secret values live in the gateway's own secret file
+   * (connector-secrets.ts), never here.
+   */
+  mcp_servers?: Record<string, import("./connector-registry.js").ConnectorServerConfig>;
 }
 
 /**

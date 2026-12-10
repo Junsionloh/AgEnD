@@ -1,4 +1,5 @@
 import { WebSocketServer } from "ws";
+import { parseHubWebAliases, HubWebAliasError } from "../web-aliases.js";
 import { RUNTIME_CONNECT_PATH, RUNTIME_ENROLL_HELLO_PATH, RUNTIME_ENROLL_PATH, RUNTIME_ROTATE_PATH, PERSONAL_AGENT_RETIRED, PERSONAL_AGENT_RETIRED_MESSAGE } from "../../runtime-protocol.js";
 import { freezeRetiredPersonalExposures } from "../personal/retirement.js";
 import { HUB_SHARING_WAIT_CAPABILITY } from "../sharing-wait-model.js";
@@ -15,7 +16,7 @@ import {HUB_ROOM_MEMBERS_CAPABILITY} from "../room-members-model.js";
 import {HUB_ROOM_BRIEF_CAPABILITY} from "../room-brief-model.js";
 import {HUB_AGENT_INTRO_CAPABILITY} from "../agent-intro-model.js";
 import { HUB_AGENT_CHARACTERS_CAPABILITY, HUB_AGENT_PICTURES_CAPABILITY } from "../agent-pictures-model.js";
-import { HUB_AGENT_CATALOG_CAPABILITY, HUB_AGENT_CATALOG_LAPSE_CAPABILITY, HUB_EXPOSURE_REQUEST_CAPABILITY } from "../agent-catalog-model.js";
+import { clearStaleAgentCatalogs } from "../agent-catalog.js";
 import {HUB_PERSONAL_AGENTS_MIGRATION} from "../personal/schema.js";
 import { HUB_ROOM_MENTION_FEEDBACK_CAPABILITY } from "../room-mention-feedback-model.js";
 import {hubRoleMigrationsForState} from "../roles/migrations.js";
@@ -163,7 +164,7 @@ export interface HubHttpDeps {
   /** Private physical response ownership only; the directory route must independently prove the actor and operation. */
   directoryResponse?: { capture(req: IncomingMessage, res: ServerResponse, current: () => boolean): HubDirectoryResponse };
   preview?: Readonly<HubPreviewView>;
-  config: Readonly<{ hubId: string; name: string; memberOrigin: string; webOrigin: string; administrator: PersonKey; loginWithEmail?: boolean }>;
+  config: Readonly<{ hubId: string; name: string; memberOrigin: string; webOrigin: string; webAliases?: readonly string[]; administrator: PersonKey; loginWithEmail?: boolean }>;
   /** M-2682: Hub Administration → This Hub — what it is (read-only) and, with the host's writer, its rename. */
   hubSettings?: Readonly<{ info: Readonly<{ hubId: string; memberSpkiSha256: string; issuerKeyId: string; version: string | null; coexistence?: string | null }>; writer?: HubSettingsWriter }>;
   selfUpdate?: import("../self-update-api.js").HubSelfUpdateHost;
@@ -181,8 +182,6 @@ export interface HubHttp {
   memberClosed?(fleetId: string): void;
   memberConnected?(link: HubLinkContext): void;
   memberReady?(link: HubLinkContext): void;
-  readonly agentCatalogV1?: true;
-  readonly exposureRequestsV1?: true;
   readonly roomAskerIdentityV1?: true;
   /** M-4183 S-317: owner-manage-v1 (absent on an older entry: the Hub then never offers it). */
   owner?(request: HubOwnerRequest, link: HubLinkContext): Promise<HubOwnerOutcome>;
@@ -247,6 +246,8 @@ interface ServerSettings {
   hubId: string;
   name: string;
   webOrigin: string;
+  /** M-4300: hub.webAliases, parsed (empty when absent). */
+  webAliases: string[];
   memberOrigin: string;
   memberListen: { host: string; port: number };
   webListen: { host: string; port: number };
@@ -285,10 +286,14 @@ export function settingsOf(cfg: Record<string, unknown>): ServerSettings {
   if (typeof directory.bindPasswordRef !== "string") throw new HubStateError("hub-unsealed", "hub.directory.bindPasswordRef is missing");
   const webListen = listen(cfg.webListen, "webListen"), memberListen = listen(cfg.memberListen, "memberListen");
   const preview = hubPreviewSettings({ web: cfg.web, webOrigin: cfg.webOrigin as string, memberOrigin: cfg.memberOrigin as string, webListen, memberListen });
+  let webAliases: string[];
+  try { webAliases = parseHubWebAliases(cfg.webAliases, cfg.webOrigin as string, cfg.memberOrigin as string, preview?.origin ?? null); }
+  catch (err) { throw new HubStateError("hub-unsealed", err instanceof HubWebAliasError ? err.message : "hub.webAliases is invalid"); }
   return {
     hubId: cfg.hubId as string,
     name: typeof cfg.name === "string" ? cfg.name : "",   // "" = no name: the plain brand
     webOrigin: cfg.webOrigin as string,
+    webAliases,
     memberOrigin: cfg.memberOrigin as string,
     memberListen,
     webListen,
@@ -556,6 +561,16 @@ export function createHubServerFactory(options: HubServerFactoryOptions) {
             ...(resource.kind === "fleet" ? { fleetId: resource.id } : resource.kind === "exposure" ? { exposureId: resource.id } : {}) }, state => { state.revocationVersion++; });
         }, refreshAuthorization: () => memberServer?.refreshAuthorization() });
       teardown.add("group authorization", () => groups.close());
+      // M-4227: records the group-permissions switch-off suspended before this fix are restored once, before members connect.
+      try {
+        const repaired = groups.repairSwitchedOff();
+        if (repaired > 0) options.log("info", "Hub group permissions: restored records the switch-off had paused", { count: repaired });
+      } catch (error) { options.log("warn", "Hub group permissions: switch-off repair skipped", { error: error instanceof Error ? error.message : String(error) }); }
+      // S-345: no member reports an agent catalog any more; rows from an earlier build must not drive intros or looks.
+      try {
+        const cleared = clearStaleAgentCatalogs(db);
+        if (cleared > 0) options.log("info", "Hub agent catalogs: cleared rows from an earlier version", { count: cleared });
+      } catch (error) { options.log("warn", "Hub agent catalogs: clearing skipped", { error: error instanceof Error ? error.message : String(error) }); }
       const retention = createHubRetentionControl({ db, hubId: settings.hubId, audit, current: live, now });
       const pairingNotices = new HubPairingNotices({ db, store, administrator: settings.administrator, directory, audit,
         current: live, now, transport: () => memberServer, directoryReads });
@@ -700,7 +715,7 @@ export function createHubServerFactory(options: HubServerFactoryOptions) {
           return responseListener.capture(req, res, () => proof() === true && live());
         } }) } : {}),
         preview: hubPreviewView(settings.webOrigin, settings.preview, previewBoot),
-        config: Object.freeze({ hubId: settings.hubId, name: settings.name, memberOrigin: settings.memberOrigin, webOrigin: settings.webOrigin, administrator: Object.freeze({ ...settings.administrator }),
+        config: Object.freeze({ hubId: settings.hubId, name: settings.name, memberOrigin: settings.memberOrigin, webOrigin: settings.webOrigin, webAliases: Object.freeze([...settings.webAliases]), administrator: Object.freeze({ ...settings.administrator }),
           // AD sign-in accepts exact UPN/mail aliases as well as its configured account name.
           ...(resolvedDirectory.profile === "ad" ? { loginWithEmail: true } : {}) }),
         hubSettings: Object.freeze({ info: Object.freeze({ hubId: identity.hubId, memberSpkiSha256: identity.spkiSha256, issuerKeyId: identity.issuerKeyId, version: options.version ?? null,
@@ -737,7 +752,7 @@ export function createHubServerFactory(options: HubServerFactoryOptions) {
         return { fleetId, ...(fleet?.label ? { fleet: fleet.label } : {}), ...(login ? { owner: login } : {}) };
       };
       memberServer = new HubServer({
-        home: options.home,
+        home: options.home, now,
         displayName: settings.name,
         hubId: settings.hubId,
         memberOrigin: settings.memberOrigin,
@@ -839,7 +854,7 @@ export function createHubServerFactory(options: HubServerFactoryOptions) {
             directoryBarrier.assertCurrent();
             if (settings.preview) {
               const server = createHttpsServer({ ...browserCertificate.material(), minVersion: "TLSv1.2" },
-                createHubPreviewHandler(settings.preview, settings.webOrigin, previewBoot, live));
+                createHubPreviewHandler(settings.preview, settings.webOrigin, previewBoot, live, settings.webAliases));
               preview = server;
               teardown.add("the Hub preview listener", () => {
                 server.closeAllConnections?.();
@@ -960,6 +975,6 @@ export type HubServerFactory = ReturnType<typeof createHubServerFactory>;
 export type { HubPerson };
 
 /** The member-link features this Hub offers (exported so M-3125's negotiation test uses the real list, Fable #3925). */
-export function hubLinkCapabilities(http: { roomAskerIdentityV1?: true; memberConnected?: unknown; memberReady?: unknown; agentCatalogV1?: true; exposureRequestsV1?: true; agentIntroV1?:true; agentPicturesV1?: true; agentCharactersV1?: true; ownerManageV1?: true; features?: readonly string[] }): string[] {
-  return [HUB_NO_REPLY_RECEIPT_CAPABILITY, HUB_SHARING_WAIT_CAPABILITY, HUB_QUESTION_CLOSE_CAPABILITY, ...HUB_OPTIONAL_CAPABILITIES, ...(http.features?.includes(HUB_PAIRING_NOTICE_REVIEW_CAPABILITY) ? [HUB_PAIRING_NOTICE_REVIEW_CAPABILITY] : []), ...(http.agentIntroV1 ? [HUB_AGENT_INTRO_CAPABILITY] : []), ...(http.agentPicturesV1 ? [HUB_AGENT_PICTURES_CAPABILITY,...(http.agentCharactersV1?[HUB_AGENT_CHARACTERS_CAPABILITY]:[])] : []), ...(http.agentCatalogV1 ? [HUB_AGENT_CATALOG_CAPABILITY, ...(http.exposureRequestsV1 ? [HUB_EXPOSURE_REQUEST_CAPABILITY, HUB_AGENT_CATALOG_LAPSE_CAPABILITY] : [])] : []), ...(http.features?.includes("personal-agents-v1") ? [HUB_ROOM_MENTION_FEEDBACK_CAPABILITY] : []), ...(http.features?.includes(HUB_FLEET_UPDATE_CAPABILITY) ? [HUB_FLEET_UPDATE_CAPABILITY] : []), HUB_ASKER_NAME_CAPABILITY, ...(http.features?.includes(HUB_DIRECT_POST_CAPABILITY)?[HUB_DIRECT_POST_CAPABILITY]:[]), ...(http.memberConnected ? [HUB_FLEET_INFO_CAPABILITY] : []), ...(http.memberReady ? [HUB_RECOMMENDATION_CAPABILITY] : []), ...(http.features?.includes(HUB_ROOM_ASK_CAPABILITY) ? [HUB_ROOM_ASK_CAPABILITY,...(http.roomAskerIdentityV1?[HUB_ROOM_ASKER_IDENTITY_CAPABILITY]:[]),...(http.features.includes(HUB_ROOM_ANSWER_STATUS_CAPABILITY)?[HUB_ROOM_ANSWER_STATUS_CAPABILITY]:[]),...(http.features.includes(HUB_ROOM_REACT_ACK_CAPABILITY)?[HUB_ROOM_REACT_ACK_CAPABILITY]:[]), ...(http.features.includes(HUB_ROOM_CONTEXT_CAPABILITY) ? [HUB_ROOM_CONTEXT_CAPABILITY,...(http.features.includes(HUB_ROOM_BRIEF_CAPABILITY)?[HUB_ROOM_BRIEF_CAPABILITY]:[])] : []), ...(http.features.includes(HUB_ROOM_POST_CAPABILITY) ? [HUB_ROOM_POST_CAPABILITY,...(http.features.includes(HUB_ROOM_MEMBERS_CAPABILITY)?[HUB_ROOM_MEMBERS_CAPABILITY]:[]),...(http.features.includes(HUB_ROOM_HISTORY_CAPABILITY)?[HUB_ROOM_HISTORY_CAPABILITY]:[])] : [])] : []), ...(http.ownerManageV1 ? [HUB_OWNER_MANAGE_CAPABILITY] : []), HUB_RESTART_NOTICE_CAPABILITY];
+export function hubLinkCapabilities(http: { roomAskerIdentityV1?: true; memberConnected?: unknown; memberReady?: unknown; agentIntroV1?:true; agentPicturesV1?: true; agentCharactersV1?: true; ownerManageV1?: true; features?: readonly string[] }): string[] {
+  return [HUB_NO_REPLY_RECEIPT_CAPABILITY, HUB_SHARING_WAIT_CAPABILITY, HUB_QUESTION_CLOSE_CAPABILITY, ...HUB_OPTIONAL_CAPABILITIES, ...(http.features?.includes(HUB_PAIRING_NOTICE_REVIEW_CAPABILITY) ? [HUB_PAIRING_NOTICE_REVIEW_CAPABILITY] : []), ...(http.agentIntroV1 ? [HUB_AGENT_INTRO_CAPABILITY] : []), ...(http.agentPicturesV1 ? [HUB_AGENT_PICTURES_CAPABILITY,...(http.agentCharactersV1?[HUB_AGENT_CHARACTERS_CAPABILITY]:[])] : []), ...(http.features?.includes("personal-agents-v1") ? [HUB_ROOM_MENTION_FEEDBACK_CAPABILITY] : []), ...(http.features?.includes(HUB_FLEET_UPDATE_CAPABILITY) ? [HUB_FLEET_UPDATE_CAPABILITY] : []), HUB_ASKER_NAME_CAPABILITY, ...(http.features?.includes(HUB_DIRECT_POST_CAPABILITY)?[HUB_DIRECT_POST_CAPABILITY]:[]), ...(http.memberConnected ? [HUB_FLEET_INFO_CAPABILITY] : []), ...(http.memberReady ? [HUB_RECOMMENDATION_CAPABILITY] : []), ...(http.features?.includes(HUB_ROOM_ASK_CAPABILITY) ? [HUB_ROOM_ASK_CAPABILITY,...(http.roomAskerIdentityV1?[HUB_ROOM_ASKER_IDENTITY_CAPABILITY]:[]),...(http.features.includes(HUB_ROOM_ANSWER_STATUS_CAPABILITY)?[HUB_ROOM_ANSWER_STATUS_CAPABILITY]:[]),...(http.features.includes(HUB_ROOM_REACT_ACK_CAPABILITY)?[HUB_ROOM_REACT_ACK_CAPABILITY]:[]), ...(http.features.includes(HUB_ROOM_CONTEXT_CAPABILITY) ? [HUB_ROOM_CONTEXT_CAPABILITY,...(http.features.includes(HUB_ROOM_BRIEF_CAPABILITY)?[HUB_ROOM_BRIEF_CAPABILITY]:[])] : []), ...(http.features.includes(HUB_ROOM_POST_CAPABILITY) ? [HUB_ROOM_POST_CAPABILITY,...(http.features.includes(HUB_ROOM_MEMBERS_CAPABILITY)?[HUB_ROOM_MEMBERS_CAPABILITY]:[]),...(http.features.includes(HUB_ROOM_HISTORY_CAPABILITY)?[HUB_ROOM_HISTORY_CAPABILITY]:[])] : [])] : []), ...(http.ownerManageV1 ? [HUB_OWNER_MANAGE_CAPABILITY] : []), HUB_RESTART_NOTICE_CAPABILITY];
 }
