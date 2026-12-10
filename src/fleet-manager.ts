@@ -507,7 +507,7 @@ import { redactSecrets } from "./tool-progress.js";
 import { idleGateTimeoutLog } from "./idle-gate-log.js";
 import { DEFAULT_STUCK_TIMEOUT_MS, readLastInboundAt, type Daemon, type OwnSwitchOutcome } from "./daemon.js";
 import type { InstanceRunner } from "./adapters/types.js";
-import { cancelRunner, capabilitiesOf, processStatusOf, requestContextTmuxRunner } from "./adapters/registry.js";
+import { cancelRunner, capabilitiesOf, processStatusOf, requestContextTmuxRunner, requestContextTmuxRunnerOrSkip } from "./adapters/registry.js";
 import { CODEX_INLINE_MODEL_MIN, codexModelCommand } from "./backend/codex-model-switch.js";
 import { CLI_RUNTIME_SWITCH, type CliSwitchWant } from "./backend/cli-runtime-switch.js";
 import { readKiroLedger } from "./backend/kiro-engine-ledger.js";
@@ -1767,7 +1767,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         &&requestContextDigest([...new Set([...Object.keys(this.fleetConfig?.instances??{}),...(this.classicChannels?.getAll()??[]).map(room=>room.instanceName)])].sort())===requestContextDigest(names);
       const baseReady=()=>owned()&&first.fence.current()&&connection.current()&&relaunch!.ready()&&factory!.current()&&inventory!.current()
         &&sameRoster()&&durableDrained();
-      const candidates=relaunch.owners(),readHelpers=()=>captureRequestContextHelpers(candidates,name=>requestContextTmuxRunner(this.daemons.get(name)));
+      const candidates=relaunch.owners(),readHelpers=()=>captureRequestContextHelpers(candidates,name=>requestContextTmuxRunnerOrSkip(this.daemons.get(name)));
       let helpers=readHelpers(),peersReady=transportsReady();const helperDeadline=performance.now()+30_000;
       while(!helpers.ready||!peersReady){
         if(!baseReady()||!offer.current()||execution&&!execution.current()||performance.now()>=helperDeadline)
@@ -8923,7 +8923,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         if(row.pendingCalls||row.responseWaiters)why.push("tool-calls");
         if(row.queuedInputs||pending)why.push("queued-input");
         const holds=row.observation.processStatus!=="running"||row.observation.executionState!=="idle"||row.pendingCalls||row.responseWaiters||row.queuedInputs||row.transcriptOpen||row.starting||row.stopping||pending;
-        if(holds){reasons.set(name,why);held.set(name,{daemon:requestContextTmuxRunner(daemon),pending});}return holds;}).map(([name])=>name);
+        if(holds){reasons.set(name,why);const tmux=requestContextTmuxRunnerOrSkip(daemon);if(tmux)held.set(name,{daemon:tmux,pending});}return holds;}).map(([name])=>name);
       for(const row of WindowsAgents.requestContextOwnersOnDisk(this.dataDir)){
         const daemon=row.instance?this.daemons.get(row.instance):undefined;
         // An owned idle persistent pane participates in the controlled relaunch. An exec or cold orphan does not.
@@ -9022,7 +9022,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private requestContextOwnersReady():boolean {
     try{
       const factory=this.requestContextFactoryOwner,box=this.deliveryOutbox;if(!factory?.current()||!box)return false;
-      for(const [name,daemon]of this.daemons)if(!factory.bound(name,requestContextTmuxRunner(daemon))||daemon.requestContextHelperReadiness()?.ready!==true)return false;
+      for(const [name,runner]of this.daemons){const daemon=requestContextTmuxRunnerOrSkip(runner);if(!daemon)continue;if(!factory.bound(name,daemon)||daemon.requestContextHelperReadiness()?.ready!==true)return false;}
       const names=[...new Set([...Object.keys(this.fleetConfig?.instances??{}),...(this.classicChannels?.getAll()??[]).map(row=>row.instanceName)])];
       return names.every(name=>box.requestContextWork.read(name)?.incarnation===this.contactGeneration(name));
     }catch{return false;}
@@ -9142,7 +9142,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const modes=this.requestContextModes;if(!modes?.current()||!current())throw Error("stale");
     const nativeStops=this.fleetWindowsRuntime?.requestContextStops(root)??[],owners:Array<()=>boolean>=[];
     for(const stop of nativeStops){if(!current())throw Error("stale");actor.execution!.mutate(()=>stop.stop(current));}
-    for(const [name,daemon]of [...this.daemons]){const snapshot=daemon.requestContextTurnSnapshot();if(snapshot?.context.ref.rootContextId!==root)continue;
+    for(const [name,runner]of [...this.daemons]){const daemon=requestContextTmuxRunnerOrSkip(runner);if(!daemon)continue;const snapshot=daemon.requestContextTurnSnapshot();if(snapshot?.context.ref.rootContextId!==root)continue;
       const owner=daemon.captureRequestContextOwner();if(!owner||requestContextDigest(owner)!==requestContextDigest(snapshot.owner))throw Error("Request root owner changed");
       const retirement=await daemon.captureRequestContextRetirement();if(!current()||this.daemons.get(name)!==daemon)throw Error("stale");
       if(retirement.daemonBootId!==owner.daemonBootId||retirement.spawnGeneration!==owner.spawnGeneration||retirement.launchFenceEpoch!==owner.launchFenceEpoch)throw Error("Request launch owner changed");
@@ -9152,7 +9152,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         advance?.(before,after);if(!current()||!sameTurn())throw Error("Request root turn changed");
       }));if(!current()||!await retirement.retired())throw Error("unavailable");
       // The future-start factory keeps the stored work/context; it removes only this positively retired live owner.
-      if(!this.requestContextRetireOwner)throw Error("unavailable");await this.requestContextRetireOwner(name,requestContextTmuxRunner(daemon),retirement.retired);
+      if(!this.requestContextRetireOwner)throw Error("unavailable");await this.requestContextRetireOwner(name,daemon,retirement.retired);
       // C's identity has been disposed. Only the pre-stop physical receipt can
       // keep its own positive retirement current; a replacement is never adopted.
       owners.push(()=>!this.daemons.has(name)&&retirement.retiredCurrent());
