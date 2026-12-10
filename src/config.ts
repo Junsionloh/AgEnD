@@ -250,7 +250,7 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
     const problem = cliAdapterProblem(value, backend);
     if (problem) throw new Error(`${where}.cli_adapter: ${problem}`);
   }
-  // …and a Windows runtime agent takes neither adapter key (its native_adapter is how it runs).
+  // …and a Windows runtime agent takes no adapter key (its native_adapter is how it runs).
   for (const [n, i] of Object.entries(parsed.instances ?? {})) {
     const windows = i?.runtime === "windows" ? windowsAdapterProblem(i) : null;
     if (windows) throw new Error(`instances.${n}.${windows.key}: ${windows.message}`);

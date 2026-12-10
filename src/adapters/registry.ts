@@ -1,4 +1,4 @@
-import type { AdapterCapabilities, CliAdapter, InstanceRunner, TmuxRunner } from "./types.js";
+import type { AdapterCapabilities, AdapterHealth, CliAdapter, InstanceRunner, TmuxRunner } from "./types.js";
 import { tmuxCapabilities } from "./tmux-adapter.js";
 
 /** The adapter each runner was built by. Weak: a runner that is dropped takes its entry with it. */
@@ -31,13 +31,20 @@ export function cancelRunner(runner: InstanceRunner): Promise<void> {
   return adapter ? adapter.cancel() : runner.sendEscape();
 }
 
+/** Whether the instance's CLI process runs, asked of its adapter (the daemon's own process state when none is bound). */
+export function processStatusOf(runner: InstanceRunner): AdapterHealth["process"] {
+  const adapter = adapters.get(runner);
+  return adapter ? adapter.health().process : runner.getProcessStatus();
+}
+
 /**
  * The tmux runner behind `runner`, for the request-context code that owns a tmux launch (activation, relaunch, retirement, Hub reply
- * inputs). An ACP runner is never one: it throws instead of letting a Daemon-only call reach it. Those paths are unreachable for an ACP
- * runner in practice (its `captureRequestContextIdle` is null, so activation refuses while one runs, and a start with request context
- * installed is refused); this is the backstop that keeps it a refusal rather than a TypeError.
+ * inputs). A runner another adapter built is never one: it throws instead of letting a Daemon-only call reach it. Those paths are
+ * unreachable for such a runner in practice (its `captureRequestContextIdle` is null, so activation refuses while one runs, and a start
+ * with request context installed is refused); this is the backstop that keeps it a refusal rather than a TypeError.
  */
 export function requestContextTmuxRunner<T extends InstanceRunner | undefined>(runner: T): T extends undefined ? TmuxRunner | undefined : TmuxRunner {
-  if (runner && adapters.get(runner)?.id === "acp") throw new Error("Request context is not available for an instance that runs over ACP");
+  const bound = runner ? adapters.get(runner) : undefined;
+  if (bound && bound.id !== "tmux") throw new Error(`Request context is not available for an instance that runs over ${bound.id}`);
   return runner as unknown as T extends undefined ? TmuxRunner | undefined : TmuxRunner;
 }

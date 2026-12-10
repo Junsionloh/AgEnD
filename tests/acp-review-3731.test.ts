@@ -186,7 +186,7 @@ describe("must-fix 1: an ACP runner never runs with fewer limits than a tmux one
     expect(await r.captureRequestContextIdle()).toBeNull();
     await expect(r.captureRequestContextRetirement()).rejects.toThrow(/unavailable/);
     expect(r.requestContextLaunchObservation()).toMatchObject({ daemonBootId: r.bootId, replacementRequired: true });
-    expect(() => requestContextTmuxRunner(r)).toThrow(/not available for an instance that runs over ACP/);
+    expect(() => requestContextTmuxRunner(r)).toThrow(/not available for an instance that runs over acp/i);
   });
 
   it("is not started under request context, nor in a restricted Classic room; a legacy room changes nothing", async () => {
