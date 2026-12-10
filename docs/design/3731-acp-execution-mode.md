@@ -74,12 +74,12 @@ It works, but it depends on a hidden `--leader` flag and on a driver hand-over t
 
 ### Phase 1 upstream: five PRs
 
-Phase 1 upstream = Phase 0 (the seam) plus `acp` for grok and agy, as five PRs against `release/2.3.5-alpha`, each based on the previous one once merged; a moved base comes in with a plain merge, never a rebase. Each PR that changes runtime behaviour (C, D, E) carries an isolated real-CLI acceptance for its head, with the grok and agy versions used.
+Phase 1 upstream = Phase 0 (the seam) plus `acp` for grok and agy, as five PRs against **`release/2.5-alpha`** (the maintainers moved ACP to the 2.5 alpha line on 12-10; `release/2.3.5-alpha` is the 2.4.x fixes line), each based on the previous one once merged; a moved base comes in with a plain merge, never a rebase. Each PR that changes runtime behaviour (C, D, E) carries an isolated real-CLI acceptance for its head, with the grok and agy versions used.
 
 | PR | Content | Must-fixes it carries |
 |---|---|---|
 | **A. The seam, no behaviour change** | `CliAdapter`, `InstanceRunner`, `TmuxAdapter`, the registry and `selectAdapter`; stop, cancel and health through the adapter; `cli_adapter` accepting only `tmux`, with the validator and the Windows refusal. Start goes through `selectAdapter` in one place before PR C. | — |
-| **B. The ACP protocol layer, not wired** | `client.ts` (JSON-RPC over stdio, no shell, the env allow-list), the frame decoder and the step reducer, the grok and agy profiles with the floor and the per-field ranges, the redacted fixtures and their tests. | 4 (ranges, fixtures) |
+| **B. The ACP protocol layer, not wired** | `client.ts` (JSON-RPC over stdio, no shell, the env allow-list), the frame decoder and the step reducer, the grok and agy profiles with the floor and the per-field ranges, the redacted fixtures and their tests — including fixtures recorded on the **current** grok and agy releases (grok 1.0.92, agy 1.5.24 and 1.5.27 at the time of writing). | 4 (ranges, fixtures) |
 | **C. The ACP runner behind `cli_adapter: acp`** | The validator accepts `acp` for grok and agy; process lifetime; resume by id and the delivery outcomes; the permission policy; `POST /ui/permission` bound to the step id; the admin-only chat card; the minimal dashboard card. | 1, 2, 5 (and 4's safe paths) |
 | **D. Web: the setting and the live feed** | The Terminal / ACP setting with its confirm-on-save and fallbacks; the live timeline and Log feed, thoughts admin-only; context % and `/status`; the "unverified version" state on the instance; the "no terminal view" wording. | 4 (dashboard state) |
 | **E. Interjecting and Send now** | `/steer` and `steer: true` for ACP targets; Ctrl+Enter; queued placement and Send now with must-fix 3's rules and the `/ui/send-now` gateway check. Separate because it changes the shared composer, `/ui/send` and the outbound queue-order rule. | 3 |
