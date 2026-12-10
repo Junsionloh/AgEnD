@@ -90,7 +90,7 @@ describe("profiles and the version gate", () => {
   it("the policy is a floor for starting, and a verified range per non-standard behaviour (#3731 review, must-fix 4), not a list", () => {
     expect([GROK_PROFILE.minVersion, AGY_PROFILE.minVersion]).toEqual(["1.0.77", "1.5.8"]);
     expect(GROK_PROFILE.verified).toMatchObject({ ownTool: { from: "1.0.77", through: "1.0.92" }, interject: { from: "1.0.92", through: "1.0.92" } });
-    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.24" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.24" } });
+    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.27" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.27" } });
     expect(Object.hasOwn(GROK_PROFILE, "supportedVersions") || Object.hasOwn(AGY_PROFILE, "supportedVersions")).toBe(false);
   });
   it("refuses a release older than the floor, saying the floor and how to upgrade, and not that it falls back to tmux", () => {
@@ -104,7 +104,7 @@ describe("profiles and the version gate", () => {
     expect(checkVersion(GROK_PROFILE, { _meta: { agentVersion: "1.0.92" } })).toEqual({ ok: true, version: "1.0.92", verified: true });
     for (const version of ["1.5.8", "1.5.9", "1.5.10", "1.5.24", "1.6.0", "2.0.0", "1.5.10-beta.1"]) {
       const v = checkVersion(AGY_PROFILE, { agentInfo: { version } });
-      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24)
+      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24–1.5.27)
       expect((v as { warning: string }).warning).toContain(version);
       expect((v as { warning: string }).warning).toMatch(/own tools ask, interjections wait in the queue/);
     }
@@ -409,11 +409,11 @@ describe("the adapter against the fake agent", () => {
   it("starts under a release outside a verified range, with one warning in the log and no refusal; one inside every range logs none", async () => {
     const warned: string[] = [];
     const log = { info() {}, error() {}, warn: (_o: object, m?: string) => { warned.push(m ?? ""); } };
-    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.25" }), logger: log });
+    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.28" }), logger: log });
     await newer.adapter.start();
-    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.25", false, "running"]);
+    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.28", false, "running"]);
     expect(newer.adapter.unverifiedBehaviours()).toEqual(["ownTool", "interject", "cancelAfterLoad"]);
-    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.25 is an unverified version for ownTool .*interject .*cancelAfterLoad .*: starting anyway/)]);
+    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.28 is an unverified version for ownTool .*interject .*cancelAfterLoad .*: starting anyway/)]);
     warned.length = 0;
     // A profile whose every range holds this release: verified, nothing logged.
     const checked = adapterFor(fakeProfile({ verified: { interject: { from: "1.5.9", through: "1.5.9", fixtures: [] } } }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.9" }), logger: log });
@@ -422,7 +422,7 @@ describe("the adapter against the fake agent", () => {
   });
 
   it("adds to a running turn only on a release verified for it: any other (newer, older) neither interjects nor is asked to", async () => {
-    for (const [version, expected] of [["1.5.24", true], ["1.5.25", false], ["1.5.9", false]] as const) {
+    for (const [version, expected] of [["1.5.24", true], ["1.5.28", false], ["1.5.9", false]] as const) {
       const a = adapterFor(fakeProfile({ minVersion: "1.0.0" }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: version, FAKE_ACP_CONCURRENT: "fold" }) });
       await a.adapter.start();
       const turn = a.adapter.prompt("work #slow");

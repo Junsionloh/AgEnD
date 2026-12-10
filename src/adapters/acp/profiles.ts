@@ -176,11 +176,12 @@ export const AGY_PROFILE: AcpProfile = {
   binary: "agy",
   minVersion: "1.5.8",
   verified: {
-    // agy 1.5.24 runs the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.24-agend-tool-no-permission.jsonl), so there is no request
-    // whose shape could be checked: the range stays at the release that asked. A request on any other release asks a person.
+    // agy 1.5.24 and 1.5.27 run the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.2{4,7}-agend-tool-no-permission.jsonl), so there is
+    // no request whose shape could be checked (1.5.27 also reports the call differently: `call_mcp_tool`, kind `execute`): the range stays at the release that
+    // asked. A request on any other release asks a person.
     ownTool: { from: "1.5.9", through: "1.5.9", fixtures: ["agy-1.5.9-agend-acp-tool-permission.json"] },
-    interject: { from: "1.5.24", through: "1.5.24", fixtures: ["agy-1.5.24-interject-fold.jsonl"] },
-    cancelAfterLoad: { from: "1.5.24", through: "1.5.24", fixtures: ["agy-1.5.24-cancel-after-load.jsonl"] },
+    interject: { from: "1.5.24", through: "1.5.27", fixtures: ["agy-1.5.24-interject-fold.jsonl", "agy-1.5.27-interject-fold.jsonl"] },
+    cancelAfterLoad: { from: "1.5.24", through: "1.5.27", fixtures: ["agy-1.5.24-cancel-after-load.jsonl", "agy-1.5.27-cancel-after-load.jsonl"] },
   },
   upgradeHint: "Update it (`agy update`), or set cli_adapter to tmux for this instance.",
   // --dangerously-skip-permissions: listed by `agy acp --help` ("Auto-approve all tool permission requests"); `skipPermissions`, as for the tmux backend.

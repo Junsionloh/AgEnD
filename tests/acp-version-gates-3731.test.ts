@@ -101,6 +101,14 @@ describe("each gated behaviour's range is backed by redacted real fixtures", () 
     expect(rangeProblems(wrong)).toEqual(["agy.interject 1.5.24–1.5.24: agy-1.5.24-cancel-after-load.jsonl: not two prompts"]);
     expect(rangeProblems({ ...AGY_PROFILE, verified: { ...AGY_PROFILE.verified, ownTool: { from: "1.5.9", through: "1.5.9", fixtures: [] } } })).toEqual(["agy.ownTool 1.5.9–1.5.9: no fixture"]);
   });
+  it("agy 1.5.27 asks none either, and reports the call another way (call_mcp_tool, kind execute): the own-tool shape is not verified there", () => {
+    const rows = jsonl("agy-1.5.27-agend-tool-no-permission.jsonl");
+    expect(rows.some(r => r.frame?.method === "session/request_permission")).toBe(false);
+    const call = rows.find(r => r.frame?.params?.update?.sessionUpdate === "tool_call")?.frame.params.update;
+    expect(call).toMatchObject({ name: "call_mcp_tool", kind: "execute", args: { ServerName: "agend_acp", ToolName: "reply" } });
+    expect(ownToolName(call)).toBeNull();                                    // not taken for an own tool: it would ask
+    expect(behaviourGate(AGY_PROFILE, "ownTool", "1.5.27")).toBe("unverified");
+  });
   it("agy 1.5.24 asks no permission for the instance's own MCP tool at all (recorded), so its own-tool range stays at 1.5.9", () => {
     const rows = jsonl("agy-1.5.24-agend-tool-no-permission.jsonl");
     expect(rows.some(r => r.frame?.method === "session/request_permission")).toBe(false);
