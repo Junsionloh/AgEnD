@@ -118,6 +118,35 @@ export function unverifiedBehaviours(profile: AcpProfile, version: string | null
 
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null);
 
+/**
+ * The tool's name when the request is for a tool of this instance's own `agend` MCP server, else null — and null means
+ * "ask". Only fields the CLI itself sets are believed; `rawInput` (the model's arguments) and `title` (display text, and
+ * for a shell tool the command line) can both be made to say `agend__reply`, so neither is ever read on its own.
+ * Gated by `verified.ownTool` (`behaviourGate`). Shapes, from real permission requests (grok 1.0.77, agy 1.5.9; tests/fixtures/acp/*agend-tool-permission*):
+ *  - grok: `kind: "other"`, `_meta["x.ai/tool"].name === "use_tool"`, `rawInput.variant === "UseTool"` (the CLI's own
+ *    discriminator; the model's arguments are nested under `tool_input`) and `rawInput.tool_name === "<server>__<tool>"`.
+ *    A Bash or Write call has another variant and another `_meta` name, whatever extra keys the model puts in its input.
+ *  - agy: `kind: "other"` and the tool's registered name in `name` (`mcp_<server>_<tool>`); its `rawInput` is the model's
+ *    arguments and its `title` is "Run <name>", so only `name` is read. A shell or file tool has its own name and kind.
+ */
+export function ownToolName(tool: unknown): string | null {
+  const t = tool && typeof tool === "object" ? tool as Record<string, unknown> : null;
+  if (!t || t.kind !== "other") return null;
+  const input = t.rawInput && typeof t.rawInput === "object" ? t.rawInput as Record<string, unknown> : null;
+  const meta = t._meta && typeof t._meta === "object" ? (t._meta as Record<string, unknown>)["x.ai/tool"] : undefined;
+  const grokMeta = meta && typeof meta === "object" ? meta as Record<string, unknown> : null;
+  let candidate: unknown;
+  if (grokMeta) {
+    if (grokMeta.name !== "use_tool" || !input || input.variant !== "UseTool") return null;
+    candidate = input.tool_name;
+  } else {
+    candidate = t.name;
+  }
+  if (typeof candidate !== "string") return null;
+  const m = (grokMeta ? new RegExp(`^${ACP_MCP_SERVER_NAME}__([a-z][a-z0-9_]{0,63})$`) : new RegExp(`^mcp_${ACP_MCP_SERVER_NAME}_([a-z][a-z0-9_]{0,63})$`)).exec(candidate);
+  return m ? m[1]! : null;
+}
+
 const COMMON: AdapterCapabilities = {
   // The protocol defines no mid-turn input, so this stays false. An interruption is each CLI's own business (`AcpProfile.interject`: grok's `_x.ai/interject`, agy's folded second
   // prompt), with `session/cancel` and a new prompt as the fallback; a plain message sent during a turn is queued until it ends.
@@ -176,12 +205,12 @@ export const AGY_PROFILE: AcpProfile = {
   binary: "agy",
   minVersion: "1.5.8",
   verified: {
-    // agy 1.5.24 and 1.5.27 run the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.2{4,7}-agend-tool-no-permission.jsonl), so there is
-    // no request whose shape could be checked (1.5.27 also reports the call differently: `call_mcp_tool`, kind `execute`): the range stays at the release that
-    // asked. A request on any other release asks a person.
+    // agy 1.5.24, 1.5.27 and 1.5.28 run the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.2{4,7,8}-agend-tool-no-permission.jsonl), so
+    // there is no request whose shape could be checked (from 1.5.27 the call is also reported differently: `call_mcp_tool`, kind `execute`): the range stays at
+    // the release that asked. A request on any other release asks a person.
     ownTool: { from: "1.5.9", through: "1.5.9", fixtures: ["agy-1.5.9-agend-acp-tool-permission.json"] },
-    interject: { from: "1.5.24", through: "1.5.27", fixtures: ["agy-1.5.24-interject-fold.jsonl", "agy-1.5.27-interject-fold.jsonl"] },
-    cancelAfterLoad: { from: "1.5.24", through: "1.5.27", fixtures: ["agy-1.5.24-cancel-after-load.jsonl", "agy-1.5.27-cancel-after-load.jsonl"] },
+    interject: { from: "1.5.24", through: "1.5.28", fixtures: ["agy-1.5.24-interject-fold.jsonl", "agy-1.5.27-interject-fold.jsonl", "agy-1.5.28-interject-fold.jsonl"] },
+    cancelAfterLoad: { from: "1.5.24", through: "1.5.28", fixtures: ["agy-1.5.24-cancel-after-load.jsonl", "agy-1.5.27-cancel-after-load.jsonl", "agy-1.5.28-cancel-after-load.jsonl"] },
   },
   upgradeHint: "Update it (`agy update`), or set cli_adapter to tmux for this instance.",
   // --dangerously-skip-permissions: listed by `agy acp --help` ("Auto-approve all tool permission requests"); `skipPermissions`, as for the tmux backend.

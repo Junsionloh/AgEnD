@@ -23,7 +23,7 @@ import { AcpStepStore, type PermissionStepInfo } from "./steps.js";
 import { AcpLeftoverError } from "./child-record.js";
 import type { RemoteCardAction, RemoteCardOutcome } from "../../remote-card-answer.js";
 import type { RemoteCardOption, RemoteQuestionCard } from "../../backend/types.js";
-import { ACP_MCP_SERVER_NAME } from "./profiles.js";
+import { ownToolName } from "./profiles.js";
 import { splitAcpModel } from "./model-id.js";
 import type { LiveSteps } from "../../log-service.js";
 import type { AdapterEvent } from "../types.js";
@@ -96,34 +96,6 @@ const UNSUPPORTED_TOOLS = new Set(["checkout_repo", "release_repo", "get_web_the
 /** AgEnD's own MCP tools that still ask a person, whatever the policy for the rest of the server: they change the fleet. */
 const OWN_TOOLS_ASK: ReadonlySet<string> = new Set(["create_instance", "delete_instance", "replace_instance", "start_instance", "restart_instance", "checkout_repo", "release_repo"]);
 
-/**
- * The tool's name when the request is for a tool of this instance's own `agend` MCP server, else null — and null means
- * "ask". Only fields the CLI itself sets are believed; `rawInput` (the model's arguments) and `title` (display text, and
- * for a shell tool the command line) can both be made to say `agend__reply`, so neither is ever read on its own.
- * Shapes, from real permission requests (grok 1.0.77, agy 1.5.9; tests/fixtures/acp/*agend-tool-permission*):
- *  - grok: `kind: "other"`, `_meta["x.ai/tool"].name === "use_tool"`, `rawInput.variant === "UseTool"` (the CLI's own
- *    discriminator; the model's arguments are nested under `tool_input`) and `rawInput.tool_name === "<server>__<tool>"`.
- *    A Bash or Write call has another variant and another `_meta` name, whatever extra keys the model puts in its input.
- *  - agy: `kind: "other"` and the tool's registered name in `name` (`mcp_<server>_<tool>`); its `rawInput` is the model's
- *    arguments and its `title` is "Run <name>", so only `name` is read. A shell or file tool has its own name and kind.
- */
-export function ownToolName(tool: unknown): string | null {
-  const t = tool && typeof tool === "object" ? tool as Record<string, unknown> : null;
-  if (!t || t.kind !== "other") return null;
-  const input = t.rawInput && typeof t.rawInput === "object" ? t.rawInput as Record<string, unknown> : null;
-  const meta = t._meta && typeof t._meta === "object" ? (t._meta as Record<string, unknown>)["x.ai/tool"] : undefined;
-  const grokMeta = meta && typeof meta === "object" ? meta as Record<string, unknown> : null;
-  let candidate: unknown;
-  if (grokMeta) {
-    if (grokMeta.name !== "use_tool" || !input || input.variant !== "UseTool") return null;
-    candidate = input.tool_name;
-  } else {
-    candidate = t.name;
-  }
-  if (typeof candidate !== "string") return null;
-  const m = (grokMeta ? new RegExp(`^${ACP_MCP_SERVER_NAME}__([a-z][a-z0-9_]{0,63})$`) : new RegExp(`^mcp_${ACP_MCP_SERVER_NAME}_([a-z][a-z0-9_]{0,63})$`)).exec(candidate);
-  return m ? m[1]! : null;
-}
 
 const DEFAULT_DELAYS = [1000, 2000, 4000, 8000, 16000, 30000];
 /** Both CLIs start the declared MCP server while the session opens, so seconds are enough; a loaded host needs room for a Node cold start. */

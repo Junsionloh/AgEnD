@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ownToolName } from "../src/adapters/acp/acp-runner.js";
+import { ownToolName } from "../src/adapters/acp/profiles.js";
 
 const FIX = join(import.meta.dirname, "fixtures", "acp");
 const frame = (file: string) => JSON.parse(readFileSync(join(FIX, file), "utf8")).params.toolCall;

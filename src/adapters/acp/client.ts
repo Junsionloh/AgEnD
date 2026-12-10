@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { spawn as nodeSpawn } from "../../child-process.js";
 import { EventEmitter } from "node:events";
 import { LineFramer, decodeFrame, type JsonRpcId } from "./frames.js";
-import { hostProcesses, type ProcessPorts } from "./child-record.js";
+import { hostProcesses, type ProcessPorts } from "./processes.js";
 
 /** A JSON-RPC error answered by the agent (the request was understood and refused). */
 /** A child spawned with all three stdio pipes. */
