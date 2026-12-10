@@ -508,6 +508,7 @@ import { idleGateTimeoutLog } from "./idle-gate-log.js";
 import { DEFAULT_STUCK_TIMEOUT_MS, readLastInboundAt, type Daemon, type OwnSwitchOutcome } from "./daemon.js";
 import type { InstanceRunner } from "./adapters/types.js";
 import { cancelRunner, capabilitiesOf, processStatusOf, requestContextTmuxRunner, requestContextTmuxRunnerOrSkip } from "./adapters/registry.js";
+import { adapterRefusal, UnsupportedAdapterError } from "./adapters/select.js";
 import { CODEX_INLINE_MODEL_MIN, codexModelCommand } from "./backend/codex-model-switch.js";
 import { CLI_RUNTIME_SWITCH, type CliSwitchWant } from "./backend/cli-runtime-switch.js";
 import { readKiroLedger } from "./backend/kiro-engine-ledger.js";
@@ -14416,6 +14417,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       if (resumePaused) this.nativeInstanceRuntime().setPaused(name,false);
       return;
     }
+    // #3731: a `cli_adapter` this build cannot run refuses this instance only, before anything is started for it. It stays stopped
+    // with the reason (the field and the value); an unattended start is not retried (`stopOnUnsupportedCli`).
+    const adapterRefused = isNativePaneInstance(config) ? null : adapterRefusal(name, config.backend ?? this.fleetConfig?.defaults?.backend ?? "claude-code", config);
+    if (adapterRefused) throw adapterRefused;
     const migration = this.kiroMigrationRuns?.get(name);
     if (migration && migration.token !== kiroMigration) throw new Error(t("kiro_migrate.in_progress"));
     execution?.assert();
@@ -15071,7 +15076,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       void this.notifyFleetError(t("fleet.resume_blocked", name, err.message, err.remedy));
       return true;
     }
-    this.logger.error({ name, reason: err.message }, `Not starting ${what}: the installed CLI cannot run it as configured`);
+    this.logger.error({ name, reason: err.message }, err instanceof UnsupportedAdapterError
+      ? `Not starting ${what}: its cli_adapter is not available in this build`
+      : `Not starting ${what}: the installed CLI cannot run it as configured`);
     this.queueUnsupportedCliNotice(name, err.message);
     this.queueKiroIncompatNotice(name, err.message);
     return true;
