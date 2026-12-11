@@ -19,7 +19,7 @@ import { navigate } from "/assets/app-nav.js";
 import { chatPath, detailsPath } from "/assets/app-route.js";
 import { InstanceSwitch } from "/assets/instance-switch.js";
 import { AgentSheetButton, usePhone } from "/assets/agent-sheet.js";
-import { modelText } from "/assets/instance-nav.js";
+import { modelText, namesOf, supportsInstanceFeature } from "/assets/instance-nav.js";
 import { HeaderTools } from "/assets/header-tools.js";
 import { Menu } from "/assets/ui-menu.js";
 import { themeMenuItems, themesStore } from "/assets/app-themes.js";
@@ -41,13 +41,21 @@ import { timeText } from "/assets/clock-text.js";
 
 // Local registration also works when this lazy page is paired with retained string modules.
 register("agentNavigation", { en: { backToChat: "Back to chat" }, "zh-TW": { backToChat: "回到聊天" } });
+import { modeFieldLabel, modeText } from "./adapter-mode.js";
+
+// M-4327: the name this page shows for the agent — its chat header's: a Windows agent's display name, else the
+// person's names choice. Kept here, not exported from instance-nav.js: a tab opened before an upgrade still has the
+// older instance-nav.js, and a page loaded later may take only what that one has (chat-stale-shell-3052).
+const shownName = (it, name) => !it ? name : it.runtime === "windows" ? (typeof it.display_name === "string" && it.display_name.trim()) || name
+  : namesOf(it).primary || name;
 
 export function DetailsPanel({ route, navKey }) {
   const pane = paneContext.usePane?.();
   const app = useStore(appStore);
   const name = route.instance;
   const inst = app.instances.find((i) => i.name === name) || null;
-  useEffect(() => { if (pane?.focused !== false) setTitle(`${name} · ${t("app.details")}`); }, [name, navKey, pane?.focused]);
+  const shown = shownName(inst, name);
+  useEffect(() => { if (pane?.focused !== false) setTitle(`${shown} · ${t("app.details")}`); }, [shown, navKey, pane?.focused]);
   if (!app.ready) return html`<div data-effect-panel="details" class="panel p-details"><${PanelHeader} title=${name} /><div data-trust="panel-content" class="panel-body"><${Skeleton} lines=${6} /></div></div>`;
   if (!inst) {
     return html`<div data-effect-panel="details" class="panel p-details"><${PanelHeader} title=${name} />
@@ -185,6 +193,7 @@ function DetailsView({ name, inst, navKey, exec, awaiting }) {
         ${row(t("chat.dTags"), Array.isArray(d.tags) && d.tags.length ? html`<span class="d-tags">${d.tags.map((x) => html`<span key=${x} class="tag">${x}</span>`)}</span>` : "--")}</section>
       <section class="card"><h3>${t("chat.dRuntime")}</h3>
         ${row(t("chat.dBackend"), d.backend || "--")}
+        ${inst.cli_adapter === "acp" ? row(modeFieldLabel(), modeText(inst)) : null}
         ${row(observed ? observationLabel("selection") : t("chat.dModel"), observed ? modelName(observed.session) || observationLabel("unresolved") : `${(d.model && modelText(d)) || sl.model?.display_name || "--"}${d.model_source === "live" ? "" : src(d.model_source)}`)}
         ${observed ? html`${row(observationLabel("configured"), modelName(observed.configured) || observationLabel("unresolved"))}
           ${row(observationLabel("served"), modelName(observed.lastServed) || observationLabel("unresolved"))}
@@ -213,7 +222,7 @@ function DetailsView({ name, inst, navKey, exec, awaiting }) {
         <p class="note">${pt("actionsNote")}</p></section>` : null}`;
   const Pending = sess.mod && sess.mod.PendingBar, OpCard = sess.mod && sess.mod.OperationCard;
   return html`<div data-effect-panel="details" class="panel p-details p-settings p-agent-page" data-view=${cat ? "section" : "index"}>
-    <${PanelHeader} title=${name} sub=${sub} pageControls=${{ navKey }} pageActions=${items} nav=${html`<${InstanceSwitch} name=${name} current="details" />`}><${HeaderTools} navKey=${navKey} /><${Menu} items=${items} label=${t("app.more")} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="details" items=${items} navKey=${navKey} />` : null}</${PanelHeader}>
+    <${PanelHeader} title=${shownName(inst, name)} sub=${sub} pageControls=${{ navKey, usage: supportsInstanceFeature(inst, "usage") }} pageActions=${items} nav=${html`<${InstanceSwitch} name=${name} instance=${inst} current="details" />`}><${HeaderTools} navKey=${navKey} usage=${supportsInstanceFeature(inst, "usage")} /><${Menu} items=${items} label=${t("app.more")} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="details" items=${items} navKey=${navKey} />` : null}</${PanelHeader}>
     <${AgentCategoryNav} name=${name} kind=${kind} cat=${shownCat} dirty=${dirty}>${!cat ? html`<div class="only-narrow"><div class="s-row agent-settings-index-return"><h2>${pt("title")}</h2>${backLink()}</div></div>` : null}</${AgentCategoryNav}>
     <div data-trust="panel-content" class="panel-body"><div class="col" ref=${body}>
       <div class="s-row agent-settings-heading"><a class="s-back" href=${detailsPath(name)}><${Icon} name="back" size=${16} /><span>${t("app.details")}</span></a><${AgentPageHead} name=${name} kind=${kind} cat=${shownCat} inst=${inst} />${backLink()}</div>

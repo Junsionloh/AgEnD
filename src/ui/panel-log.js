@@ -22,6 +22,7 @@ import { PanelHeader, setTitle, statusClass, statusLabel, openDrawer } from "/as
 import { InstanceSwitch } from "/assets/instance-switch.js";
 import { AgentSheetButton, usePhone } from "/assets/agent-sheet.js";
 import { HeaderSlot, HeaderTools } from "/assets/header-tools.js";
+import { namesOf, supportsInstanceFeature } from "/assets/instance-nav.js";
 import { Empty, ErrorState, Skeleton } from "/assets/ui-states.js";
 import { toast } from "/assets/ui-toast.js";
 import { confirmedWrite } from "./settings-confirm.js";
@@ -36,6 +37,7 @@ register("log", {
     enable: "Turn on the Log", enabling: "Waiting for a fleet admin to confirm it — the confirmation card says where…", enabled: "The Log is on.",
     enableFailed: "The Log was not turned on: {0}", offPublic: "A fleet admin can turn it on in Settings → Web dashboard.",
     unsupported: "{0} has no transcript AgEnD can read, so this Log shows fleet events only. View shows its screen.",
+    unsupportedNoView: "{0} has no transcript AgEnD can read, so this Log shows fleet events only.",
     kiroWhy: "kiro's own steps are shown only when AgEnD can prove which conversation it is in now. {0} Fleet events are shown meanwhile.",
     kiro_not_running: "It is not running.",
     kiro_v3: "Its engine (V3) keeps a history AgEnD does not read.",
@@ -66,6 +68,7 @@ register("log", {
     enable: "開啟紀錄", enabling: "等待 fleet 管理員確認，確認卡片上有說明確認方式…", enabled: "紀錄已開啟。",
     enableFailed: "紀錄沒有開啟：{0}", offPublic: "fleet 管理員可以在「設定 → 網頁儀表板」開啟。",
     unsupported: "{0} 沒有 AgEnD 讀得到的對話紀錄，所以這裡只顯示 fleet 事件。「檢視」可以看它的畫面。",
+    unsupportedNoView: "{0} 沒有 AgEnD 讀得到的對話紀錄，所以這裡只顯示 fleet 事件。",
     kiroWhy: "只有在 AgEnD 能證明 kiro 目前所在的對話時，才會顯示它自己的步驟。{0}目前先顯示 fleet 事件。",
     kiro_not_running: "它沒有在執行。",
     kiro_v3: "它的引擎（V3）的紀錄 AgEnD 不讀取。",
@@ -103,12 +106,19 @@ export const PAGE_MAX = 1000;
 
 const isError = (x) => x.kind === "error" || (x.kind === "event" && x.type !== "working_state") || x.status === "failed" || x.status === "interrupted";
 
+// M-4327: the name this page shows for the agent — its chat header's: a Windows agent's display name, else the
+// person's names choice. Kept here, not exported from instance-nav.js: a tab opened before an upgrade still has the
+// older instance-nav.js, and a page loaded later may take only what that one has (chat-stale-shell-3052).
+const shownName = (it, name) => !it ? name : it.runtime === "windows" ? (typeof it.display_name === "string" && it.display_name.trim()) || name
+  : namesOf(it).primary || name;
+
 export function LogPanel({ route, navKey }) {
   const pane = paneContext.usePane?.();
   const app = useStore(appStore);
   const name = route.instance;
   const inst = app.instances.find((i) => i.name === name) || null;
-  useEffect(() => { if (pane?.focused !== false) setTitle(`${name} · ${t("app.log")}`); }, [name, navKey, pane?.focused]);
+  const shown = shownName(inst, name);
+  useEffect(() => { if (pane?.focused !== false) setTitle(`${shown} · ${t("app.log")}`); }, [shown, navKey, pane?.focused]);
   if (!app.ready) return html`<div data-effect-panel="log" class="panel p-log"><${PanelHeader} title=${name} /><div data-trust="panel-content" class="panel-body"><${Skeleton} lines=${6} /></div></div>`;
   if (!inst) {
     return html`<div data-effect-panel="log" class="panel p-log"><${PanelHeader} title=${name} />
@@ -122,6 +132,7 @@ export function LogPanel({ route, navKey }) {
 function LogView({ name, inst, navKey, exec, awaiting }) {
   const phone = usePhone();   // M-3166 PR 5: a phone's header is "← name ● ⋯" (the ⋯ sheet holds the rest)
   const lease = useLease(`log:${name}`);
+  const usage = supportsInstanceFeature(inst, "usage");   // M-4327: as Chat's header (a Windows agent reports none)
   const [state, setState] = useState({ phase: "loading" });   // loading | off | on | failed
   const [steps, setSteps] = useState([]);
   const [events, setEvents] = useState([]);
@@ -137,6 +148,8 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
   const scroller = useRef(null), pinned = useRef(true);
   const polling = globalThis.document?.body?.dataset?.webTransport === "poll";
 
+  // The permission card's POST: under this page's lease, so a card left behind by a navigation sends nothing later.
+  const fetchWith = (url, init) => lease.fetch(url, init);
   const q = (params) => `/ui/steps?${new URLSearchParams({ instance: name, ...params })}`;
   const read = async (url) => {
     const r = await lease.fetch(url, { cache: "no-store" });
@@ -256,7 +269,7 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
   const sub = html`<span class="status"><span class=${`dot ${cls}`} aria-hidden="true"></span>${statusLabel(inst, exec, awaiting)}</span>`;
   const items = useMemo(() => {
     const all = timeline(steps, events);
-    const shown = filter === "tools" ? all.filter((x) => x.kind === "tool") : filter === "errors" ? all.filter(isError) : all;
+    const shown = filter === "tools" ? all.filter((x) => x.kind === "tool" || x.kind === "permission") : filter === "errors" ? all.filter(isError) : all;
     return collapse(shown);
   }, [steps, events, filter]);
 
@@ -267,7 +280,7 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
     content = html`<div class="log-off center"><${Empty} icon="tasks" title=${tl("offTitle")} hint=${tl("offBody")}
       action=${html`<button type="button" class="btn btn-primary log-enable" disabled=${enabling} onClick=${enable}>${enabling ? tl("enabling") : tl("enable")}</button>`} /></div>`;
   } else {
-    const why = info && info.reason ? (info.reason === "unsupported" ? tl("unsupported", info.backend)
+    const why = info && info.reason ? (info.reason === "unsupported" ? tl(inst && inst.pane_view === false ? "unsupportedNoView" : "unsupported", info.backend)
       : KIRO_REASONS.has(info.reason) ? tl("kiroWhy", tl(info.reason))
       : info.reason === "not_running" ? tl("notRunning") : info.reason === "no_transcript" ? tl("noTranscript") : "") : "";
     content = html`
@@ -277,14 +290,14 @@ function LogView({ name, inst, navKey, exec, awaiting }) {
         ? html`<div class="log-older"><button type="button" class="btn btn-sm" disabled=${older.busy} onClick=${loadOlder}>${older.busy ? tl("loading") : tl("olderLoad")}</button></div>`
         : cursor.current.trimmed ? html`<p class="note log-start">${tl("olderTrimmed")}</p>`
         : steps.length ? html`<p class="note log-start">${tl("olderStart")}</p>` : null}
-      ${items.length ? html`<ol class="log-list" role="log" aria-label=${t("app.log")}>${items.map((x, i) => html`<${LogRow} key=${`${x.kind}:${x.id}`} x=${x} prev=${items[i - 1]} />`)}</ol>`
+      ${items.length ? html`<ol class="log-list" role="log" aria-label=${t("app.log")}>${items.map((x, i) => html`<${LogRow} key=${`${x.kind}:${x.id}`} x=${x} prev=${items[i - 1]} instance=${name} fetcher=${fetchWith} />`)}</ol>`
         : html`<p class="note log-empty">${tl("empty")}</p>`}`;
   }
   const tools = state.phase === "on" ? html`<div data-trust="panel-controls" class="log-bar" role="group" aria-label=${tl("filter")}>
       ${["all", "tools", "errors"].map((k) => html`<button key=${k} type="button" class=${`chip-btn${filter === k ? " on" : ""}`} aria-pressed=${filter === k ? "true" : "false"} onClick=${() => setFilter(k)}>${tl(k)}</button>`)}
       <span class="grow"></span><span class="log-live" title=${tl("live")}><span class="dot running" aria-hidden="true"></span>${tl("live")}</span></div>` : null;
   return html`<div data-effect-panel="log" class="panel p-log">
-    <${PanelHeader} title=${name} sub=${sub} pageControls=${{ navKey }} nav=${html`<${InstanceSwitch} name=${name} current="log" />`}><${HeaderTools} navKey=${navKey} /><${HeaderSlot} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="log" navKey=${navKey} />` : null}</${PanelHeader}>
+    <${PanelHeader} title=${shownName(inst, name)} sub=${sub} pageControls=${{ navKey, usage }} nav=${html`<${InstanceSwitch} name=${name} instance=${inst} current="log" />`}><${HeaderTools} navKey=${navKey} usage=${usage} /><${HeaderSlot} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="log" navKey=${navKey} />` : null}</${PanelHeader}>
     ${tools}
     <div data-trust="panel-content" class="panel-body log-body" ref=${scroller} onScroll=${onScroll}><div class="col log-col">${content}</div></div>
   </div>`;

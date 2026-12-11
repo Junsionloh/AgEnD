@@ -386,12 +386,13 @@ import type { RequestContextLocalCall } from "./request-context-call.js";
 import { nativeProviderMcpSupported } from "./windows-cli-providers.js";
 import { cachedNativeModelCatalog, refreshNativeModelCatalogAfterSignIn } from "./native-model-catalog.js";
 import { shapeWebModelCatalog } from "./web-model-groups.js";
-import { isWindowsInstance, isNativePaneInstance, isNativeExecInstance, WINDOWS_CONFIG_REFUSED, nativeCredentialProfile, nativeAgentId } from "./native-instance-registry.js";
+import { isWindowsInstance, isNativePaneInstance, isNativeExecInstance, WINDOWS_CONFIG_REFUSED, WINDOWS_TOOL_SET_REFUSED, nativeCredentialProfile, nativeAgentId } from "./native-instance-registry.js";
 import { createNativeWindowsInstance, updateNativeWindowsInstance } from "./native-instance-api.js";
 import { NativeInstanceConfigEdit, parseNativeInstanceCreate, type NativeInstanceCreateInput } from "./native-instance-input.js";
-import { LogService, thinkingOn, type LogAnswer, type LogQuery, type LogSource } from "./log-service.js";
+import { LogService, thinkingOn, type LiveSteps, type LogAnswer, type LogQuery, type LogSource } from "./log-service.js";
 import { viewHistory, type ViewHistoryAnswer, type ViewHistoryQuery } from "./view-history.js";
-import { WebChatHistory, WEB_CHAT_TEXT_MAX, isWebMessageId, newWebMessageId, webChatFrom, webChatReplyRef, type WebChatAttachment, type WebChatPost } from "./web-chat-history.js";
+import { WebChatHistory, WEB_CHAT_TEXT_MAX, isWebMessageId, newWebMessageId, webChatFrom, webChatReplyRef, type WebChatAttachment, type WebChatPost, type WebSteerState } from "./web-chat-history.js";
+import { instanceSupportsSteer } from "./steer-capability.js";
 import { WEB_ECHO_COPIES_MAX, WEB_MIRROR_TIMEOUT_MS, webReactionEmoji, webReactionProblem, type WebEchoCopy } from "./web-reactions.js";
 import { WebChatDiskStore, isSafeInstanceDirName } from "./web-chat-store.js";
 import { WebChatArchive } from "./web-chat-archive.js";
@@ -506,6 +507,13 @@ import type { RemoteCardAction, RemoteCardOutcome } from "./remote-card-answer.j
 import { redactSecrets } from "./tool-progress.js";
 import { idleGateTimeoutLog } from "./idle-gate-log.js";
 import { DEFAULT_STUCK_TIMEOUT_MS, readLastInboundAt, type Daemon, type OwnSwitchOutcome } from "./daemon.js";
+import type { InstanceRunner } from "./adapters/types.js";
+import { adapterOf, cancelRunner, capabilitiesOf, processStatusOf, requestContextTmuxRunner, requestContextTmuxRunnerOrSkip } from "./adapters/registry.js";
+import { adapterRefusal, UnsupportedAdapterError } from "./adapters/select.js";
+import type { AcpRunner, InterruptPlan } from "./adapters/acp/acp-runner.js";
+import { splitAcpModel } from "./adapters/acp/model-id.js";
+import { adapterAfterRuntimeChange } from "./adapters/config.js";
+import { adapterUiView } from "./adapters/ui-view.js";
 import { CODEX_INLINE_MODEL_MIN, codexModelCommand } from "./backend/codex-model-switch.js";
 import { CLI_RUNTIME_SWITCH, type CliSwitchWant } from "./backend/cli-runtime-switch.js";
 import { readKiroLedger } from "./backend/kiro-engine-ledger.js";
@@ -535,6 +543,7 @@ import { claudeConfigDirFor, claudeProjectKey } from "./backend/claude-code.js";
 import { sharedRolloutIndex } from "./rollout-index.js";
 import { TASK_BOARD_ON_NOTICE, dashboardRefusalIn, taskBoardOffIn, taskBoardSwitchedOn } from "./dashboard-permissions.js";
 import {
+  isWritableToolSetName,
   mayUseTool,
   toolsFor,
   resolveToolSet,
@@ -558,7 +567,7 @@ import { evaluateSettingsRole, type SettingsRole } from "./authority/settings-ro
 import { authorityNow, classifyWebPeer, evaluateGuestIdentity, evaluateWebAuthority, HOST_OPERATOR, hostSessionHere, VERIFIED_SESSION_HOURS, webAuthorityPolicy, type HumanAuthority, type WebAuthorityRefusal, type WebAuthorityResult, type WebPeer } from "./authority/web-authority.js";
 import { AuthorityStateStore, namedLinkLastTurnedOff, type AuthorityState } from "./authority/authority-state.js";
 import { SessionAuthorizations, type SessionAuthorization } from "./authority/session-authorizations.js";
-import { SessionAuthorizationRequests, type AuthorizationAskRefusal } from "./web-session-authorization.js";
+import { SessionAuthorizationRequests, fileAuthorizationCardStore, type AuthorizationAskRefusal } from "./web-session-authorization.js";
 import { GuestLoginCodes, WebLoginCodes, LOGIN_CODE_TTL_MS } from "./web-login.js";
 import { listOptions, scheduleListAnswer, taskListAnswer, taskTitle } from "./agent-list-output.js";
 import { decisionListAnswer } from "./decision-list.js";
@@ -1020,6 +1029,7 @@ interface NonceButtonEntry {
    */
   lifecycleCurrent?: () => boolean;
   pendingChangeId?: string;
+  hubFleetUpdate?: import("./hub/member/updates.js").MemberUpdateNotice;
   sessionOomRetry?: SessionOomRetry;
   confirmationCurrent?: () => boolean;
   confirmationAdmin?: (userId: string) => boolean;
@@ -1033,6 +1043,7 @@ interface NonceButtonEntry {
   prefix: string;
   /** #1699 part 2: a login button's credential profile — its click signs that profile in, never the default login. */
   loginProfile?: string;
+  loginResendClaim?: import("./login-window-lock.js").LoginWindowClaim;
   instanceName: string;
   adapterId: string;
   adapter: ChannelAdapter;
@@ -1044,6 +1055,8 @@ interface NonceButtonEntry {
   timer?: ReturnType<typeof setTimeout>;
   /** Text the buttons collapse to when the offer lapses (expiry or instance stop). */
   expiredText: string;
+  /** The first line as posted, or the full body for a private sign-in message. */
+  endContext?: string;
   /** interactive-assist only: the General that will receive the assist request. */
   generalName?: string;
   /** interactive-assist only: detected prompt kind (login/permission/...). */
@@ -1104,8 +1117,21 @@ interface AdapterCallbackData {
    * fetch answers 10008 Unknown Message. Replaces the text and drops the buttons.
    */
   editClicked?: (text: string) => Promise<void>;
+  /** Refresh the Discord edit token for a follow-on step of the same ephemeral menu. */
+  editSelection?: (text: string, choices?: Choice[], format?: "select" | "buttons") => Promise<string>;
   /** #1610 (Discord, ephemeral): replace the clicked message's buttons through its interaction, keeping its text. */
   replaceClickedButtons?: (choices: Choice[]) => Promise<void>;
+  /** The platform's snapshot of the clicked message, also available after a restart. */
+  clickedText?: string;
+  clickedButtonPresent?: boolean;
+}
+
+function firstPromptLine(text: string): string {
+  return text.split(/\r?\n/).map(line => line.trim()).find(line => line && !/^```[\w-]*$/.test(line)) ?? "";
+}
+
+function endedPromptText(context: string | undefined, status: string): string {
+  return !context || status === context || status.startsWith(context + "\n") ? status : context + "\n" + status;
 }
 
 /** A message only its interaction can edit (a Discord ephemeral reply): `retire` replaces its text and drops its buttons. */
@@ -1136,13 +1162,12 @@ interface ClassicStartSlashData {
   respondChoices?: (text: string, choices: Choice[]) => Promise<string | undefined>;
 }
 
-interface PendingClassicStart {
+interface PendingClassicStart extends SelectionMenuPost {
   channelId: string;
   channelName: string;
   userId: string;
   guildId?: string;
   adapterId?: string;
-  messageId?: string;
   timer: ReturnType<typeof setTimeout>;
   complete: (text: string, messageId?: string) => Promise<void>;
   /** backend: the backend menu is up. mode: Restricted or Free is still required. */
@@ -1193,23 +1218,38 @@ export interface DeliveryOptions {
   onStartRetryHold?: () => void;
 }
 
-const CLASSIC_BACKEND_SELECTION_TIMEOUT_MS = 60_000;
+const SELECTION_MENU_TIMEOUT_MS = 5 * 60_000;
+const WEB_BACKEND_CONFIRM_TIMEOUT_MS = 60_000;
 const CLASSIC_BACKEND_CALLBACK_PREFIX = "classic-backend:";
 const CLASSIC_MODE_CALLBACK_PREFIX = "classic-mode:";
 const MODEL_SELECT_CALLBACK_PREFIX = "model-select:";
 const EFFORT_SELECT_CALLBACK_PREFIX = "effort-select:";
 const BACKEND_SELECT_CALLBACK_PREFIX = "backend-select:";
-/** #1806: where a `/backend` step is shown and answered — the Discord interaction, or a Telegram chat. */
-interface BackendMenuTarget { value: object; classicSnapshot?: string }
-interface BackendMenuPlace {
-  instanceName: string; userId: string; channelId: string; adapterId?: string;
+interface SelectionMenuPost {
+  menuMessageId?: string;
+  posting?: Promise<unknown>;
+}
+/** The original prompt message, shared by Telegram keyboards and Discord interaction replies. */
+interface SelectionMenuMessage extends SelectionMenuPost {
   respond: (text: string) => Promise<string | undefined>;
-  respondChoices?: (text: string, choices: { id: string; label: string }[]) => Promise<string | undefined>;
-  /** Discord: the confirmation as two buttons, and the reply's components dropped when the flow ends. */
-  respondButtons?: (text: string, choices: { id: string; label: string }[]) => Promise<string | undefined>;
   retireButtons?: (text: string) => Promise<void>;
-  adapter?: ChannelAdapter; adapterChatId?: string; adapterThreadId?: string; menuMessageId?: string;
-  /** The instance's config entry when the command was given: a step or the switch for any other is stale. */
+  adapter?: ChannelAdapter;
+  adapterChatId?: string;
+  adapterThreadId?: string;
+}
+interface PendingEffortSelect extends SelectionMenuMessage {
+  instanceName: string; instanceCurrent: () => boolean; userId: string; channelId: string; adapterId?: string;
+  timer: ReturnType<typeof setTimeout>;
+}
+interface PendingModelSelect extends PendingEffortSelect {
+  respondChoices?: ClassicStartSlashData["respondChoices"];
+}
+/** #1806: a backend step with its target pinned from the original command. */
+interface BackendMenuTarget { value: object; classicSnapshot?: string }
+interface BackendMenuPlace extends SelectionMenuMessage {
+  instanceName: string; userId: string; channelId: string; adapterId?: string;
+  respondChoices?: ClassicStartSlashData["respondChoices"];
+  respondButtons?: ClassicStartSlashData["respondButtons"];
   target?: BackendMenuTarget;
 }
 interface PendingBackendSelect extends BackendMenuPlace {
@@ -1491,11 +1531,21 @@ interface RequestContextModes {
  publish(ready:()=>boolean):import("./request-context-installation.js").RequestContextInstallationState;
 }
 
+/**
+ * #3334: a CLI-owned dialog (its legacy `webOnly` marker) is answered only by the owning adapter's fleet admin, from chat as from the
+ * dashboard. An ACP permission card (`acpPermission`) is one: a non-admin's click is refused before anything reaches the CLI (#3731 review).
+ */
+export function remoteCardRequiresAdmin(card: RemoteCard): boolean {
+  return card.kind === "question" && card.webOnly === true;
+}
+
 /** M-4240 S2: the codex version measured to reload a login refreshed on disk at its next 401 (scripts/manual/signin-keepalive/codex-reload.mjs). */
 const CODEX_RELOADS_LOGIN_ON_401 = "0.169.0";
 /** M-4295: how often a rejected Codex row may look at its in-use sign-in again after a look was refused (agents busy). */
 const KEEPALIVE_REJECTED_LOOK_MS = 10 * 60_000;
 
+/** M-4344: how long a running Windows pane may stay unseen before Needs you says so (a lapsed relay lease renews within 5 s). */
+export const PANE_UNSEEN_GRACE_MS = 30_000;
 export class FleetManager implements FleetContext, LifecycleContext, ArchiverContext, StatuslineWatcherContext, OutboundContext, AgentEndpointContext {
   private decisionSnapshot: readonly ActiveDecisionRow[] = [];
   private static signalTarget: FleetManager | null = null;
@@ -1731,7 +1781,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         &&requestContextDigest([...new Set([...Object.keys(this.fleetConfig?.instances??{}),...(this.classicChannels?.getAll()??[]).map(room=>room.instanceName)])].sort())===requestContextDigest(names);
       const baseReady=()=>owned()&&first.fence.current()&&connection.current()&&relaunch!.ready()&&factory!.current()&&inventory!.current()
         &&sameRoster()&&durableDrained();
-      const candidates=relaunch.owners(),readHelpers=()=>captureRequestContextHelpers(candidates,name=>this.daemons.get(name));
+      const candidates=relaunch.owners(),readHelpers=()=>captureRequestContextHelpers(candidates,name=>requestContextTmuxRunnerOrSkip(this.daemons.get(name)));
       let helpers=readHelpers(),peersReady=transportsReady();const helperDeadline=performance.now()+30_000;
       while(!helpers.ready||!peersReady){
         if(!baseReady()||!offer.current()||execution&&!execution.current()||performance.now()>=helperDeadline)
@@ -3188,6 +3238,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         if(before.backend!==target.backend)config.model_failover=[];
         for(const key of ["machine_id","native_agent_id","native_adapter","native_sandbox"] as const)delete config[key];
         if(!sameAccount)delete config.backend_options;
+        // #3731: an ACP agent keeps its mode only when the new CLI can run it too (grok ↔ antigravity); otherwise it is a terminal agent again.
+        adapterAfterRuntimeChange(config,this.fleetConfig?.defaults?.backend);
         return {config,discard:()=>{}};
       },
       closed:async(name,before)=>{
@@ -3279,7 +3331,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
   /** The local machine's inventory as last used to open its pane relay (status only; never a launch decision). */
   private localPaneInventory: import("./windows-cli.js").WindowsCliProbe | null = null;
-  private nativeCliStatus(cli: string | undefined, machineId: string | undefined, daemon?: Daemon): { native_cli_version?: string; native_cli_verification?: string } {
+  private nativeCliStatus(cli: string | undefined, machineId: string | undefined, daemon?: InstanceRunner): { native_cli_version?: string; native_cli_verification?: string } {
     if (cli !== "codex" && cli !== "claude-code") return {};
     // The version the running pane actually launched; only without one, the machine's last inventory.
     let running: string | undefined;
@@ -4256,7 +4308,6 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private localIdleBootProgress: ReturnType<typeof readUpdateProgress> = null;
   /** M-3887 §6: this boot's update outcome is in the Hub audit (once per process, across Hub remounts). */
   private hubSelfUpdateOutcomeRecorded = false;
-  private pendingHubFleetUpdates = new Map<string, string>();
   hubFleetUpdates(): import("./hub/member/updates.js").HubMemberUpdates | null { return this.hubUpdates; }
   /** M-4267: the Hub's time minus this computer's (ms), measured on the member link while it is up; undefined otherwise. */
   private hubClockRead: (() => number | undefined) | null = null;
@@ -4403,24 +4454,43 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const adapter = this.getAdapterForInstance(general), adapterId = this.getInstanceAdapterId(general), chatId = this.getGroupIdForInstance(general);
     if (!adapter || !adapterId || !chatId) return;
     const threadId = String(this.fleetConfig?.instances[general]?.topic_id ?? "");
-    const nonce = await this.postNonceButtonPromptOrThrow({ prefix: HUB_FLEET_UPDATE_CALLBACK_PREFIX, alertType: "tip", instanceName: general,
+    await this.postNonceButtonPromptOrThrow({ prefix: HUB_FLEET_UPDATE_CALLBACK_PREFIX, alertType: "tip", instanceName: general,
       adapter, adapterId, chatId, ...(threadId ? { threadId } : {}), message: text,
       choices: [{ action: "update", label: t("hub_update.button") }, ...(n.state === "waiting" ? [{ action: "cancel", label: t("hub_fleet_update.cancel") }] : [])],
-      expiredText: t("hub_update.expired"), timeoutMs: 24 * 60 * 60_000 });
-    this.pendingHubFleetUpdates.set(nonce, n.requestId);
-    const timer = setTimeout(() => this.pendingHubFleetUpdates.delete(nonce), 24 * 60 * 60_000 + 60_000); timer.unref();
+      expiredText: t("hub_update.expired"), timeoutMs: 24 * 60 * 60_000, extra: { hubFleetUpdate: n } });
   }
   private async handleHubFleetUpdateCallback(data: AdapterCallbackData, adapterId: string, adapter?: ChannelAdapter): Promise<boolean> {
     const claimed = this.consumeNonceCallback(HUB_FLEET_UPDATE_CALLBACK_PREFIX, /^hub-fleet-update:([0-9a-f]{32}):(update|cancel)$/, data, adapterId, adapter,
       undefined, userId => this.fleetAdminGate(userId, adapterId) === "ok");
     if (claimed === null) return false; if (claimed === "consumed") return true;
-    const nonce = data.callbackData.slice(HUB_FLEET_UPDATE_CALLBACK_PREFIX.length, HUB_FLEET_UPDATE_CALLBACK_PREFIX.length + 32);
-    const id = this.pendingHubFleetUpdates.get(nonce); this.pendingHubFleetUpdates.delete(nonce);
-    const owner = this.hubUpdates, value = id ? owner?.view(id) : null;
-    await this.retireNonceButtons(claimed.entry, claimed.entry.messageId ?? data.messageId, t("hub_update.expired"));
-    if (!id || !owner || !value) return true;
-    if (claimed.action === "cancel") owner.cancel({ id, version: value.version });
-    else await this.startHubRequestedUpdateOnce(`chat:${nonce}`, `${adapterId}:${data.userId}`, () => this.fleetAdminGate(data.userId ?? "", adapterId) === "ok" && !this.shuttingDown, id);
+    const { entry, action } = claimed;
+    const notice = entry.hubFleetUpdate, owner = this.hubUpdates;
+    const value = notice ? owner?.view(notice.requestId) : null;
+    const current = () => this.hubUpdates === owner && !this.shuttingDown && this.fleetAdminGate(data.userId ?? "", adapterId) === "ok";
+    let outcome = t("update.chatcard.expired");
+    if (owner && notice && value?.version === notice.version && current()) {
+      try {
+        if (action === "cancel") {
+          if (notice.state === "waiting" && owner.cancelWaiting(notice.requestId)) {
+            outcome = t("hub_fleet_update.cancelled", notice.hubName, notice.requestedBy);
+          } else if (value.state === "updating") {
+            outcome = t("hub_fleet_update.cancel_running");
+          }
+        } else {
+          const result = await this.startHubRequestedUpdateOnce(`chat:${entry.nonce}`, `${adapterId}:${data.userId}`, current, notice.requestId);
+          outcome = result.ok ? t("hub_fleet_update.accepted", value.version) : t(
+            result.error === "update_running" ? "update.failure.busy" :
+            result.error === "pinned" ? "update.offer.pinned" :
+            result.error === "not_authorized" ? "not_authorized" :
+            ["request_changed", "request_not_found"].includes(result.error) ? "update.chatcard.expired" : "hub_fleet_update.not_started",
+          );
+        }
+      } catch (err) {
+        this.logger.warn({ err }, "Could not apply the Hub update card answer");
+        outcome = t("hub_fleet_update.not_started");
+      }
+    }
+    await this.retireNonceButtons(entry, entry.messageId ?? data.messageId, outcome, data.editClicked);
     return true;
   }
 
@@ -4563,7 +4633,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
             finally { startup.close(); }
             check();
             const daemon = this.daemons.get(name);
-            if (!daemon || daemon.getProcessStatus() !== "running" || isNativePaneInstance(expected) && !daemon.nativePaneCurrent()) throw Error(t("general_location.start_failed"));
+            if (!daemon || processStatusOf(daemon) !== "running" || isNativePaneInstance(expected) && !daemon.nativePaneCurrent()) throw Error(t("general_location.start_failed"));
             await this.connectIpcToInstance(name); check();
           },
           notify: (kind, err) => {
@@ -4630,19 +4700,25 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       throw err;
     }
   }
-  async recoverNativePane(name:string,launchId:string,authorized:()=>boolean):Promise<void>{
+  /** M-4344: AgEnD can close this agent's pane itself (this fleet binds the launch but cannot see it). */
+  paneCloses(name:string,launchId:string|undefined):boolean{
+    const config=this.fleetConfig?.instances[name];
+    try{return !!launchId&&isNativePaneInstance(config)&&!!config.native_agent_id&&!!this.paneManager?.closesLaunch(config.native_agent_id,launchId);}catch{return false;}
+  }
+  async recoverNativePane(name:string,launchId:string,authorized:()=>boolean,consent:"stopped"|"close"="stopped"):Promise<void>{
     const config=this.fleetConfig?.instances[name];if(!isNativePaneInstance(config))throw Error("Persistent Windows pane is not configured");
     const generation=this.explicitStopGeneration.get(name)??0;
     await this.lifecycle.runTransition(name,async transition=>{
       const current=()=>{if(!authorized()||this.shuttingDown||this.fleetConfig?.instances[name]!==config||(this.explicitStopGeneration.get(name)??0)!==generation)throw Error(t("native_pane.authority_expired"));};
       current();if(this.daemons.get(name)?.nativePaneCurrent())throw Error(t("native_pane.still_running"));
       this.cancelStartupRetry(name);this.lifecycle.cancelNativeRecovery(name);
-      await (await this.nativePanes()).recover(name,config,launchId,true,current);current();
+      await (await this.nativePanes()).recover(name,config,launchId,consent,current);current();
       // The host supplied a positive exit before ordinary lifecycle cleanup. No signal or input is required.
       await this.lifecycle.stop(name,transition);current();
       this.instanceProcessStatus.set(name,"stopped");
-      this.eventLog?.insert(name,"native_pane_recovered",{launchId,confirmedStopped:true});
+      this.eventLog?.insert(name,"native_pane_recovered",{launchId,confirmedStopped:consent==="stopped",...(consent==="close"?{closeAllowed:true}:{})});
       this.logger.info({name,launchId},"Windows saved pane recovered by an administrator; waiting for Start");
+      this.needsYou?.poke();   // M-4344: its Needs you item goes now, not at the next 10 s recompute
       this.markStatusDirty();
     });
   }
@@ -4671,6 +4747,19 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       this.needsYou?.poke();this.markStatusDirty();
     });
   }
+  /**
+   * Where a person can sign `backend` in on this host, for the "not signed in" message of an ACP instance (toast and Log). The dashboard's
+   * Accounts page when it can connect that CLI here (its row's `signIn`: for agy this needs the CLI's version read, which a host that blocks
+   * `unshare` cannot do); otherwise what alpha offers on every host: a terminal-mode agent's View tab, or /login in a chat channel.
+   */
+  signInHint(backend: string, label: string): string {
+    let dashboard = false;
+    try { dashboard = this.backendSignInTargets().some(t => t.backend === backend && !t.profile && t.signIn); } catch { dashboard = false; }
+    return dashboard
+      ? `Connect it in Settings → Accounts (Connect, next to ${label}), then restart the instance.`
+      : `The dashboard cannot connect ${label} on this host. Sign in from a terminal instead: open the View tab of a terminal-mode (tmux) agent that runs ${label} and sign in there, or send /login in a chat channel; then restart the instance.`;
+  }
+
   nativePanePinnedSession(name:string):string|null{
     const config=this.fleetConfig?.instances[name];if(!isNativePaneInstance(config)||!config.native_agent_id)return null;
     const agent=windowsAgentsFor(this,this.runtimeWindowsExecutor()).get(config.native_agent_id);
@@ -5421,6 +5510,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (this.shuttingDown || !config) return false;
     // Windows agents run through their own runtime, which has no pre-input hook: not a P1 representative.
     if (isNativeExecInstance(config)) return false;
+    // An agent that runs over ACP has no Hub question path yet (no contact window, no answer-only policy, no reply route): it takes no
+    // Hub question rather than one without those limits (#3731 review, must-fix 1). Refused before anything is written or opened.
+    if (this.instanceRunsAcp(input.agent)) { this.logger.info({ agent: input.agent }, "Hub question not delivered: the agent runs over ACP"); return false; }
     const consent = input.sharingConsent;
     const readView = () => consent ? this.hubMemberExposures()?.sharingPolicy?.(input.agent) : null;
     const view = readView();
@@ -5479,7 +5571,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         // writes it only into an idle pane, as a turn of its own, and says so just before the write (hub_question_input),
         // so a question waiting behind another turn — or never written — opens nothing.
         if(!input.stillCurrent())return false;
-        const daemon = this.daemons.get(input.agent);
+        const daemon = requestContextTmuxRunner(this.daemons.get(input.agent));
         if (contactInput) {
           if (!daemon || !input.inputCurrent) return false;
           const inputCurrent = input.inputCurrent;
@@ -5880,8 +5972,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private pendingClassicStarts = new Map<string, PendingClassicStart>();
   /** In-flight /model selections, keyed by nonce (see handleModelSelection). */
   /** In-flight /effort selections, same coordinator shape as pendingModelSelects. */
-  private pendingEffortSelects = new Map<string, { instanceName: string; instanceCurrent: () => boolean; userId: string; channelId: string; adapterId?: string; timer: ReturnType<typeof setTimeout>; respond: (t: string) => Promise<string | undefined>; adapter?: ChannelAdapter; adapterChatId?: string; adapterThreadId?: string; menuMessageId?: string; }>();
-  private pendingModelSelects = new Map<string, { instanceName: string; instanceCurrent: () => boolean; model: string; userId: string; channelId: string; adapterId?: string; timer: ReturnType<typeof setTimeout>; respond: (t: string) => Promise<string | undefined>; adapter?: ChannelAdapter; adapterChatId?: string; adapterThreadId?: string; menuMessageId?: string; respondChoices?: (text: string, choices: { id: string; label: string }[]) => Promise<string | undefined>; }>();
+  private pendingEffortSelects = new Map<string, PendingEffortSelect>();
+  private pendingModelSelects = new Map<string, PendingModelSelect>();
   /** #1806: in-flight /backend steps, keyed by nonce (see handleBackendSelection). */
   private pendingBackendSelects = new Map<string, PendingBackendSelect>();
   /** nonce → pending button prompt (hang restart, interactive assist, clean-exit restart). */
@@ -5891,6 +5983,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * A later press on that message gets this line, and the message keeps the text its answer put there.
    */
   private answeringNonceMessages = new Map<string, string>();
+  /** A queued duplicate must not overwrite the outcome of a recently ended prompt. */
+  private endedNonceButtons?: Set<string>;
   /** #2598 B2: the kiro moves waiting on a fleet admin's Confirm in General, by prompt nonce. */
   private pendingKiroMigrations = new Map<string, KiroMigrationPlan>();
   /** M-3140: a posted Hub-update notice's advice (by its nonce) — which advice the button was offered for. */
@@ -5915,6 +6009,26 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
   /** When the fleet first saw an instance crashed, for its "Needs you" age; cleared when it is not. */
   private readonly needsCrashedAt = new Map<string, number>();
+  /** M-4344: a running Windows pane this fleet has not seen since (monotonic, and the wall time Needs you shows). */
+  private paneUnseenRows?: Map<string, { launchId: string; at: number; since: number }>;
+  /** Lazily made: Needs you is also derived on prototype-built test fleets that skip field initialisers. */
+  private get paneUnseen(): Map<string, { launchId: string; at: number; since: number }> { return this.paneUnseenRows ??= new Map(); }
+  /**
+   * M-4344: the web derives "exit-unconfirmed" for a pane launch whose daemon cannot see it (getUiStatus), but nothing
+   * told anyone: Needs you read only a recorded hold. A pane unseen past the grace is now an item too (a transient
+   * loss renews by itself well within it — the relay's lease, M-4344), keyed by its launch, gone once it is seen again.
+   */
+  private unseenPaneItem(name: string, launchId: string | undefined): { key: string; detail: string; since: number } | null {
+    const daemon = this.daemons.get(name);
+    if (!launchId || !daemon?.usesNativePane?.() || this.lifecycle.isPaused(name) || this.getInstanceStatus(name) !== "crashed") { this.paneUnseen.delete(name); return null; }
+    let seen = this.paneUnseen.get(name);
+    if (!seen || seen.launchId !== launchId) {
+      seen = { launchId, at: performance.now(), since: Date.now() }; this.paneUnseen.set(name, seen);
+      const later = setTimeout(() => { try { this.needsYou?.poke(); } catch { /* a refresh never throws here */ } }, PANE_UNSEEN_GRACE_MS + 250); later.unref?.();
+    }
+    if (performance.now() - seen.at < PANE_UNSEEN_GRACE_MS) return null;
+    return { key: `exit-unconfirmed:${launchId}`, detail: this.paneCloses(name, launchId) ? t("native_pane.exit_unconfirmed_close") : new NativePaneRecoveryError({ kind: "exit-unconfirmed", launchId }).message, since: seen.since };
+  }
   /** Pause reason/time read from the marker, per paused instance; dropped on any attention change of it, and at most
    *  NEEDS_PAUSE_TTL_MS old — so a recompute does not re-read the file every time (#1386 §4.3). */
   private readonly needsPauseCache = new Map<string, { reason: string | null; pausedAt: number | null; readAt: number }>();
@@ -6610,6 +6724,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private settingsConfirmation: SettingsHttpConfirmation | null = null;
   private settingsControl: SettingsControlServer | null = null;
   private ownerAppControl: import("./connect/control.js").OwnerAppControl | null = null;
+  private ownerAppHost: import("./connect/service.js").OwnerAppHost | null = null;
+  private ownerAppService: import("./connect/protocol.js").OwnerAppService | null = null;
   private settingsJobSettlements = new Map<string, Promise<void>>();
   private classicSettingsOwners = new WeakMap<SettingsExecution, { instanceName: string; epoch: number; daemon: object | undefined }>();
 
@@ -7219,10 +7335,47 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     return r.kind === "paused" ? { status: 429, body: { error: "paused", retryAfterMs: r.retryAfterMs } } : { status: 404, body: { error: "not_found" } };
   }
 
-  /** alpha.2: the agents' requests waiting for this web-only fleet's owner, or null when the reader is not that owner. */
+  /**
+   * alpha.2: the agents' requests waiting for this web-only fleet's owner, or null when the reader is not that owner.
+   * M-4326: on a fleet with a chat connection, a web-verified admin reads the requests whose General card it may press.
+   */
   webAgentProposals(req: IncomingMessage): SettingsPendingView[] | null {
-    if (!this.agentProposalOwner(req)) return null;
-    return this.settingsGate().store.listBySource("agent_request");
+    const decider = this.agentProposalDecider(req);
+    if (!decider) return null;
+    return this.settingsGate().store.listBySource("agent_request").filter(view => decider.may(view.id));
+  }
+
+  /**
+   * M-4326: who may decide an agent's request in the web's Needs you. A web-only fleet: its owner (agentProposalOwner),
+   * every request. A fleet with a chat connection: an admin session that is web-verified now (its account confirmed in
+   * Discord / Telegram) — for the requests whose General card that account could press (settingsChatAuthority: the
+   * card's platform, and an admin of each connection it names). Asked of the LIVE session and request each time: a
+   * sign-out, a revocation, another account or an admin removed fences it.
+   */
+  private agentProposalDecider(req: IncomingMessage): { label: string; current(): boolean; may(id: string): boolean } | null {
+    const owner = this.agentProposalOwner(req);
+    if (owner) return { ...owner, may: () => owner.current() };
+    if (this.isWebOnlyFleet()) return null;
+    const first = authorizeSession(req, this.webToken, this.webSessions, { touch: false });
+    if (first.kind !== "ok" || first.session.tier !== "admin") return null;
+    const handle = first.session.handle, peer = webPeerOf(req), gateway = !!gatewayRequestContext(req);
+    const actorNow = (): { adapter_id: string; user_id: string } | null => {
+      if (this.isWebOnlyFleet()) return null;
+      const live = authorizeSession(req, this.webToken, this.webSessions, { touch: false });
+      if (live.kind !== "ok" || live.session.handle !== handle || live.session.tier !== "admin") return null;
+      const v = this.webAuthority({ session: live.session, gateway, peer });
+      return !v.refusal && v.authority.kind === "web-verified" && v.authority.session?.handle === handle && v.authority.actor ? v.authority.actor : null;
+    };
+    const actor = actorNow();
+    if (!actor) return null;
+    const same = (): boolean => { const now = actorNow(); return !!now && now.adapter_id === actor.adapter_id && now.user_id === actor.user_id; };
+    const store = this.settingsGate().store;
+    return { label: this.contactPersonLabel(actor.adapter_id, actor.user_id), current: same,
+      may: id => {
+        if (!same()) return false;
+        const authority = this.settingsChatAuthority(store, id);
+        return !!authority && this.adapters.get(actor.adapter_id)?.type === authority.platform && authority.admin(actor.user_id);
+      } };
   }
 
   /**
@@ -7233,12 +7386,14 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * failed (with its reason), or already decided.
    */
   async webDecideAgentProposal(req: IncomingMessage, id: string, decision: "confirm" | "reject"): Promise<{ status: number; body: Record<string, unknown> }> {
-    const owner = this.agentProposalOwner(req);
-    if (!owner) return { status: 403, body: { error: "owner_required", message: t("settings_confirm.web_owner_required") } };
+    const decider = this.agentProposalDecider(req);
+    if (!decider) return { status: 403, body: { error: "owner_required", message: t("settings_confirm.web_owner_required") } };
     const store = this.settingsGate().store, before = store.inspect(id);
     if (!before || before.source !== "agent_request") return { status: 404, body: { error: "not_found", message: t("settings_confirm.no_longer_pending") } };
+    if (!decider.may(id)) return { status: 403, body: { error: "owner_required", message: t("settings_confirm.web_owner_required") } };
     try {
-      const view = await store.decide(id, decision, { ...owner, via: "web" });
+      // M-4326: the decider's own authority over THIS request, asked again throughout (the store's fence).
+      const view = await store.decide(id, decision, { label: decider.label, current: () => decider.may(id), via: "web" });
       this.logger.info({ id, decision, state: view.state }, "Agent request decided from the web by this computer's admin");
       return { status: 200, body: { view, agent: agentNameOf(view) } };
     } catch (err) {
@@ -7333,10 +7488,15 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * pending settings change whose General card a fleet admin must confirm (promptSettingsChange — the same admin rule
    * as every card). Its apply runs the same creation/patch code the web uses, inside the store's SettingsExecution, with
    * the confirming admin, the Windows switch and the target machine asked again at that moment.
+   *
+   * M-4326: General's own request is not held. It has the fleet's direct authority over its agents (M-2721), Windows ones
+   * included: the same proposal is confirmed at once by General itself — no card is posted — and runs the same apply
+   * inside the same SettingsExecution, with General (still this fleet's General, the fleet running) asked again
+   * throughout. The answer is the request as it then stands (applied, or failed with its reason).
    */
   private async proposeAgentWindowsChange(input: { requester: string; key: string; fingerprint: string; summary: readonly string[];
-    machineId?: string; authority: SettingsChangeAuthority; bytes: number;
-    apply(allowed: () => boolean, execution: SettingsExecution): Promise<unknown> }): Promise<SettingsPendingView> {
+    machineId?: string; authority: SettingsChangeAuthority; bytes: number; direct?: boolean;
+    apply(allowed: () => boolean, execution: SettingsExecution): Promise<unknown> }): Promise<SettingsPendingView & { direct?: true; agent?: string }> {
     const gate = this.settingsGate(), baselines = this.settingsBaselineReader;
     if (!baselines || !this.fleetConfig) throw new Error("Fleet configuration is unavailable");
     const generation = this.settingsGeneration, machineId = input.machineId;
@@ -7347,6 +7507,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const { view } = gate.store.propose({ session: `agent:${input.requester}`, key: `agent-windows:${input.key}`,
       requestFingerprint: input.fingerprint, fingerprint: input.fingerprint, section: "channel", requestedBy: input.requester,
       source: "agent_request", summary: input.summary, bytes: input.bytes, authority: input.authority, affectedConnections: [],
+      ...(input.direct ? { direct: true as const } : {}),
       current: () => !this.shuttingDown && this.settingsGeneration === generation && switchOn(),
       snapshot: () => baselines.snapshot(),
       unchanged: async () => (await baselines.read()).fingerprint === baseline.fingerprint && settingsFingerprint(baselines.snapshot()) === snapshot,
@@ -7363,13 +7524,25 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         }
         return input.apply(() => actorCurrent() && online(), execution);
       } });
-    return view;
+    if (!input.direct || view.state !== "pending") return view;
+    const requester = input.requester;
+    const general = (): boolean => !this.shuttingDown && this.fleetConfig?.instances[requester] !== undefined && isGeneralInstance(this.fleetConfig, requester);
+    const decided = await gate.store.decide(view.id, "confirm", { label: requester, current: general, audit: { authority: "general_direct" } });
+    const agent = agentNameOf(decided);
+    return { ...decided, direct: true, ...(agent ? { agent } : {}) };
   }
 
-  /** #2942: create_instance with runtime "windows" from an agent: validated like the web, then held for General. */
-  async requestWindowsCreate(requester: string, rawArgs: Record<string, unknown>): Promise<SettingsPendingView> {
+  /**
+   * #2942: create_instance with runtime "windows" from an agent: validated like the web, then held for General.
+   * M-4326: General's own request applies at once (proposeAgentWindowsChange), and may name the new agent's tool_set.
+   */
+  async requestWindowsCreate(requester: string, args: Record<string, unknown>): Promise<SettingsPendingView & { direct?: true; agent?: string }> {
     const cfg = this.fleetConfig;
     if (!cfg) throw new Error("Fleet configuration is unavailable");
+    const direct = isGeneralInstance(cfg, requester);
+    const { tool_set: toolSet, ...rawArgs } = args;
+    if (toolSet !== undefined && !direct) throw new Error(WINDOWS_TOOL_SET_REFUSED);
+    if (toolSet !== undefined && !isWritableToolSetName(toolSet)) throw new Error("Invalid Windows agent request: tool_set is not a tool profile");
     let parsed: NativeInstanceCreateInput;
     try { parsed = parseNativeInstanceCreate(rawArgs); }
     catch { throw new Error("Invalid Windows agent request: check the directory, sandbox, backend and model"); }
@@ -7378,21 +7551,34 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     try { diff = prepareSettingsEffect("POST", "/ui/instances", rawArgs, { config: cfg, classic: {} }).diff; }
     catch { throw new Error("Invalid Windows agent request: its topic connection is not one this fleet can use"); }
     if (!diff) throw new Error("Invalid Windows agent request");
-    return this.proposeAgentWindowsChange({ requester, key: diff.fingerprint, fingerprint: diff.fingerprint, summary: diff.summary,
-      machineId: parsed.input.machineId, bytes: JSON.stringify(rawArgs).length,
+    // The runtime persists it as the agent's tool_set (FleetWindowsRuntime.createOwned); never part of the Windows profile.
+    if (toolSet !== undefined) parsed = { ...parsed, profile: { ...parsed.profile, toolSet } as typeof parsed.profile };
+    const fingerprint = toolSet === undefined ? diff.fingerprint : settingsFingerprint([diff.fingerprint, toolSet]);
+    return this.proposeAgentWindowsChange({ requester, key: fingerprint, fingerprint, direct,
+      summary: toolSet === undefined ? diff.summary : [...diff.summary, `tool_set: ${settingsDisplay(toolSet)}`],
+      machineId: parsed.input.machineId, bytes: JSON.stringify(args).length,
       // The General card is the confirmation for an agent's request, whatever the requested connection (a topic or none).
       authority: { connections: diff.authority?.connections ?? [], primaryGeneral: true, unknown: false },
       apply: (allowed, execution) => createNativeWindowsInstance(this, parsed, allowed, execution) });
   }
 
-  /** #2942: update_instance_config on a Windows agent: only the fields the web editor allows, held for General. */
-  async requestWindowsConfig(requester: string, name: string, patch: Record<string, unknown>): Promise<SettingsPendingView> {
+  /**
+   * #2942: update_instance_config on a Windows agent: only the fields the web editor allows, held for General.
+   * M-4326: General's own request applies at once, and may also set the agent's tool_set.
+   */
+  async requestWindowsConfig(requester: string, name: string, patch: Record<string, unknown>): Promise<SettingsPendingView & { direct?: true; agent?: string }> {
     const inst = this.fleetConfig?.instances[name];
     if (!isWindowsInstance(inst)) throw new Error("Windows agent not found");
+    const direct = isGeneralInstance(this.fleetConfig, requester);
+    const { tool_set: toolSet, ...fields } = patch;
+    if (toolSet !== undefined && !direct) throw new Error(WINDOWS_TOOL_SET_REFUSED);
+    if (toolSet !== undefined && !isWritableToolSetName(toolSet)) throw new Error("Invalid Windows agent settings: tool_set is not a tool profile");
     let edit: Record<string, unknown>;
-    try { edit = NativeInstanceConfigEdit.parse(patch); }
-    catch { throw new Error("Invalid Windows agent settings: display_name, description and model only"); }
-    const before: Record<string, unknown> = { display_name: inst.display_name ?? "", description: inst.description ?? "", model: inst.model ?? "" };
+    try { edit = Object.keys(fields).length || toolSet === undefined ? NativeInstanceConfigEdit.parse(fields) : {}; }
+    catch { throw new Error(`Invalid Windows agent settings: display_name, description${direct ? ", model and tool_set" : " and model"} only`); }
+    if (toolSet !== undefined) edit = { ...edit, tool_set: toolSet };
+    const before: Record<string, unknown> = { display_name: inst.display_name ?? "", description: inst.description ?? "", model: inst.model ?? "",
+      tool_set: inst.tool_set ?? "" };
     const changed = Object.keys(edit).filter(key => edit[key] !== before[key]);
     if (!changed.length) throw new Error("Nothing to change: these settings already have these values");
     const summary = changed.map(key => `${name} ${key}: ${settingsDisplay(before[key])} → ${settingsDisplay(edit[key])}`);
@@ -7408,7 +7594,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       connections.push(bound);
     }
     return this.proposeAgentWindowsChange({ requester, key: `${name}:${settingsFingerprint(edit)}`, fingerprint: settingsFingerprint([name, edit]),
-      summary, machineId, bytes: JSON.stringify(edit).length, authority: { connections, primaryGeneral: true, unknown: false },
+      summary, machineId, direct, bytes: JSON.stringify(edit).length, authority: { connections, primaryGeneral: true, unknown: false },
       // #2973 review (Prism P2): the update may wait for its lifecycle turn; if the agent is rebound meanwhile (B → C), the
       // approval for B must not stop or change it on C. Pin the approved target and require the execution's snapshot to be
       // unchanged before every pre-commit effect; the post-commit restart keeps its own (refreshed) checks.
@@ -7793,29 +7979,62 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (this.shuttingDown || this.ownerAppControl) return;
     const [{ OwnerAppControl }, { createOwnerAppService }] = await Promise.all([import("./connect/control.js"), import("./connect/service.js")]);
     if (this.shuttingDown || this.ownerAppControl) return;
-    const service = createOwnerAppService({
+    const host: import("./connect/service.js").OwnerAppHost = {
       current: () => !this.shuttingDown && !!this.fleetConfig,
       agents: () => Object.entries(this.fleetConfig?.instances ?? {}).map(([name, config]) => ({ name,
         display_name: config.display_name, backend: config.backend ?? "claude-code", status: this.getInstanceStatus(name) })),
       identity: name => this.fleetConfig?.instances[name],
       history: this.webChatHistory,
       board: () => this.scheduler?.db.board ?? null,
-      deliver: async (name, text, messageId, current) => {
+      deliver: async (name, text, messageId, current, via) => {
         if (!current()) return false;
         const config = this.fleetConfig!.instances[name]!;
         const adapter = this.getAdapterForInstance(name);
+        const sender = via?.user ?? "Local app";
         const result = await this.deliverHumanToInstance(name, { type: "fleet_inbound", targetSession: name, content: text,
           meta: { chat_id: String(this.getGroupIdForInstance(name) ?? ""), thread_id: String(config.topic_id ?? ""),
-            message_id: messageId, user: "Local app", user_id: "local-connector", source: "app", adapter_id: adapter?.id,
-            ts: new Date().toISOString() } }, undefined, text, { stillCurrent: current, authorityCurrent: () => !this.shuttingDown && this.fleetConfig?.instances[name] === config });
+            message_id: messageId, user: sender, user_id: via?.userId ?? "local-connector", source: via?.source ?? "app", adapter_id: adapter?.id,
+            ts: new Date().toISOString() } }, undefined, text, { stillCurrent: current,
+            authorityCurrent: () => !this.shuttingDown && this.fleetConfig?.instances[name] === config && (via?.authorityCurrent?.() ?? true) });
         // No web-verified origin or human receipt authority is manufactured for an external app.
-        if (result !== false) this.emitSseEvent("message", { instance: name, sender: "Local app", role: "user", text, messageId, ts: new Date().toISOString() });
+        if (result !== false) this.emitSseEvent("message", { instance: name, sender, role: "user", text, messageId, ts: new Date().toISOString() });
         return result;
       },
-    });
+    };
+    this.ownerAppHost = host;
+    const service = this.ownerAppService = createOwnerAppService(host);
     const control = this.ownerAppControl = new OwnerAppControl(this.dataDir, service);
     try { await control.listen(); }
     catch (error) { if (this.ownerAppControl === control) this.ownerAppControl = null; throw error; }
+  }
+
+  /**
+   * M-4320 (#5053): the bound owner is still an administrator of the token's
+   * own chat. An ex-admin — or the same user id on another platform — keeps
+   * no use of the door under their name.
+   */
+  museDoorOwnerCurrent(userId: string, adapterId: string): boolean {
+    return this.adminGate(userId, adapterId) === "ok";
+  }
+
+  /**
+   * M-4320 (#5053): the fleet's actual General instance for the door's
+   * agent-less default: the ticked `general_topic` instance, else an agent
+   * named `general`, else null (sends then fail naming their agent).
+   */
+  museDoorDefaultAgent(): string | null {
+    const instances = this.fleetConfig?.instances ?? {};
+    return Object.keys(instances).find(name => isGeneralInstance(this.fleetConfig, name)) ?? null;
+  }
+
+  /**
+   * M-4320 (#5053): the Muse door's owner service — the shared owner-app host
+   * with the door's attribution baked in. Null before the owner control starts.
+   */
+  async museDoorService(via: import("./connect/service.js").DeliverVia): Promise<import("./connect/protocol.js").OwnerAppService | null> {
+    if (!this.ownerAppHost || this.shuttingDown) return null;
+    const { createOwnerAppService } = await import("./connect/service.js");
+    return createOwnerAppService(this.ownerAppHost, via);
   }
 
   private get webToken(): string | null { return readWebToken(this.dataDir); }
@@ -8736,7 +8955,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         if(row.pendingCalls||row.responseWaiters)why.push("tool-calls");
         if(row.queuedInputs||pending)why.push("queued-input");
         const holds=row.observation.processStatus!=="running"||row.observation.executionState!=="idle"||row.pendingCalls||row.responseWaiters||row.queuedInputs||row.transcriptOpen||row.starting||row.stopping||pending;
-        if(holds){reasons.set(name,why);held.set(name,{daemon,pending});}return holds;}).map(([name])=>name);
+        if(holds){reasons.set(name,why);const tmux=requestContextTmuxRunnerOrSkip(daemon);if(tmux)held.set(name,{daemon:tmux,pending});}return holds;}).map(([name])=>name);
       for(const row of WindowsAgents.requestContextOwnersOnDisk(this.dataDir)){
         const daemon=row.instance?this.daemons.get(row.instance):undefined;
         // An owned idle persistent pane participates in the controlled relaunch. An exec or cold orphan does not.
@@ -8835,7 +9054,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private requestContextOwnersReady():boolean {
     try{
       const factory=this.requestContextFactoryOwner,box=this.deliveryOutbox;if(!factory?.current()||!box)return false;
-      for(const [name,daemon]of this.daemons)if(!factory.bound(name,daemon)||daemon.requestContextHelperReadiness()?.ready!==true)return false;
+      for(const [name,runner]of this.daemons){const daemon=requestContextTmuxRunnerOrSkip(runner);if(!daemon)continue;if(!factory.bound(name,daemon)||daemon.requestContextHelperReadiness()?.ready!==true)return false;}
       const names=[...new Set([...Object.keys(this.fleetConfig?.instances??{}),...(this.classicChannels?.getAll()??[]).map(row=>row.instanceName)])];
       return names.every(name=>box.requestContextWork.read(name)?.incarnation===this.contactGeneration(name));
     }catch{return false;}
@@ -8955,7 +9174,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const modes=this.requestContextModes;if(!modes?.current()||!current())throw Error("stale");
     const nativeStops=this.fleetWindowsRuntime?.requestContextStops(root)??[],owners:Array<()=>boolean>=[];
     for(const stop of nativeStops){if(!current())throw Error("stale");actor.execution!.mutate(()=>stop.stop(current));}
-    for(const [name,daemon]of [...this.daemons]){const snapshot=daemon.requestContextTurnSnapshot();if(snapshot?.context.ref.rootContextId!==root)continue;
+    for(const [name,runner]of [...this.daemons]){const daemon=requestContextTmuxRunnerOrSkip(runner);if(!daemon)continue;const snapshot=daemon.requestContextTurnSnapshot();if(snapshot?.context.ref.rootContextId!==root)continue;
       const owner=daemon.captureRequestContextOwner();if(!owner||requestContextDigest(owner)!==requestContextDigest(snapshot.owner))throw Error("Request root owner changed");
       const retirement=await daemon.captureRequestContextRetirement();if(!current()||this.daemons.get(name)!==daemon)throw Error("stale");
       if(retirement.daemonBootId!==owner.daemonBootId||retirement.spawnGeneration!==owner.spawnGeneration||retirement.launchFenceEpoch!==owner.launchFenceEpoch)throw Error("Request launch owner changed");
@@ -10047,7 +10266,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       daemon.setHostFootprintEnabled?.(this.hostFootprintEnabled);
       this.listenForWorkingState(name, daemon);
       const cfg = this.fleetConfig?.instances[name];
-      if (cfg?.general_topic && !this.generalLocationFlights.has(name) && daemon.getProcessStatus() === "running"
+      if (cfg?.general_topic && !this.generalLocationFlights.has(name) && processStatusOf(daemon) === "running"
         && (!isNativePaneInstance(cfg) || daemon.nativePaneCurrent())) {
         try { if (this.generalBindings().completeSelected(name, cfg)) { this.needsYou?.poke(); this.logger.info({ name }, "General location's selected start receipt settled after recovery"); } }
         catch (err) { this.logger.warn({ name, err }, "General location start receipt remains held"); }
@@ -10062,11 +10281,11 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     this.scheduleDeliveryOutboxPump();
   }
 
-  private workingStateListeners?: WeakSet<Daemon>;
+  private workingStateListeners?: WeakSet<InstanceRunner>;
   private workingStateErrors?: Set<string>;
 
   /** Attach only to the published owner. Nothing here sends or resumes work. */
-  private listenForWorkingState(name: string, daemon: Daemon): void {
+  private listenForWorkingState(name: string, daemon: InstanceRunner): void {
     if (typeof daemon.getWorkingStateObservation !== "function") return;
     this.workingStateListeners ??= new WeakSet();
     if (this.workingStateListeners.has(daemon)) return;
@@ -10912,6 +11131,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     this.announceToolPermissionsChange();
 
     this.tightenInstanceDirectories();
+    // M-4333: the web-authorization cards a previous run left: pending ones keep their time, ended ones are marked.
+    try { this.sessionAuthorizationRequests().restore(); }
+    catch (err) { this.logger.warn({ err: (err as Error)?.message }, "Web authorization cards could not be restored"); }
 
     // #1723: the public link's preview tunnel keeps its own lease beside it; a leftover one is reaped the same way (and
     // #2636's Office share tunnel's).
@@ -10977,10 +11199,33 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     return this.lastActivity.get(name) ?? 0;
   }
 
+  /** How a `/steer` to an ACP instance would be delivered now (see `AcpRunner.interruptMode`); undefined: not an ACP instance. */
+  /**
+   * How an interruption from `meta`'s sender would go on an ACP instance now (`InterruptPlan`), undefined when it does not run over ACP.
+   * `admin`: the sender is a fleet admin (the cancel form may then cut someone else's turn short, #3731 review must-fix 3).
+   */
+  acpSteerMode(name: string, meta: Record<string, string> = {}, admin = false): InterruptPlan | undefined {
+    const runner = this.daemons.get(name);
+    return runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as AcpRunner).interruptMode(meta, admin) : undefined;
+  }
+
+  /** A chat person the platform vouches for who is a fleet admin of that connection. A web origin is never one here: the web passes its own admission. */
+  humanOriginIsAdmin(origin: HumanOrigin | undefined): boolean {
+    if (!origin || origin.platform === "web" || !origin.adapter_id || !origin.user_id) return false;
+    try { return this.isFleetAdmin(origin.user_id, origin.adapter_id); } catch { return false; }   // an admin list that cannot be read grants nothing
+  }
+
+  /** The context an ACP agent reports itself, for the places that otherwise read it off a screen (/ctx, /status, the dashboard). */
+  reportedContext(name: string): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null {
+    const runner = this.daemons.get(name);
+    return runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as { contextReport?(): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null }).contextReport?.() ?? null : null;
+  }
+
   /** Capture the current daemon and delivery owner for a background context read. */
   getPaneContextSource(name: string): import("./pane-context-cache.js").PaneContextSource | null {
     const daemon = this.daemons.get(name);
-    const source = daemon?.getPaneContextSource?.();
+    // Reading context off the screen needs a pane.
+    const source = capabilitiesOf(daemon).paneView ? daemon?.getPaneContextSource?.() : null;
     if (!daemon || !source || this.shuttingDown) return null;
     const epoch = this.getDeliveryEpoch(name);
     return { ...source, generation: `${source.generation}:${epoch}`, isCurrent: () => !this.shuttingDown
@@ -11918,6 +12163,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     // Process status wins over a stale pane snapshot. A dead remain-on-exit pane
     // can still contain the old ready marker and must never surface as Idle.
     if (this.instanceProcessStatus.has(name)) return null;
+    // M-4344: a Windows pane this fleet can no longer see (getInstanceStatus says crashed) is not idle: its last reading is stale.
+    if (isNativePaneInstance(this.fleetConfig?.instances[name]) && this.getInstanceStatus(name) !== "running") return null;
     return this.instanceStateCache.get(name)?.state ?? null;
   }
 
@@ -12077,7 +12324,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         try { return daemon ? launchIdentity(daemon.getInteractionSnapshot().owner) : null; } catch { return null; }
       },
       paneFollow: (name) => {
-        try { return this.lifecycle.daemons.get(name)?.compactPaneUi() != null; } catch { return false; }
+        try {
+          const daemon = this.lifecycle.daemons.get(name);
+          return capabilitiesOf(daemon).paneView && daemon?.compactPaneUi() != null;
+        } catch { return false; }
       },
       changed: () => this.markStatusDirty(),
     });
@@ -12093,6 +12343,16 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
 
   /** #1218: GET /ui/steps — an instance's steps, read on demand (null: no such instance). */
   logSteps(name: string, q: LogQuery): Promise<LogAnswer | null> { return this.log.steps(name, q); }
+
+  logStepsAsAdmin(name: string, q: LogQuery): Promise<LogAnswer | null> { return this.log.steps(name, { ...q, admin: true }); }
+
+  /** #3731: POST /ui/permission — a person answers an ACP instance's waiting permission request. Null: applied. */
+  answerAcpPermission(name: string, requestId: string, decision: "allow" | "deny" | "cancel"): string | null {
+    const runner = this.lifecycle.daemons.get(name);
+    const acp = runner && adapterOf(runner)?.id === "acp" ? runner as unknown as { answerPermissionByUser?: (id: string, d: "allow" | "deny" | "cancel") => string | null } : undefined;
+    if (!acp?.answerPermissionByUser) return `"${name}" is not running over ACP`;
+    return acp.answerPermissionByUser(requestId, decision);
+  }
   private subagentReader = new SubagentService(name => this.lifecycle.daemons.get(name)?.subagentSource() ?? null);
   subagentRuns(name: string) { return this.subagentReader.read(name); }
 
@@ -12107,7 +12367,15 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const instances = this.fleetConfig?.instances ?? {};
     const config = Object.prototype.hasOwnProperty.call(instances, name) ? instances[name] : undefined;
     const backend = this.pendingRuntimeIdentity(name)?.backend ?? config?.backend ?? (config ? null : this.classicRoomFor(name)?.backend) ?? this.fleetConfig?.defaults?.backend ?? "claude-code";
-    const live = this.lifecycle.daemons.get(name)?.logTranscriptPath() ?? null;
+    const runner = this.lifecycle.daemons.get(name);
+    // An instance that runs over ACP has no transcript file: its steps are built live, from the agent's own updates.
+    const acpSteps = runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as { liveSteps?: LiveSteps }).liveSteps : undefined;
+    if (acpSteps) return { backend, path: null, format: null, live: acpSteps };
+    // An `acp` instance that is not running (stopped, or its CLI is not signed in) has nothing to read: its steps exist only
+    // while it runs, and a transcript from an earlier terminal-mode run is not its conversation. Never "unsupported" (that text
+    // sends the reader to a View an acp instance does not have).
+    if (!runner && adapterUiView(undefined, config, this.fleetConfig?.defaults).cli_adapter === "acp") return { backend, path: null, format: null, reason: "not_running" };
+    const live = runner?.logTranscriptPath() ?? null;
     if (backend === "claude-code") {
       let path = live;
       if (!path) {
@@ -12901,7 +13169,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     return this.daemons.get(instanceName)?.launchSupportsSteer();
   }
 
-  private humanReceiptDaemons = new WeakSet<Daemon>();
+  private humanReceiptDaemons = new WeakSet<InstanceRunner>();
 
   /** Cached FM + lifecycle + Daemon + tmux owner; unknown ownership grants nothing. */
   private humanReceiptOwner(instanceName: string, daemon = this.daemons.get(instanceName)): string | null {
@@ -12914,9 +13182,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     } catch { return null; }
   }
 
-  private listenForHumanReceipt(instanceName: string, daemon: Daemon): void {
+  private listenForHumanReceipt(instanceName: string, daemon: InstanceRunner): void {
     // Lazy initialization also supports narrow prototype-based integration fixtures.
-    this.humanReceiptDaemons ??= new WeakSet<Daemon>();
+    this.humanReceiptDaemons ??= new WeakSet<InstanceRunner>();
     if (this.humanReceiptDaemons.has(daemon)) return;
     this.humanReceiptDaemons.add(daemon);
     daemon.on("human_receipt_result", (result: { receipt_id: string; owner_key: string; proof: unknown }) => {
@@ -13364,8 +13632,15 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /** Synchronous steer/btw handoff, using the same evidence and owner binding. */
-  sendHumanControl(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string): boolean {
+  sendHumanControl(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string, opts: { admin?: boolean } = {}): boolean {
     if (this.shuttingDown || this.requestContextAdmission?.available() !== false && !this.instanceIpcClients.get(instanceName)?.connected) return false;
+    // #3731 review must-fix 3: whether the sender is a fleet admin is the fleet's to say, never the payload's. A chat person is judged by the
+    // platform identity; a web sender by the dashboard's own admission (`opts.admin`, from /ui/send). An ACP runner reads it to allow cancelling
+    // a turn someone else started; a tmux runner ignores it.
+    {
+      const { actor_admin: _given, ...meta } = (payload.meta ?? {}) as Record<string, unknown>;
+      payload = { ...payload, meta: { ...meta, ...(opts.admin === true || FleetManager.prototype.humanOriginIsAdmin.call(this, origin) ? { actor_admin: "1" } : {}) } };
+    }
     const admitted = this.humanReceiptPayload(instanceName, payload, origin, originalBody);
     const id = (admitted.meta as Record<string, string> | undefined)?.human_receipt_id;
     if (this.requestContextAdmission && !this.requestContextAdmission.available(requestPayloadContinuations.get(admitted))) {
@@ -13671,7 +13946,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       }
       const filename = data.options?.filename as string;
       if (!SAVE_FILENAME_RE.test(filename ?? "")) { await data.respond(t("filename.invalid")); return; }
-      this.pasteRawToClassicInstance(name, `/chat load ${filename}`);
+      if (!this.pasteRawToClassicInstance(name, `/chat load ${filename}`)) { await data.respond(this.instanceRunsAcp(name) ? this.acpUnsupported(name, "/load") : t("compact.not_connected")); return; }
       await data.respond(t("save.sent", `/chat load ${filename}`, name));
     } else if (data.command === "model") {
       await this.handleModelSlash(data, adapterId);
@@ -14220,6 +14495,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       if (resumePaused) this.nativeInstanceRuntime().setPaused(name,false);
       return;
     }
+    // #3731: a `cli_adapter` this build cannot run refuses this instance only, before anything is started for it. It stays stopped
+    // with the reason (the field and the value); an unattended start is not retried (`stopOnUnsupportedCli`).
+    const adapterRefused = isNativePaneInstance(config) ? null : adapterRefusal(name, config.backend ?? this.fleetConfig?.defaults?.backend ?? "claude-code", config);
+    if (adapterRefused) throw adapterRefused;
     const migration = this.kiroMigrationRuns?.get(name);
     if (migration && migration.token !== kiroMigration) throw new Error(t("kiro_migrate.in_progress"));
     execution?.assert();
@@ -14340,7 +14619,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         }
         throw err;
       }
-      if(this.requestContextOwnerStarted){const owned=this.daemons.get(name);if(!owned)throw Error("Request owner did not start");this.requestContextOwnerStarted(name,owned);}
+      if(this.requestContextOwnerStarted){const owned=this.daemons.get(name);if(!owned)throw Error("Request owner did not start");this.requestContextOwnerStarted(name,requestContextTmuxRunner(owned));}
       if (this.legacyWindowHolds.delete(name)) this.needsYou?.poke();
       execution?.assert();
       // Only clear a stale process status after a real start succeeded.  Clearing
@@ -14875,7 +15154,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       void this.notifyFleetError(t("fleet.resume_blocked", name, err.message, err.remedy));
       return true;
     }
-    this.logger.error({ name, reason: err.message }, `Not starting ${what}: the installed CLI cannot run it as configured`);
+    this.logger.error({ name, reason: err.message }, err instanceof UnsupportedAdapterError
+      ? `Not starting ${what}: its cli_adapter is not available in this build`
+      : `Not starting ${what}: the installed CLI cannot run it as configured`);
     this.queueUnsupportedCliNotice(name, err.message);
     this.queueKiroIncompatNotice(name, err.message);
     return true;
@@ -15806,7 +16087,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     entry.timer = setTimeout(() => {
       if (this.pendingNonceButtons.get(nonce) !== entry) return;
       this.pendingNonceButtons.delete(nonce);
-      this.collapseNoncePrompt(entry)?.catch(err => this.logger.debug({ err }, "Failed to expire the public link's close prompt"));
+      this.collapseNoncePrompt(entry)?.catch(() => this.logger.debug({ prefix: entry.prefix }, "Failed to expire the public link's close prompt"));
     }, 5 * 60_000);
     entry.timer.unref?.();
     this.pendingNonceButtons.set(nonce, entry);
@@ -15821,7 +16102,24 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       if (this.pendingNonceButtons.get(nonce) === entry) this.pendingNonceButtons.delete(nonce);
       clearTimeout(entry.timer);
       this.logger.warn({ err: (err as Error)?.message }, "Could not swap the public link's close buttons; the link stays open");
+      await this.reportDashboardCloseProblem(prev, data, t("dashboard.public_controls_failed"));
     }
+  }
+
+  private async reportDashboardCloseProblem(entry: NonceButtonEntry, data: AdapterCallbackData, outcome: string): Promise<void> {
+    // The sign-in message may still hold a usable link and code. Remove only its buttons.
+    try {
+      if (data.replaceClickedButtons) await data.replaceClickedButtons([]);
+      else await entry.adapter.removeMessageButtons?.(entry.chatId, entry.messageId ?? data.messageId, entry.threadId);
+    } catch (err) {
+      this.logger.debug({ err }, "Could not remove the public link's spent buttons");
+    }
+    if (data.respondPrivate) {
+      try { await data.respondPrivate(outcome); return; }
+      catch (err) { this.logger.debug({ err }, "Could not send the private public-link outcome"); }
+    }
+    await entry.adapter.sendText(entry.chatId, outcome, { threadId: entry.threadId })
+      .catch(err => this.logger.warn({ err }, "Could not post the public-link outcome"));
   }
 
   /** Why the DM did not go, for the log only (Discord 50007 = the user does not accept DMs from this server's members). */
@@ -15876,20 +16174,30 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (claimed === "consumed") return true;
     const { entry, action } = claimed;
     const owner = entry.dashboardOwner;
-    if (!owner || !this.publicOwnerCurrent(owner)) { data.ack?.(t("not_authorized")); return true; }
-    if (action === "close" || action === "keep") {
-      // A tap on 關閉公開連結 closes nothing: it offers 確定關閉 / 取消 on the same message (the button sits right above
-      // the code a phone taps to copy). 取消 puts the close button back. Both only re-arm the same, owner-gated prompt.
-      if (!entry.publicExposureId) return true;
-      await this.armDashboardCloseStep(entry, action === "close", data);
+    const messageId = entry.messageId ?? data.messageId;
+    if (!owner || !this.publicOwnerCurrent(owner)) {
+      await this.retireNonceButtons(entry, messageId, t("not_authorized"), data.editClicked);
       return true;
     }
-    if (action === "confirm") {
-      if (!entry.publicExposureId) return true;
-      const result = await this.publicWebLink?.close("admin close", entry.publicExposureId);
+    if (action === "close" || action === "keep" || action === "confirm") {
+      const link = this.publicWebLink;
+      if (!entry.publicExposureId || link?.exposureId !== entry.publicExposureId) {
+        await this.reportDashboardCloseProblem(entry, data, t("buttons.stale_notice"));
+        return true;
+      }
+      // A tap on 關閉公開連結 closes nothing: it offers 確定關閉 / 取消 on the same message (the button sits right above
+      // the code a phone taps to copy). 取消 puts the close button back. Both only re-arm the same, owner-gated prompt.
+      if (action !== "confirm") {
+        await this.armDashboardCloseStep(entry, action === "close", data);
+        return true;
+      }
       this.forgetPublicLinkOwner();
-      if (result?.confirmed === false) data.ack?.(t("dashboard.public_cleanup"));
-      await this.retireNonceButtons(entry, entry.messageId ?? data.messageId, t("dashboard.public_closed"), data.editClicked); return true;
+      const result = await link.close("admin close", entry.publicExposureId).catch(err => {
+        this.logger.warn({ err }, "Could not confirm the public link stopped");
+        return null;
+      });
+      await this.retireNonceButtons(entry, messageId, t(result?.confirmed ? "dashboard.public_closed" : "dashboard.public_cleanup"), data.editClicked);
+      return true;
     }
     // The click is claimed and its buttons are spent: say so on the menu now. A public link follows each of its steps
     // there (the first one installs cloudflared, which can take a minute): on Discord through the interaction, on
@@ -15945,7 +16253,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         };
         if (exposureId) await withinBudget(this.postNonceButtonPromptOrThrow({
           prefix: "dashboard:", alertType: "login", instanceName: "dashboard", adapter: direct, adapterId,
-          chatId: owner.userId, message: t("dashboard.public_close"), choices: [{ action: "close", label: t("dashboard.public_close") }],
+          chatId: owner.userId, message: text, keepBodyOnEnd: true, choices: [{ action: "close", label: t("dashboard.public_close") }],
           expiredText: t("buttons.stale"), timeoutMs: 5 * 60_000, extra: { requesterUserId: owner.userId, publicExposureId: exposureId, dashboardOwner: owner }, deliver,
         }), deadline);
         else await deliver();
@@ -18473,7 +18781,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (!native && !existsSync(sockPath)) return;
 
     const ipc: InstanceClient = native
-      ? new NativeDaemonClient(daemon!, () => this.daemons.get(name) === daemon && (!this.instanceIpcClients.has(name) || this.instanceIpcClients.get(name) === ipc))
+      ? new NativeDaemonClient(daemon as Daemon /* a native pane is always the tmux runner, which is a Daemon */, () => this.daemons.get(name) === daemon && (!this.instanceIpcClients.has(name) || this.instanceIpcClients.get(name) === ipc))
       : new IpcClient(sockPath);
     try {
       await ipc.connect();
@@ -19681,7 +19989,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
           const backend = this.classicChannels.getBackendByInstance(saveName, this.fleetConfig?.defaults?.backend);
           const cmd = saveCommandForBackend(backend, filename);
           if (!cmd) { await msgAdapter?.sendText(chatId, t("save.unsupported")); return; }
-          this.pasteRawToClassicInstance(saveName, cmd);
+          if (!this.pasteRawToClassicInstance(saveName, cmd)) {
+            await msgAdapter?.sendText(chatId, this.instanceRunsAcp(saveName) ? this.acpUnsupported(saveName, "/save") : t("save.not_connected"));
+            return;
+          }
           await msgAdapter?.sendText(chatId, t("save.sent", cmd, saveName));
           return;
         }
@@ -23548,7 +23859,54 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private reportWebDelivery(instanceName: string, messageId: string, status: DeliveryStatus): void {
     if (status !== "queued" && status !== "processing" && status !== "delivered" && status !== "failed") return;
     const m = this.webChatHistory.setDelivery(instanceName, messageId, status);
-    if (m) this.emitSseEvent("delivery", { instance: instanceName, messageId, delivery: m.delivery, ...(m.retry ? { boot: m.boot, id: m.id, retry: m.retry } : {}) });
+    if (m) this.emitSseEvent("delivery", { instance: instanceName, messageId, delivery: m.delivery, ...(m.sentAt ? { sentAt: m.sentAt } : {}), ...(m.steer ? { steer: m.steer } : {}), ...(m.retry ? { boot: m.boot, id: m.id, retry: m.retry } : {}) });
+  }
+
+  private readonly earlySteer = new Map<string, WebSteerState>();
+
+  /** AGEND-279: a message that asked to interject went another way (the turn was cancelled for it; the CLI refused it): the bubble says so. Web messages only. */
+  reportSteer(instanceName: string, messageId: string, steer: WebSteerState): void {
+    if (!isWebMessageId(messageId)) return;
+    // The row is recorded once the send is answered, which can be after the runner has already said how it went: kept for it.
+    if (!this.webChatHistory.findByMessageId(instanceName, messageId)) {
+      this.earlySteer.set(messageId, steer);
+      if (this.earlySteer.size > 50) this.earlySteer.delete(this.earlySteer.keys().next().value as string);
+      return;
+    }
+    const m = this.webChatHistory.setSteer(instanceName, messageId, steer);
+    if (m) this.emitSseEvent("delivery", { instance: instanceName, messageId, ...(m.delivery ? { delivery: m.delivery } : {}), ...(m.sentAt ? { sentAt: m.sentAt } : {}), steer });
+  }
+
+  /**
+   * How a message that asks to interject would go now (AGEND-279): `add` into the running turn, `interrupt` (cancel, then it runs next),
+   * `native` (a terminal agent's own steer), `idle` (nothing runs: sent as any message), `unsupported` (queued: the agent has no way to interject).
+   */
+  webSteerMode(instanceName: string, meta: Record<string, string> = {}, admin = false): "add" | "interrupt" | "native" | "idle" | "unsupported" | "held" | "held_unverified" {
+    const acp = this.acpSteerMode(instanceName, meta, admin);
+    if (acp) return acp;
+    if (!["working", "stuck"].includes(this.getInstanceExecutionState(instanceName) ?? "")) return "idle";
+    return instanceSupportsSteer(this.backendNameForInstance(instanceName), this.instanceLaunchSupportsSteer(instanceName)) ? "native" : "unsupported";
+  }
+
+  /**
+   * AGEND-279 "Send now": a web message that waits in an ACP agent's queue is taken out and interjected. Its row says how (and when), the pages are told.
+   * Null: it is not waiting in the queue (it started, or it is gone), nothing was sent. Only ACP agents have a queue that one message can leave.
+   */
+  sendQueuedNow(instanceName: string, messageId: string, admin = false): "added" | "interrupted" | "idle" | "held" | "held_unverified" | null {
+    const runner = this.daemons.get(instanceName);
+    if (!runner || adapterOf(runner)?.id !== "acp") return null;
+    const mode = (runner as unknown as AcpRunner).interruptQueued(messageId, admin);
+    if (mode === null || mode === "idle") return mode;
+    if (mode === "held" || mode === "held_unverified") { this.reportSteer(instanceName, messageId, mode); return mode; }   // it keeps its place, and says why
+    const steer: WebSteerState = mode === "add" ? "added" : "interrupted";
+    const m = this.webChatHistory.markSentNow(instanceName, messageId, steer);
+    if (m) this.emitSseEvent("delivery", { instance: instanceName, messageId, ...(m.delivery ? { delivery: m.delivery } : {}), ...(m.sentAt ? { sentAt: m.sentAt } : {}), steer });
+    return steer;
+  }
+
+  /** AGEND-279: a web message sent as an interjection, handed to the agent the way `/steer` hands one (the same receipt and epoch). */
+  sendWebSteer(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin | undefined, originalBody: string, admin = false): boolean {
+    return this.sendHumanControl(instanceName, { ...payload, type: "steer", delivery_epoch: this.getDeliveryEpoch(instanceName) ?? undefined }, origin, originalBody, { admin });
   }
 
   /**
@@ -24299,8 +24657,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     /** M-3757: the dashboard's compact form of the card. */
     view?: import("./backend/types.js").RemoteCardView;
     expiredText: string;
+    /** A private delivery whose body remains useful after its controls end. */
+    keepBodyOnEnd?: true;
     deliver?: (choices: Choice[]) => Promise<PrivateSentMessage>;
-    extra?: Pick<NonceButtonEntry, "contactChange" | "policyOffer" | "policySave" | "contactTicketId" | "contactSnapshot" | "contactProposalCurrent" | "contactActions" | "sessionOomRetry" | "loginProfile" | "pendingChangeId" | "confirmationCurrent" | "confirmationAdmin" | "confirmationStop" | "requesterUserId" | "publicExposureId" | "dashboardOwner" | "generalName" | "promptKind" | "authChannelId" | "allowAnyUser" | "tipId" | "classicGroupId" | "classicUserId" | "classicScope" | "classicReplyTo" | "assistFor" | "remoteCard">;
+    extra?: Pick<NonceButtonEntry, "contactChange" | "policyOffer" | "policySave" | "contactTicketId" | "contactSnapshot" | "contactProposalCurrent" | "contactActions" | "sessionOomRetry" | "loginProfile" | "loginResendClaim" | "pendingChangeId" | "hubFleetUpdate" | "confirmationCurrent" | "confirmationAdmin" | "confirmationStop" | "requesterUserId" | "publicExposureId" | "dashboardOwner" | "generalName" | "promptKind" | "authChannelId" | "allowAnyUser" | "tipId" | "classicGroupId" | "classicUserId" | "classicScope" | "classicReplyTo" | "assistFor" | "remoteCard">;
     timeoutMs?: number;
     /** #2675: an action the dashboard offers beyond the platform's buttons (a typed answer, which the platform takes as a reply). */
     webInput?: { action: string; label: string } | null;
@@ -24324,17 +24684,21 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       chatId: opts.chatId,
       threadId: opts.threadId,
       expiredText: opts.expiredText,
+      endContext: opts.keepBodyOnEnd ? opts.message : firstPromptLine(stripPlaceRefs(opts.message)),
       createdAt: Date.now(),
       lifecycleCurrent: this.lifecyclePin(opts.instanceName),
       ...opts.extra,
     };
+    let expired = false;
+    const collapse = () => this.collapseNoncePrompt(entry)?.catch(() => this.logger.debug(
+      { instanceName: entry.instanceName, prefix: entry.prefix }, "Failed to expire button prompt"));
     entry.timer = setTimeout(() => {
       const pending = this.pendingNonceButtons.get(nonce);
       if (pending !== entry) return;
       this.pendingNonceButtons.delete(nonce);
+      expired = true;
       this.webPromptGone(entry, entry.expiredText);
-      this.collapseNoncePrompt(entry)?.catch(err => this.logger.debug({ err, instanceName: entry.instanceName, prefix: entry.prefix },
-        "Failed to expire button prompt"));
+      void collapse();
     }, opts.timeoutMs ?? NONCE_BUTTON_TIMEOUT_MS);
     entry.timer.unref?.();
     this.pendingNonceButtons.set(nonce, entry);
@@ -24363,9 +24727,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       }
       entry.messageId = sent.messageId;
       if (sent.retire) entry.retire = sent.retire;
+      if (expired) void collapse();
       // Offered on the dashboard only once it is live on the platform (a failed post is disarmed above),
       // and only if nothing claimed or expired it meanwhile.
-      if (WEB_MIRRORED_PROMPT_PREFIXES.has(opts.prefix) && this.pendingNonceButtons.get(nonce) === entry) {
+      if (!opts.keepBodyOnEnd && WEB_MIRRORED_PROMPT_PREFIXES.has(opts.prefix) && this.pendingNonceButtons.get(nonce) === entry) {
         // #1990: on the dashboard an instance's name opens its terminal View (where the prompt is answered by hand).
         const web = opts.extra?.policySave ? { text: opts.message, textLinks: [] } : renderPlaceRefs(opts.message, "web", target => {
           const route = target.kind === "instance" && Object.hasOwn(this.fleetConfig?.instances ?? {}, target.name) ? webRoute("view", target.name) : undefined;
@@ -24408,14 +24773,12 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     callbackAdapterId: string,
     receivingAdapter?: ChannelAdapter,
     staleHandling?: {
-      /** Strip only the keyboard, preserving the message text (tips stay readable). */
-      keepText?: boolean;
       /** Always-delivered follow-up. Edits can fail silently — Telegram refuses
        * ANY edit on messages older than 48h, exactly the age of a restart-orphaned
        * button — so a fresh message is the only guaranteed feedback. */
       notice?: string;
     },
-    authorize?: (userId: string, entry: NonceButtonEntry) => boolean,
+    authorize?: (userId: string, entry: NonceButtonEntry) => boolean | string,
   ): { entry: NonceButtonEntry; action: string } | "consumed" | null {
     if (!data.callbackData.startsWith(prefix)) return null;
     const match = data.callbackData.match(actionRe);
@@ -24438,27 +24801,24 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       // here with the spent nonce — and collapsing would wipe the message's text and the live buttons. The clicker is
       // told; the message is left alone.
       // #1617: and of the same bot — two bots' DM message ids can collide; another bot's live prompt says nothing here.
+      const clickedTitle = firstPromptLine(data.clickedText ?? "");
+      const signIn = prefix === "dashboard:" && /^https?:\/\//i.test(clickedTitle);
+      const title = prefix === "dashboard:" && clickedTitle
+        ? t(signIn ? "dashboard.public_close" : "dashboard.title")
+        : noticePreview(clickedTitle);
+      data.ack?.(title ? t("buttons.stale_named", title) : t("buttons.stale_notice"));
       if ([...this.pendingNonceButtons.values()].some(e => e.prefix === prefix && e.adapterId === callbackAdapterId && e.chatId === data.chatId && e.messageId === data.messageId)) {
-        data.ack?.(t("buttons.stale_notice"));
         return "consumed";
       }
       const adapter = receivingAdapter ?? this.adapter;
-      // The clicker always hears why nothing happens (#1133); collapsing the
-      // dead buttons is a courtesy that can fail (>48h on Telegram, message gone).
-      data.ack?.(t("buttons.stale_notice"));
-      const collapseFailed = (err: unknown) => this.logger.info({ err: (err as Error)?.message, prefix },
+      const collapseFailed = () => this.logger.info({ prefix },
         "Could not collapse an expired prompt's buttons");
-      if (staleHandling?.keepText && adapter?.removeMessageButtons) {
-        adapter.removeMessageButtons(data.chatId, data.messageId, data.threadId).catch(collapseFailed);
-      } else if (data.editClicked) {
-        data.editClicked(t("buttons.stale")).catch(collapseFailed);
-      } else {
-        adapter?.editMessageRemoveButtons?.(
-          data.chatId,
-          data.messageId,
-          t("buttons.stale"),
-          data.threadId,
-        ).catch(collapseFailed);
+      const endedKey = match && nonceMessageKey(callbackAdapterId, data.chatId, data.messageId) + "\0" + match[1];
+      if (data.clickedButtonPresent !== false && !(endedKey && this.endedNonceButtons?.has(endedKey))) {
+        // The click can carry an old snapshot. It can name the card, but only
+        // the authoritative expiry or decision may replace the visible text.
+        if (data.replaceClickedButtons) data.replaceClickedButtons([]).catch(collapseFailed);
+        else adapter?.removeMessageButtons?.(data.chatId, data.messageId, data.threadId).catch(collapseFailed);
       }
       if (staleHandling?.notice) {
         adapter?.sendText(data.chatId, staleHandling.notice, { threadId: data.threadId })
@@ -24473,7 +24833,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     // A dashboard click carries the full-fleet web session (checked by the web gate before it got here),
     // and is good only for a prompt that was offered on the dashboard.
     const fromWeb = this.webPromptClicks.has(data);
-    const isAuthorized = fromWeb
+    const authorization = fromWeb
       ? pending.web !== undefined
       : data.userId
       ? authorize
@@ -24484,6 +24844,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         ? this.isModelAdmin(data.userId, pending.authChannelId, callbackAdapterId)
         : this.isFleetAdmin(data.userId, callbackAdapterId)
       : false;
+    const isAuthorized = authorization === true;
     const mismatchedFields: string[] = [];
     if (pending.adapterId !== callbackAdapterId) mismatchedFields.push("adapterId");
     if (data.chatId !== pending.chatId) mismatchedFields.push("chatId");
@@ -24499,7 +24860,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         userId: data.userId,
         mismatchedFields: mismatchedFields.join(","),
       }, "Rejected unauthorized or mismatched button callback");
-      data.ack?.(t(isAuthorized ? "buttons.wrong_place" : "buttons.admin_only"));
+      data.ack?.(typeof authorization === "string" ? authorization : t(isAuthorized ? "buttons.wrong_place" : "buttons.admin_only"));
       return "consumed";
     }
 
@@ -24507,6 +24868,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     // Claim before any await: double clicks and duplicate callback delivery
     // can never act twice for state-changing actions.
     this.pendingNonceButtons.delete(match[1]);
+    this.rememberEndedNonce(pending);
     if (pending.timer) clearTimeout(pending.timer);
     if (fromWeb) this.webPromptClaims.add(data);
     // The dashboard's copy goes now; the outcome line follows from retireNonceButtons.
@@ -25070,8 +25432,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         mcpMissing: (() => { const m = this.daemons.get(name)?.mcpMissing?.(); return m ? { names: m.names, from: this.claudeProfileLabel(m.fromConfigDir), to: this.claudeProfileLabel(m.toConfigDir), since: m.since } : null; })(),
         nativeDeliveryHold: this.daemons.get(name)?.nativeDeliveryHold?.() ?? null,
         generalLocation: this.generalLocationAttention(name),
-        paneRecovery: (()=>{const config=this.fleetConfig?.instances[name];if(!isNativePaneInstance(config)||!config.native_agent_id)return null;
-          try{const profile=windowsAgentsFor(this,this.runtimeWindowsExecutor()).get(config.native_agent_id);return profile.paneRecovery?{key:`${profile.paneRecovery.kind}:${profile.paneRecovery.launchId??"-"}`,detail:new NativePaneRecoveryError(profile.paneRecovery).message,since:profile.paneRecoveryAt??profile.createdAt}:null;}catch{return null;}})(),
+        paneRecovery: (()=>{const config=this.fleetConfig?.instances[name];if(!isNativePaneInstance(config)||!config.native_agent_id){this.paneUnseen.delete(name);return null;}
+          try{const profile=windowsAgentsFor(this,this.runtimeWindowsExecutor()).get(config.native_agent_id);
+            if(profile.paneRecovery){this.paneUnseen.delete(name);return {key:`${profile.paneRecovery.kind}:${profile.paneRecovery.launchId??"-"}`,detail:profile.paneRecovery.kind==="exit-unconfirmed"&&this.paneCloses(name,profile.paneRecovery.launchId)?t("native_pane.exit_unconfirmed_close"):new NativePaneRecoveryError(profile.paneRecovery).message,since:profile.paneRecoveryAt??profile.createdAt};}
+            return this.unseenPaneItem(name,profile.paneLaunchId);}catch{return null;}})(),
       });
     }
     return out;
@@ -25384,21 +25748,23 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     urlButtons?: Array<{ label: string; url: string }>,
   ): Promise<void> {
     this.webPromptGone(pending, text);
+    this.rememberEndedNonce(pending);
+    const ended = endedPromptText(pending.endContext, text);
     try {
       const retire = editClicked ?? pending.retire;
-      if (retire) { await retire(text); return; }
+      if (retire) { await retire(ended); return; }
       if (!pending.adapter.editMessageRemoveButtons) throw new Error("adapter cannot remove prompt buttons");
       if (urlButtons) {
-        await pending.adapter.editMessageRemoveButtons(pending.chatId, messageId, text, pending.threadId, urlButtons);
+        await pending.adapter.editMessageRemoveButtons(pending.chatId, messageId, ended, pending.threadId, urlButtons);
       } else {
-        await pending.adapter.editMessageRemoveButtons(pending.chatId, messageId, text, pending.threadId);
+        await pending.adapter.editMessageRemoveButtons(pending.chatId, messageId, ended, pending.threadId);
       }
-    } catch (err) {
+    } catch {
       // The action was already atomically consumed. An edit failure must not
       // undo that or make the button actionable again — but the edit is the
       // only place some outcomes are told (cancel, later, a resend's result),
       // so the text goes out as a message instead (#1133).
-      this.logger.warn({ err, instanceName: pending.instanceName }, "Failed to retire prompt buttons; posting the outcome instead");
+      this.logger.warn({ instanceName: pending.instanceName, prefix: pending.prefix }, "Failed to retire prompt buttons; posting the outcome instead");
       // #1742: with its link button, if it had one — the outcome may be the only way to the DM.
       await pending.adapter.sendText(pending.chatId, text, { threadId: pending.threadId, ...(urlButtons ? { urlButtons } : {}) })
         .catch(sendErr => this.logger.warn({ err: sendErr, instanceName: pending.instanceName }, "Could not post a prompt's outcome"));
@@ -25557,7 +25923,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       // nonce by days. Keep the tip text readable and always tell the clicker
       // what to do next (the keyboard edit itself can be refused: Telegram
       // rejects edits on messages older than 48h).
-      { keepText: true, notice: t("tips.expired_use_tips") },
+      { notice: t("tips.expired_use_tips") },
     );
     if (claimed === null) return false;
     if (claimed === "consumed") return true;
@@ -25670,7 +26036,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       data,
       callbackAdapterId,
       receivingAdapter,
-      { keepText: true, notice: t("tips.expired_use_tips") },
+      { notice: t("tips.expired_use_tips") },
     );
     if (claimed === null) return false;
     if (claimed === "consumed") return true;
@@ -25703,7 +26069,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     chatId: string,
     threadId?: string,
   ): Promise<string | null> {
-    if (!this.topicCommands.supportsClear(instanceName)) return t("clear.unsupported");
+    if (!this.topicCommands.supportsClear(instanceName)) return this.instanceRunsAcp(instanceName) ? this.acpUnsupported(instanceName, "/clear") : t("clear.unsupported");
 
     const adapterId = adapter.id;
     if (!adapterId) return t("clear.prompt_unavailable");
@@ -26486,9 +26852,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         await adapter.editMessage(at.chatId, at.messageId, text);
         if (adapter.replaceMessageButtons) await adapter.replaceMessageButtons(at.chatId, at.messageId, choices);
       },
-      authorize: (handle, peer) => {
+      authorize: (handle, peer, owner) => {
         const record = this.webSessions?.findByHandle(handle);
-        if (!record) return { ok: false, refusal: "session_gone" };
+        // M-4333 (Fable): a card authorizes only the session of the account it was sent to (a stored card names both).
+        if (!record || record.owner?.adapterId !== owner.adapterId || record.owner?.userId !== owner.userId) return { ok: false, refusal: "session_gone" };
         // §0.2 / §0.3: a session over a link is judged as the gateway request it is (its exposure still the current one).
         const r = this.authorizeWebSession(record, peer, peer === "named_link" || peer === "quick_link");
         // What the card says: the end of the authorization, or the session's own end when that comes first.
@@ -26500,6 +26867,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         return { durable: session.durable, authorizationDurable: authorization.durable };
       },
       event: (type, payload) => { try { this.eventLog?.insert("web", type, payload); } catch { /* the event log is best effort */ } },
+      // M-4333: live cards survive a restart (Not me still signs the session out).
+      ...(this.dataDir ? { store: fileAuthorizationCardStore(join(this.dataDir, "web-authorization-cards.json"), this.logger) } : {}),
+      removeButtons: async (adapterId, at) => { await adapterOf(adapterId)?.removeMessageButtons?.(at.chatId, at.messageId, at.threadId); },
       text: {
         ask: (c) => t("web_auth.card_ask", c.label, where(c.peer), when(c.askedAt), when(c.until)),
         confirmed: (c) => t("web_auth.card_confirmed", c.label, where(c.peer), when(c.until)),
@@ -26515,6 +26885,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         confirmLabel: () => t("web_auth.confirm"),
         notMeLabel: () => t("web_auth.not_me"),
         notYours: () => t("web_auth.not_yours"),
+        spent: () => t("web_auth.card_spent"),
       },
       log: this.logger,
     });
@@ -26732,7 +27103,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         const token = randomBytes(16).toString("hex");
         this.webBackendTokens.set(token, {
           instance, asked: joinBackendArgs(backendArgs(args)), args: step.args, from: step.from,
-          target, deadline: now + CLASSIC_BACKEND_SELECTION_TIMEOUT_MS,
+          target, deadline: now + WEB_BACKEND_CONFIRM_TIMEOUT_MS,
         });
         return { confirm: { token, message: step.text } };
       },
@@ -26753,7 +27124,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       pauseWake: (instance, action) => this.topicCommands.runPauseWake(instance, action),
       save: (instance, filename) => this.topicCommands.sendSave(instance, filename),
       clearAsk: (instance) => {
-        if (!this.topicCommands.supportsClear(instance)) return { refused: t("clear.unsupported") };
+        if (!this.topicCommands.supportsClear(instance)) return { refused: this.instanceRunsAcp(instance) ? this.acpUnsupported(instance, "/clear") : t("clear.unsupported") };
         const fence = this.clearTargetFence(instance);
         if (!fence) return { refused: t("clear.not_connected") };
         const now = performance.now();
@@ -26836,7 +27207,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        result,
+        endedPromptText(pending.endContext, result),
         pending.threadId,
       );
     } catch (err) {
@@ -26845,7 +27216,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        t("clear.failed", pending.instanceName, message),
+        endedPromptText(pending.endContext, t("clear.failed", pending.instanceName, message)),
         pending.threadId,
       ).catch(editErr => this.logger.warn({ err: editErr, instanceName: pending.instanceName },
         "Failed to show clear command error"));
@@ -26879,8 +27250,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     for (const entry of entries) { if (entry.timer) clearTimeout(entry.timer); this.webPromptGone(entry, entry.expiredText); }
 
     const collapses = entries
-      .map(entry => this.collapseNoncePrompt(entry)?.catch(err => this.logger.debug(
-        { err, instanceName: entry.instanceName, prefix: entry.prefix },
+      .map(entry => this.collapseNoncePrompt(entry)?.catch(() => this.logger.debug(
+        { instanceName: entry.instanceName, prefix: entry.prefix },
         "Failed to retire button prompt during shutdown",
       )))
       .filter(collapse => collapse !== undefined);
@@ -26901,16 +27272,25 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       this.pendingNonceButtons.delete(nonce);
       if (entry.timer) clearTimeout(entry.timer);
       this.webPromptGone(entry, entry.expiredText);
-      this.collapseNoncePrompt(entry)?.catch(err => this.logger.debug({ err, instanceName, prefix: entry.prefix },
+      this.collapseNoncePrompt(entry)?.catch(() => this.logger.debug({ instanceName, prefix: entry.prefix },
         "Failed to collapse prompt during instance stop"));
     }
   }
 
   /** A lapsed prompt's buttons collapsed to its expired text — through its own interaction when it is private. */
   private collapseNoncePrompt(entry: NonceButtonEntry): Promise<void> | undefined {
-    if (entry.retire) return entry.retire(entry.expiredText);
-    if (!entry.messageId || !entry.adapter.editMessageRemoveButtons) return undefined;
-    return entry.adapter.editMessageRemoveButtons(entry.chatId, entry.messageId, entry.expiredText, entry.threadId);
+    this.rememberEndedNonce(entry);
+    const text = endedPromptText(entry.endContext, entry.expiredText);
+    if (entry.retire) return entry.retire(text);
+    return entry.messageId && entry.adapter.editMessageRemoveButtons
+      ? entry.adapter.editMessageRemoveButtons(entry.chatId, entry.messageId, text, entry.threadId) : undefined;
+  }
+
+  private rememberEndedNonce(entry: NonceButtonEntry): void {
+    if (!entry.nonce || !entry.messageId) return;
+    const ended = this.endedNonceButtons ??= new Set<string>();
+    ended.add(nonceMessageKey(entry.adapterId, entry.chatId, entry.messageId) + "\0" + entry.nonce);
+    if (ended.size > 1024) ended.delete(ended.values().next().value!);
   }
 
   /** A clean exit is intentional from the CLI's perspective, but often not from
@@ -27032,7 +27412,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        t("exit.restarted", pending.instanceName),
+        endedPromptText(pending.endContext, t("exit.restarted", pending.instanceName)),
         pending.threadId,
       );
     } catch (err) {
@@ -27041,7 +27421,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        err instanceof RestartSupersededError ? message : t("exit.restart_failed", pending.instanceName, message),
+        endedPromptText(pending.endContext, err instanceof RestartSupersededError ? message : t("exit.restart_failed", pending.instanceName, message)),
         pending.threadId,
       ).catch(editErr => this.logger.warn({ err: editErr, instanceName: pending.instanceName },
         "Failed to show normal-exit restart error"));
@@ -27064,15 +27444,22 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * contain usernames or secret-adjacent text and stays in daemon.log.
    */
   async notifyInteractivePrompt(instanceName: string, kind: string): Promise<void> {
+    const web = this.webOnlyPromptPlace();
+    const generalName = this.findGeneralInstance(this.getInstanceAdapterId(instanceName));
+    if (instanceName === generalName) {
+      const text = t("interactive.self_assist", instanceName);
+      if (web) this.recordWebNotice("instance", text, instanceName);
+      else this.notifyInstanceTopic(instanceName, text);
+      return;
+    }
     // #2910 D2: on a web-only fleet the assist prompt is in Needs you; there is no General to point to.
-    if (!this.webOnlyPromptPlace()) this.notifyInstanceTopic(instanceName, t("interactive.instance_notice", instanceName) + placeSuffix({ kind: "general" }, "General"));
+    if (!web) this.notifyInstanceTopic(instanceName, t("interactive.instance_notice", instanceName) + placeSuffix({ kind: "general" }, "General"));
     // Multi-world fleets can have one General per bot/platform. Route the assist
     // request to the General bound to the same adapter as the blocked instance.
-    const generalName = this.findGeneralInstance(this.getInstanceAdapterId(instanceName));
     if (!generalName) {
       // #2910 D4: a web-only fleet with no General to ask for help — and a password or sudo prompt is not answered from a
       // web page: a Notice says where it waits (its View, where the person types it).
-      if (this.webOnlyPromptPlace()) {
+      if (web) {
         this.recordWebNotice("instance", t("interactive.web_only_notice", instanceName, this.interactivePromptLabel(kind)), instanceName);
         return;
       }
@@ -27088,7 +27475,6 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       extra: { generalName, promptKind: kind, assistFor: this.interactionWaitKey(instanceName) },
     };
     // No chat platform: the dashboard is where it is asked; Confirm still asks General to help.
-    const web = this.webOnlyPromptPlace();
     if (web) { await this.postNonceButtonPrompt({ ...prompt, ...web }); return; }
 
     const adapterId = this.getInstanceAdapterId(generalName);
@@ -27236,7 +27622,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        t("interactive.delivery_failed", pending.instanceName),
+        endedPromptText(pending.endContext, t("interactive.delivery_failed", pending.instanceName)),
         pending.threadId,
       );
     }
@@ -27275,7 +27661,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     // #3334: CLI-owned dialogs also reach chat fleets. Their legacy webOnly marker now requires the owning
     // adapter's fleet admin to answer; ordinary agent questions retain their existing conversation authority.
     this.retireRemoteCard(instanceName, null, t("card.answered_in_pane"));
-    const requiresAdmin = card.kind === "question" && card.webOnly === true;
+    const requiresAdmin = remoteCardRequiresAdmin(card);
     // Classic rooms may include people outside the fleet. Keep their generic parked notice; the full CLI dialog
     // and its approval live only on the existing admin dashboard, never in that room or an assumed-private General.
     const privateDashboard = requiresAdmin && this.classicChannels?.getChannelIdByInstance(instanceName) !== undefined;
@@ -27296,7 +27682,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const nonce = await this.postNonceButtonPrompt({
       prefix: REMOTE_CARD_CALLBACK_PREFIX, alertType: "interactive_prompt", instanceName, ...place,
       message: prompt.message, choices: prompt.choices, webInput: prompt.webInput, ...(prompt.view ? { view: prompt.view } : {}),
-      expiredText: t("card.expired", instanceName), timeoutMs: REMOTE_CARD_TIMEOUT_MS,
+      expiredText: t(card.kind === "question" && card.acpPermission ? "card.permission_expired" : "card.expired", instanceName), timeoutMs: REMOTE_CARD_TIMEOUT_MS,
       extra: { remoteCard: { identity: card.identity, kind: card.kind, options: shown.kind === "question" ? shown.options.map(o => ({ n: o.n, title: o.title })) : [],
         requiresAdmin, ownerAdapterId: this.getInstanceAdapterId(instanceName), humanOnly: card.kind === "question" && card.humanOnly === true,
         ...(card.kind === "question" && card.policyRecourse ? { policyRecourse: true as const } : {}) } },
@@ -27462,6 +27848,11 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await data.respond(t("classic.no_agent_start"));
       return;
     }
+    // An ACP agent has no terminal to type a save command into.
+    if (this.instanceRunsAcp(target.name)) {
+      await data.respond(this.acpUnsupported(target.name, "/save"));
+      return;
+    }
     const filename = (data.options?.filename as string) ?? "";
     if (!SAVE_FILENAME_RE.test(filename)) {
       await data.respond(t("filename.invalid"));
@@ -27526,22 +27917,29 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       return;
     }
     if (live) {
-      this.cancelInstance(instanceName);
+      const cancelled = this.cancelInstance(instanceName);
+      data.ack?.(t(cancelled ? "cancel.sent" : "cancel.not_running", instanceName));
       return;
     }
 
     const lastAt = this.staleCancelClickAt.get(instanceName) ?? 0;
-    if (Date.now() - lastAt < STALE_CANCEL_CLICK_COOLDOWN_MS) return;
+    if (Date.now() - lastAt < STALE_CANCEL_CLICK_COOLDOWN_MS) {
+      data.ack?.(t("cancel.button_cooldown"));
+      return;
+    }
     this.staleCancelClickAt.set(instanceName, Date.now());
 
     // cancelInstance returns false when there is no daemon — i.e. nothing to
     // cancel, which is the one case where the button really is dead.
     if (this.cancelInstance(instanceName)) {
       this.logger.info({ instanceName }, "Cancel click honoured with no live button entry");
+      data.ack?.(t("cancel.sent", instanceName));
       return;
     }
     this.logger.info({ instanceName }, "Cancel click on an expired button — instance not running");
-    adapter?.editMessage(data.chatId, data.messageId, t("cancel.button_stale", instanceName), data.threadId)
+    const stale = t("cancel.button_stale", instanceName);
+    data.ack?.(stale);
+    adapter?.editMessage(data.chatId, data.messageId, stale, data.threadId)
       .catch(() => { /* the message may already be gone */ });
   }
 
@@ -28208,7 +28606,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const deliveryEpoch = this.cancelPendingDeliveries(instanceName);
     this.notifyHubQuestionEnded(instanceName, null);
     daemon.clearPendingDeliveries?.(deliveryEpoch);
-    daemon.sendEscape().catch(e => this.logger.warn({ err: e, instanceName }, "sendEscape failed"));
+    cancelRunner(daemon).catch(e => this.logger.warn({ err: e, instanceName }, "sendEscape failed"));
     this.lastInboundMsg.delete(instanceName);
     this.clearCancelButton(instanceName);
     // The queued web messages were just dropped with the rest: their ticks say so, on every page.
@@ -28276,12 +28674,15 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         reserveTunnel: owner => this.getTunnelLane().reserve("login", owner),
         // Throws when the prompt cannot be posted: the controller tells the
         // user so instead of leaving "Starting…" as the last word (#1133).
-        postButtons: async ({ prefix, instanceName, chat, message, choices, expiredText, profile }) => {
+        postButtons: async ({ prefix, instanceName, chat, message, choices, expiredText, profile, resendClaim }) => {
           await this.postNonceButtonPromptOrThrow({
             prefix, alertType: "login", instanceName,
             adapter: chat.adapter, adapterId: chat.adapterId, chatId: chat.chatId, threadId: chat.threadId,
             message, choices, expiredText,
-            ...(profile ? { extra: { loginProfile: profile } } : {}),
+            ...(profile || resendClaim ? { extra: {
+              ...(profile ? { loginProfile: profile } : {}),
+              ...(resendClaim ? { requesterUserId: chat.userId, loginResendClaim: resendClaim } : {}),
+            } } : {}),
           });
         },
       });
@@ -29093,6 +29494,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         commit:()=>{check();const result=this.withClaudeVault(v=>v.write(profile,revision,change,actor));committed=true;return result;},
         consumers:records.map(record=>({name:record.name,
           quiesce:()=>record.daemon.quiesceClaudeCredential(),
+          ready:async()=>(await record.daemon.claudeCredentialReady?.())??true,
+          holdPaused:()=>record.daemon.holdPausedClaudeCredential?.()??null,
           stop:async()=>{const stopping=this.stopInstance(record.name,handles.get(record.name));record.epoch++;await stopping;record.stopped=true;
             record.retired=await record.daemon.claudeCredentialRetired();
             if(!record.retired){this.credentialOrphans.set(Symbol(record.name),{key,backend:"claude-code",profile,ended:()=>record.daemon.claudeCredentialRetired()});throw new ClaudeCredentialError("unavailable");}
@@ -30032,12 +30435,18 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       data,
       callbackAdapterId,
       receivingAdapter,
+      undefined,
+      (userId, entry) => {
+        if (entry.requesterUserId !== userId) return t("buttons.not_allowed");
+        if (!this.isFleetAdmin(userId, callbackAdapterId)) return false;
+        return this.webLogin.resendTokenCurrent(entry.loginResendClaim) || t("buttons.stale_notice");
+      },
     );
     if (claimed === null) return false;
     if (claimed === "consumed") return true;
     const { entry } = claimed;
-    const text = await this.webLogin.resendToken(data.userId);
-    await this.retireNonceButtons(entry, entry.messageId ?? data.messageId, text);
+    const text = await this.webLogin.resendToken(data.userId, entry.loginResendClaim);
+    await this.retireNonceButtons(entry, entry.messageId ?? data.messageId, text, data.editClicked);
     return true;
   }
 
@@ -30582,12 +30991,13 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       // #4567: and an open Test Room scene with agent signals on hears it too, for the agents in its room (times only).
       if (talked) this.testRoomInstance?.signalTalk(talked.instance, talked.kind, talked.at);
       // A chat message: record it, and send it WITH its id so a reconnecting stream can ask for what it missed.
-      const m = data as { instance?: unknown; sender?: unknown; text?: unknown; ts?: unknown; attachments?: unknown; messageId?: unknown; anchor?: unknown; character?: unknown; role?: unknown; retryOwner?: unknown; buttons?: unknown; secretRequest?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown; contactTicket?: unknown; requestProvenance?:unknown;wrap?:unknown };
+      const m = data as { instance?: unknown; sender?: unknown; text?: unknown; ts?: unknown; steer?: unknown; attachments?: unknown; messageId?: unknown; anchor?: unknown; character?: unknown; role?: unknown; retryOwner?: unknown; buttons?: unknown; secretRequest?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown; contactTicket?: unknown; requestProvenance?:unknown;wrap?:unknown };
       const recorded = this.webChatHistory.record({
         instance: String(m.instance ?? ""), sender: String(m.sender ?? ""), text: String(m.text ?? ""), ts: String(m.ts ?? new Date().toISOString()),
         attachments: Array.isArray(m.attachments) ? m.attachments as WebChatAttachment[] : undefined,
         messageId: typeof m.messageId === "string" ? m.messageId : undefined,
         anchor: typeof m.anchor === "string" ? m.anchor : undefined,
+        steer: (typeof m.messageId === "string" ? this.earlySteer.get(m.messageId) : undefined) ?? m.steer,
         character: m.character,
         role: typeof m.role === "string" ? m.role : undefined,
         retryOwner: m.retryOwner,
@@ -30937,7 +31347,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        t("hang.restarted", pending.instanceName),
+        endedPromptText(pending.endContext, t("hang.restarted", pending.instanceName)),
         pending.threadId,
       );
     } catch (err) {
@@ -30946,7 +31356,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await pending.adapter.editMessage(
         pending.chatId,
         pending.messageId ?? data.messageId,
-        err instanceof RestartSupersededError ? message : t("hang.restart_failed", pending.instanceName, message),
+        endedPromptText(pending.endContext, err instanceof RestartSupersededError ? message : t("hang.restart_failed", pending.instanceName, message)),
         pending.threadId,
       ).catch(editErr => this.logger.warn({ err: editErr, instanceName: pending.instanceName },
         "Failed to show hang restart error"));
@@ -31746,7 +32156,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    */
   private runRuntimeModelSwitch(instanceName: string, model: string): Promise<OwnSwitchOutcome> {
     const ipc = this.instanceIpcClients.get(instanceName);
-    if (!ipc) return Promise.resolve({ outcome: "not_sent" });
+    if (!ipc || this.instanceRunsAcp(instanceName)) return Promise.resolve({ outcome: "not_sent" });
     const id = `switch-${randomUUID()}`;
     return new Promise(resolve => {
       const timer = setTimeout(() => { this.runtimeSwitchWaiters.delete(id); resolve({ outcome: "not_confirmed" }); }, RUNTIME_SWITCH_RESULT_MS);
@@ -31870,14 +32280,43 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     return { known, names: [...aliases, ...api.filter(id => !id.endsWith("[1m]")).slice(0, 12)] };
   }
 
-  private pasteRawToClassicInstance(instanceName: string, text: string): void {
+  /**
+   * Whether the instance runs over ACP (a running one by the adapter it was built with; one that is not running by its
+   * configuration). An ACP instance has no terminal: everything the fleet does by typing into a pane (`raw_paste`, keys) is
+   * answered for it instead of being sent, because an ACP agent reads whatever arrives as a prompt.
+   */
+  instanceRunsAcp(instanceName: string): boolean {
+    const runner = this.lifecycle?.daemons.get(instanceName);
+    if (runner) return adapterOf(runner)?.id === "acp";
+    const inst = this.fleetConfig?.instances[instanceName];
+    return (inst?.cli_adapter ?? this.fleetConfig?.defaults?.cli_adapter) === "acp";
+  }
+
+  /** The running instance's ACP runner, or null (not ACP, or not running). */
+  private acpRunnerOf(instanceName: string): AcpRunner | null {
+    const runner = this.daemons.get(instanceName);
+    return runner && adapterOf(runner)?.id === "acp" ? runner as unknown as AcpRunner : null;
+  }
+
+  /** The reply for a terminal-only operation asked of an ACP instance. */
+  private acpUnsupported(instanceName: string, operation: string): string {
+    return t("acp.unsupported_command", operation, this.shownInstanceName(instanceName));
+  }
+
+  /** Types `text` into a classic instance's pane. False when it was not sent (no IPC, or the instance runs over ACP and has no pane). */
+  private pasteRawToClassicInstance(instanceName: string, text: string): boolean {
+    if (this.instanceRunsAcp(instanceName)) {
+      this.logger.warn({ instanceName, text: text.slice(0, 60) }, "Raw paste not sent: the instance runs over ACP and has no terminal");
+      return false;
+    }
     const ipc = this.instanceIpcClients.get(instanceName);
     if (!ipc) {
       this.logger.warn({ instanceName }, "Cannot paste raw: IPC not connected");
-      return;
+      return false;
     }
     ipc.send({ type: "raw_paste", content: text });
     this.logger.info({ instanceName, text: text.slice(0, 100) }, "Raw paste sent to classic instance");
+    return true;
   }
 
   /** Resolve the backend name configured for an instance (fleet or classic). */
@@ -32302,6 +32741,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       const backend = inst.backend ?? fleet?.defaults?.backend ?? "claude-code";
       return JSON.stringify({ backend, options: { ...fleet?.defaults?.backend_options?.[backend], ...inst.backend_options?.[backend] } });
     };
+    const modeOf = (fleet: FleetConfig | null, name: string) => fleet?.instances[name]?.cli_adapter ?? fleet?.defaults?.cli_adapter ?? "tmux";
     for (const name of Object.keys(this.fleetConfig?.instances ?? {})) {
       if (isWindowsInstance(this.fleetConfig?.instances[name])) continue;
       const backend = this.backendNameForInstance(name);
@@ -32311,7 +32751,12 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       // though its account signature is unchanged. Keep the conservative fence and
       // re-arm the current binding, unless its answer or flight is already present.
       if (previous && signature(previous, name) === signature(this.fleetConfig, name)
-          && (!binding.scoped || this.webModelEnv(backend, name) || this.webModelRefreshes.has(binding.key))) continue;
+          && (!binding.scoped || this.webModelEnv(backend, name) || this.webModelRefreshes.has(binding.key))) {
+        // AGEND-276: moving to another way of running the same CLI (tmux ↔ ACP) changes neither its account nor its list, but a list
+        // that is empty or stale is read now, as for any other move — only then (a fresh list is left alone).
+        if (modeOf(previous, name) !== modeOf(this.fleetConfig, name)) void this.ensureModelCatalog(backend, name);
+        continue;
+      }
       const work = this.discoverModels(backend, name, binding);
       void work?.catch(err => this.logger.debug({ backend, name, err }, "Background model discovery failed"));
     }
@@ -32540,6 +32985,51 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       : t("effort.current", effort);
   }
 
+  private selectionMenuTimer<T extends { posting?: Promise<unknown> }>(
+    menus: Map<string, T>, nonce: string, retire: (pending: T) => Promise<unknown>,
+  ): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      const pending = menus.get(nonce);
+      if (!pending) return;
+      menus.delete(nonce);
+      // A slow post can finish after expiry. Retire the exact message once its ID is available.
+      void Promise.resolve(pending.posting).then(() => retire(pending)).catch(() => {});
+    }, SELECTION_MENU_TIMEOUT_MS);
+    timer.unref?.();
+    return timer;
+  }
+
+  private async postSelectionMenu(pending: SelectionMenuMessage, posting: Promise<string | undefined>): Promise<void> {
+    pending.posting = posting.then(id => { pending.menuMessageId = id; });
+    await pending.posting;
+  }
+
+  private selectionMenuMessageCurrent(
+    data: AdapterCallbackData, pending: SelectionMenuPost, current: SelectionMenuPost | undefined, expired: string,
+  ): boolean {
+    if (current !== pending || (pending.posting && !pending.menuMessageId)) {
+      data.ack?.(t(expired));
+      return false;
+    }
+    if (pending.menuMessageId !== undefined && pending.menuMessageId !== data.messageId) {
+      data.ack?.(t("menu.wrong_place"));
+      return false;
+    }
+    return true;
+  }
+
+  private withSelectionReply<T extends SelectionMenuMessage>(pending: T, data: AdapterCallbackData): T {
+    const edit = data.editSelection;
+    if (!edit || data.messageId !== pending.menuMessageId) return pending;
+    return {
+      ...pending,
+      respond: text => edit(text),
+      respondChoices: (text: string, choices: Choice[]) => edit(text, choices, "select"),
+      respondButtons: (text: string, choices: Choice[]) => edit(text, choices, "buttons"),
+      retireButtons: async (text: string) => { await edit(text); },
+    };
+  }
+
   /** `/effort` — DC Select Menu, or apply directly when a level is given. */
   private async handleEffortSlash(data: ClassicStartSlashData, adapterId: string): Promise<void> {
     if (!this.isModelAdmin(data.userId, data.channelId, adapterId)) {
@@ -32566,11 +33056,12 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       id: `${EFFORT_SELECT_CALLBACK_PREFIX}${nonce}:${l}`,
       label: this.effortChoiceLabel(l, current),
     }));
-    const timer = setTimeout(() => this.pendingEffortSelects.delete(nonce), CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
-    this.pendingEffortSelects.set(nonce, { instanceName: name, instanceCurrent: this.lifecyclePin(name), userId: data.userId, channelId: data.channelId, adapterId, timer, respond: data.respond });
+    const timer = this.selectionMenuTimer(this.pendingEffortSelects, nonce, p => this.endSelectionMenu(p, t("effort.selection_expired")));
+    const pending: PendingEffortSelect = { instanceName: name, instanceCurrent: this.lifecyclePin(name), userId: data.userId, channelId: data.channelId, adapterId, timer,
+      respond: data.respond, retireButtons: data.retireButtons };
+    this.pendingEffortSelects.set(nonce, pending);
     try {
-      await data.respondChoices(t("effort.menu", this.effortMenuHeader(name)), choices);
+      await this.postSelectionMenu(pending, data.respondChoices(t("effort.menu", this.effortMenuHeader(name)), choices));
     } catch (err) {
       this.pendingEffortSelects.delete(nonce);
       clearTimeout(timer);
@@ -32603,21 +33094,13 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       await adapter.sendText(chatId, text, { threadId });
       return undefined;
     };
-    const timer = setTimeout(() => {
-      const p = this.pendingEffortSelects.get(nonce);
-      if (p) {
-        this.pendingEffortSelects.delete(nonce);
-        p.respond(t("effort.selection_expired")).catch(() => {});
-      }
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
-    this.pendingEffortSelects.set(nonce, { instanceName, instanceCurrent: this.lifecyclePin(instanceName), userId, channelId, adapterId, timer, respond, adapter, adapterChatId: chatId, adapterThreadId: threadId });
+    const timer = this.selectionMenuTimer(this.pendingEffortSelects, nonce, p => this.endSelectionMenu(p, t("effort.selection_expired")));
+    const pending: PendingEffortSelect = { instanceName, instanceCurrent: this.lifecyclePin(instanceName), userId, channelId, adapterId, timer, respond, adapter, adapterChatId: chatId, adapterThreadId: threadId };
+    this.pendingEffortSelects.set(nonce, pending);
     try {
-      const menuMessageId = await adapter.promptUser(
+      await this.postSelectionMenu(pending, adapter.promptUser(
         chatId, t("effort.menu", this.effortMenuHeader(instanceName)), choices, { threadId },
-      );
-      const pending = this.pendingEffortSelects.get(nonce);
-      if (pending) pending.menuMessageId = menuMessageId;
+      ));
       return null;
     } catch (err) {
       this.pendingEffortSelects.delete(nonce);
@@ -32631,25 +33114,35 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private async handleEffortSelection(data: AdapterCallbackData, adapterId: string): Promise<boolean> {
     if (!data.callbackData.startsWith(EFFORT_SELECT_CALLBACK_PREFIX)) return false;
     const match = data.callbackData.match(/^effort-select:([0-9a-f]+):(.+)$/);
-    if (!match) return true;
-    const pending = this.pendingEffortSelects.get(match[1]);
-    if (!pending) return true;
+    const pending = match ? this.pendingEffortSelects.get(match[1]) : undefined;
+    if (!match || !pending) {
+      data.ack?.(t("effort.selection_expired"));
+      return true;
+    }
+    if (!data.userId || data.userId !== pending.userId) {
+      data.ack?.(t("menu.only_opener"));
+      return true;
+    }
+    if (!pending.menuMessageId && pending.posting) await pending.posting.catch(() => {});
+    if (!this.selectionMenuMessageCurrent(data, pending, this.pendingEffortSelects.get(match[1]), "effort.selection_expired")) return true;
+    // The admin who opened the menu, through the adapter that posted it, in the same channel — and still an admin
+    // when they click (#754 audit): a click carries its own callback data.
+    const cbChannel = data.threadId ?? data.chatId;
+    if ((pending.adapterId !== undefined && pending.adapterId !== adapterId)
+      || (cbChannel !== pending.channelId && data.chatId !== pending.channelId)) {
+      data.ack?.(t("menu.wrong_place"));
+      return true;
+    }
+    if (!this.menuClickStillCurrent(pending.instanceName, data.userId, pending.channelId, adapterId, pending.adapterChatId)) {
+      data.ack?.(t("menu.click_stale"));
+      return true;
+    }
     // #1490 row 27: the menu was for one lifecycle of the instance; stopped, restarted or replaced since, it is stale.
     if (!pending.instanceCurrent()) {
       this.pendingEffortSelects.delete(match[1]);
       clearTimeout(pending.timer);
       data.ack?.(t("menu.instance_replaced", this.shownInstanceName(pending.instanceName)));
-      await pending.respond(t("menu.instance_replaced", this.shownInstanceName(pending.instanceName))).catch(() => {});
-      return true;
-    }
-    // The admin who opened the menu, through the adapter that posted it, in the same channel — and still an admin
-    // when they click (#754 audit): the menu lives for a minute, and a click carries its own callback data.
-    const cbChannel = data.threadId ?? data.chatId;
-    if (!data.userId || data.userId !== pending.userId
-      || (pending.adapterId !== undefined && pending.adapterId !== adapterId)
-      || (cbChannel !== pending.channelId && data.chatId !== pending.channelId)
-      || !this.menuClickStillCurrent(pending.instanceName, data.userId, pending.channelId, adapterId, pending.adapterChatId)) {
-      data.ack?.(t("buttons.admin_only"));
+      await this.endSelectionMenu(pending, t("menu.instance_replaced", this.shownInstanceName(pending.instanceName))).catch(() => {});
       return true;
     }
     this.pendingEffortSelects.delete(match[1]);
@@ -32734,11 +33227,12 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const { model: currentModel, display: currentDisplay } = this.resolveInstanceModel(name);
     const nonce = randomBytes(6).toString("hex");
     const choices = this.modelMenuChoices(name, nonce, options, currentModel);
-    const timer = setTimeout(() => this.pendingModelSelects.delete(nonce), CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
-    this.pendingModelSelects.set(nonce, { instanceName: name, instanceCurrent: this.lifecyclePin(name), model: "", userId: data.userId, channelId: data.channelId, adapterId, timer, respond: data.respond, respondChoices: data.respondChoices });
+    const timer = this.selectionMenuTimer(this.pendingModelSelects, nonce, p => this.endSelectionMenu(p, t("model.selection_expired")));
+    const pending: PendingModelSelect = { instanceName: name, instanceCurrent: this.lifecyclePin(name), userId: data.userId, channelId: data.channelId, adapterId, timer,
+      respond: data.respond, retireButtons: data.retireButtons, respondChoices: data.respondChoices };
+    this.pendingModelSelects.set(nonce, pending);
     try {
-      await data.respondChoices(t("model.menu", `**${currentDisplay}**`), choices);
+      await this.postSelectionMenu(pending, data.respondChoices(t("model.menu", `**${currentDisplay}**`), choices));
     } catch (err) {
       this.pendingModelSelects.delete(nonce);
       clearTimeout(timer);
@@ -32775,26 +33269,18 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       return undefined;
     };
 
-    const timer = setTimeout(() => {
-      const p = this.pendingModelSelects.get(nonce);
-      if (p) {
-        this.pendingModelSelects.delete(nonce);
-        p.respond(t("model.selection_expired")).catch(() => {});
-      }
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
+    const timer = this.selectionMenuTimer(this.pendingModelSelects, nonce, p => this.endSelectionMenu(p, t("model.selection_expired")));
 
-    this.pendingModelSelects.set(nonce, { instanceName, instanceCurrent: this.lifecyclePin(instanceName), model: "", userId, channelId, adapterId, timer, respond, adapter, adapterChatId: chatId, adapterThreadId: threadId });
+    const pending: PendingModelSelect = { instanceName, instanceCurrent: this.lifecyclePin(instanceName), userId, channelId, adapterId, timer, respond, adapter, adapterChatId: chatId, adapterThreadId: threadId };
+    this.pendingModelSelects.set(nonce, pending);
 
     try {
-      const menuMessageId = await adapter.promptUser(
+      await this.postSelectionMenu(pending, adapter.promptUser(
         chatId,
         t("model.menu", currentDisplay),
         choices,
         { threadId },
-      );
-      const pending = this.pendingModelSelects.get(nonce);
-      if (pending) pending.menuMessageId = menuMessageId;
+      ));
       return null; // menu shown
     } catch (err) {
       this.pendingModelSelects.delete(nonce);
@@ -32815,12 +33301,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /** Replace a consumed "/model" menu with the full account catalog tier. */
-  private async expandClaudeModelMenu(pending: {
-    instanceName: string; instanceCurrent: () => boolean; userId: string; channelId: string;
-    respond: (t: string) => Promise<string | undefined>;
-    adapter?: ChannelAdapter; adapterChatId?: string; adapterThreadId?: string; menuMessageId?: string;
-    respondChoices?: (text: string, choices: { id: string; label: string }[]) => Promise<string | undefined>;
-  }): Promise<void> {
+  private async expandClaudeModelMenu(pending: PendingModelSelect): Promise<void> {
     const expanded = await this.claudeApiModelOptions(pending.instanceName);
     if (!expanded.length) {
       await pending.respond(t("model.more_unavailable")).catch(() => {});
@@ -32832,20 +33313,14 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       id: `${MODEL_SELECT_CALLBACK_PREFIX}${nonce}:${o.id}`,
       label: this.modelChoiceLabel(o, currentModel),
     }));
-    const timer = setTimeout(() => {
-      const p = this.pendingModelSelects.get(nonce);
-      if (p) {
-        this.pendingModelSelects.delete(nonce);
-        p.respond(t("model.selection_expired")).catch(() => {});
-      }
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
-    this.pendingModelSelects.set(nonce, { ...pending, model: "", timer });
+    const timer = this.selectionMenuTimer(this.pendingModelSelects, nonce, p => this.endSelectionMenu(p, t("model.selection_expired")));
+    const next: PendingModelSelect = { ...pending, timer, menuMessageId: undefined, posting: undefined };
+    this.pendingModelSelects.set(nonce, next);
 
     try {
       if (pending.respondChoices) {
         // Discord select menu: edit the same interaction reply in place.
-        await pending.respondChoices(t("model.menu", `**${currentDisplay}**`), choices);
+        await this.postSelectionMenu(next, pending.respondChoices(t("model.menu", `**${currentDisplay}**`), choices));
         return;
       }
       if (pending.adapter && pending.adapterChatId) {
@@ -32855,12 +33330,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
             pending.adapterChatId, pending.menuMessageId, t("model.more"), pending.adapterThreadId,
           ).catch(() => {});
         }
-        const menuMessageId = await pending.adapter.promptUser(
+        await this.postSelectionMenu(next, pending.adapter.promptUser(
           pending.adapterChatId, t("model.menu", currentDisplay), choices,
           { threadId: pending.adapterThreadId },
-        );
-        const fresh = this.pendingModelSelects.get(nonce);
-        if (fresh) fresh.menuMessageId = menuMessageId;
+        ));
         return;
       }
       await pending.respond(t("model.more_unavailable")).catch(() => {});
@@ -32883,12 +33356,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
    * A failed refresh keeps the previous list and says so. It never blanks the
    * menu, because a picker with no rows cannot even offer another refresh.
    */
-  private async refreshModelMenu(pending: {
-    instanceName: string; instanceCurrent: () => boolean; userId: string; channelId: string;
-    respond: (t: string) => Promise<string | undefined>;
-    adapter?: ChannelAdapter; adapterChatId?: string; adapterThreadId?: string; menuMessageId?: string;
-    respondChoices?: (text: string, choices: { id: string; label: string }[]) => Promise<string | undefined>;
-  }): Promise<void> {
+  private async refreshModelMenu(pending: PendingModelSelect): Promise<void> {
     const { models, source } = await this.getModelOptionsWithSource(pending.instanceName, {
       refresh: true, refreshVendorCatalog: true,
     });
@@ -32900,20 +33368,14 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const nonce = randomBytes(6).toString("hex");
     const choices = this.modelMenuChoices(pending.instanceName, nonce, models, currentModel);
     const status = source === "live" ? t("model.refreshed") : t("model.refresh_failed");
-    const timer = setTimeout(() => {
-      const p = this.pendingModelSelects.get(nonce);
-      if (p) {
-        this.pendingModelSelects.delete(nonce);
-        p.respond(t("model.selection_expired")).catch(() => {});
-      }
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
-    this.pendingModelSelects.set(nonce, { ...pending, model: "", timer });
+    const timer = this.selectionMenuTimer(this.pendingModelSelects, nonce, p => this.endSelectionMenu(p, t("model.selection_expired")));
+    const next: PendingModelSelect = { ...pending, timer, menuMessageId: undefined, posting: undefined };
+    this.pendingModelSelects.set(nonce, next);
 
     try {
       if (pending.respondChoices) {
         // Discord select menu: edit the same interaction reply in place.
-        await pending.respondChoices(`${status}\n${t("model.menu", `**${currentDisplay}**`)}`, choices);
+        await this.postSelectionMenu(next, pending.respondChoices(`${status}\n${t("model.menu", `**${currentDisplay}**`)}`, choices));
         return;
       }
       if (pending.adapter && pending.adapterChatId) {
@@ -32923,12 +33385,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
             pending.adapterChatId, pending.menuMessageId, t("model.refresh"), pending.adapterThreadId,
           ).catch(() => {});
         }
-        const menuMessageId = await pending.adapter.promptUser(
+        await this.postSelectionMenu(next, pending.adapter.promptUser(
           pending.adapterChatId, `${status}\n${t("model.menu", currentDisplay)}`, choices,
           { threadId: pending.adapterThreadId },
-        );
-        const fresh = this.pendingModelSelects.get(nonce);
-        if (fresh) fresh.menuMessageId = menuMessageId;
+        ));
         return;
       }
       await pending.respond(t("model.usage")).catch(() => {});
@@ -32975,29 +33435,40 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private async handleModelSelection(data: AdapterCallbackData, adapterId: string): Promise<boolean> {
     if (!data.callbackData.startsWith(MODEL_SELECT_CALLBACK_PREFIX)) return false;
     const match = data.callbackData.match(/^model-select:([0-9a-f]+):(.+)$/);
-    if (!match) return true;
-    const pending = this.pendingModelSelects.get(match[1]);
-    if (!pending) return true;
+    let pending = match ? this.pendingModelSelects.get(match[1]) : undefined;
+    if (!match || !pending) {
+      data.ack?.(t("model.selection_expired"));
+      return true;
+    }
+    if (!data.userId || data.userId !== pending.userId) {
+      data.ack?.(t("menu.only_opener"));
+      return true;
+    }
+    if (!pending.menuMessageId && pending.posting) await pending.posting.catch(() => {});
+    if (!this.selectionMenuMessageCurrent(data, pending, this.pendingModelSelects.get(match[1]), "model.selection_expired")) return true;
+    // The admin who opened the menu, through the adapter that posted it, in the same channel — and still an admin
+    // when they click (#754 audit): a click carries its own callback data.
+    const cbChannel = data.threadId ?? data.chatId;
+    if ((pending.adapterId !== undefined && pending.adapterId !== adapterId)
+      || (cbChannel !== pending.channelId && data.chatId !== pending.channelId)) {
+      data.ack?.(t("menu.wrong_place"));
+      return true;
+    }
+    if (!this.menuClickStillCurrent(pending.instanceName, data.userId, pending.channelId, adapterId, pending.adapterChatId)) {
+      data.ack?.(t("menu.click_stale"));
+      return true;
+    }
     // #1490 row 27: the menu was for one lifecycle of the instance; stopped, restarted or replaced since, it is stale.
     if (!pending.instanceCurrent()) {
       this.pendingModelSelects.delete(match[1]);
       clearTimeout(pending.timer);
       data.ack?.(t("menu.instance_replaced", this.shownInstanceName(pending.instanceName)));
-      await pending.respond(t("menu.instance_replaced", this.shownInstanceName(pending.instanceName))).catch(() => {});
-      return true;
-    }
-    // The admin who opened the menu, through the adapter that posted it, in the same channel — and still an admin
-    // when they click (#754 audit): the menu lives for a minute, and a click carries its own callback data.
-    const cbChannel = data.threadId ?? data.chatId;
-    if (!data.userId || data.userId !== pending.userId
-      || (pending.adapterId !== undefined && pending.adapterId !== adapterId)
-      || (cbChannel !== pending.channelId && data.chatId !== pending.channelId)
-      || !this.menuClickStillCurrent(pending.instanceName, data.userId, pending.channelId, adapterId, pending.adapterChatId)) {
-      data.ack?.(t("buttons.admin_only"));
+      await this.endSelectionMenu(pending, t("menu.instance_replaced", this.shownInstanceName(pending.instanceName))).catch(() => {});
       return true;
     }
     this.pendingModelSelects.delete(match[1]);
     clearTimeout(pending.timer);
+    pending = this.withSelectionReply(pending, data);
 
     const model = match[2];
     // "More models…" is a navigation choice, not a model: swap the menu for the
@@ -33177,6 +33648,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (opts?.current && !opts.current()) return t("menu.instance_replaced", this.shownInstanceName(instanceName));
     if (isWindowsInstance(this.fleetConfig?.instances[instanceName])) return t("effort.unsupported", this.backendNameForInstance(instanceName));
     const level = requested.trim().toLowerCase();
+    // An ACP agent has no pane to type `/effort` into: its effort is a session setting, set through the protocol.
+    if (this.instanceRunsAcp(instanceName)) return this.applyAcpSetting(instanceName, "effort", level);
     const backendName = this.backendNameForInstance(instanceName);
     let strategy: "runtime" | "restart" | "unsupported" = "unsupported";
     let supported: string[] = [];
@@ -33259,6 +33732,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       });
       return t("model.restart_success",instanceName,model);
     }
+    // An ACP agent has no pane to type `/model` into: its model is a session setting, set through the protocol.
+    if (this.instanceRunsAcp(instanceName)) return this.applyAcpSetting(instanceName, "model", model);
     const backendName = this.backendNameForInstance(instanceName);
     let strategy: "runtime" | "restart" = "restart";
     try {
@@ -33332,6 +33807,43 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
 
     await this.restartSingleInstance(instanceName, { ownerCurrent: opts?.current });
     return `${warn}${t("model.restart_success", instanceName, model)}${this.effortSuffix(instanceName)}`;
+  }
+
+  /**
+   * `/effort` and `/model` for an instance that runs over ACP: the agent's own session setting (`session/set_config_option`),
+   * which needs neither a pane nor a restart. A running agent answers with the values it takes; one it does not take is refused
+   * with that list and nothing is saved. The value is saved for the next start either way (the runner applies it at each start).
+   */
+  private async applyAcpSetting(instanceName: string, kind: "effort" | "model", requested: string): Promise<string> {
+    const runner = this.acpRunnerOf(instanceName);
+    const live = runner ? runner.sessionSettingValues(kind) : [];
+    const backendName = this.backendNameForInstance(instanceName);
+    let value = requested;
+    let warn = "";
+    if (kind === "effort") {
+      const canonical = FleetManager.EFFORT_LEVELS as readonly string[];
+      if (!canonical.includes(value)) return t("effort.unknown", value, canonical.join(", "));
+      const offered = live.length ? [...live] : this.effortLevelsFor(instanceName);
+      if (!offered.length) return t("effort.unsupported", backendName);
+      const applied = FleetManager.clampEffort(value, offered);
+      if (!applied) return t("effort.no_canonical", backendName);
+      if (applied !== value) warn = t("effort.clamped", applied, value, backendName);
+      value = applied;
+    } else if (live.length && !splitAcpModel(value, live)) {
+      return t("model.unknown_name", value, live.join(", "));
+    }
+    if (runner) {
+      const result = await runner.setSessionSetting(kind, value);
+      if (!result.ok) {
+        return `${warn}${t("acp.setting_failed", this.shownInstanceName(instanceName), kind === "effort" ? "effort" : "model", value, result.message)}${result.accepted.length ? ` ${t("acp.setting_offered", result.accepted.join(", "))}` : ""}`;
+      }
+    }
+    const saved = kind === "effort"
+      ? (() => { const inst = this.fleetConfig?.instances[instanceName]; if (!inst) return false; (inst as { effort?: string }).effort = value; this.saveFleetConfig(); return true; })()
+      : this.persistInstanceModel(instanceName, value);
+    if (!saved) return `${warn}${t("model.persist_failed", instanceName)}`;
+    if (!runner) return `${warn}${t("acp.setting_saved", this.shownInstanceName(instanceName), kind === "effort" ? "effort" : "model", value)}`;
+    return `${warn}${t(kind === "effort" ? "effort.runtime_success" : "model.runtime_success", instanceName, value)}`;
   }
 
   /** Save an instance's model (fleet.yaml, or its ClassicBot channel). False when neither holds it. */
@@ -33679,7 +34191,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   }
 
   /**
-   * Apply a confirmed `/backend`: judged again first (a menu lives a minute — the backend may have moved, a CLI been
+   * Apply a confirmed `/backend`: judged again first (the backend may have moved while the menu was open, a CLI been
    * removed), then update_instance_config's write: backend, model and effort at once, refused and rolled back whole
    * (its credential-profile login gate included), then one fresh relaunch of a running instance.
    */
@@ -33738,22 +34250,16 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private async presentBackendStep(place: BackendMenuPlace, step: Extract<BackendStep, { kind: "choose" | "confirm" }>): Promise<void> {
     const nonce = randomBytes(6).toString("hex");
     const buttons = this.backendStepButtons(place.instanceName, nonce, step);
-    const timer = setTimeout(() => {
-      const p = this.pendingBackendSelects.get(nonce);
-      if (!p) return;
-      this.pendingBackendSelects.delete(nonce);
-      void this.endBackendMenu(p, t("backend.selection_expired")).catch(() => {});
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
-    const pending: PendingBackendSelect = { ...place, step, timer };
+    const timer = this.selectionMenuTimer(this.pendingBackendSelects, nonce, p => this.endSelectionMenu(p, t("backend.selection_expired")));
+    const pending: PendingBackendSelect = { ...place, step, timer, menuMessageId: undefined, posting: undefined };
     this.pendingBackendSelects.set(nonce, pending);
     try {
       if (step.kind === "confirm" && place.respondButtons) {
-        await place.respondButtons(step.text, buttons);
+        await this.postSelectionMenu(pending, place.respondButtons(step.text, buttons));
         return;
       }
       if (place.respondChoices) {
-        await place.respondChoices(step.text, buttons);
+        await this.postSelectionMenu(pending, place.respondChoices(step.text, buttons));
         return;
       }
       if (!place.adapter || !place.adapterChatId) throw new Error("no place to show the menu");
@@ -33761,9 +34267,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         const chosen = t("backend.chosen", joinBackendArgs(step.args));
         await place.adapter.editMessageRemoveButtons(place.adapterChatId, place.menuMessageId, chosen, place.adapterThreadId).catch(() => {});
       }
-      const menuMessageId = await place.adapter.promptUser(place.adapterChatId, step.text, buttons, { threadId: place.adapterThreadId });
-      const fresh = this.pendingBackendSelects.get(nonce);
-      if (fresh) fresh.menuMessageId = menuMessageId;
+      await this.postSelectionMenu(pending, place.adapter.promptUser(place.adapterChatId, step.text, buttons, { threadId: place.adapterThreadId }));
     } catch (err) {
       this.pendingBackendSelects.delete(nonce);
       clearTimeout(timer);
@@ -33772,8 +34276,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     }
   }
 
-  /** Close a `/backend` menu with a last word: its buttons go (Telegram edits them away), the text stays. Returns where it was said. */
-  private async endBackendMenu(pending: BackendMenuPlace, text: string): Promise<string | undefined> {
+  /** Finish a selection menu and remove its controls. Return the message used for the result. */
+  private async endSelectionMenu(pending: SelectionMenuMessage, text: string): Promise<string | undefined> {
     if (pending.adapter && pending.adapterChatId) {
       if (pending.menuMessageId && pending.adapter.editMessageRemoveButtons) {
         try {
@@ -33838,39 +34342,53 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private async handleBackendSelection(data: AdapterCallbackData, adapterId: string): Promise<boolean> {
     if (!data.callbackData.startsWith(BACKEND_SELECT_CALLBACK_PREFIX)) return false;
     const match = data.callbackData.match(/^backend-select:([0-9a-f]+):(\d{1,2})$/);
-    if (!match) return true;
-    const pending = this.pendingBackendSelects.get(match[1]);
-    if (!pending) return true;
+    let pending = match ? this.pendingBackendSelects.get(match[1]) : undefined;
+    if (!match || !pending) {
+      data.ack?.(t("backend.selection_expired"));
+      return true;
+    }
+    if (!data.userId || data.userId !== pending.userId) {
+      data.ack?.(t("menu.only_opener"));
+      return true;
+    }
+    if (!pending.menuMessageId && pending.posting) await pending.posting.catch(() => {});
+    if (!this.selectionMenuMessageCurrent(data, pending, this.pendingBackendSelects.get(match[1]), "backend.selection_expired")) return true;
     // As a /model click (#754 audit): the admin who opened it, through the same bot, in the same channel, still admin.
     const cbChannel = data.threadId ?? data.chatId;
-    if (!data.userId || data.userId !== pending.userId
-      || (pending.adapterId !== undefined && pending.adapterId !== adapterId)
-      || (cbChannel !== pending.channelId && data.chatId !== pending.channelId)
-      || !this.menuClickStillCurrent(pending.instanceName, data.userId, pending.channelId, adapterId, pending.adapterChatId)) {
-      data.ack?.(t("buttons.admin_only"));
+    if ((pending.adapterId !== undefined && pending.adapterId !== adapterId)
+      || (cbChannel !== pending.channelId && data.chatId !== pending.channelId)) {
+      data.ack?.(t("menu.wrong_place"));
+      return true;
+    }
+    if (!this.menuClickStillCurrent(pending.instanceName, data.userId, pending.channelId, adapterId, pending.adapterChatId)) {
+      data.ack?.(t("menu.click_stale"));
+      return true;
+    }
+    const index = Number(match[2]);
+    const { step } = pending;
+    const choice = step.kind === "choose" ? step.choices[index] : undefined;
+    if (step.kind === "choose" ? !choice : index !== 0 && index !== 1) {
+      data.ack?.(t("menu.option_unavailable"));
       return true;
     }
     this.pendingBackendSelects.delete(match[1]);
     clearTimeout(pending.timer);
+    pending = this.withSelectionReply(pending, data);
     if (!pending.menuMessageId && data.messageId) pending.menuMessageId = data.messageId;
-    const index = Number(match[2]);
-    const { step } = pending;
 
-    if (step.kind === "choose") {
-      const choice = step.choices[index];
-      if (!choice) return true;
-      if (!this.backendTargetIs(pending.instanceName, pending.target)) { await this.endBackendMenu(pending, t("menu.click_stale")).catch(() => {}); return true; }
+    if (step.kind === "choose" && choice) {
+      if (!this.backendTargetIs(pending.instanceName, pending.target)) { await this.endSelectionMenu(pending, t("menu.click_stale")).catch(() => {}); return true; }
       const next = await backendStep(this.backendCommandDeps(pending.instanceName, { live: true }), pending.instanceName, [...step.args, choice.token]);
-      if (!this.backendTargetIs(pending.instanceName, pending.target)) { await this.endBackendMenu(pending, t("menu.click_stale")).catch(() => {}); return true; }
-      if (next.kind === "refuse") { await this.endBackendMenu(pending, next.text).catch(() => {}); return true; }
+      if (!this.backendTargetIs(pending.instanceName, pending.target)) { await this.endSelectionMenu(pending, t("menu.click_stale")).catch(() => {}); return true; }
+      if (next.kind === "refuse") { await this.endSelectionMenu(pending, next.text).catch(() => {}); return true; }
       await this.presentBackendStep(pending, next);
       return true;
     }
-    if (index === 1) { await this.endBackendMenu(pending, t("backend.cancelled")).catch(() => {}); return true; }
-    if (index !== 0) return true;
+    if (index === 1) { await this.endSelectionMenu(pending, t("backend.cancelled")).catch(() => {}); return true; }
+    if (step.kind !== "confirm") return true;
 
     // Confirmed: say so at once, then switch in the background (the relaunch takes a while) and say how it went.
-    const progressId = await this.endBackendMenu(pending, t("backend.switching", pending.instanceName, step.plan.backend)).catch(() => undefined);
+    const progressId = await this.endSelectionMenu(pending, t("backend.switching", pending.instanceName, step.plan.backend)).catch(() => undefined);
     const say = async (text: string) => {
       if (pending.adapter && pending.adapterChatId) {
         if (progressId) await pending.adapter.editMessage(pending.adapterChatId, progressId, text, pending.adapterThreadId);
@@ -34024,7 +34542,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (!requestedBackend) {
       // beta.31 made this option required. Discord can briefly retain the old
       // command schema client-side, however, so stale clients may still submit
-      // `/start` without it. Do not resurrect the legacy 60-second component
+      // `/start` without it. Do not resurrect the legacy component
       // menu in that case: fail immediately and make the user invoke the newly
       // registered command, which guarantees an explicit backend choice.
       await data.respond(t("classic.backend_required"));
@@ -34053,15 +34571,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     }));
     const complete = this.classicStartComplete(data, adapter);
 
-    const timer = setTimeout(() => {
-      // Timeout: cancel the selection — do NOT fall back to default.
-      const p = this.pendingClassicStarts.get(nonce);
-      if (p) {
-        this.pendingClassicStarts.delete(nonce);
-        p.complete(t("classic.selection_expired"), p.messageId).catch(() => {});
-      }
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
+    const timer = this.selectionMenuTimer(this.pendingClassicStarts, nonce, p => p.complete(t("classic.selection_expired"), p.menuMessageId));
     const pending: PendingClassicStart = {
       channelId: data.channelId,
       channelName: data.channelName || data.channelId,
@@ -34077,9 +34587,9 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
 
     try {
       const prompt = t("classic.choose_backend");
-      pending.messageId = data.respondChoices
-        ? await data.respondChoices(prompt, choices)
-        : await adapter.promptUser(data.channelId, prompt, choices);
+      pending.posting = (data.respondChoices ? data.respondChoices(prompt, choices) : adapter.promptUser(data.channelId, prompt, choices))
+        .then(id => { pending.menuMessageId = id; });
+      await pending.posting;
     } catch (err) {
       // No silent default backend and no silent Restricted room.
       this.logger.warn({ err, channelId: data.channelId, adapterId }, "Classic backend menu failed; nothing created");
@@ -34093,23 +34603,33 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     if (!pending) return;
     this.pendingClassicStarts.delete(nonce);
     clearTimeout(pending.timer);
-    await pending.complete(text, pending.messageId);
+    await pending.complete(text, pending.menuMessageId);
   }
 
   /** Consume a backend click. Returns true for every classic-backend id, including a stale one. */
   private async handleClassicBackendSelection(data: AdapterCallbackData): Promise<boolean> {
     if (!data.callbackData.startsWith(CLASSIC_BACKEND_CALLBACK_PREFIX)) return false;
     const match = data.callbackData.match(/^classic-backend:([0-9a-f]+):(.+)$/);
-    if (!match) return true;
-    const pending = this.pendingClassicStarts.get(match[1]);
-    if (!pending || pending.phase === "mode") return true;
+    const pending = match ? this.pendingClassicStarts.get(match[1]) : undefined;
+    if (!match || !pending || pending.phase === "mode") {
+      data.ack?.(t("classic.selection_expired"));
+      return true;
+    }
+    if (!data.userId || data.userId !== pending.userId) {
+      data.ack?.(t("menu.only_opener"));
+      return true;
+    }
+    if (!pending.menuMessageId && pending.posting) await pending.posting.catch(() => {});
+    if (!this.selectionMenuMessageCurrent(data, pending, this.pendingClassicStarts.get(match[1]), "classic.selection_expired")) return true;
 
     // Telegram keyboards are visible to everyone in a group. Only the user who
     // issued /start may consume the pending selection. No user id fails closed:
     // choosing the backend is part of creating the room.
-    if (!data.userId || data.userId !== pending.userId) return true;
     const callbackChannelId = data.threadId ?? data.chatId;
-    if (callbackChannelId !== pending.channelId && data.chatId !== pending.channelId) return true;
+    if (callbackChannelId !== pending.channelId && data.chatId !== pending.channelId) {
+      data.ack?.(t("menu.wrong_place"));
+      return true;
+    }
 
     await this.finishClassicBackendSelection(match[1], match[2]);
     return true;
@@ -34122,16 +34642,16 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     this.pendingClassicStarts.delete(nonce);
     clearTimeout(pending.timer);
     if (!isSelectableClassicBackend(backend)) {
-      await pending.complete(t("classic.backend_required"), pending.messageId);
+      await pending.complete(t("classic.backend_required"), pending.menuMessageId);
       return;
     }
     // The grant can be revoked while the backend menu is up. Do not offer a mode, or create a room, after that.
     const blocker = this.validateClassicStart(pending.channelId, pending.userId, pending.guildId, pending.adapterId);
     if (blocker) {
-      await pending.complete(blocker, pending.messageId);
+      await pending.complete(blocker, pending.menuMessageId);
       return;
     }
-    await pending.complete(t("classic.backend_chosen", backend), pending.messageId);
+    await pending.complete(t("classic.backend_chosen", backend), pending.menuMessageId);
     await this.openClassicModeMenu(pending, backend);
   }
 
@@ -34180,13 +34700,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     const choices: Choice[] = free
       ? [{ id: `${CLASSIC_MODE_CALLBACK_PREFIX}${nonce}:free`, label: t("classic.mode_free_recommended") }, restrictedChoice]
       : [restrictedChoice];
-    const timer = setTimeout(() => {
-      const pending = this.pendingClassicStarts.get(nonce);
-      if (!pending) return;
-      this.pendingClassicStarts.delete(nonce);
-      pending.complete(t("classic.mode_selection_expired"), pending.messageId).catch(() => {});
-    }, CLASSIC_BACKEND_SELECTION_TIMEOUT_MS);
-    timer.unref?.();
+    const timer = this.selectionMenuTimer(this.pendingClassicStarts, nonce, p => p.complete(t("classic.mode_selection_expired"), p.menuMessageId));
     const pending: PendingClassicStart = {
       channelId: origin.channelId,
       channelName: origin.channelName || origin.channelId,
@@ -34201,7 +34715,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     };
     this.pendingClassicStarts.set(nonce, pending);
     try {
-      pending.messageId = await origin.showMenu(prompt, choices);
+      pending.posting = origin.showMenu(prompt, choices).then(id => { pending.menuMessageId = id; });
+      await pending.posting;
     } catch (err) {
       this.logger.warn({ err, channelId: origin.channelId, adapterId: origin.adapterId }, "Classic mode menu failed; nothing created");
       await this.cancelClassicPending(nonce, t("classic.mode_menu_failed"));
@@ -34212,14 +34727,24 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
   private async handleClassicModeSelection(data: AdapterCallbackData): Promise<boolean> {
     if (!data.callbackData.startsWith(CLASSIC_MODE_CALLBACK_PREFIX)) return false;
     const match = data.callbackData.match(/^classic-mode:([0-9a-f]{32}):(restricted|free)$/);
-    if (!match) return true;
-    const pending = this.pendingClassicStarts.get(match[1]);
-    if (!pending || pending.phase !== "mode") return true;
+    const pending = match ? this.pendingClassicStarts.get(match[1]) : undefined;
+    if (!match || !pending || pending.phase !== "mode") {
+      data.ack?.(t("classic.mode_selection_expired"));
+      return true;
+    }
+    if (!data.userId || data.userId !== pending.userId) {
+      data.ack?.(t("menu.only_opener"));
+      return true;
+    }
+    if (!pending.menuMessageId && pending.posting) await pending.posting.catch(() => {});
+    if (!this.selectionMenuMessageCurrent(data, pending, this.pendingClassicStarts.get(match[1]), "classic.mode_selection_expired")) return true;
     // Same identity rule as the backend click. A missing user id must not settle
     // Restricted or Free, including Free opened by a fleet admin.
-    if (!data.userId || data.userId !== pending.userId) return true;
     const callbackChannelId = data.threadId ?? data.chatId;
-    if (callbackChannelId !== pending.channelId && data.chatId !== pending.channelId) return true;
+    if (callbackChannelId !== pending.channelId && data.chatId !== pending.channelId) {
+      data.ack?.(t("menu.wrong_place"));
+      return true;
+    }
     if (match[2] === "free" && !this.canChooseFreeMode(pending.userId, pending.adapterId)) {
       data.ack?.(t("classic.mode_free_admin_only"));
       return true;
@@ -34236,7 +34761,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
     clearTimeout(pending.timer);
     const missing = this.getMissingBackendWarning(pending.backend);
     const reply = await withSpawnHoldReply(
-      text => pending.complete(text, pending.messageId),
+      text => pending.complete(text, pending.menuMessageId),
       () => this.handleClassicStart(
         pending.channelId,
         pending.channelName,
@@ -34247,7 +34772,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         restricted,
       ),
     );
-    await pending.complete(missing ? `${missing}\n\n${reply}` : reply, pending.messageId);
+    await pending.complete(missing ? `${missing}\n\n${reply}` : reply, pending.menuMessageId);
   }
 
   /** Start a classic channel instance with lightweight config */
@@ -37763,7 +38288,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
           const backend = this.fleetConfig?.instances[name]?.backend
             ?? this.fleetConfig?.defaults?.backend
             ?? "claude-code";
-          const { context } = resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name) });
+          const { context } = resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name), reported: this.reportedContext(name) });
           return {
             name,
             status: this.getInstanceStatus(name),
@@ -38312,7 +38837,7 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       // Align with /ctx: statusline for claude-code, pane scrape for kiro/grok/codex.
       const classic = classicOnly.includes(name);
       const backend = this.backendNameForInstance(name);
-      const { context } = isNativePaneInstance(nativeConfig) ? { context: null } : resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name), statusline });
+      const { context } = isNativePaneInstance(nativeConfig) ? { context: null } : resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name), statusline, reported: this.reportedContext(name) });
       // context_pct: null when unavailable, not 0
       const context_pct = context ?? null;
       // Model: Only Claude Code has live statusline; others use the effective resolver.
@@ -38342,8 +38867,10 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         ...(isNativePaneInstance(nativeConfig) ? { runtime: "windows", native_adapter: "pane", native_agent_id: nativeConfig.native_agent_id,
           ...(() => {try {
             const profile=this.nativeInstanceRuntime().get(name),bound=this.daemons.get(name);
-            return {native_recovery:profile?.paneRecovery ?? (profile?.paneLaunchId && bound?.usesNativePane?.() && !bound.nativePaneCurrent()
-              ? {kind:"exit-unconfirmed",launchId:profile.paneLaunchId} : null)};
+            const recovery=profile?.paneRecovery ?? (profile?.paneLaunchId && bound?.usesNativePane?.() && !bound.nativePaneCurrent()
+              ? {kind:"exit-unconfirmed" as const,launchId:profile.paneLaunchId} : null);
+            // closes: AgEnD may close the pane itself (M-4344); otherwise recovery needs the stopped-process attestation.
+            return {native_recovery:recovery?.kind==="exit-unconfirmed"&&this.paneCloses(name,recovery.launchId)?{...recovery,closes:true}:recovery};
           }catch{return {native_recovery:null};}})(),
           capabilities:{chat:true,settings:true,pause:true,cancel:true,teams:true,schedules:true,delegation:true,mcp:true,
             commands:true,effort:false,log:true,details:true,channels:false,terminal:false,attachments:false,usage:false,send_while_busy:true},
@@ -38387,6 +38914,13 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
         model_source,
         ...(backend === "claude-code" ? { model_observation: this.modelObservationForInstance(name) } : {}),
         backend,
+        // How it runs: the effective cli_adapter, whether it has a terminal pane, and (acp) the approve-all switch.
+        ...adapterUiView(this.daemons.get(name), classic ? undefined : this.fleetConfig?.instances[name], this.fleetConfig?.defaults),
+        // AGEND-279: whether a message sent as an interjection (Ctrl+Enter) can be taken into a running turn: every ACP agent (the
+        // CLI's own way, else cancel and send), a terminal agent whose backend steers. Others queue it (the chat says so).
+        // "Send now" on a message that waits: only an ACP agent's queue lets one message leave it.
+        send_now_supported: (() => { try { return this.instanceRunsAcp(name); } catch { return false; } })(),
+        steer_supported: (() => { try { return this.instanceRunsAcp(name) || instanceSupportsSteer(backend, this.instanceLaunchSupportsSteer(name)); } catch { return false; } })(),
         // M-4002: the account it signs in with, as list_instances says it (a profile, "default", "invalid", or null where the
         // backend has none): the usage panel lists each login's agents from this. A Windows agent's login is on its own
         // computer, never a row of this host's usage, so it has none here. A guest's frame never carries it.
@@ -38419,7 +38953,8 @@ export class FleetManager implements FleetContext, LifecycleContext, ArchiverCon
       // #2910 D2: a web-only fleet's newest Notice — a polling page (no SSE `notice`) reads the list again when it moves.
       ...(this.hasWebNotices() ? { notices_newest: this.webNoticeStore()?.newest() ?? 0 } : {}),
       // alpha.2 (M-2300, #2997 review): agents' requests changed — the owner's page reads GET /ui/agent-proposals again.
-      ...(this.isWebOnlyFleet() ? { agent_proposals_rev: this.agentProposalsRev } : {}),
+      // M-4326: every fleet — a chat fleet's web-verified admin decides agents' requests in Needs you too.
+      agent_proposals_rev: this.agentProposalsRev,
       // #2015: the largest processes while it lasts (name, pid, RSS, and whose: an instance, the fleet or tmux).
       ...(this.hostMemoryIndicator() && this.memoryTop ? { host_memory_top: this.memoryTop.processes } : {}),
     };

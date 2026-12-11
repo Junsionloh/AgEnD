@@ -25,6 +25,8 @@ import { bindGatewayRequest } from "../src/web-request-context.js";
 
 /** Paths the sweep cannot settle by itself, or that stay off the link on purpose — each with why. */
 const NAMED: Record<string, string> = {
+  "/ui/permission": "#3731 ACP permission answer: a fleet admin's on the dashboard reached directly only (refused for a gateway request and a guest)",
+  "/ui/send-now": "#3731 ACP Send now: never over the public link (refused for a gateway request, as /ui/permission)",
   "/ui/scene-sessions/x/x": "#4567 Test Room: the person's own scenes on the dashboard reached directly only (never the public link; testRoomCaller refuses a gateway request)",
   "/ui/scene-sessions/x/close": "#4567 Test Room: the person's own scenes on the dashboard reached directly only (never the public link; testRoomCaller refuses a gateway request)",
   "/ui/scene-sessions": "#4567 Test Room: the person's own scenes on the dashboard reached directly only (never the public link; testRoomCaller refuses a gateway request)",
@@ -113,6 +115,16 @@ describe("1. every route the dashboard calls is on the public link's list, or na
     // Credentials stay local. The retired owner-notice route is gone.
     for (const [m, p] of [["GET", "/ui/claude-credentials"], ["POST", "/ui/claude-credentials/setup-token"], ["POST", `/api/settings/hub/sharing-notices/${H}${H}/undo`]] as const) {
       expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, false]);
+    }
+    // M-4320: the Fleet's Muse door — one MCP route for a bound owner token. On the public link's route list, named
+    // (fixed) link only: the gateway answers 404 on the quick tunnel (public-web-gateway.ts, isPublicMuseDoorRoute).
+    for (const [m, p] of [["POST", "/mcp/fleet"]] as const) {
+      expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, true]);
+    }
+    // M-4320: the door's token routes ride the fixed link only so the Settings tab reads its refused note there;
+    // the handler refuses every gateway request (403, local only).
+    for (const [m, p] of [["GET", "/api/settings/muse-door"], ["POST", "/api/settings/muse-door"], ["POST", "/api/settings/muse-door/revoke"]] as const) {
+      expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, true]);
     }
   });
 });

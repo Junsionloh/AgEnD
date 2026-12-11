@@ -8,6 +8,7 @@ import yaml from "js-yaml";
 import { unshareParsed } from "./yaml-shared-nodes.js";
 import { getAgendHome, getTmuxSessionName, ensureWorkspaceGit } from "./paths.js";
 import { normalizeOfficeStorage, dashboardSwitches } from "./dashboard-permissions.js";
+import { windowsAdapterProblem } from "./adapters/config.js";
 import type { CostGuardConfig, HangDetectorConfig, DailySummaryConfig, FleetConfig, FleetDefaults, FleetTemplate, InstanceConfig, RawFleetConfig } from "./types.js";
 import { updatesFromRaw } from "./update-settings.js";
 import { connectorServersFromRaw } from "./connector-registry.js";
@@ -243,6 +244,14 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
   }
 
   normalizeOfficeStorage(parsed);
+  // #3731: a `cli_adapter` this build does not have (written by a newer AgEnD before a rollback, or a typo) does not stop the fleet from
+  // loading. It is kept as written, the validator reports it, and only the instance it applies to is refused when it starts
+  // (`adapterRefusal`): that instance stays stopped with the reason, every other instance starts.
+  // …and a Windows runtime agent takes no adapter key (its native_adapter is how it runs).
+  for (const [n, i] of Object.entries(parsed.instances ?? {})) {
+    const windows = i?.runtime === "windows" ? windowsAdapterProblem(i) : null;
+    if (windows) throw new Error(`instances.${n}.${windows.key}: ${windows.message}`);
+  }
   const fleetDefaults: FleetDefaults = parsed.defaults ?? {};
   const rawInstances = parsed.instances ?? {};
   const instances: Record<string, InstanceConfig> = {};
