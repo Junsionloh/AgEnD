@@ -20,6 +20,7 @@ import { toast } from "/assets/ui-toast.js";
 import { Icon } from "/assets/ui-icons.js";
 import { PageHead } from "/assets/page-head.js";
 import { appStore } from "/assets/app-store.js";
+import { dateTimeText } from "/assets/clock-text.js";   // the one clock helper (#3730): 24-hour in Chinese
 import { LIBRARY_SECTIONS, detailsPath, librarySectionPath, settingsPath } from "/assets/app-route.js";
 import { DEFAULT_SCHEMA, agentPatchRequest, libraryMountPatch, requestImpact } from "./settings-model.js";
 import { operationActive, startOperation } from "./settings-apply.js";
@@ -232,7 +233,7 @@ function ViewDialog({ item, onClose, onDelete }) {
     <div class="form">
       ${state.loading ? html`<${Skeleton} lines=${3} />` : null}
       ${state.error ? html`<p class="feedback error" role="alert">${state.error}</p>` : null}
-      ${d ? html`<p class="note">${tn("hash")}: <code>${d.sha256.slice(0, 16)}…</code>${item.updatedAt ? html` · ${tn("updated")}: ${new Date(item.updatedAt).toLocaleString()}` : null}</p>` : null}
+      ${d ? html`<p class="note">${tn("hash")}: <code>${d.sha256.slice(0, 16)}…</code>${item.updatedAt ? html` · ${tn("updated")}: ${dateTimeText(item.updatedAt)}` : null}</p>` : null}
       ${files.map((f) => html`<div class="field" key=${f.path}><label>${f.path}</label>
         ${f.content !== undefined ? html`<textarea rows=${Math.min(14, Math.max(3, f.content.split("\n").length + 1))} readonly spellcheck=${false} value=${f.content} data-library-file=${f.path} />` : html`<p class="note">${tn("e_not_text")}</p>`}</div>`)}
     </div>

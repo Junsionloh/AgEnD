@@ -366,7 +366,9 @@ describe("the + tag writes what the agent's Settings page writes", () => {
     expect(libraryMountPatch({ library: { skills: ["b"] } }, "b")).toEqual({});               // already there: nothing to write
     expect(agentPatchRequest("w", { runtime: "windows" }, { library: null }).url).toBe("/ui/instances/w");
     // and Settings' own staging uses the same helper (not a second copy of the URL)
-    expect(readFileSync("src/ui/panel-settings.js", "utf8")).toContain("request: agentPatchRequest(name, inst, patch)");
+    // AGEND-417: panel-settings.js keeps its own inline request (the #4688 skew rule: it may not take a new named import from settings-model.js);
+    // agentPatchRequest is that very URL and shape.
+    expect(readFileSync("src/ui/panel-settings.js", "utf8")).toContain("request: { method: \"PATCH\", url: inst.runtime === \"windows\" ? `/ui/instances/${encodeURIComponent(name)}` : `/api/settings/fleet/instances/${encodeURIComponent(name)}`, body: patch }");
   });
 
   it("confirming sends that PATCH through the app's Apply (startOperation), once per chosen agent, and writes nothing else", async () => {
