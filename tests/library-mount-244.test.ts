@@ -323,10 +323,21 @@ describe("fleet.yaml: library", () => {
     expect(cfg({}, { library: { skills: ["a"] } }).errors.some((e) => e.path === "defaults.library")).toBe(true);
     expect(libraryMountProblem({ skills: ["ok"] }, false)).toBeNull();
   });
-  it("mcp is reserved: accepted with a warning, not applied", () => {
-    const r = cfg({ library: { mcp: ["github"] } });
-    expect(r.errors).toEqual([]);
-    expect(r.warnings.some((w) => w.path === "instances.a.library.mcp")).toBe(true);
+  it("AGEND-261 paused: a `{ skills }` list of library ids that `skills` does not also give; anything else is refused", () => {
+    expect(cfg({ library: { skills: ["a"], paused: { skills: ["b"] } } }).errors).toEqual([]);
+    expect(libraryMountProblem({ paused: {} }, false)).toBeNull();
+    for (const library of [{ paused: "x" }, { paused: ["a"] }, { paused: { other: [] } }, { paused: { skills: "a" } }, { paused: { skills: ["../x"] } }, { paused: { skills: ["a", "a"] } },
+      { skills: ["a"], paused: { skills: ["a"] } }, { paused: null }]) {
+      expect(cfg({ library }).errors.some((e) => e.path === "instances.a.library"), JSON.stringify(library)).toBe(true);
+    }
+    expect(cfg({}, { library: { paused: { skills: ["a"] } } }).errors.some((e) => e.path === "defaults.library")).toBe(true);
+  });
+  it("AGEND-417: an earlier fork build's `mcp` / `paused.mcp` load without an error and are never applied (MCP servers are AgEnD connectors)", () => {
+    for (const library of [{ mcp: ["github"] }, { skills: ["a"], mcp: ["m"], paused: { skills: ["b"], mcp: ["m", "n"] } }, { mcp: "anything" }, { paused: { mcp: ["a", "a"] } }]) {
+      const r = cfg({ library });
+      expect(r.errors, JSON.stringify(library)).toEqual([]);
+    }
+    expect(cfg({ library: { mcp: ["github"] } }).warnings.some((w) => w.path === "instances.a.library.mcp")).toBe(true);
   });
 });
 
@@ -341,7 +352,7 @@ describe("agents cannot mount anything on themselves", () => {
     } as unknown as OutboundContext;
     for (const caller of ["worker", "someone-else"]) {
       await new Promise<void>((resolve) => {
-        void outboundHandlers.get("update_instance_config")!(ctx, { name: "worker", config: { library: { skills: ["review"] }, description: "d" } } as never, () => resolve(), { instanceName: caller } as never);
+        void outboundHandlers.get("update_instance_config")!(ctx, { name: "worker", config: { library: { skills: ["review"], mcp: ["github"] }, description: "d" } } as never, () => resolve(), { instanceName: caller } as never);
       });
       await new Promise((r) => setTimeout(r, 20));
       expect(instance.library).toBeUndefined();
@@ -372,6 +383,22 @@ describe("start-up wiring (FleetManager)", () => {
     await start("worker", config());
     expect(tree(join(workDir, ".claude", "skills"))).toEqual(expected);
     expect(tree(workDir).hasOwnProperty(`.claude/skills/${LIBRARY_SKILLS_MANIFEST}`)).toBe(false);
+  });
+
+  it("AGEND-261 GOLDEN: a paused skill is not published — the folder is the very same as for an agent with no mount; un-pausing (moving it to `skills`) publishes it", async () => {
+    const reference = tmp("agend-fm-ref-");
+    (fm as any).syncRoleSkills(reference, "claude-code", "worker");
+    const expected = tree(join(reference, ".claude", "skills"));
+    add(store, "review");
+    await start("worker", config({ library: { paused: { skills: ["review"] } } as never }));
+    expect(tree(join(workDir, ".claude", "skills"))).toEqual(expected);
+    expect(existsSync(join(workDir, ".claude", "skills", "review"))).toBe(false);
+    await start("worker", config({ library: { skills: ["review"] } }));
+    expect(readFileSync(join(workDir, ".claude", "skills", "review", "SKILL.md"), "utf8")).toBe(md("review"));
+    // pausing it again (it leaves `skills`) takes the published copy away at the next start
+    await start("worker", config({ library: { paused: { skills: ["review"] } } as never }));
+    expect(existsSync(join(workDir, ".claude", "skills", "review"))).toBe(false);
+    expect(tree(join(workDir, ".claude", "skills"))).toEqual(expected);
   });
 
   it("GOLDEN: the same holds when the library folder does not exist at all", async () => {

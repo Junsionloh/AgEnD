@@ -10,22 +10,22 @@
 
 這一頁是總覽：這個 AgEnD 有哪些 **Skill**、**工具**和 **MCP server**，以及哪些 Agent 在使用。版面和設定頁一樣：左邊是分類列表（設定頁自己的 `.s-nav`），
 右邊只顯示選到的分類，上面有篩選框；手機上 `/ui/library` 是分類列表，點一個分類才進到它自己的頁面（`/ui/library/skills`、`/tools`、`/mcp`），有返回連結。
-每個項目是**兩行**的一列，三個分類一模一樣：第一行是名稱和說明（截斷成一行），第二行是使用中的 Agent、適用角色或大小、以及內建／團隊標記。
+每個項目是**兩行**的一列，三個分類一模一樣：第一行是名稱和說明（截斷成一行），第二行是使用中的 Agent、適用角色或大小、以及內建／資源庫標記。
 「詳細內容」固定在列的右側、對列垂直置中，不會跟著內容移位（旁邊還有導出和刪除；寬度小於 600 px 時，列裡只留「詳細內容」，導出和刪除在它打開的對話框裡）。
 一列最多顯示三個 Agent 標籤（手機一個），其餘收成 **+N**，點它會打開該項目，不會讓列變高。每個分類有兩組：
 
 - **內建・唯讀**：隨 AgEnD 附帶，從套件與程式碼列出，不能在這裡修改：內建 Skill（`src/general-knowledge/skills`，並標出適用角色：General、一般 Agent、Classic bot）、
   `tool_set` 各 profile（`TOOL_PROFILES`，含工具清單）、AgEnD 自己的 `agend` MCP server。
-- **團隊新增**：下面的資源庫項目，可新增、導入、導出、檢視、編輯（Skill）、刪除。
+- **資源庫**：下面的資源庫項目，可新增、導入、導出、檢視、編輯（Skill）、刪除。
 
 **使用中**是一排標籤，每個 Agent 一個：內建 Skill 依 Agent 的角色（General 拿到全部，其他 Agent 拿到標給一般 Agent 的，且只算 CLI 有 skill 資料夾的）、
-工具組依 Agent 的 `tool_set`（和 daemon 用同一條規則）、`agend` MCP server 是所有 Agent、團隊 Skill 依掛載到哪些 Agent。點標籤會開啟該 Agent：
-團隊 Skill 直接到「設定 → 該 Agent → 工作目錄 → 團隊 Skill（來自資源庫）」，其他到該 Agent 頁。團隊 Skill 另有一個 **＋** 標籤：挑 Agent 就會寫進它們的設定，
+工具組依 Agent 的 `tool_set`（和 daemon 用同一條規則）、`agend` MCP server 是所有 Agent、資源庫 Skill 依掛載到哪些 Agent。點標籤會開啟該 Agent：
+資源庫 Skill 直接到「設定 → 該 Agent → 工作目錄 → Skills」，其他到該 Agent 頁。資源庫 Skill 另有一個 **＋** 標籤：挑 Agent 就會寫進它們的設定，
 寫的是同一個 `library` 值、同一個 `PATCH /api/settings/fleet/instances/<name>`、同一個 Apply，和在 Agent 自己的設定頁勾選完全一樣
 （`settings-model.js` 的 `agentPatchRequest`／`libraryMountPatch` 是這個寫入唯一的一份）。下次啟動時生效。內建的標籤只能跳轉，內建項目不能加也不能改。
 
 這一頁只讀現有設定，自己不改任何東西：除非你用 **＋**（或 Agent 自己的設定），否則不會改變任何 Agent 的檔案、設定或啟動指令。
-團隊 Skill 掛在 CLI 沒有 skill 資料夾的 Agent 上（對照表在 `src/native-skills-dir.ts`），標籤和 Agent 設定頁的「團隊 Skill」欄位都會標出：它在那裡不會生效。
+資源庫 Skill 掛在 CLI 沒有 skill 資料夾的 Agent 上（對照表在 `src/native-skills-dir.ts`），標籤和 Agent 設定頁的「Skills」卡都會標出：它在那裡不會生效。
 
 ## 位置
 
@@ -50,7 +50,11 @@
 
 ## 把 Skill 掛載到 Agent
 
-管理員在 **設定 → 該 Agent → 工作目錄 → 團隊 Skill（來自資源庫）** 勾選團隊 Skill，或直接寫在 `fleet.yaml`：
+Agent 設定頁的卡叫 **Skills**，和資源庫的分類同名，分兩區。**已指派給此 Agent** 列出資源庫裡指派給它的 Skill——有外框的清單、列與列之間有分隔線，每列依序是圖示、粗體名稱加一行說明（過長截斷）、下方是狀態（已暫停、已不在資源庫…），右側是 **啟用開關**和**刪除（垃圾桶）**；刪除會先確認，並把 Skill 從這個 Agent 移除，開關則是**暫停但不移除**。這一區標題列有「關閉開關可暫停使用而不移除；重新啟動此 Agent 後生效」，右側是 **＋ 新增**：挑選對話框列出還沒指派的資源庫 Skill，有篩選框；點一項先用資源庫自己的預覽（frontmatter、渲染後的 SKILL.md、檔案）看過，再按「啟用」才指派。可以連續指派多個，關掉對話框回到卡片。這一區是空的時候顯示虛線外框和一行說明（「還沒有指派資源庫的 Skill」）。**內建（依角色自動帶入）**預設收合：該角色的內建 Skill，展開後樣式和上一區一致，標「內建」、沒有控制項。切換、移除、新增都只改表單，存檔仍是設定頁自己的 Save。（MCP server 不在這張卡上：它們是 AgEnD 連接器，在同一頁工作目錄的「AgEnD connectors」列選擇。）
+
+**暫停的 Skill（`library.paused`）。**暫停的 Skill 是「已指派但不交給 Agent」：它會從 `library.skills` 移到 `library.paused: { skills: [id…] }`。所以 `skills` 仍然就是「交給 Agent 的」——發佈程式和舊版 AgEnD 都只讀它——暫停的 Skill 不會發佈進 skill 資料夾（先前發佈過的副本在下次啟動時移除）。同一個 id 只能在 `skills` 或 `paused.skills` 其中之一（`fleet.yaml` 兩邊都有會被拒絕）。沒用到暫停的 Agent 沒有 `paused` 鍵，設定檔與啟動指令逐 byte 不變（有 golden 測試）。資源庫的「使用中」標籤只算交給 Agent 的。
+
+管理員在 **設定 → 該 Agent → 工作目錄 → Skills** 用 **＋ 新增** 啟用資源庫的 Skill，或直接寫在 `fleet.yaml`：
 
 ```yaml
 instances:
@@ -85,7 +89,7 @@ instances:
 
 ## Web 路由（僅管理員）
 
-`GET /ui/library/list`、`GET /ui/library/item?kind=skill&id=<id>`、`GET /ui/library/overview`（內建 Skill、工具組、`agend` MCP server 與使用情形；唯讀）、`POST /ui/library/save`（`expect`：編輯器讀到的雜湊；Skill 已被改過則回 `changed`）、`POST /ui/library/delete`。Skill 的 `item` 另外附 `fields` 和 `body`（把 SKILL.md 拆開給畫面用）。
+`GET /ui/library/list`、`GET /ui/library/item?kind=skill&id=<id>`、`GET /ui/library/overview`（內建 Skill、工具組、`agend` MCP server 與使用情形；唯讀）、`POST /ui/library/save`（`expect`：編輯器讀到的雜湊；Skill 已被改過則回 `changed`；**取代**（`overwrite: true`）不帶 `expect` 會被拒絕（`expect_required`），和內建 Skill 同名則回 `exists`）、`POST /ui/library/delete`。Skill 的 `item` 另外附 `fields` 和 `body`（把 SKILL.md 拆開給畫面用）。
 
 Skill 的導入與導出（AGEND-257）：`GET /ui/library/export?id=<id>[&builtin=1]`、`GET /ui/library/export-all`（zip 下載）、`GET /ui/library/builtin?name=<name>`（顯示用的內建 Skill）、
 `POST /ui/library/import/preview?filename=` 和 `POST /ui/library/import?sha256=&decisions=`（body 是上傳檔案的 bytes；`decisions` 是 URL 編碼的 JSON：`{ "<名稱>": { "action": "overwrite"|"rename"|"skip", "as": "<新名稱>" } }`）。

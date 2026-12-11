@@ -43,7 +43,9 @@ export type LibraryErrorCode =
   | "missing_description" | "too_large" | "too_many_files" | "not_text" | "secret_found" | "exists" | "not_found" | "too_many_items"
   | "unsafe_item"
   // AGEND-257: an upload that is not a usable archive / has no skill in it; a skill that changed since it was read.
-  | "bad_archive" | "no_skill" | "changed";
+  | "bad_archive" | "no_skill" | "changed"
+  // AGEND-261: replacing an item without saying which version it started from.
+  | "expect_required";
 export interface LibraryError { ok: false; error: LibraryErrorCode; path?: string; detail?: string; findings?: SecretFinding[] }
 const fail = (error: LibraryErrorCode, extra: { path?: string; detail?: string; findings?: SecretFinding[] } = {}): LibraryError => ({ ok: false, error, ...extra });
 
@@ -57,12 +59,18 @@ export function normalizeMount(list: unknown): string[] {
   return out;
 }
 
-/** What is wrong with an instance's `library` value (null when fine). The one place fleet.yaml's shape is judged. */
+/**
+ * What is wrong with an instance's `library` value (null when fine). The one place fleet.yaml's shape is judged.
+ *
+ * AGEND-417: `mcp` (and `paused.mcp`) are what an earlier fork build used for its library MCP servers. MCP servers are AgEnD connectors
+ * now (`mcp_servers`), so those keys are accepted as they are and never applied — not an error, so an older fleet.yaml still loads; the
+ * validator and the start-up log say where to add them again.
+ */
 export function libraryMountProblem(value: unknown, isDefaults: boolean): string | null {
   if (isDefaults) return "is set per agent: the fleet defaults cannot mount library items";
   if (!value || typeof value !== "object" || Array.isArray(value)) return "must be a mapping like { skills: [id, …] }";
-  for (const key of Object.keys(value)) if (key !== "skills" && key !== "mcp") return `has an unknown key "${key}" (only skills is available)`;
-  const { skills, mcp } = value as { skills?: unknown; mcp?: unknown };
+  for (const key of Object.keys(value)) if (key !== "skills" && key !== "paused" && key !== "mcp") return `has an unknown key "${key}" (only skills and paused are available)`;
+  const { skills, paused } = value as { skills?: unknown; paused?: unknown };
   if (skills !== undefined) {
     if (!Array.isArray(skills) || !skills.every((id) => isLibraryId(id))) {
       return "skills must be a list of library skill ids (lowercase letters, digits and hyphens, not a Windows device name)";
@@ -70,7 +78,19 @@ export function libraryMountProblem(value: unknown, isDefaults: boolean): string
     if (new Set(skills).size !== skills.length) return "skills lists the same id twice";
     if (skills.length > LIBRARY_LIMITS.itemsPerKind) return `skills lists more than ${LIBRARY_LIMITS.itemsPerKind} ids`;
   }
-  if (mcp !== undefined && !Array.isArray(mcp)) return "mcp must be a list";
+  // AGEND-261: `paused` keeps what is assigned to the agent but switched off — `{ skills: [id…] }`. `skills` stays exactly what is given (a
+  // paused id is NOT in it), so nothing that reads it — the publisher, an older AgEnD — ever gives a paused skill.
+  if (paused !== undefined) {
+    if (!paused || typeof paused !== "object" || Array.isArray(paused)) return "paused must be a mapping like { skills: [id, …] }";
+    for (const key of Object.keys(paused)) if (key !== "skills" && key !== "mcp") return `paused has an unknown key "${key}" (only skills)`;
+    const list = (paused as Record<string, unknown>).skills;
+    if (list !== undefined) {
+      if (!Array.isArray(list) || !list.every((id) => isLibraryId(id))) return "paused.skills must be a list of library ids (lowercase letters, digits and hyphens, not a Windows device name)";
+      if (new Set(list).size !== list.length) return "paused.skills lists the same id twice";
+      if (list.length > LIBRARY_LIMITS.itemsPerKind) return `paused.skills lists more than ${LIBRARY_LIMITS.itemsPerKind} ids`;
+      if (Array.isArray(skills) && list.some((id) => skills.includes(id))) return "paused.skills lists an id that skills gives (a skill is either on or paused)";
+    }
+  }
   return null;
 }
 
@@ -123,7 +143,7 @@ export function validateSkill(id: unknown, files: unknown): { ok: true; id: stri
     if (seen.has(path)) return fail("duplicate_path", { path });
     seen.add(path);
     // A name that differs only by case is the same file on macOS and Windows.
-    const lower = path.toLowerCase();
+    const lower = path.normalize("NFC").toLowerCase();
     if (folded.includes(lower)) return fail("duplicate_path", { path });
     folded.push(lower);
     if (content.includes("\u0000")) return fail("not_text", { path });
