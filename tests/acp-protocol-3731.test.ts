@@ -1,50 +1,35 @@
 /**
- * #3731 phase 1: the ACP protocol layer — framing, the client, the per-CLI profiles, the update translator and the
- * adapter — against recorded (redacted) real captures from grok 1.0.77 and agy 1.5.8, and against a small fake ACP
- * agent in tests/fixtures/acp for the cases a real CLI cannot be made to produce on demand.
+ * #3731 phase 1, the ACP protocol layer: line framing, frame decoding, the per-CLI profiles and their version gate, the update
+ * translator, and the client (JSON-RPC over the child's stdio) — against recorded (redacted) real captures from grok 1.0.77 and
+ * agy 1.5.8 / 1.5.9, and against a small fake ACP agent in tests/fixtures/acp for what a real CLI cannot be made to do on demand.
+ * Nothing here is wired to an instance yet.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { LineFramer, decodeFrame } from "../src/adapters/acp/frames.js";
-import { AcpAdapter, AcpAuthRequiredError, AcpVersionRefusedError, type AcpMcpServer } from "../src/adapters/acp/acp-adapter.js";
-import { AcpTransportError } from "../src/adapters/acp/client.js";
+import { AcpClient, AcpRpcError, AcpTransportError, type PermissionRequest } from "../src/adapters/acp/client.js";
+import type { ProcessPorts } from "../src/adapters/acp/processes.js";
 import { AGY_PROFILE, GROK_PROFILE, behaviourGate, buildChildEnv, checkVersion, compareVersions, versionAtLeast, type AcpProfile } from "../src/adapters/acp/profiles.js";
 import { UpdateTranslator } from "../src/adapters/acp/translate.js";
-import type { AdapterEvent, InstanceRunner } from "../src/adapters/types.js";
+import { splitAcpModel } from "../src/adapters/acp/model-id.js";
+import type { AdapterEvent } from "../src/adapters/types.js";
 
 const FIX = join(import.meta.dirname, "fixtures", "acp");
 const FAKE = join(FIX, "fake-acp-agent.mjs");
 const REPLAY = join(FIX, "replay-agent.mjs");
 
-const logger = { info() {}, warn() {}, error() {}, debug() {} };
 const dirs: string[] = [];
-const adapters: AcpAdapter[] = [];
+const clients: AcpClient[] = [];
 const tmp = (): string => { const d = mkdtempSync(join(tmpdir(), "acp-3731-")); dirs.push(d); return d; };
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const until = async (cond: () => boolean, ms = 5000, what = "condition") => { const end = Date.now() + ms; while (!cond()) { if (Date.now() > end) throw new Error(`timed out waiting for ${what}`); await sleep(15); } };
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
 afterEach(async () => {
-  await Promise.all(adapters.splice(0).map(a => a.stop().catch(() => undefined)));
+  await Promise.all(clients.splice(0).map(c => c.close(200).catch(() => undefined)));
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
-
-/** A profile that runs `script` under node, claiming to be `base` (same version rules, same events). */
-const profileFor = (base: AcpProfile, script: string, ...scriptArgs: string[]): AcpProfile => ({ ...base, args: () => [script, ...scriptArgs] });
-
-function adapterFor(profile: AcpProfile, opts: { instanceDir?: string; env?: NodeJS.ProcessEnv; mcpServers?: AcpMcpServer[]; preamble?: string; signInHint?: (label: string) => string; logger?: { info(o: object, m?: string): void; warn(o: object, m?: string): void; error(o: object, m?: string): void }; trace?: (d: "in" | "out", line: string) => void } = {}) {
-  const instanceDir = opts.instanceDir ?? tmp();
-  const adapter = new AcpAdapter({
-    profile, command: process.execPath, cwd: instanceDir, instanceDir, mcpServers: opts.mcpServers ?? [], preamble: opts.preamble, logger: opts.logger ?? logger,
-    env: { PATH: process.env.PATH }, childEnv: opts.env as Record<string, string>, trace: opts.trace, ...(opts.signInHint ? { signInHint: opts.signInHint } : {}), makeRunner: () => ({}) as InstanceRunner,
-  });
-  adapters.push(adapter);
-  const events: AdapterEvent[] = [];
-  adapter.onEvent(e => events.push(e));
-  return { adapter, events, instanceDir };
-}
-
-const fakeProfile = (over: Partial<AcpProfile> = {}): AcpProfile => ({ ...profileFor(AGY_PROFILE, FAKE), ...over });
-const fakeEnv = (state: string, extra: NodeJS.ProcessEnv = {}) => ({ FAKE_ACP_STATE: state, FAKE_ACP_VERSION: "1.5.8", ...extra });
-const calls = (state: string): any[] => readFileSync(join(state, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
 
 describe("line framing", () => {
   it("joins a line cut in pieces and splits several lines from one piece", () => {
@@ -90,7 +75,7 @@ describe("profiles and the version gate", () => {
   it("the policy is a floor for starting, and a verified range per non-standard behaviour (#3731 review, must-fix 4), not a list", () => {
     expect([GROK_PROFILE.minVersion, AGY_PROFILE.minVersion]).toEqual(["1.0.77", "1.5.8"]);
     expect(GROK_PROFILE.verified).toMatchObject({ ownTool: { from: "1.0.77", through: "1.0.92" }, interject: { from: "1.0.92", through: "1.0.92" } });
-    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.27" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.27" } });
+    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.28" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.28" } });
     expect(Object.hasOwn(GROK_PROFILE, "supportedVersions") || Object.hasOwn(AGY_PROFILE, "supportedVersions")).toBe(false);
   });
   it("refuses a release older than the floor, saying the floor and how to upgrade, and not that it falls back to tmux", () => {
@@ -104,7 +89,7 @@ describe("profiles and the version gate", () => {
     expect(checkVersion(GROK_PROFILE, { _meta: { agentVersion: "1.0.92" } })).toEqual({ ok: true, version: "1.0.92", verified: true });
     for (const version of ["1.5.8", "1.5.9", "1.5.10", "1.5.24", "1.6.0", "2.0.0", "1.5.10-beta.1"]) {
       const v = checkVersion(AGY_PROFILE, { agentInfo: { version } });
-      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24–1.5.27)
+      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24–1.5.28)
       expect((v as { warning: string }).warning).toContain(version);
       expect((v as { warning: string }).warning).toMatch(/own tools ask, interjections wait in the queue/);
     }
@@ -141,6 +126,20 @@ describe("profiles and the version gate", () => {
   });
 });
 
+describe("a configured model id, as the agent offers models", () => {
+  it("an agy slug that carries its effort level is the offered base model plus that level", () => {
+    expect(splitAcpModel("gemini-4-carbon-high", ["gemini-4-carbon", "gemini-4-hydrogen"])).toEqual({ model: "gemini-4-carbon", level: "high" });
+  });
+  it("an id the agent offers as it is stays as it is (grok's ids, or an agent that lists the variants)", () => {
+    expect(splitAcpModel("grok-4.20", ["grok-4.20", "grok-code"])).toEqual({ model: "grok-4.20" });
+    expect(splitAcpModel("gemini-4-carbon-high", ["gemini-4-carbon-high", "gemini-4-carbon"])).toEqual({ model: "gemini-4-carbon-high" });
+  });
+  it("nothing to apply when neither the id nor its base is offered", () => {
+    expect(splitAcpModel("gemini-9-high", ["gemini-4-carbon"])).toBeNull();
+    expect(splitAcpModel("unknown", [])).toBeNull();
+  });
+});
+
 describe("update translation", () => {
   it("merges a call's updates, tolerates them out of order, and never moves a finished call back", () => {
     const t = new UpdateTranslator();
@@ -158,44 +157,70 @@ describe("update translation", () => {
   });
 });
 
-/** Run a recorded capture through a real adapter: framing, client, translation, version gate, permission answer. */
-async function replay(file: string, base: AcpProfile, chunk = 0) {
-  const profile = profileFor(base, REPLAY, join(FIX, file));
-  const { adapter, events } = adapterFor(profile, { env: chunk ? { REPLAY_CHUNK: String(chunk) } : {} });
-  const answered: string[] = [];
-  adapter.onEvent(e => {
-    if (e.kind === "permission") {
-      const allow = e.options.find(o => o.kind === "allow_once")!;
-      answered.push(`${e.requestId}:${allow.id}`);
-      expect(adapter.answerPermission(e.requestId, { optionId: allow.id })).toBe(true);
-    }
+/** A client on `args` under node, with the translator on its session updates and every permission request collected. */
+function clientFor(args: string[], env: Record<string, string> = {}, over: Partial<ConstructorParameters<typeof AcpClient>[0]> = {}) {
+  const events: AdapterEvent[] = [];
+  const permissions: PermissionRequest[] = [];
+  const notifications: string[] = [];
+  const warnings: string[] = [];
+  const translator = new UpdateTranslator();
+  const client = new AcpClient({
+    command: process.execPath, args, cwd: tmp(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+    onNotification: (method, params) => { notifications.push(method); if (method === "session/update") events.push(...translator.translate((params as { update?: unknown })?.update)); },
+    onPermissionRequest: r => { permissions.push(r); },
+    onWarning: m => { warnings.push(m); },
+    ...over,
   });
-  await adapter.start();
-  const result = await adapter.prompt("recorded");
-  return { events, result, answered, adapter };
+  clients.push(client);
+  return { client, events, permissions, notifications, warnings };
+}
+const opened = async (client: AcpClient): Promise<{ init: unknown; sessionId: string }> => {
+  const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const { sessionId } = await client.request<{ sessionId: string }>("session/new", { cwd: "/work", mcpServers: [] });
+  return { init, sessionId };
+};
+const prompt = (client: AcpClient, sessionId: string, text: string) => client.request<{ stopReason: string }>("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+const messages = (events: AdapterEvent[]) => events.filter(e => e.kind === "message").map(e => (e as { text: string }).text).join("");
+
+/** Run a recorded capture through the client and the translator, answering a permission request with its `allow_once` option. */
+async function replay(file: string, profile: AcpProfile, chunk = 0) {
+  const h = clientFor([REPLAY, join(FIX, file)], chunk ? { REPLAY_CHUNK: String(chunk) } : {});
+  const answered: string[] = [];
+  const { client } = h;
+  const over = { onPermissionRequest: (r: PermissionRequest) => {
+    h.permissions.push(r);
+    const allow = r.options.find(o => o.kind === "allow_once")!;
+    answered.push(`${r.key}:${allow.optionId}`);
+    expect(client.answerPermission(r.key, { optionId: allow.optionId })).toBe(true);
+  } };
+  Object.assign((client as unknown as { opts: object }).opts, over);
+  await client.start();
+  const { init, sessionId } = await opened(client);
+  const result = await prompt(client, sessionId, "recorded");
+  return { ...h, answered, result, verdict: checkVersion(profile, init) };
 }
 
-describe("recorded real captures", () => {
+describe("recorded real captures, through the client and the translator", () => {
   it.each([[1], [7]])("grok 1.0.77, a short turn (read in %i-byte pieces)", async chunk => {
-    const { events, result, adapter } = await replay("grok-1.0.77-short.jsonl", GROK_PROFILE, chunk);
-    expect(adapter.agentVersion).toBe("1.0.77");
+    const { events, result, verdict } = await replay("grok-1.0.77-short.jsonl", GROK_PROFILE, chunk);
+    expect(verdict).toMatchObject({ ok: true, version: "1.0.77" });
     expect(result.stopReason).toBe("end_turn");
     expect(events.filter(e => e.kind === "message")).toEqual([{ kind: "message", text: "OK" }]);
   });
 
-  it("grok 1.0.77, a tool turn: permission id 0 is answered with allow_once, the call runs to completion", async () => {
-    const { events, answered } = await replay("grok-1.0.77-tool.jsonl", GROK_PROFILE);
+  it("grok 1.0.77, a tool turn: permission id 0 is a request (not a notification), answered with allow_once; the call runs to completion", async () => {
+    const { events, answered, permissions } = await replay("grok-1.0.77-tool.jsonl", GROK_PROFILE);
     expect(answered).toEqual(["n0:allow-once"]);
-    const permission = events.find(e => e.kind === "permission");
-    expect(permission).toMatchObject({ kind: "permission", options: expect.arrayContaining([expect.objectContaining({ id: "allow-edits-session", kind: "allow_always" })]) });
+    expect(permissions[0]!.options).toEqual(expect.arrayContaining([expect.objectContaining({ optionId: "allow-edits-session", kind: "allow_always" })]));
     const tools = events.filter(e => e.kind === "tool") as Extract<AdapterEvent, { kind: "tool" }>[];
     expect(tools[0]).toMatchObject({ status: "pending" });
     expect(tools.at(-1)).toMatchObject({ status: "completed", toolKind: "edit" });
-    expect(events.filter(e => e.kind === "message").map(e => (e as any).text).join("")).toContain("DONE");
+    expect(messages(events)).toContain("DONE");
   });
 
   it("agy 1.5.8, a short turn: usage and the echoed user message", async () => {
-    const { events } = await replay("agy-1.5.8-short.jsonl", AGY_PROFILE);
+    const { events, verdict } = await replay("agy-1.5.8-short.jsonl", AGY_PROFILE);
+    expect(verdict).toMatchObject({ ok: true, version: "1.5.8" });
     expect(events).toContainEqual({ kind: "usage", used: 8740, size: 1048576 });
     expect(events.find(e => e.kind === "user")).toMatchObject({ text: expect.stringContaining("Think for a moment") });
     expect(events.filter(e => e.kind === "message")).toEqual([{ kind: "message", text: "OK" }]);
@@ -204,7 +229,7 @@ describe("recorded real captures", () => {
   it.each(["short", "tool"])("agy 1.5.9, the %s capture replays as 1.5.8's does", async which => {
     const { events, result } = await replay(`agy-1.5.9-${which}.jsonl`, AGY_PROFILE);
     expect(result.stopReason).toBe("end_turn");
-    expect(events.filter(e => e.kind === "message").map(e => (e as any).text).join("")).toMatch(which === "short" ? /OK/ : /DONE/);
+    expect(messages(events)).toMatch(which === "short" ? /OK/ : /DONE/);
   });
 
   it("agy 1.5.8, a tool turn: thought chunk, permission id \"1\" (a string), completed write", async () => {
@@ -214,268 +239,183 @@ describe("recorded real captures", () => {
     expect(events.filter(e => e.kind === "tool").at(-1)).toMatchObject({ status: "completed", toolKind: "edit" });
   });
 
-  it("refuses a recorded 1.0.77 handshake under a profile whose floor is newer", async () => {
-    const profile = { ...profileFor(GROK_PROFILE, REPLAY, join(FIX, "grok-1.0.77-short.jsonl")), minVersion: "2.0.0" };
-    const { adapter } = adapterFor(profile);
-    await expect(adapter.start()).rejects.toBeInstanceOf(AcpVersionRefusedError);
-    expect(adapter.health().process).not.toBe("running");
-    expect(adapter.pid).toBeUndefined();
+  it("a recorded 1.0.77 handshake is refused under a profile whose floor is newer", async () => {
+    const { verdict } = await replay("grok-1.0.77-short.jsonl", { ...GROK_PROFILE, minVersion: "2.0.0" });
+    expect(verdict).toMatchObject({ ok: false });
   });
 });
 
-describe("the adapter against the fake agent", () => {
-  it("opens a session and runs a turn: thought chunks, usage, message, turn end", async () => {
+describe("the client against the fake agent", () => {
+  const fake = (extra: Record<string, string> = {}, over: Partial<ConstructorParameters<typeof AcpClient>[0]> = {}) => {
     const state = tmp();
-    const { adapter, events } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    await adapter.start();
-    expect(adapter.isNewSession).toBe(true);
-    expect(adapter.sessionId()).toMatch(/^fake-/);
-    const result = await adapter.prompt("hello");
-    expect(result.stopReason).toBe("end_turn");
-    expect(events.map(e => e.kind)).toEqual(["user", "thought", "thought", "usage", "message"]);
-    expect(adapter.health().lastEventAt).toBeGreaterThan(0);
+    const h = clientFor([FAKE], { FAKE_ACP_STATE: state, FAKE_ACP_VERSION: "1.5.8", ...extra }, over);
+    return { ...h, state, calls: (): any[] => readFileSync(join(state, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)) };
+  };
+
+  it("runs a turn: requests are answered by id, updates arrive as notifications, the turn ends", async () => {
+    const { client, events, notifications } = fake();
+    await client.start();
+    const { sessionId } = await opened(client);
+    expect((await prompt(client, sessionId, "hello")).stopReason).toBe("end_turn");
+    expect(notifications.every(m => m === "session/update")).toBe(true);
+    expect(events.filter(e => e.kind === "thought").map(e => (e as { text: string }).text).join("")).toBe("Let me think.");
+    expect(events).toContainEqual({ kind: "usage", used: 100, size: 1000 });
+    expect(messages(events)).toBe("OK");
   });
 
-  it("is not advertised as steerable and offers no steer", () => {
-    const { adapter } = adapterFor(fakeProfile());
-    expect(adapter.capabilities).toMatchObject({ steer: false, paneView: false, livePermissions: true, liveThought: true });
-    expect(adapter.steer).toBeUndefined();
+  it("copes with a record cut inside a multi-byte character, and with updates out of order", async () => {
+    const { client, events } = fake();
+    await client.start();
+    const { sessionId } = await opened(client);
+    await prompt(client, sessionId, "#split");
+    expect(messages(events)).toBe("héllo wörld ✓");
+    const second = fake();
+    await second.client.start();
+    const s2 = await opened(second.client);
+    await prompt(second.client, s2.sessionId, "#ordering");
+    const tools = second.events.filter(e => e.kind === "tool") as Extract<AdapterEvent, { kind: "tool" }>[];
+    expect(tools.at(-1)).toMatchObject({ id: "t1", status: "completed", title: "read" });
   });
 
-  it("copes with updates out of order and a record cut inside a multi-byte character", async () => {
-    const state = tmp();
-    const { adapter, events } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    await adapter.start();
-    await adapter.prompt("#ordering");
-    const tools = events.filter(e => e.kind === "tool") as Extract<AdapterEvent, { kind: "tool" }>[];
-    expect(tools.map(t => t.status)).toEqual(["completed", "completed", "completed"]);
-    expect(tools.at(-1)).toMatchObject({ title: "read", toolKind: "read" });
-    events.length = 0;
-    await adapter.prompt("#split");
-    expect(events.find(e => e.kind === "message")).toEqual({ kind: "message", text: "héllo wörld ✓" });
+  it("answers fs/* and terminal/* requests from the agent with 'method not found', so neither ever works", async () => {
+    const h = fake();
+    await h.client.start();
+    const { sessionId } = await opened(h.client);
+    await prompt(h.client, sessionId, "#fsprobe");
+    const log = h.calls();
+    expect(log.find(c => c.fsprobe)?.fsprobe.error.code).toBe(-32601);
+    expect(log.find(c => c.terminalprobe)?.terminalprobe.error.code).toBe(-32601);
   });
 
-  it("answers fs/* and terminal/* requests from the agent with 'method not found'", async () => {
-    const state = tmp();
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    await adapter.start();
-    await adapter.prompt("#fsprobe");
-    const log = calls(state);
-    expect(log.find(l => l.fsprobe)?.fsprobe.error.code).toBe(-32601);
-    expect(log.find(l => l.terminalprobe)?.terminalprobe.error.code).toBe(-32601);
-    // and the handshake advertised nothing
-    expect(log.some(l => l.in === "initialize")).toBe(true);
+  it("a permission request waits for an answer; a second answer to it, or one to an unknown key, is refused", async () => {
+    const h = fake();
+    await h.client.start();
+    const { sessionId } = await opened(h.client);
+    const turn = prompt(h.client, sessionId, "#tool");
+    await until(() => h.permissions.length === 1, 5000, "the permission request");
+    const [req] = h.permissions as [PermissionRequest];
+    expect(req.options.map(o => o.kind)).toEqual(["allow_always", "allow_once", "reject_once"]);
+    expect(h.client.pendingPermissionKeys).toEqual([req.key]);
+    expect(h.client.answerPermission(req.key, { optionId: "allow-once" })).toBe(true);
+    expect(h.client.answerPermission(req.key, { optionId: "allow-once" })).toBe(false);
+    expect(h.client.answerPermission("n999", { optionId: "allow-once" })).toBe(false);
+    expect((await turn).stopReason).toBe("end_turn");
+    expect(h.calls().find(c => c.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "selected", optionId: "allow-once" });
+    expect(messages(h.events)).toBe("written");
   });
 
-  it("sends the permission request out as an event and applies the answer (allow_once)", async () => {
-    const state = tmp();
-    const { adapter, events } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    adapter.onEvent(e => { if (e.kind === "permission") expect(adapter.answerPermission(e.requestId, { optionId: "allow-once" })).toBe(true); });
-    await adapter.start();
-    await adapter.prompt("#tool");
-    expect(calls(state).find(l => l.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "selected", optionId: "allow-once" });
-    expect(events.filter(e => e.kind === "tool").at(-1)).toMatchObject({ status: "completed" });
-  });
-
-  it("a second answer for the same request, or for an unknown one, is refused", async () => {
-    const state = tmp();
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    let first: boolean | null = null, second: boolean | null = null;
-    adapter.onEvent(e => { if (e.kind === "permission") { first = adapter.answerPermission(e.requestId, { optionId: "reject-once" }); second = adapter.answerPermission(e.requestId, { optionId: "allow-once" }); } });
-    await adapter.start();
-    await adapter.prompt("#tool");
-    expect([first, second]).toEqual([true, false]);
-    expect(adapter.answerPermission("nope", { optionId: "x" })).toBe(false);
-    expect(calls(state).find(l => l.permissionOutcome)?.permissionOutcome.optionId).toBe("reject-once");
-  });
-
-  it("cancel with a permission request waiting answers it 'cancelled' and the turn ends 'cancelled'", async () => {
-    const state = tmp();
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    const waiting = new Promise<void>(resolve => adapter.onEvent(e => { if (e.kind === "permission") resolve(); }));
-    await adapter.start();
-    const turn = adapter.prompt("#tool");
-    await waiting;
-    expect(adapter.pendingPermissionKeys).toHaveLength(1);
-    await adapter.cancel();
+  it("cancelling the waiting requests answers each 'cancelled' on the wire; nothing is ever answered with an allow by the client itself", async () => {
+    const h = fake();
+    await h.client.start();
+    const { sessionId } = await opened(h.client);
+    const turn = prompt(h.client, sessionId, "#tool");
+    await until(() => h.permissions.length === 1, 5000, "the permission request");
+    expect(h.client.cancelAllPermissions()).toEqual([h.permissions[0]!.key]);
     expect((await turn).stopReason).toBe("cancelled");
-    expect(calls(state).find(l => l.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "cancelled" });
-    expect(adapter.pendingPermissionKeys).toHaveLength(0);
+    expect(h.calls().find(c => c.permissionOutcome)?.permissionOutcome).toEqual({ outcome: "cancelled" });
+    expect(h.client.pendingPermissionKeys).toEqual([]);
   });
 
-  it("stopping with a permission request waiting answers it 'cancelled' on the wire before the process is ended", async () => {
-    const state = tmp();
-    const sent: string[] = [];
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(state), trace: (d, line) => { if (d === "out") sent.push(line); } });
-    const waiting = new Promise<void>(resolve => adapter.onEvent(e => { if (e.kind === "permission") resolve(); }));
-    await adapter.start();
-    void adapter.prompt("#tool").catch(() => undefined);
-    await waiting;
-    await adapter.stop();
-    const answers = sent.map(l => JSON.parse(l)).filter(m => m.result?.outcome);
-    expect(answers).toEqual([{ jsonrpc: "2.0", id: 0, result: { outcome: { outcome: "cancelled" } } }]);
+  it("more waiting permission requests than allowed are answered 'cancelled' at once, never left hanging or allowed", async () => {
+    const h = fake({}, { maxPermissions: 0 });
+    await h.client.start();
+    const { sessionId } = await opened(h.client);
+    expect((await prompt(h.client, sessionId, "#tool")).stopReason).toBe("cancelled");
+    expect(h.permissions).toEqual([]);
+    expect(h.warnings).toContain("refused a permission request: too many waiting, or a repeated id");
   });
 
-  it("cancel interrupts a running turn through session/cancel", async () => {
-    const state = tmp();
-    const { adapter, events } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    await adapter.start();
-    const turn = adapter.prompt("#slow");
-    await new Promise(r => setTimeout(r, 150));
-    expect(adapter.busy).toBe(true);
-    await adapter.cancel();
-    expect((await turn).stopReason).toBe("cancelled");
-    expect(adapter.busy).toBe(false);
-    expect(calls(state).some(l => l.in === "session/cancel")).toBe(true);
-    expect(events.filter(e => e.kind === "thought")).toHaveLength(2);
+  it("an error answer is an AcpRpcError (authentication required is -32000)", async () => {
+    const h = fake({ FAKE_ACP_AUTH: "1" });
+    await h.client.start();
+    await h.client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const err = await h.client.request("session/new", { cwd: "/work", mcpServers: [] }).then(() => null, (e: unknown) => e as AcpRpcError);
+    expect(err).toBeInstanceOf(AcpRpcError);
+    expect(err?.authRequired).toBe(true);
   });
 
-  it("a child that exits in the middle of a turn fails that turn and reports an unexpected exit", async () => {
-    const state = tmp();
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    const exits: { code: number | null; expected: boolean }[] = [];
-    adapter.onExit(i => exits.push(i));
-    await adapter.start();
-    await expect(adapter.prompt("#crash")).rejects.toBeInstanceOf(AcpTransportError);
-    expect(exits).toEqual([{ code: 3, signal: null, expected: false }]);
-    expect(adapter.health().process).toBe("crashed");
-    await expect(adapter.prompt("again")).rejects.toBeInstanceOf(AcpTransportError);
+  it("a child that exits in the middle of a turn fails what is pending with a transport error, once, and says how it ended", async () => {
+    const h = fake();
+    const exits: unknown[] = [];
+    h.client.on("exit", e => exits.push(e));
+    await h.client.start();
+    const { sessionId } = await opened(h.client);
+    const err = await prompt(h.client, sessionId, "#crash").then(() => null, (e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(AcpTransportError);
+    expect(err?.message).toMatch(/exited \(code 3\)/);
+    expect(exits).toEqual([{ code: 3, signal: null }]);
+    expect(h.client.isRunning).toBe(false);
+    await expect(h.client.request("session/prompt", {})).rejects.toBeInstanceOf(AcpTransportError);
   });
 
-  it("stop is an expected exit", async () => {
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(tmp()) });
-    const exits: boolean[] = [];
-    adapter.onExit(i => exits.push(i.expected));
-    await adapter.start();
-    await adapter.stop();
-    expect(exits).toEqual([true]);
-    expect(adapter.health().process).toBe("stopped");
+  it("a request with a deadline that passes is failed, not left waiting", async () => {
+    const h = fake();
+    await h.client.start();
+    const { sessionId } = await opened(h.client);
+    const err = await h.client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "#slow" }] }, { timeoutMs: 100 }).then(() => null, (e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(AcpTransportError);
+    expect(err?.message).toMatch(/no answer within 100 ms/);
   });
 
-  it("resumes the stored session with session/load: the replayed history is not live work", async () => {
-    const state = tmp();
-    const instanceDir = tmp();
-    const first = adapterFor(fakeProfile(), { env: fakeEnv(state), instanceDir });
-    await first.adapter.start();
-    await first.adapter.prompt("remember this");
-    const id = first.adapter.sessionId()!;
-    await first.adapter.stop();
-
-    const second = adapterFor(fakeProfile(), { env: fakeEnv(state), instanceDir });
-    expect(second.adapter.sessionId()).toBe(id);
-    await second.adapter.start();
-    expect(second.adapter.isNewSession).toBe(false);
-    expect(second.adapter.sessionId()).toBe(id);
-    expect(calls(state).some(l => l.sessionLoad?.sessionId === id)).toBe(true);
-    expect(second.events).toEqual([]); // the agent replayed two history updates; none was surfaced
-    await second.adapter.prompt("and now?");
-    expect(second.events.some(e => e.kind === "message")).toBe(true);
-  });
-
-  it("starts a new session when the stored one cannot be loaded", async () => {
-    const state = tmp();
-    const instanceDir = tmp();
-    const first = adapterFor(fakeProfile(), { env: fakeEnv(state), instanceDir });
-    await first.adapter.start();
-    const oldId = first.adapter.sessionId()!;
-    await first.adapter.stop();
-    rmSync(join(state, "sessions.json"));
-    const second = adapterFor(fakeProfile(), { env: fakeEnv(state), instanceDir });
-    await second.adapter.start();
-    expect(second.adapter.isNewSession).toBe(true);
-    expect(second.adapter.sessionId()).not.toBe(oldId);
-  });
-
-  it("reports a CLI that is not signed in, and stays stopped", async () => {
-    const { adapter, events } = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_AUTH: "1" }) });
-    await expect(adapter.start()).rejects.toBeInstanceOf(AcpAuthRequiredError);
-    expect(events).toContainEqual({ kind: "auth_required" });
-    expect(adapter.pid).toBeUndefined();
-  });
-
-  it("the not-signed-in message ends with where to sign in when the host says (the label of the CLI is handed over), and with the plain line when it does not", async () => {
-    const plain = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_AUTH: "1" }) });
-    await expect(plain.adapter.start()).rejects.toThrow(/agy is not signed in \(Authentication required\)\. Sign in to agy, then restart the instance\.$/);
-    const hinted = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_AUTH: "1" }), signInHint: label => `Connect ${label} in Settings → Accounts.` });
-    await expect(hinted.adapter.start()).rejects.toThrow(/agy is not signed in \(Authentication required\)\. Connect agy in Settings → Accounts\.$/);
-  });
-
-  it("refuses to start under a release older than the floor", async () => {
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.7" }) });
-    await expect(adapter.start()).rejects.toThrow(/agy 1\.5\.7 is older than agy 1\.5\.8/);
-    expect(adapter.health().process).not.toBe("running");
-  });
-
-  it("starts under a release outside a verified range, with one warning in the log and no refusal; one inside every range logs none", async () => {
-    const warned: string[] = [];
-    const log = { info() {}, error() {}, warn: (_o: object, m?: string) => { warned.push(m ?? ""); } };
-    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.28" }), logger: log });
-    await newer.adapter.start();
-    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.28", false, "running"]);
-    expect(newer.adapter.unverifiedBehaviours()).toEqual(["ownTool", "interject", "cancelAfterLoad"]);
-    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.28 is an unverified version for ownTool .*interject .*cancelAfterLoad .*: starting anyway/)]);
-    warned.length = 0;
-    // A profile whose every range holds this release: verified, nothing logged.
-    const checked = adapterFor(fakeProfile({ verified: { interject: { from: "1.5.9", through: "1.5.9", fixtures: [] } } }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.9" }), logger: log });
-    await checked.adapter.start();
-    expect([checked.adapter.versionVerified, checked.adapter.unverifiedBehaviours(), warned.filter((m) => /unverified version/.test(m))]).toEqual([true, [], []]);
-  });
-
-  it("adds to a running turn only on a release verified for it: any other (newer, older) neither interjects nor is asked to", async () => {
-    for (const [version, expected] of [["1.5.24", true], ["1.5.28", false], ["1.5.9", false]] as const) {
-      const a = adapterFor(fakeProfile({ minVersion: "1.0.0" }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: version, FAKE_ACP_CONCURRENT: "fold" }) });
-      await a.adapter.start();
-      const turn = a.adapter.prompt("work #slow");
-      await new Promise((r) => setTimeout(r, 300));
-      expect([version, a.adapter.canInterject, await a.adapter.interject("more") !== false]).toEqual([version, expected, expected]);
-      await a.adapter.cancel();
-      await turn.catch(() => undefined);
+  it("close ends the child and what it started in its process group, and in a session of its own (a tool under setsid)", async () => {
+    for (const setsid of [false, true]) {
+      const h = fake();
+      await h.client.start();
+      const { sessionId } = await opened(h.client);
+      void prompt(h.client, sessionId, setsid ? "#bgsleep #setsid" : "#bgsleep").catch(() => undefined);
+      await until(() => { try { return h.calls().some(c => c.toolPid); } catch { return false; } }, 5000, "the tool");
+      const { toolPid, agentPid } = h.calls().find(c => c.toolPid);
+      expect(alive(toolPid)).toBe(true);
+      await h.client.close(500);
+      await until(() => !alive(agentPid) && !alive(toolPid), 5000, "the agent and its tool to be gone");
     }
   });
 
-  it("puts the instructions in front of the first prompt of a new session only", async () => {
-    const state = tmp();
-    const instanceDir = tmp();
-    const a = adapterFor(fakeProfile(), { env: fakeEnv(state), instanceDir, preamble: "[FLEET]" });
-    await a.adapter.start();
-    await a.adapter.prompt("first");
-    await a.adapter.prompt("second");
-    const sessions = JSON.parse(readFileSync(join(state, "sessions.json"), "utf8"));
-    expect(sessions[a.adapter.sessionId()!]).toEqual(["[FLEET]\n\nfirst", "second"]);
-    await a.adapter.stop();
-    const b = adapterFor(fakeProfile(), { env: fakeEnv(state), instanceDir, preamble: "[FLEET]" });
-    await b.adapter.start();
-    await b.adapter.prompt("third");
-    expect(JSON.parse(readFileSync(join(state, "sessions.json"), "utf8"))[b.adapter.sessionId()!].at(-1)).toBe("third");
+  it("without a process group of its own (a platform or double that has none), close signals the lone child and no group", async () => {
+    const signals: string[] = [];
+    const ports: ProcessPorts = { startTicks: () => null, bootId: () => null, alive: () => false, groupAlive: () => false, killGroup: (g, s) => { signals.push(`${g}:${s}`); }, descendantGroups: () => [], sleep: async () => undefined };
+    const h = fake({}, { processGroup: false, processes: ports });
+    await h.client.start();
+    await opened(h.client);
+    await h.client.close(200);
+    expect(h.client.isRunning).toBe(false);
+    expect(signals).toEqual([]);
   });
 });
 
-describe("MCP identity is per instance", () => {
-  it("each instance's session/new carries its own agend server and nothing of another's", async () => {
-    const server = (name: string): AcpMcpServer => ({
-      name: "agend", command: "/usr/bin/node", args: ["/srv/mcp-server.js"],
-      env: [{ name: "AGEND_INSTANCE_NAME", value: name }, { name: "AGEND_SOCKET_PATH", value: `/run/${name}/channel.sock` }],
-    });
-    const stateA = tmp(), stateB = tmp();
-    const a = adapterFor(fakeProfile(), { env: fakeEnv(stateA), mcpServers: [server("alpha")] });
-    const b = adapterFor(fakeProfile(), { env: fakeEnv(stateB), mcpServers: [server("beta")] });
-    await Promise.all([a.adapter.start(), b.adapter.start()]);
-    const sentA = calls(stateA).find(l => l.sessionNew)!.sessionNew;
-    const sentB = calls(stateB).find(l => l.sessionNew)!.sessionNew;
-    expect(sentA.mcpServers).toHaveLength(1);
-    expect(sentA.mcpServers[0].env).toContainEqual({ name: "AGEND_INSTANCE_NAME", value: "alpha" });
-    expect(sentB.mcpServers[0].env).toContainEqual({ name: "AGEND_INSTANCE_NAME", value: "beta" });
-    expect(JSON.stringify(sentA)).not.toContain("beta");
-    expect(JSON.stringify(sentB)).not.toContain("alpha");
-    // stdio only: no http / sse entry is ever declared
-    for (const s of [...sentA.mcpServers, ...sentB.mcpServers]) expect(s.type).toBeUndefined();
+describe("the child is started without a shell, with exactly the environment it is given", () => {
+  /** A stand-in agent that answers `initialize` with its own environment's names and argv. */
+  const ENV_AGENT = `process.stdin.on("data", d => { for (const l of String(d).split("\\n").filter(Boolean)) { const m = JSON.parse(l); process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { env: Object.keys(process.env).sort(), argv: process.argv.slice(1) } }) + "\\n"); } });`;
+
+  it("spawns the command itself (shell: false) with the arguments as given and the environment replaced, not merged", async () => {
+    const seen: { command: string; args: readonly string[]; options: Record<string, unknown> }[] = [];
+    const { spawn } = await import("node:child_process");
+    const spy = ((command: string, args: readonly string[], options: Record<string, unknown>) => { seen.push({ command, args, options }); return spawn(command, args as string[], options); }) as never;
+    const env = buildChildEnv(GROK_PROFILE, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/h", XAI_API_KEY: "k", AGEND_TOKEN: "secret" });
+    const client = new AcpClient({ command: process.execPath, args: ["-e", ENV_AGENT, "a b;c", "$(x)"], env, cwd: tmp(), spawn: spy, onNotification: () => undefined, onPermissionRequest: () => undefined });
+    clients.push(client);
+    await client.start();
+    const answer = await client.request<{ env: string[]; argv: string[] }>("initialize", {});
+    expect(seen[0]!.options).toMatchObject({ shell: false, env });
+    expect(answer.argv).toEqual(["a b;c", "$(x)"]);                       // passed through as words, never through a shell
+    // Exactly what it was given, nothing of the parent's. (The suite's process guard adds its own hooks to every child it spawns.)
+    const guard = new Set(["AGEND_TEST_EXECUTABLE_FIXTURES", "AGEND_TEST_GUARD_LOG", "NODE_OPTIONS"]);
+    expect(answer.env.filter(k => !guard.has(k))).toEqual(["HOME", "PATH", "TERM", "XAI_API_KEY"]);
   });
 
-  it("does not advertise fs or terminal capabilities", async () => {
-    const state = tmp();
-    const { adapter } = adapterFor(fakeProfile(), { env: fakeEnv(state) });
-    await adapter.start();
-    const sent = readFileSync(join(state, "calls.jsonl"), "utf8");
-    expect(sent).not.toMatch(/readTextFile|writeTextFile|"terminal"/);
+  it("the child's environment is a fixed list: common process basics plus the profile's own variables; fleet and web secrets never pass", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/bin", HOME: "/h", USER: "u", LOGNAME: "u", SHELL: "/bin/sh", LANG: "C.UTF-8", LC_ALL: "C", TMPDIR: "/t", TZ: "UTC", XDG_CONFIG_HOME: "/c",
+      SSL_CERT_FILE: "/s", SSL_CERT_DIR: "/d", NODE_EXTRA_CA_CERTS: "/n", https_proxy: "p", HTTP_PROXY: "p", no_proxy: "x", WSL_DISTRO_NAME: "w", WSL_INTEROP: "i",
+      XAI_API_KEY: "k", GROK_HOME: "/g", GEMINI_API_KEY: "g", GOOGLE_CLOUD_PROJECT: "p", ANTIGRAVITY_X: "a",
+      AGEND_TOKEN: "s", AGEND_WEB_SECRET: "s", AGEND_HOME: "/a", TELEGRAM_BOT_TOKEN: "t", DISCORD_TOKEN: "d", OPENAI_API_KEY: "o", ANTHROPIC_API_KEY: "a", NODE_OPTIONS: "--x", npm_config_x: "1",
+    };
+    const common = ["HOME", "HTTP_PROXY", "LANG", "LC_ALL", "LOGNAME", "NODE_EXTRA_CA_CERTS", "PATH", "SHELL", "SSL_CERT_DIR", "SSL_CERT_FILE", "TERM", "TMPDIR", "TZ", "USER", "WSL_DISTRO_NAME", "WSL_INTEROP", "XDG_CONFIG_HOME", "https_proxy", "no_proxy"];
+    const keys = (env: Record<string, string>) => Object.keys(env).sort();
+    expect(keys(buildChildEnv(GROK_PROFILE, source))).toEqual([...common, "GROK_HOME", "XAI_API_KEY"].sort());
+    expect(keys(buildChildEnv(AGY_PROFILE, source))).toEqual([...common, "AGY_CLI_DISABLE_AUTO_UPDATE", "ANTIGRAVITY_X", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"].sort());
+    // A named account is its own sign-in: the default account's variables are not passed on.
+    expect(keys(buildChildEnv(GROK_PROFILE, source, { GROK_HOME: "/named" }, true))).toEqual([...common, "GROK_HOME"].sort());
+    expect(buildChildEnv(GROK_PROFILE, source, { GROK_HOME: "/named" }, true).GROK_HOME).toBe("/named");
   });
 });

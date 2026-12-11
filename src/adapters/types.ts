@@ -62,7 +62,7 @@ export type AdapterEvent =
   | { kind: "thought"; text: string }
   | { kind: "message"; text: string }
   /**
-   * The CLI's own notice, sent as message text but not something the agent said (AGEND-279): `malformed_call` — agy's "Your previous response
+   * The CLI's own notice, sent as message text but not something the agent said: `malformed_call` — agy's "Your previous response
    * contained an improperly formatted function call … Retries remaining: N", which agy itself retries. `more`: the rest of a notice a
    * chunk before began.
    */

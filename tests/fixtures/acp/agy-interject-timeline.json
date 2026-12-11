@@ -1,5 +1,5 @@
 {
-  "_about": "The ACP session/update order of agy-acp for an interjection, as recorded on the :8449 preview (turns 145a28d6-3 and -4) and what the daemon knew beside it: agy backgrounds `sleep 20; echo A`, ends its first turn with text (no reply tool, so AgEnD sends it as the reply), takes the person's mid-run message in a second prompt, and answers it with reply tool calls whose updates carry no result. `mcp` is the fleet's answer to each MCP `reply` call; `fleetAnswer` its answer to the proxy reply.",
+  "_about": "The ACP session/update order of agy-acp for an interjection, as recorded in a real-CLI acceptance run (two consecutive turns) and what the daemon knew beside it: agy backgrounds `sleep 20; echo A`, ends its first turn with text (no reply tool, so AgEnD sends it as the reply), takes the person's mid-run message in a second prompt, and answers it with reply tool calls whose updates carry no result. `mcp` is the fleet's answer to each MCP `reply` call; `fleetAnswer` its answer to the proxy reply.",
   "turns": [
     {
       "id": "145a28d6-3",

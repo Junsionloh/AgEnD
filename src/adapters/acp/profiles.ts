@@ -225,7 +225,7 @@ export const AGY_PROFILE: AcpProfile = {
   },
   // agy folds a second `session/prompt` sent for the same session while the first runs into the running turn: the tool in progress is not cancelled, the first request is
   // answered `end_turn` at once and the work goes on, and the second request answers (`end_turn`) when everything is done (recorded on 1.5.24,
-  // tests/fixtures/acp/agy-1.5.24-interject-fold.jsonl). See `AcpAdapter.interject`. Used only on a release in `verified.interject`.
+  // tests/fixtures/acp/agy-1.5.24-interject-fold.jsonl; the same on 1.5.27 and 1.5.28). Used only on a release in `verified.interject`.
   interject: { via: "prompt" },
   passEnv: ["GEMINI_API_KEY", "GOOGLE_API_KEY", /^GOOGLE_/, /^ANTIGRAVITY_/],
   // The same launch the terminal backend gives a named agy account (`--app_data_dir <folder relative to ~/.gemini>` right after the binary, and the registry's pin that keeps the sign-in in the folder's file).
