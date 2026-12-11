@@ -190,6 +190,53 @@ export const resumeWorkOf = (inst, defaults) => (typeof (inst && inst.resume_int
 /** S-341 "Only AgEnD connectors": the agent's own, else the Fleet default's, else off (C23: an existing agent is off). */
 export const onlyAgendConnectorsOf = (inst, defaults) => (typeof (inst && inst.only_agend_connectors) === "boolean" ? inst.only_agend_connectors : (defaults && typeof defaults.only_agend_connectors === "boolean" ? defaults.only_agend_connectors : false));
 export const proxyReplyOf = (inst, defaults) => (typeof (inst && inst.mcp_proxy_reply) === "boolean" ? inst.mcp_proxy_reply : (defaults && typeof defaults.mcp_proxy_reply === "boolean" ? defaults.mcp_proxy_reply : false));
+/**
+ * AGEND-244: the library skills an agent is given (`library.skills`) — and the `library` value that holds a list of them. The value
+ * keeps whatever else `library` holds (`mcp`) and is null (the key goes) when nothing is left, so a patch never drops what it did not touch.
+ */
+export const librarySkillsOf = (inst) => (inst && inst.library && Array.isArray(inst.library.skills) ? inst.library.skills.filter((id) => typeof id === "string") : []);
+/**
+ * AGEND-261: what is assigned to an agent but switched off (`library.paused: { skills: […] }`). A paused id is NOT in `library.skills` —
+ * that stays exactly what is given — so the publisher and an older AgEnD never give a paused skill.
+ */
+export const libraryPausedOf = (inst) => {
+  const p = inst && inst.library && inst.library.paused && typeof inst.library.paused === "object" ? inst.library.paused : {};
+  return { skills: Array.isArray(p.skills) ? p.skills.filter((id) => typeof id === "string") : [] };
+};
+/**
+ * `paused` is the new `{ skills }` paused list; left out (undefined) it is whatever `library` already holds, so a caller that only knows the
+ * given skills never drops it. Order: skills, paused, then anything else — for a `library` with no `paused` that is the very value this made
+ * before (no `paused` key appears unless something is paused). AGEND-417: anything else `library` holds (an earlier fork build's `mcp` or
+ * `paused.mcp`) is kept as it is.
+ */
+export function libraryValue(inst, ids, paused) {
+  const rest = { ...((inst && inst.library) || {}) };
+  delete rest.skills;
+  const was = rest.paused && typeof rest.paused === "object" && !Array.isArray(rest.paused) ? { ...rest.paused } : {};
+  delete rest.paused;
+  delete was.skills;
+  const off = paused === undefined ? libraryPausedOf(inst).skills : (paused.skills || []);
+  const pausedValue = { ...(off.length ? { skills: [...off] } : {}), ...was };
+  const value = { ...(ids.length ? { skills: [...ids] } : {}), ...(Object.keys(pausedValue).length ? { paused: pausedValue } : {}), ...rest };
+  return Object.keys(value).length ? value : null;
+}
+/**
+ * AGEND-248: the write behind "an agent's settings are changed" — one place for the URL and the shape, used by Settings' staging
+ * (makeCtx.stageAgent) and by the Library's "+" on a team skill, so a mount made there is exactly the one the agent's Settings page makes.
+ */
+export const agentPatchRequest = (name, inst, patch) => ({
+  method: "PATCH",
+  url: inst && inst.runtime === "windows" ? `/ui/instances/${encodeURIComponent(name)}` : `/api/settings/fleet/instances/${encodeURIComponent(name)}`,
+  body: patch,
+});
+/** The patch that mounts one more library skill: the same `library` value the Team skills field writes when it is ticked (agentPatch). */
+export const libraryMountPatch = (inst, id) => {
+  const have = librarySkillsOf(inst);
+  if (have.includes(id)) return {};
+  // Adding one that was paused turns it on (it leaves the paused list).
+  const off = libraryPausedOf(inst);
+  return { library: libraryValue(inst, [...have, id], { skills: off.skills.filter((x) => x !== id) }) };
+};
 export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmojisBaseline) {
   const hang = inst.hang_detector || {};
   const next = {
@@ -220,6 +267,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     board_cards_at_once: form.board_cards_at_once === undefined ? boardCardsOf(inst) : Number(form.board_cards_at_once),
     resume_interrupted_work: form.resume_interrupted_work === undefined ? resumeWorkOf(inst, defaults) : form.resume_interrupted_work,
     mcp_proxy_reply: form.mcp_proxy_reply === undefined ? proxyReplyOf(inst, defaults) : form.mcp_proxy_reply,
+    library: libraryValue(inst, form.library_skills === undefined ? librarySkillsOf(inst) : form.library_skills, form.library_paused === undefined ? undefined : form.library_paused),
     // S-340 (C7): the agent's own, off unless true; written only when changed.
     mcp_servers_in_hub_answers: form.mcp_servers_in_hub_answers === true,
     only_agend_connectors: form.only_agend_connectors === undefined ? onlyAgendConnectorsOf(inst, defaults) : form.only_agend_connectors === true,
@@ -258,6 +306,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
     only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
     reports_to: reportsToOf(inst),
+    library: libraryValue(inst, librarySkillsOf(inst)),
   }), codexSpeedPatch(form, inst));
 }
 /**
@@ -304,6 +353,8 @@ export function agentForm(inst, defaults, name = "") {
     mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
     only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
     reports_to: reportsToOf(inst) || "",
+    library_skills: librarySkillsOf(inst),
+    library_paused: libraryPausedOf(inst),
     inherit: {
       auto_pause_after: inherit("auto_pause_after"), hang: !hasOwn(hang, "timeout_minutes"), agent_mode: inherit("agent_mode"),
       tool_set: inherit("tool_set"), tool_progress: inherit("tool_progress"), cross_instance_visibility: inherit("cross_instance_visibility"),
