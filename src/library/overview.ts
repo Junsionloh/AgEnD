@@ -62,8 +62,9 @@ export interface OverviewInput {
 /** What a connector runs, as little as says which one it is: a stdio server's command name (no path, no arguments), an http server's host. */
 export function connectorWhere(def: ConnectorServerConfig): string {
   if (def.type === "http") { try { return new URL(def.url).hostname; } catch { return ""; } }
-  // `command` is one executable (its arguments are `args`): its file name only, not the folder it is in.
-  const command = typeof def.command === "string" ? def.command.trim() : "";
+  // The executable's file name only: upstream allows a `command` with spaces (`npx -y srv --api-key=…`), so cut at the first blank first —
+  // nothing after it (arguments, paths, values) is shown — then drop the folder (`/usr/local/bin/npx` → `npx`).
+  const command = typeof def.command === "string" ? def.command.trim().split(/\s/)[0] ?? "" : "";
   return command.split(/[\\/]/).pop() ?? "";
 }
 

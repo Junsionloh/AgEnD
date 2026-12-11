@@ -26,7 +26,7 @@ const PLAIN = "plain-setting-4f2a", SECRET_NAME = "GITHUB_PERSONAL_ACCESS_TOKEN"
 const MCP_SERVERS = {
   github: { type: "stdio", display_name: "GitHub", command: "/usr/local/bin/npx", args: ["-y", "@modelcontextprotocol/server-github", `--flag=${PLAIN}`], env: { LOG_LEVEL: PLAIN }, secret_env: [SECRET_NAME] },
   docs: { type: "http", url: "https://mcp.docs.example.com/v1/mcp", headers: { "X-Team": HEADER }, secret_headers: ["Authorization"] },
-  fetch: { type: "stdio", command: "C:\\Program Files\\nodejs\\node.exe", args: ["fetch.js"] },
+  fetch: { type: "stdio", command: "C:\\nodejs\\node.exe", args: ["fetch.js"] },
 } as const;
 const INSTANCES = {
   coder: { backend: "claude-code", working_directory: "/w", mcp_servers: ["github", "docs"] },
@@ -48,7 +48,7 @@ describe("the overview's AgEnD connectors (read only)", () => {
 
   it("carries nothing else of a definition: no argument, plain value, header, secret name or path", () => {
     const json = JSON.stringify(buildOverview({ instances: INSTANCES, mcpServers: MCP_SERVERS as never }).connectors);
-    for (const hidden of [PLAIN, SECRET_NAME, HEADER, "Authorization", "server-github", "/usr/local/bin", "/v1/mcp", "Program Files", "fetch.js"]) expect(json, hidden).not.toContain(hidden);
+    for (const hidden of [PLAIN, SECRET_NAME, HEADER, "Authorization", "server-github", "/usr/local/bin", "/v1/mcp", "nodejs", "fetch.js"]) expect(json, hidden).not.toContain(hidden);
   });
 
   it("an agent's own `mcp_servers` (merged from defaults by the loader) and the raw default give the same answer", () => {
@@ -56,6 +56,16 @@ describe("the overview's AgEnD connectors (read only)", () => {
     const loaded = loadFleetConfigSource(yaml);
     const fromLoaded = buildOverview({ instances: loaded.instances as never, mcpServers: loaded.mcp_servers, defaultMcpServers: loaded.defaults?.mcp_servers });
     expect(fromLoaded.connectors).toEqual([{ id: "fetch", type: "stdio", where: "npx", fleetDefault: true, agents: ["a"] }]);
+  });
+
+  it("a command with blanks in it shows the executable's file name only — no argument, path or value after the first blank", () => {
+    const where = (command: string) => connectorWhere({ type: "stdio", command } as never);
+    expect(where("node /opt/srv/index.js --token=abcd1234")).toBe("node");
+    expect(where("npx -y srv --api-key=abcd1234")).toBe("npx");
+    expect(where("  /usr/local/bin/uvx\tmcp-server-fetch --key=k ")).toBe("uvx");
+    const o = buildOverview({ instances: INSTANCES, mcpServers: { srv: { type: "stdio", command: "node /opt/srv/index.js --token=abcd1234" } } as never });
+    expect(o.connectors[0]!.where).toBe("node");
+    for (const hidden of ["/opt/srv", "index.js", "--token", "abcd1234"]) expect(JSON.stringify(o), hidden).not.toContain(hidden);
   });
 
   it("no connectors: an empty list; a bad address is no host", () => {
