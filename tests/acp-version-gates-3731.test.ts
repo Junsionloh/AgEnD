@@ -100,13 +100,21 @@ describe("each gated behaviour's range is backed by redacted real fixtures", () 
     expect(ownToolName(call)).toBeNull();                                    // not taken for an own tool: it would ask
     expect(behaviourGate(AGY_PROFILE, "ownTool", "1.5.27")).toBe("unverified");
   });
-  it("agy 1.5.28, the release current when this was recorded, does the same: no request, the call reported as call_mcp_tool", () => {
+  it("agy 1.5.28 does the same: no request, the call reported as call_mcp_tool", () => {
     const rows = jsonl("agy-1.5.28-agend-tool-no-permission.jsonl");
     expect(rows.some(r => r.frame?.method === "session/request_permission")).toBe(false);
     const call = rows.find(r => r.frame?.params?.update?.sessionUpdate === "tool_call")?.frame.params.update;
     expect(call).toMatchObject({ name: "call_mcp_tool", kind: "execute", args: { ServerName: "agend_acp", ToolName: "reply" } });
     expect(ownToolName(call)).toBeNull();
     expect(behaviourGate(AGY_PROFILE, "ownTool", "1.5.28")).toBe("unverified");
+  });
+  it("agy 1.5.29 does the same: no request, the call reported as call_mcp_tool", () => {
+    const rows = jsonl("agy-1.5.29-agend-tool-no-permission.jsonl");
+    expect(rows.some(r => r.frame?.method === "session/request_permission")).toBe(false);
+    const call = rows.find(r => r.frame?.params?.update?.sessionUpdate === "tool_call")?.frame.params.update;
+    expect(call).toMatchObject({ name: "call_mcp_tool", kind: "execute", args: { ServerName: "agend_acp", ToolName: "reply" } });
+    expect(ownToolName(call)).toBeNull();
+    expect(behaviourGate(AGY_PROFILE, "ownTool", "1.5.29")).toBe("unverified");
   });
   it("agy 1.5.24 asks no permission for the instance's own MCP tool at all (recorded), so its own-tool range stays at 1.5.9", () => {
     const rows = jsonl("agy-1.5.24-agend-tool-no-permission.jsonl");
@@ -116,19 +124,19 @@ describe("each gated behaviour's range is backed by redacted real fixtures", () 
   });
 });
 
-describe("the releases on hand when this was recorded (grok 1.0.92, agy 1.5.28), and the ones after them", () => {
+describe("the releases on hand when this was recorded (grok 1.0.92, agy 1.5.29), and the ones after them", () => {
   it("grok 1.0.92 is inside every range it has: nothing takes the safe path", () => {
     expect(unverifiedBehaviours(GROK_PROFILE, "1.0.92")).toEqual([]);
     expect(checkVersion(GROK_PROFILE, { _meta: { agentVersion: "1.0.92" } })).toEqual({ ok: true, version: "1.0.92", verified: true });
   });
-  it("agy 1.5.28: interjecting and the cancel after a resume are verified; its own tools are not (it asks for none), so they would ask", () => {
-    expect(GATED_BEHAVIOURS.map(b => behaviourGate(AGY_PROFILE, b, "1.5.28"))).toEqual(["unverified", "verified", "verified"]);
-    expect(checkVersion(AGY_PROFILE, { agentInfo: { version: "1.5.28" } })).toMatchObject({ ok: true, version: "1.5.28", verified: false, warning: expect.stringContaining("ownTool (verified 1.5.9)") });
+  it("agy 1.5.29: interjecting and the cancel after a resume are verified; its own tools are not (it asks for none), so they would ask", () => {
+    expect(GATED_BEHAVIOURS.map(b => behaviourGate(AGY_PROFILE, b, "1.5.29"))).toEqual(["unverified", "verified", "verified"]);
+    expect(checkVersion(AGY_PROFILE, { agentInfo: { version: "1.5.29" } })).toMatchObject({ ok: true, version: "1.5.29", verified: false, warning: expect.stringContaining("ownTool (verified 1.5.9)") });
   });
   it("a release newer than every fixture is unverified for each behaviour it has, and starts on the safe path; none is refused", () => {
     expect(unverifiedBehaviours(GROK_PROFILE, "1.0.93")).toEqual(["ownTool", "interject"]);
-    expect(unverifiedBehaviours(AGY_PROFILE, "1.5.29")).toEqual(["ownTool", "interject", "cancelAfterLoad"]);
-    for (const [profile, init] of [[GROK_PROFILE, { _meta: { agentVersion: "1.0.93" } }], [AGY_PROFILE, { agentInfo: { version: "1.5.29" } }]] as const) {
+    expect(unverifiedBehaviours(AGY_PROFILE, "1.5.30")).toEqual(["ownTool", "interject", "cancelAfterLoad"]);
+    for (const [profile, init] of [[GROK_PROFILE, { _meta: { agentVersion: "1.0.93" } }], [AGY_PROFILE, { agentInfo: { version: "1.5.30" } }]] as const) {
       expect(checkVersion(profile, init)).toMatchObject({ ok: true, verified: false, warning: expect.stringMatching(/own tools ask, interjections wait in the queue/) });
     }
   });

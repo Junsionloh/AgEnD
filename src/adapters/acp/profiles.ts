@@ -205,12 +205,12 @@ export const AGY_PROFILE: AcpProfile = {
   binary: "agy",
   minVersion: "1.5.8",
   verified: {
-    // agy 1.5.24, 1.5.27 and 1.5.28 run the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.2{4,7,8}-agend-tool-no-permission.jsonl), so
-    // there is no request whose shape could be checked (from 1.5.27 the call is also reported differently: `call_mcp_tool`, kind `execute`): the range stays at
+    // agy 1.5.24, 1.5.27, 1.5.28 and 1.5.29 run the instance's own MCP tools without asking at all (tests/fixtures/acp/agy-1.5.2{4,7,8,9}-agend-tool-no-permission.jsonl),
+    // so there is no request whose shape could be checked (from 1.5.27 the call is also reported differently: `call_mcp_tool`, kind `execute`): the range stays at
     // the release that asked. A request on any other release asks a person.
     ownTool: { from: "1.5.9", through: "1.5.9", fixtures: ["agy-1.5.9-agend-acp-tool-permission.json"] },
-    interject: { from: "1.5.24", through: "1.5.28", fixtures: ["agy-1.5.24-interject-fold.jsonl", "agy-1.5.27-interject-fold.jsonl", "agy-1.5.28-interject-fold.jsonl"] },
-    cancelAfterLoad: { from: "1.5.24", through: "1.5.28", fixtures: ["agy-1.5.24-cancel-after-load.jsonl", "agy-1.5.27-cancel-after-load.jsonl", "agy-1.5.28-cancel-after-load.jsonl"] },
+    interject: { from: "1.5.24", through: "1.5.29", fixtures: ["agy-1.5.24-interject-fold.jsonl", "agy-1.5.27-interject-fold.jsonl", "agy-1.5.28-interject-fold.jsonl", "agy-1.5.29-interject-fold.jsonl"] },
+    cancelAfterLoad: { from: "1.5.24", through: "1.5.29", fixtures: ["agy-1.5.24-cancel-after-load.jsonl", "agy-1.5.27-cancel-after-load.jsonl", "agy-1.5.28-cancel-after-load.jsonl", "agy-1.5.29-cancel-after-load.jsonl"] },
   },
   upgradeHint: "Update it (`agy update`), or set cli_adapter to tmux for this instance.",
   // --dangerously-skip-permissions: listed by `agy acp --help` ("Auto-approve all tool permission requests"); `skipPermissions`, as for the tmux backend.
@@ -225,7 +225,7 @@ export const AGY_PROFILE: AcpProfile = {
   },
   // agy folds a second `session/prompt` sent for the same session while the first runs into the running turn: the tool in progress is not cancelled, the first request is
   // answered `end_turn` at once and the work goes on, and the second request answers (`end_turn`) when everything is done (recorded on 1.5.24,
-  // tests/fixtures/acp/agy-1.5.24-interject-fold.jsonl; the same on 1.5.27 and 1.5.28). Used only on a release in `verified.interject`.
+  // tests/fixtures/acp/agy-1.5.24-interject-fold.jsonl; the same on 1.5.27, 1.5.28 and 1.5.29). Used only on a release in `verified.interject`.
   interject: { via: "prompt" },
   passEnv: ["GEMINI_API_KEY", "GOOGLE_API_KEY", /^GOOGLE_/, /^ANTIGRAVITY_/],
   // The same launch the terminal backend gives a named agy account (`--app_data_dir <folder relative to ~/.gemini>` right after the binary, and the registry's pin that keeps the sign-in in the folder's file).

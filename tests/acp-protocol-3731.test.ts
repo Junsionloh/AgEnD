@@ -75,7 +75,7 @@ describe("profiles and the version gate", () => {
   it("the policy is a floor for starting, and a verified range per non-standard behaviour (#3731 review, must-fix 4), not a list", () => {
     expect([GROK_PROFILE.minVersion, AGY_PROFILE.minVersion]).toEqual(["1.0.77", "1.5.8"]);
     expect(GROK_PROFILE.verified).toMatchObject({ ownTool: { from: "1.0.77", through: "1.0.92" }, interject: { from: "1.0.92", through: "1.0.92" } });
-    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.28" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.28" } });
+    expect(AGY_PROFILE.verified).toMatchObject({ ownTool: { from: "1.5.9", through: "1.5.9" }, interject: { from: "1.5.24", through: "1.5.29" }, cancelAfterLoad: { from: "1.5.24", through: "1.5.29" } });
     expect(Object.hasOwn(GROK_PROFILE, "supportedVersions") || Object.hasOwn(AGY_PROFILE, "supportedVersions")).toBe(false);
   });
   it("refuses a release older than the floor, saying the floor and how to upgrade, and not that it falls back to tmux", () => {
@@ -89,7 +89,7 @@ describe("profiles and the version gate", () => {
     expect(checkVersion(GROK_PROFILE, { _meta: { agentVersion: "1.0.92" } })).toEqual({ ok: true, version: "1.0.92", verified: true });
     for (const version of ["1.5.8", "1.5.9", "1.5.10", "1.5.24", "1.6.0", "2.0.0", "1.5.10-beta.1"]) {
       const v = checkVersion(AGY_PROFILE, { agentInfo: { version } });
-      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24–1.5.28)
+      expect(v, version).toMatchObject({ ok: true, verified: false });              // no agy release is in every range (ownTool 1.5.9; the rest 1.5.24–1.5.29)
       expect((v as { warning: string }).warning).toContain(version);
       expect((v as { warning: string }).warning).toMatch(/own tools ask, interjections wait in the queue/);
     }
