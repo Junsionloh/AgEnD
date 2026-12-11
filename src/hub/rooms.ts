@@ -1,3 +1,6 @@
+import { uuid } from "./validation.js";
+import { HUB_ELIGIBILITY_STALE_MS } from "./kept-age.js";
+import { previewSharePage, type PreviewPage } from "./preview-share-source.js";
 import { effectiveExposureState, exposureShared } from "./exposure-state.js";
 import { ownerPreview, type OwnerMessagePreview } from "./rooms/owner-preview.js";
 import { sharingWaitReason, expiredSharingWait, type HubSharingWait } from "./sharing-wait-model.js";
@@ -16,6 +19,8 @@ import { HUB_QUESTION_CLOSE_CAPABILITY, questionCloseSchema, type HubQuestionClo
  * - Reads re-check both people and the grant on every poll, and are paced.
  */
 import { directPostsAvailable, nextDirectSequence, type DirectPostRow } from "./direct-posts.js";
+import { DIRECT_PIN_ID, directPinLive, directPinRows, directPinsAvailable, dropDirectPins } from "./direct-pins.js";
+import { HubRoomRefusal, ROOM_PINS_MAX } from "./rooms/service.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { HubButtonsService, type HubButtonQuestion } from "./buttons.js";
@@ -88,9 +93,9 @@ export interface HubFileView { id: string; name: string; size: number; mime: str
 const fileView = (roomId: string, r: HubAttachmentRef): HubFileView => ({ id: r.id, name: r.name, size: r.size, mime: r.mime, url: `/hub/v1/rooms/${roomId}/files/${r.id}` });
 export interface HubRoomEntryView extends HubRoomEntry {
   /** M-3596: an open question's progress — when it was handed to the agent, else how many open questions to it came first. */
-  reopened?:true; ownPost?:true; startedAt?: number; ahead?: number; idempotencyKey?: string; via?:{id:string;name:string}; buttons?: import("../reply-buttons-controller.js").ReplyButtonsView; pollResult?: true; expired?: boolean; questionRemoved?: "author" | "retention" | "with-question"; answerRemoved?: "owner" | "retention" | "with-question"; deletedQuestionAndAnswer?: true; retentionDays?: number; questionFiles?: HubFileView[]; answerFiles?: HubFileView[] }
+  reopened?:true; ownPost?:true; startedAt?: number; ahead?: number; idempotencyKey?: string; via?:{id:string;name:string}; buttons?: import("./answer-button-set.js").HubButtonSetView; pollResult?: true; expired?: boolean; questionRemoved?: "author" | "retention" | "with-question"; answerRemoved?: "owner" | "retention" | "with-question"; deletedQuestionAndAnswer?: true; retentionDays?: number; questionFiles?: HubFileView[]; answerFiles?: HubFileView[] }
 /** Internal event selection, never a browser-supplied history option. Authority and projection remain shared. */
-type RoomPageSelection = { before: string | null; limit: number; messageId?: string };
+type RoomPageSelection = { before: string | null; limit: number; messageId?: string; messageIds?: readonly string[] };
 const FILES = "attachments-v1";
 const b64 = (data: string): Buffer => { const b = Buffer.from(data, "base64"); if (b.toString("base64") !== data) throw new HubProtocolError("invalid"); return b; };
 
@@ -290,8 +295,8 @@ export class HubRoomsService {
     });
   }
   /** Internal projection carries its own short-lived proof to the synchronous quota renderer. */
-  async listAuthorized(ctx: HubRequestContext): Promise<{ rooms: readonly HubRoomListItem[]; hasRemovedChat: boolean; chatUse: { person: string; permit: HubOperationPermit }; grantProof: HubGrantSubjectProof }> {
-    const asker = await ctx.requirePerson(), me = personKeyString(asker), context = this.core.groupContext(ctx);
+  async listAuthorized(ctx: HubRequestContext, listingRead?: true): Promise<{ rooms: readonly HubRoomListItem[]; hasRemovedChat: boolean; chatUse: { person: string; permit: HubOperationPermit }; grantProof: HubGrantSubjectProof }> {
+    const asker = await ctx.requirePerson(), me = personKeyString(asker), context = { ...this.core.groupContext(ctx), listingRead };
     const askerPermit = await this.core.groupAsker(asker, context);
     const proofs = new Map<string, HubOperationPermit | null>();
     const selected = new Map<string, HubRoomListItem>();
@@ -596,6 +601,7 @@ export class HubRoomsService {
         target.related = related;
       }
       this.core.deps.attachments?.removeMessage(db, row.room_id, id, "answer");
+      dropDirectPins(db, row.room_id, [target.messageId]);   // M-4395: the owner deleted the answer or post
       this.core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person },
         action: "answer.deleted", result: "completed", reasonCode: "owner", roomId: row.room_id, messageId: id, exposureId: row.exposure_id });
       return target;
@@ -616,6 +622,44 @@ export class HubRoomsService {
     this.core.deps.content.removeMessage!(tx, result.id, [result.question_ref, ...(result.answer_ref ? [result.answer_ref] : [])]);
     this.core.deps.attachments?.removeMessage(db, message.room_id, result.id);
     return { ballot: buttons.ballot_ref, related: result.id };
+  }
+
+  /**
+   * M-4395: the asker's own pins in their one-to-one chat — references, newest first (the route shows each as the room
+   * does, through readStreamMessage's fences). The asker's own view of the room first: anyone else gets not-found.
+   */
+  async directPins(ctx: HubRequestContext, roomId: string): Promise<Array<{ messageId: string; pinnedAt: number }>> {
+    if (ctx.application) throw new HubProtocolError("denied");
+    const me = personKeyString(await ctx.requirePerson());
+    await this.view(ctx, roomId);
+    return this.core.atomic((db) => directPinRows(db, roomId, me));
+  }
+  /**
+   * M-4395: pin (on) or unpin a message of the asker's one-to-one chat, for the asker only. The route found it among what
+   * the room shows the asker (readStreamMessage); #5153 review: the target is checked again here, inside the write, so a
+   * delete that finished meanwhile (and cleaned up its pins) is never pinned after it. At most ROOM_PINS_MAX live pins per
+   * person per room (409 pins-full): a pin whose target is gone (deleted, or its content past retention) holds no slot and
+   * is cleared when the cap is reached.
+   */
+  async setDirectPin(ctx: HubRequestContext, roomId: string, messageId: string, on: boolean): Promise<void> {
+    if (ctx.application) throw new HubProtocolError("denied");
+    if (typeof messageId !== "string" || !DIRECT_PIN_ID.test(messageId)) throw new HubProtocolError("invalid");
+    const me = personKeyString(await ctx.requirePerson());
+    await this.view(ctx, roomId);
+    this.core.atomic((db) => {
+      if (!directPinsAvailable(db)) throw new HubProtocolError("unavailable");
+      if (!on) { db.prepare("DELETE FROM hub_direct_room_pins WHERE room_id=? AND person=? AND message_id=?").run(roomId, me, messageId); return; }
+      const content = this.core.deps.content;
+      if (!directPinLive(db, content, roomId, messageId)) throw new HubProtocolError("not-found");
+      if (db.prepare("SELECT 1 FROM hub_direct_room_pins WHERE room_id=? AND person=? AND message_id=?").get(roomId, me, messageId)) return;
+      const held = directPinRows(db, roomId, me);
+      if (held.length >= ROOM_PINS_MAX) {
+        const gone = held.filter((p) => !directPinLive(db, content, roomId, p.messageId)).map((p) => p.messageId);
+        if (gone.length) db.prepare(`DELETE FROM hub_direct_room_pins WHERE room_id=? AND person=? AND message_id IN (${gone.map(() => "?").join(",")})`).run(roomId, me, ...gone);
+        if (held.length - gone.length >= ROOM_PINS_MAX) throw new HubRoomRefusal(409, "pins-full");
+      }
+      db.prepare("INSERT INTO hub_direct_room_pins(room_id,person,message_id,pinned_at) VALUES(?,?,?,?)").run(roomId, me, messageId, this.core.now());
+    });
   }
 
   async deleteOwnQuestion(ctx: HubRequestContext, roomId: string, messageId: string): Promise<{ ok: true; related?: string; clearedAnswer: boolean }> {
@@ -640,9 +684,32 @@ export class HubRoomsService {
       const refs = [msg.question_ref, msg.answer_ref, ballot].filter((ref): ref is string => !!ref);
       content.removeMessage(tx, messageId, refs);
       this.core.deps.attachments?.removeMessage(db, roomId, messageId);
+      dropDirectPins(db, roomId, [messageId, `${messageId}:answer`]);   // M-4395: the question took its answer with it
       this.core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person: asker },
         action: "question.deleted", result: "completed", reasonCode: "author", roomId, messageId });
       return { ok: true, clearedAnswer, ...(related ? { related } : {}) };
+    }, { assertCurrent() { if (ctx.isCurrent?.() !== true) throw new HubProtocolError("revoked"); } });
+  }
+
+  /**
+   * M-4399: the asker withdraws their own open question (queued, delivered or already handed to the agent). Unlike delete,
+   * the question stays; it ends cancelled with `author-withdrawn` even while the agent works on it, so a late answer is
+   * refused (messageFacts: terminal) and a late member receipt cannot revive it. Anything else (answered, failed,
+   * cancelled, deleted): `{ ok: false }`, which the route sends as 409 not-open. Only the asker; apps are refused.
+   * Audited question.withdrawn.
+   */
+  async withdrawOwnQuestion(ctx: HubRequestContext, roomId: string, messageId: string): Promise<{ ok: boolean }> {
+    if (ctx.application) throw new HubProtocolError("denied");
+    const asker = await ctx.requirePerson(), me = personKeyString(asker);
+    return this.core.atomic((db, tx) => {
+      const msg = readMessage(db, messageId);
+      if (!msg || msg.room_id !== roomId || msg.asker !== me) throw new HubProtocolError("not-found");
+      if (msg.deleted_at != null || msg.answer_id || !["queued", "delivered", "consumed"].includes(msg.stage)) return { ok: false };
+      const now = this.core.now();
+      db.prepare("UPDATE hub_messages SET stage='cancelled',reason_code='author-withdrawn',stage_at=? WHERE id=?").run(now, messageId);
+      this.core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person: asker },
+        action: "question.withdrawn", result: "completed", reasonCode: "author", roomId, messageId });
+      return { ok: true };
     }, { assertCurrent() { if (ctx.isCurrent?.() !== true) throw new HubProtocolError("revoked"); } });
   }
 
@@ -662,7 +729,37 @@ export class HubRoomsService {
     return this.readCurrent(ctx, roomId, 0, { before: null, limit: 100, messageId });
   }
 
+  /**
+   * #5153 review: the messages a person pinned in their one-to-one chat, in one read — readStreamMessage's fences (both
+   * people and the grant re-checked, nothing retained, not charged to the polling allowance) once for the whole set.
+   */
+  async readPinned(ctx: HubRequestContext, roomId: string, viewIds: readonly string[]): Promise<{ entries: readonly HubRoomEntryView[]; room: HubRoomListItem }> {
+    this.core.check();
+    return this.readCurrent(ctx, roomId, 0, { before: null, limit: 100, messageIds: viewIds });
+  }
+
   /** Keep the HTTP room projection under the same physical-work and disclosure fences as its history. */
+  async preparePreviewShare(ctx: HubRequestContext, roomId: string, answerId: string, page: PreviewPage) {
+    const id = validated(uuid, answerId.endsWith(":answer") ? answerId.slice(0, -7) : undefined);
+    const { asker, permit } = await this.ownerEligible(ctx, roomId);
+    return (db: RoomDb) => {
+      permit.assertCurrent();
+      const { grant, exposure } = this.askerRoom(db, roomId, asker, this.core.now(), "read-own-room", permit.grant);
+      const row = readMessage(db, id);
+      if (exposure.state !== "published" || !row?.answer_ref || row.room_id !== roomId ||
+          row.asker !== personKeyString(asker) || db.prepare("SELECT 1 FROM hub_mcp_direct_questions WHERE message_id=?").get(id) || row.deleted_at != null || row.answer_deleted_at != null || row.deleted_answer)
+        throw new HubProtocolError("not-found");
+      const content = [row.question_ref, row.answer_ref];
+      if (content.some(ref => !this.core.deps.content.get(ref))) throw new HubProtocolError("not-found");
+      const result = previewSharePage(db, this.core.deps, roomId, id, row.answer_ref, "answer", page);
+      const kept = grant.subject.kind === "group" ? db.prepare("SELECT observed_at FROM hub_people_groups WHERE person=? AND nested=?")
+        .pluck().get(personKeyString(asker), grant.subject.includeNested ? grant.subject.group.objectId : "") : Infinity;
+      if (typeof kept !== "number") throw new HubProtocolError("revoked");
+      return { ...result, title: result.title || exposure.displayName, exposure: exposure.id, grant: grant.id, posts: [id], content,
+        expiresAt: Math.min(grant.expiresAt, kept + HUB_ELIGIBILITY_STALE_MS) };
+    };
+  }
+
   async readPage(ctx: HubRequestContext, roomId: string, after: number, sessionKey: string, page?: RoomPageSelection): Promise<{ entries: readonly HubRoomEntryView[]; room: HubRoomListItem; grantProof?: HubGrantSubjectProof; more?: boolean }> {
     if (!Number.isSafeInteger(after) || after < 0) throw new HubProtocolError("invalid");
     this.core.check();
@@ -674,6 +771,9 @@ export class HubRoomsService {
   private async readCurrent(ctx: HubRequestContext, roomId: string, after: number, page?: RoomPageSelection): Promise<{ entries: readonly HubRoomEntryView[]; room: HubRoomListItem; grantProof?: HubGrantSubjectProof; more?: boolean }> {
     if (page && (!Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 100)) throw new HubProtocolError("invalid");
     if (page?.messageId !== undefined && (typeof page.messageId !== "string" || page.before !== null || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?::answer)?$/.test(page.messageId))) throw new HubProtocolError("invalid");
+    // #5153 review: a set of messages at once (a person's pins: at most ROOM_PINS_MAX), under the same single authorization.
+    if (page?.messageIds !== undefined && (!Array.isArray(page.messageIds) || page.messageIds.length < 1 || page.messageIds.length > ROOM_PINS_MAX
+      || page.before !== null || page.messageId !== undefined || !page.messageIds.every((id) => typeof id === "string" && DIRECT_PIN_ID.test(id)))) throw new HubProtocolError("invalid");
     const { asker, room, permit } = await this.ownerEligible(ctx, roomId);
     const view = await this.view(ctx, roomId);
     let ownRows:DirectPostRow[]=[];
@@ -698,7 +798,10 @@ export class HubRoomsService {
         if(page.before.endsWith(":answer")&&(target.own||!db.prepare("SELECT 1 FROM hub_messages WHERE id=? AND answer_id IS NOT NULL").get(id)))throw new HubProtocolError("not-found");
         before=target.sequence;
       }
-      const selections=(page?.messageId !== undefined
+      const picked = page?.messageIds !== undefined ? [...new Set(page.messageIds.map((id) => id.replace(/:answer$/, "")))] : null;
+      const selections=(picked
+        ? db.prepare(`SELECT * FROM (${timeline}) WHERE id IN (${picked.map((_, i) => `@p${i}`).join(",")})`).all(Object.fromEntries([["room", roomId], ...picked.map((id, i) => [`p${i}`, id])]))
+        : page?.messageId !== undefined
         ? db.prepare(`SELECT * FROM (${timeline}) WHERE id=@id`).all({room:roomId,id:page.messageId.replace(/:answer$/, "")})
         : db.prepare(`SELECT * FROM (${timeline}) WHERE sequence ${page?(page.before?.endsWith(":answer")?"<=":"<"):">"} @bound ORDER BY sequence ${page?"DESC":"ASC"} LIMIT @limit`).all({room:roomId,bound:page?before:after,limit:page?page.limit+1:100})) as {id:string;own:number}[];
       selectedCount=selections.length;if(page)selections.splice(page.limit);
@@ -887,7 +990,7 @@ export class HubRoomsService {
       if (POSITIVE.includes(msg.stage) && next !== 0 && next < known) throw new HubProtocolError("stale");   // never downgrade evidence
       db.prepare("INSERT INTO hub_receipts(fleet_id, sequence, message_id, content_digest, stage, at, member_delivery_id, reason_code) VALUES(?,?,?,?,?,?,?,?)")
         .run(link.fleetId, r.sequence, r.messageId, r.contentDigest, r.stage, r.at, r.memberDeliveryId ?? null, r.reasonCode ?? null);
-      const stopped = msg.stage === "cancelled" && (msg.reason_code === "owner-stopped-sharing" || msg.reason_code === "share-needs-reshare" || msg.reason_code === "owner-declined" || msg.reason_code === "author-deleted" || msg.reason_code === "author-deleted-derived");
+      const stopped = msg.stage === "cancelled" && (msg.reason_code === "owner-stopped-sharing" || msg.reason_code === "share-needs-reshare" || msg.reason_code === "owner-declined" || msg.reason_code === "author-deleted" || msg.reason_code === "author-deleted-derived" || msg.reason_code === "author-withdrawn");
       const policyExpired = r.stage === "failed" && (msg.reason_code === "sharing-policy-expired"
         || msg.reason_code === "sharing-policy-wait" && now >= msg.expires_at);
       const stage = stopped ? msg.stage : msg.stage === "answered" && r.stage !== "answered" && !TERMINAL.has(r.stage) ? msg.stage : r.stage;

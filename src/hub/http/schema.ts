@@ -1,4 +1,4 @@
-import { HUB_EMAIL_MIGRATION } from "../email/schema.js";
+import { HUB_EMAIL_ACTIVITY_MIGRATION } from "../email/schema.js";
 import { HUB_SESSION_ORIGIN_MIGRATION } from "../web-aliases.js";
 import {HUB_ROOM_HISTORY_MIGRATION} from "../rooms/history.js";
 import { HUB_ROOM_AGENT_DISCOVERY_MIGRATION } from "../room-agent-discovery-model.js";
@@ -28,6 +28,7 @@ import { HUB_MCP_DOOR_MIGRATION, HUB_MCP_FILE_LINKS_MIGRATION, HUB_MCP_UPLOAD_LI
  */
 import type Database from "better-sqlite3";
 import { HUB_DIRECT_POSTS_MIGRATION } from "../direct-posts.js";
+import { HUB_DIRECT_PINS_MIGRATION } from "../direct-pins.js";
 import { HUB_ADMIN_DASHBOARD_MIGRATION } from "../admin-dashboard.js";
 import { HUB_PERSON_PREFS_MIGRATION } from "../person-prefs.js";
 import { HUB_BUTTONS_MIGRATION } from "../buttons.js";
@@ -201,7 +202,7 @@ export const HUB_HTTP_MIGRATIONS: readonly HubHttpMigration[] = Object.freeze([
   Object.freeze({ component: "s3-nested-grants", version: 1, up(db: Database.Database) {
     db.exec("ALTER TABLE hub_grants ADD COLUMN include_nested INTEGER NOT NULL DEFAULT 0 CHECK(include_nested IN (0,1))");
   } }),
-  HUB_EMAIL_MIGRATION,
+  HUB_EMAIL_ACTIVITY_MIGRATION,
   // M-4150 B: a person's AD group facts, kept per (person, the nested-group ids a check asks about), as their eligibility
   // is kept on hub_people (HubCore.keptGroups). Only a complete answer for an active person; refreshed every 12 hours
   // while used in the last 7 days, dropped after 7 days unused, on 'disabled'/'unknown', and on a directory-settings save.
@@ -242,4 +243,11 @@ export const HUB_HTTP_MIGRATIONS: readonly HubHttpMigration[] = Object.freeze([
   HUB_MCP_FILE_LINKS_MIGRATION,
   HUB_MCP_UPLOAD_LINKS_MIGRATION,
   HUB_SESSION_ORIGIN_MIGRATION,   // M-4300
+  Object.freeze({ component: "preview-share-settings", version: 1, up(db: Database.Database) {
+    db.exec(`CREATE TABLE hub_preview_share_settings (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL,
+      enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), everyone INTEGER NOT NULL CHECK(everyone IN (0,1)), subjects TEXT NOT NULL
+    ); INSERT INTO hub_preview_share_settings VALUES(1,1,0,1,'[]');`);
+  } }),
+  HUB_DIRECT_PINS_MIGRATION,   // M-4395: one new table (hub_direct_room_pins), nothing else changes
 ]);

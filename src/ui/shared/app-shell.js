@@ -23,6 +23,7 @@ import { usageRailStore } from "./header-tools.js";
 import { RightRail, sidePanelStore } from "./side-panel.js";
 import { OwnerCssKeepBar } from "./owner-css.js";
 import { UpdateLine } from "./app-update.js";
+import { quietReload, reloadPage, showCarriedNotice } from "./page-reload.js";
 import { AgentWidget, fleetBinds, sidebarWidget, sidebarWidgetStore } from "./agent-widget.js";
 import { initSettingsContentWidth } from "./settings-width.js";
 import * as paneContext from "./app-ctx.js";
@@ -651,12 +652,15 @@ function BottomTabs({ route, viewOnly }) {
 
 export function ConnectionLine() {
   const { connection, hydration, retryHydration } = useStore(appStore);
+  // M-4381 PR2: a catch-up that failed for good leaves a page that can't be trusted: when idle it reloads by itself (its
+  // notice says so after); otherwise the line below stays, with its Reload.
+  useEffect(() => { if (hydration === "failed") quietReload("gap"); }, [hydration]);
   // A late catch-up that is not done: the chat may be missing what was open before it loaded (#1425 review).
   // M-2260: never a dead end — beside Try again, a reload reads everything current, whatever kept the catch-up from it.
   if (hydration === "retrying" || hydration === "failed") {
     return html`<div data-trust="status" class="conn" role="status">${hydration === "failed" ? t("app.hydrateFailed") : t("app.hydrating")}
       ${hydration === "failed" && retryHydration ? html` <button type="button" class="btn btn-sm" onClick=${() => retryHydration()}>${t("app.retry")}</button>` : null}
-      ${hydration === "failed" ? html` <button type="button" class="btn btn-sm" onClick=${() => location.reload()}>${t("app.reloadPage")}</button>` : null}</div>`;
+      ${hydration === "failed" ? html` <button type="button" class="btn btn-sm" onClick=${() => void reloadPage()}>${t("app.reloadPage")}</button>` : null}</div>`;
   }
   if (connection === "reconnecting") return html`<${Reconnecting} />`;
   // #1603: polling is a working transport (the public link polls by design; a buffering proxy makes a page poll), not
@@ -774,7 +778,7 @@ register("pendingSummary", {
     "settings_confirm.summary.default": "default", "settings_confirm.summary.absent": "absent", "settings_confirm.summary.fingerprint": "fingerprint",
     "settings_confirm.summary.text_chars": "{0} characters", "settings_confirm.summary.text_none": "not set",
     "settings_confirm.summary.in_effect": "{0} (in effect)", "settings_confirm.summary.inherit": " — {0} agent(s) inherit it: {1}", "settings_confirm.summary.more": " +{0} more",
-    "settings_confirm.summary.deleted": "deleted", "settings_confirm.summary.add": "add", "settings_confirm.summary.remove": "remove", "settings_confirm.summary.order": "order",
+    "settings_confirm.summary.deleted": "deleted", "settings_confirm.summary.deleted_discarding": "deleted, discarding uncommitted worktree changes", "settings_confirm.summary.add": "add", "settings_confirm.summary.remove": "remove", "settings_confirm.summary.order": "order",
     "settings_confirm.summary.removed": "field removed (inherit/omitted policy)", "settings_confirm.summary.connections": "ordered connections / primary",
     "settings_confirm.summary.connection": "connection", "settings_confirm.summary.confirmed": "confirmed operation",
     "settings_confirm.summary.role.classicAdmin": "Classic admin (C)", "settings_confirm.summary.role.fleetAdmin": "fleet admin (F)",
@@ -850,7 +854,7 @@ register("pendingSummary", {
     "settings_confirm.summary.default": "預設", "settings_confirm.summary.absent": "未設定", "settings_confirm.summary.fingerprint": "指紋",
     "settings_confirm.summary.text_chars": "{0} 字", "settings_confirm.summary.text_none": "未設定",
     "settings_confirm.summary.in_effect": "{0}（實際生效）", "settings_confirm.summary.inherit": " — {0} 個 agent 繼承此設定：{1}", "settings_confirm.summary.more": " 等另外 {0} 個",
-    "settings_confirm.summary.deleted": "已刪除", "settings_confirm.summary.add": "新增", "settings_confirm.summary.remove": "移除", "settings_confirm.summary.order": "順序",
+    "settings_confirm.summary.deleted": "已刪除", "settings_confirm.summary.deleted_discarding": "已刪除，並捨棄 worktree 裡未提交的變更", "settings_confirm.summary.add": "新增", "settings_confirm.summary.remove": "移除", "settings_confirm.summary.order": "順序",
     "settings_confirm.summary.removed": "已移除欄位（繼承／未指定的政策）", "settings_confirm.summary.connections": "連接順序／主要連接",
     "settings_confirm.summary.connection": "連接", "settings_confirm.summary.confirmed": "需確認的操作",
     "settings_confirm.summary.role.classicAdmin": "Classic 管理員（C）", "settings_confirm.summary.role.fleetAdmin": "Fleet 管理員（F）",
@@ -1011,6 +1015,7 @@ export function PendingChanges({ inline = false } = {}) {
       ${p.state === "pending" ? html`<span class="pending-left">${t("app.pendingLeft", mmss(p.deadline - NOW()))}</span>` : null}
       ${p.dismiss ? html`<button type="button" class="icon-btn" aria-label=${t("app.close")} title=${t("app.close")} onClick=${p.dismiss}><${Icon} name="close" size=${14} /></button>` : null}</div>
     ${p.label ? html`<div class="pending-label">${p.label}</div>` : null}
+    ${p.outcomeNote ? html`<p class="note">${p.outcomeNote()}</p>` : null}
     ${pendingRequestContextEnable(p) ? html`<p class="notice warn">${t("pendingHost.requestContextFloor")}</p>` : null}
     ${Array.isArray(p.summary) && p.summary.length ? html`<details class="pending-details" open=${Array.isArray(p.summary_i18n)&&p.summary_i18n.some(line=>line?.v===1&&Array.isArray(line.parts)&&line.parts.some(part=>part&&typeof part==="object"&&part.key==="hub.exposure.summary.classicRoom"))}><summary>${t("pendingHost.details")}</summary><ul class="pending-summary">${p.summary.map((line, i) => html`<li key=${i}>${pendingSummaryNodes(line, Array.isArray(p.summary_i18n) && p.summary_i18n.length === p.summary.length ? p.summary_i18n[i] : null)}</li>`)}</ul></details>` : null}
     ${p.state === "pending" ? html`<${PendingHow} p=${p} />` : null}
@@ -1384,6 +1389,8 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
   const shell = useStore(shellStore);
   const root = useRef(null);
   useLayoutEffect(() => { initSettingsContentWidth(); }, []);
+  // M-4381 PR2: a quiet reload says why, once, as the new page shows.
+  useEffect(() => { showCarriedNotice(); }, []);
   usePageTheme(root, nav.route);
   const [, relang] = useState(0);
   // A language switch re-renders everything and gives the panel a new lease (its key includes the language).

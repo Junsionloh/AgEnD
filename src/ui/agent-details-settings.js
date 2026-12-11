@@ -25,11 +25,13 @@ import "./agent-page-strings.js";
 import { pt } from "./agent-page-strings.js";
 import { operationActive, startOperation, takeLeftover } from "./settings-apply.js";
 import { batchImpact, impactOf, shortName } from "./settings-model.js";
+import { discards, discardWarning, worktreeChangesOf } from "./worktree-delete.js";
 import { stagedChangeCount } from "./settings-change-count.js";
 import { AGENT_CATEGORIES, AgentFields, CLASSIC_CATEGORIES, ClassicFields, ask, useAgentForm, useClassicForm } from "./settings-dialogs.js";
 import { NATIVE_CATEGORIES, NativeFields, useNativeForm } from "./native-instance-settings.js";
 import { ca } from "./contact-auth-strings.js";
 import { wc } from "./agent-who-can-use-strings.js";
+import { SubTopicSettingsNote } from "./sub-topics.js";   // M-4350 PR 2: a sub-topic takes its settings from its parent (D9)
 
 const tn = (k, ...v) => t(`settings.${k}`, ...v);
 
@@ -57,7 +59,7 @@ const AGENT_KEYS = {
   runtime: ["backend", "model", "model_failover", "backend_options"],
   work: ["working_directory", "auto_pause_after", "hang_detector", "agent_mode", "tool_set", "reply_completion_guard", "lightweight", "mcp_servers_in_hub_answers", "only_agend_connectors"],
   channel: ["channel_id", "general_topic", "tool_progress", "cross_instance_visibility", "status_emojis"],
-  adv: ["log_level", "resume_interrupted_work", "mcp_proxy_reply", "board_cards_at_once", "dashboard", "office_access", "office_pack_access", "scene_access"],
+  adv: ["log_level", "resume_interrupted_work", "mcp_proxy_reply", "board_cards_at_once", "dashboard", "office_access", "office_pack_access", "scene_access", "reports_to"],
 };
 const NATIVE_KEYS = { basic: ["display_name", "description", "tags"], runtime: ["model"], work: ["native_sandbox"], adv: ["systemPrompt", "operations"] };
 const CLASSIC_KEYS = { runtime: ["backend", "model", "auto_pause_after", "backend_options"], channel: ["tool_progress", "reply_completion_guard", "reply_triggers", "collab", "web_echo", "context_lines"] };
@@ -329,12 +331,18 @@ export function AgentSettingsPanels({ name, kind, cat, sess, onDirty }) {
   if (!inst && !room) return html`<p class="note">${pt("notConfigured")}</p>`;
   // A deletion is staged on the same key as this agent's edits: say so, and stop staging edits over it.
   const onDelete = async () => {
-    if (!(await ask(tn("deleteAgent", name), { confirmLabel: tn("deleteAgentMenu"), danger: true }))) return;
     const native = inst.runtime === "windows";
+    // M-4350: the agent's own worktree is asked first; the question says what the delete would discard.
+    const worktree = native ? null : await worktreeChangesOf(name);
+    const warning = discardWarning(worktree);
+    if (!(await ask(warning ? `${tn("deleteAgent", name)} ${warning}` : tn("deleteAgent", name), { confirmLabel: tn("deleteAgentMenu"), danger: true }))) return;
     stage(`agent:${name}`, { label: tn("deleteAgentLabel", name), impact: native ? "now" : impactOf(ctx.schema, "instance.delete"),
-      request: { method: "DELETE", url: native ? `/ui/instances/${encodeURIComponent(name)}` : `/api/settings/fleet/instances/${encodeURIComponent(name)}` } }, false);
+      // #5149: a Windows agent goes through the same settings route (the public gateway routes no bare DELETE); 2.5's
+      // discard-changes choice is for a worktree, which a Windows agent never had.
+      request: { method: "DELETE", url: `/api/settings/fleet/instances/${encodeURIComponent(name)}${!native && discards(worktree) ? "?discard_changes=1" : ""}` } }, false);
   };
   return html`${kind === "classic" ? html`<p class="s-info"><span aria-hidden="true">ⓘ</span><span>${pt("classicNote")}</span></p>` : null}
+    ${kind === "fleet" ? html`<${SubTopicSettingsNote} name=${name} />` : null}
     ${deleting ? html`<p class="feedback warning" role="status">${tn("deleteAgentLabel", name)}</p>` : null}
     <${AgentForms} key=${sess.epoch} name=${name} kind=${kind} cat=${cat} sess=${sess} inst=${inst} room=${room} onDirty=${onDirty} onDelete=${onDelete} deleting=${deleting} />`;
 }

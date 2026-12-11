@@ -9,7 +9,7 @@
 import "./chat-render.js";
 import "./preview.js";
 import { HTML_PREVIEW_MAX, loadHtmlAttachment, sizeLabel } from "./html-attachment.js";
-import { chatTime, chatTimeFull, onDayChange } from "./chat-time.js";
+import { chatTime, chatTimeFull, dayKey, onDayChange } from "./chat-time.js";
 import { textLinkSegments } from "/assets/app-route.js";
 
 const R = () => globalThis.AgendChatRender;
@@ -198,10 +198,14 @@ export function createThread(list, scroller, opts) {
     const v = chatTime(el.dataset.ts, { yesterday: (hm) => trf("chat.yesterdayAt", hm) });
     if (el.textContent !== v) el.textContent = v;
   }
-  // #1770: "today" ends at the fleet's midnight; the labels are rewritten then (and on every render), while there are any.
-  let offDay = null;
+  // #1770: "today" ends at the fleet's midnight; the labels are rewritten then, while there are any. M-4381: no longer on
+  // every render — a chat left open holds up to 500 messages, and relabelling each (a lookup and three date formats) on
+  // every message, tick or steps read was most of what a keystroke waited behind after a long stay.
+  let offDay = null, labelled = null;   // labelled: the fleet's day the kept nodes' labels were written for
+  /** Every kept node's label again — at the fleet's midnight, or at a draw that finds the day moved (a late timer). */
+  function relabel(day = dayKey()) { labelled = day; for (const v of nodes.values()) if (v.html !== "activity") timeLabel(v.node); }
   function armDay() {
-    if (nodes.size && !offDay) offDay = onDayChange(() => { for (const v of nodes.values()) timeLabel(v.node); });
+    if (nodes.size && !offDay) offDay = onDayChange(() => relabel());
     else if (!nodes.size && offDay) { offDay(); offDay = null; }
   }
 
@@ -354,6 +358,9 @@ export function createThread(list, scroller, opts) {
    * start with "agend". A long one is folded until it is opened.
    */
   function statusHtml(x, time) {
+    // M-4350 PR 2: a sub-topic line is the Fleet chat's card (opts.statusCard: its HTML, every value escaped); a Hub passes none.
+    const card = typeof opts.statusCard === "function" ? String(opts.statusCard(x) || "") : "";
+    if (card) return `<div class="msg status-line sub-topic-line" data-sub-topic="${escAttr(x.subTopic?.kind || "")}"><div class="meta">${time}</div>${card}</div>`;
     const text = String(x.text == null ? "" : x.text);
     // Rows split on any line break (a CRLF is one break, never a row and a stray CR); the text itself is not changed.
     const lines = R().lineCount(text.replace(/\r\n?/g, "\n"));
@@ -542,8 +549,10 @@ export function createThread(list, scroller, opts) {
     const head = el("div", "tc-head"); head.setAttribute("data-trust", "thread-control");
     const label = el("span", "tc-label", att.name);
     const show = el("button", "btn btn-sm tc-show", tr("chat.tcShow")); show.type = "button";
+    // M-4385: the whole file's raw text (not the 200 lines shown, nor a JSON file as re-indented for reading).
+    const copy = el("button", "btn btn-sm tc-copy", tr("chat.copy")); copy.type = "button";
     const dl = el("a", "btn btn-sm tc-dl", tr("chat.tcDownload")); dl.href = R().attachmentUrl(att); dl.setAttribute("download", att.name);
-    head.append(label, show);
+    head.append(label, show, copy);
     // M-2448: a Markdown file opens in the side panel too (the panel reads it, or takes what Show already read).
     const panel = opts.panel || null;
     if (type === "md" && panel && typeof panel.openMarkdown === "function" && x) {
@@ -556,7 +565,8 @@ export function createThread(list, scroller, opts) {
     const note = el("div", "pv-note"); note.setAttribute("data-trust", "thread-control");
     const body = el("div", "tc-body"); body.hidden = true;
     ph.append(head, note, body);
-    let text = null, reading = 0, reads = 0, all = false;
+    // epoch: advanced when the chat leaves; an action begun before it ends silently (no feedback, no state).
+    let text = null, raw = null, reading = 0, reads = 0, all = false, pending = null, epoch = 0, showing = false;
     const draw = () => {
       body.textContent = "";
       const lines = text.split(/\r?\n/);
@@ -593,21 +603,65 @@ export function createThread(list, scroller, opts) {
       }
     };
     // #2053: as an HTML card's read (cardDrop), one still waiting when the chat left is dropped, the card not left Loading.
-    cardDrop.set(ph, () => { if (reading) { reading = 0; note.textContent = ""; } });
-    show.onclick = async () => {
-      if (reading) return;
-      if (text !== null) { body.hidden = !body.hidden; show.textContent = tr(body.hidden ? "chat.tcShow" : "chat.tcHide"); return; }
+    // Prism #5140: the dropped read is forgotten too, so a click after coming back reads again (a hung fetch never blocks it).
+    cardDrop.set(ph, () => { epoch++; showing = false; if (reading) { reading = 0; pending = null; note.textContent = ""; } });
+    // One read for Show and Copy: the file's raw text, or null (the note says why). Only the newest read may settle the card
+    // (its text, its note, the shared promise); an older one, dropped or overtaken, resolves null and changes nothing.
+    const read = () => {
+      if (raw !== null) return Promise.resolve(raw);
+      if (pending) return pending;
       const mine = reading = ++reads; note.textContent = tr("chat.pvLoading");
-      const r = await loadHtmlAttachment({ id: att.id, name: att.name, size: att.size, url: att.url }, undefined, { ask: TEXT_CARD_MAX, max: TEXT_CARD_MAX });
-      if (reading !== mine) return;                      // dropped (its chat left meanwhile): a new click reads again
-      reading = 0;
-      if (!ph.isConnected) return;                       // the card left the page while it was read: nothing to draw
-      if (!r.ok) { note.textContent = r.reason === "over" ? tr("chat.tcOver") : attReason(r.reason); return; }
-      note.textContent = "";
-      text = r.code;
-      if (type === "json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as written */ } }
-      draw();
-      body.hidden = false; show.textContent = tr("chat.tcHide");
+      const current = () => reading === mine;
+      const p = loadHtmlAttachment({ id: att.id, name: att.name, size: att.size, url: att.url }, undefined, { ask: TEXT_CARD_MAX, max: TEXT_CARD_MAX }).then((r) => {
+        if (!current()) return null;                     // dropped (its chat left meanwhile): a new click reads again
+        reading = 0; pending = null;
+        if (!r.ok) { note.textContent = r.reason === "over" ? tr("chat.tcOver") : attReason(r.reason); return null; }
+        note.textContent = "";
+        raw = r.code;
+        return raw;
+      }, () => {
+        if (!current()) return null;
+        reading = 0; pending = null; note.textContent = attReason("failed");
+        return null;
+      });
+      pending = p;
+      return p;
+    };
+    show.onclick = async () => {
+      if (text !== null) { body.hidden = !body.hidden; show.textContent = tr(body.hidden ? "chat.tcShow" : "chat.tcHide"); return; }
+      if (showing) return;                               // Show's own action is single-flight; it joins a read Copy started
+      const mine = epoch;
+      showing = true;
+      try {
+        const got = await read();
+        if (mine !== epoch) return;                      // dropped with the chat: a newer Show owns the card now
+        if (got === null || !ph.isConnected || text !== null) return;   // not read, the card left the page, or drawn meanwhile
+        text = got;
+        if (type === "json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as written */ } }
+        draw();
+        body.hidden = false; show.textContent = tr("chat.tcHide");
+      } finally { if (mine === epoch) showing = false; }
+    };
+    // The card's own copy: the clipboard write, then its feedback only if the chat has not left since (Prism #5140).
+    const copyNow = async (t, mine) => { const ok = await opts.copyText(t); if (mine === epoch) flashCopy(copy, ok); };
+    copy.onclick = async () => {
+      if (raw !== null) { await copyNow(raw, epoch); return; }
+      // Not read yet: the clipboard is handed the read itself (a ClipboardItem of a promise), so the write still belongs to
+      // this click when the read takes a moment (Safari refuses a write made after an await). Elsewhere: read, then copy.
+      const C = globalThis.ClipboardItem, clip = globalThis.navigator?.clipboard;
+      const mine = epoch, got = read();
+      if (typeof C === "function" && clip && typeof clip.write === "function" && globalThis.isSecureContext) {
+        const blob = got.then((t) => { if (t === null) throw new Error("unread"); return new Blob([t], { type: "text/plain" }); });
+        blob.catch(() => { /* observed: the clipboard gets the rejection; a write refused before reading it leaves it unhandled otherwise */ });
+        let ok = false;
+        try { await clip.write([new C({ "text/plain": blob })]); ok = true; }
+        catch { const t = await got; ok = t !== null && mine === epoch && await opts.copyText(t); }   // a write refused for another reason: the usual way, now the text is here
+        if (mine === epoch) flashCopy(copy, ok);         // a Copy dropped with the chat says nothing over a newer one
+        return;
+      }
+      const t = await got;
+      if (mine !== epoch) return;
+      if (t !== null) await copyNow(t, mine); else flashCopy(copy, false);
     };
   }
   /** How many elements an HTML string would build: its opening tags (escaped text has none). */
@@ -984,12 +1038,13 @@ export function createThread(list, scroller, opts) {
         const node = msgNode(html, x, stopped);
         if (have) have.node.replaceWith(node); else added++;
         have = { html, node, x }; nodes.set(key, have);
-      } else { have.x = x; timeLabel(have.node); }
+      } else have.x = x;   // M-4381: its label is written when the node is made, and again when the day moves (below)
       const want = prev ? prev.nextSibling : list.firstChild;
       // A node already in the list is being moved: its preview stops first. A new node (still in its template) has none.
       if (have.node !== want) { if (have.node.parentNode === list) stopIn(have.node); list.insertBefore(have.node, want); }
       prev = have.node;
     }
+    { const day = dayKey(); if (day !== labelled) relabel(day); }
     armDay();
     armPolls();
     rove();
@@ -1046,8 +1101,9 @@ export function createThread(list, scroller, opts) {
     return true;
   }
 
-  async function copyFrom(button, text) {
-    const ok = await opts.copyText(text);
+  async function copyFrom(button, text) { flashCopy(button, await opts.copyText(text)); }
+  /** A copy button says how it went for a moment: Copied / Copy failed (an icon button in its title). */
+  function flashCopy(button, ok) {
     if (button.classList.contains("icon-only")) {
       button.classList.add(ok ? "done" : "fail");
       button.title = ok ? tr("chat.copied") : tr("chat.copyFailed"); button.setAttribute("aria-label", button.title);
@@ -1087,6 +1143,7 @@ export function createThread(list, scroller, opts) {
     if (act === "copyMsg") { const x = msgs.find(y => msgKey(y) === el.dataset.arg); if (x) copyFrom(el, x.text); }
     else if (act === "copyCode") { const pre = el.closest(".codeblock")?.querySelector("pre"); if (pre) copyFrom(el, pre.textContent); }
     else if (act === "statusAction") opts.statusAction?.(el.dataset.arg);
+    else if (act === "subTopic") void opts.subTopicAction?.(el.dataset.arg, el);   // M-4350 PR 2: a sub-topic card's button
     else if (act === "toggleFold") {
       const box = el.closest(".codeblock, .msg.status-line"); if (!box) return;
       const folded = box.classList.toggle("folded");
@@ -1113,7 +1170,7 @@ export function createThread(list, scroller, opts) {
         const ok = !!r && r.ok === true;
         if (ok) field.value = "";
         const code = r && typeof r.error === "string" ? r.error.replace(/^secret_request_|^secret_/, "") : "failed";
-        if (status) status.textContent = ok ? sa("done") : sa(["not_for_you", "gone", "invalid_value", "not_verified"].includes(code) ? `e_${code}` : "e_failed");
+        if (status) status.textContent = ok ? sa("done") : sa(["not_for_you", "gone", "invalid_value", "not_verified", "updating"].includes(code) ? `e_${code}` : "e_failed");
       }).catch(() => { if (status) status.textContent = sa("e_failed"); }).finally(() => { el.disabled = false; });
     } else if (act === "showButtons") { const x = msgs.find(y => y.buttons && y.buttons.id === el.dataset.arg); if (x) reveal(msgKey(x)); }
     else if (act === "reply") { const x = msgs.find(y => msgKey(y) === el.dataset.arg); if (x) opts.startReply?.(x); }
@@ -1133,8 +1190,11 @@ export function createThread(list, scroller, opts) {
   async function jumpTo(key, { onGone } = {}) {
     if (typeof key !== "string" || !key) return false;
     if (reveal(key)) return true;
-    const found = opts.findQuoted ? await opts.findQuoted(key) : false;
-    if (found && reveal(key)) return true;
+    // #5135 review: this jump's own token — the lookup holds what it read until the quote is shown or given up, here.
+    const own = {};
+    const found = opts.findQuoted ? await opts.findQuoted(key, own) : false;
+    if (found && reveal(key)) { opts.quoteSettled?.(own, true); return true; }
+    if (found) opts.quoteSettled?.(own, false);
     // M-3271: a pin's jump shows the copy it kept instead of the notice (onGone).
     if (typeof onGone === "function") onGone(); else opts.notice?.(tr("chat.replyGone"));
     return false;

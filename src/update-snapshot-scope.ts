@@ -29,6 +29,8 @@ interface Rule { match: (rel: string) => boolean; kind: ExcludeKind; rule: strin
 const under = (dir: string) => (rel: string) => rel === dir || rel.startsWith(`${dir}/`);
 const exactly = (...names: string[]) => (rel: string) => names.includes(rel);
 const base = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
+const underAgentSecrets = under("agent-secrets"), underSecretKeys = under("secret-keys");
+export const isAgentSecretUserState = (rel: string): boolean => underAgentSecrets(rel) || underSecretKeys(rel);
 
 /** §5.1's exclude list. Order doesn't matter: a path excluded by any rule is excluded. */
 export const EXCLUDED: readonly Rule[] = [
@@ -39,6 +41,10 @@ export const EXCLUDED: readonly Rule[] = [
   // S-329: which attempt a web Go back's line reads, recorded by its updater (update-goback-outcome.ts).
   { rule: "update-goback-result.json", kind: "journal", match: exactly("update-goback-result.json") },
   { rule: "workspaces/", kind: "user-state", match: under("workspaces") },
+  // Go back must not resurrect deleted or replaced secrets. Keep the records and key together as live user state.
+  { rule: "agent-secrets/, secret-keys/", kind: "user-state", match: isAgentSecretUserState },
+  // M-4350: a sub-topic's own folder when its parent's folder is outside git — a working directory, like workspaces/.
+  { rule: "sub-topics/", kind: "user-state", match: under("sub-topics") },
   { rule: "credential-profiles/", kind: "user-state", match: under("credential-profiles") },
   { rule: "cx/", kind: "user-state", match: under("cx") },
   // muse's isolated XDG home per instance (backend/muse.ts): links into the user's ~/.config — the CLI's own config
@@ -114,6 +120,7 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("delivery-outbox.db", "pre-commit", "delivery outbox (opened at start)"),
   home("profiles.db", "pre-commit", "web profiles (opened at start)"),
   home("reply-buttons.db", "pre-commit", "reply buttons (opened at start)"),
+  home("prompts.db", "pre-commit", "durable prompts (opened at start)"),
   home("instances", "pre-commit", "instance state at start (instances/<name>/…)"),
   home("tmux", "pre-commit", "private tmux server"),
   home("tmux-migration.json", "pre-commit", "tmux migration"),
@@ -137,7 +144,13 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("cache-codex-rollouts.json", "pre-commit", "cache service's codex rollout metadata; unknown entries are skipped (cache-service)", { olderBuildRebuilds: true }),
   home("usage-last-good.json", "pre-commit", "usage last-good rows; another version or shape is ignored (usage-api loadLastGood)", { olderBuildRebuilds: true }),
   // ── Ordinary operation (post-commit) ──
-  home("workspaces", "post-commit", "agent launch (the agents' working directories)"),
+  home("workspaces", "post-commit", "agent launch and legacy agent-secret migration"),
+  // Trial starts skip migration, and the Fleet and CLI refuse store writes until the update commits.
+  home("agent-secrets", "post-commit", "encrypted agent records, metadata and notices (agent-secret-store), including migration"),
+  home("secret-keys", "post-commit", "agent secrets key (via agent-secret-store)"),
+  home("sub-topics", "post-commit", "sub-topic start, outside git (src/sub-topic-controller.ts: the child's own folder)"),
+  home("sub-topic-notes.json", "post-commit", "sub-topic close: a parent's held notes (src/sub-topic-controller.ts)"),
+  home("sub-topic-proposals.json", "post-commit", "propose_sub_topic: an agent's open proposals (src/sub-topic-controller.ts)"),
   home("credential-profiles", "post-commit", "agent launch (the CLIs' homes, each profile's .claude.json)"),
   home("cx", "post-commit", "codex backend at agent launch"),
   home("instances/*/muse-xdg", "post-commit", "muse backend at agent launch (its isolated XDG home: links into ~/.config)"),
@@ -188,6 +201,7 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("web-themes", "post-commit", "web themes"),
   home("web-themes.json", "post-commit", "web themes"),
   home("needs-you-message.json", "post-commit", "Needs-you hub"),
+  home("needs-you-replies.json", "post-commit", "Needs-you reply receipts"),
   home("agy-statusline.sh", "post-commit", "antigravity backend at agent launch"),
   home("shared", "post-commit", "web office packs (web-office-pack-read; its stateDir is the home)"),
   home("signin-launch", "post-commit", "web sign-in links — via web-signin-link's join over the home it is passed (cli.ts passes DATA_DIR)"),

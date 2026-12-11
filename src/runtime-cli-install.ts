@@ -73,18 +73,20 @@ export type InstallableCli = NpmInstallableCli | DownloadInstallableCli;
 export interface ExpectedSigner { cn: string; o: string }
 export const INSTALLABLE_CLIS = Object.freeze({
   "claude-code": {
-    id: "claude-code", kind: "npm", spec: "@anthropic-ai/claude-code", version: "2.1.340",
+    id: "claude-code", kind: "npm", spec: "@anthropic-ai/claude-code", version: "2.1.341",
     integrity: {
-      "node_modules/@anthropic-ai/claude-code": "sha512-KAMkg/nsabTP2JrpAjOxCxfB6bicjgGHQ7T2+vIvoi6ycMFNzH0f1Uz3DA+r/6uaE4nXjaZpCmvt2b0oPNW2dw==",
-      "node_modules/@anthropic-ai/claude-code-win32-x64": "sha512-I8kWMvrpvxjYiqyyhkYcD6/5fZrHgAtap8NhY0auzUHTY20hyQICQBIwjRB+dRvXiX9aSc8mzsF2uhmkY2pTrg==",
+      "node_modules/@anthropic-ai/claude-code": "sha512-hriJ3ic2O/lNIIDIinwfpTqazQENt6HDN0cCPbo9Hz2ckrNshp3A6gCoiq8zjFGfzFZvfLVSTJw2NWZBr9TAcQ==",
+      "node_modules/@anthropic-ai/claude-code-win32-x64": "sha512-qWl2anupdHJEU7930NOtF96LQjFTfJaAfUdlMnTi0Q2d8WVfGMz7rnxQuhccfBsosFvMRh84Bcg0IH1o7++EhQ==",
     },
     native: { path: "node_modules/@anthropic-ai/claude-code-win32-x64/claude.exe", signer: { cn: "Anthropic, PBC", o: "Anthropic, PBC" } },
   },
   codex: {
-    id: "codex", kind: "npm", spec: "@openai/codex", version: "0.175.0",
+    id: "codex", kind: "npm", spec: "@openai/codex", version: "0.177.1",
+    // M-4412: 0.177.1, the registry's dist.integrity of @openai/codex@0.177.1 and of its win32-x64 build
+    // (npm:@openai/codex@0.177.1-win32-x64), read 2026-12-11; the package still holds vendor/x86_64-pc-windows-msvc/bin/codex.exe.
     integrity: {
-      "node_modules/@openai/codex": "sha512-sKjmKQxqx9+m5pQGuh1jfEQpr9J2e5mDd12tIeppLpQmNMVOeNBaX/fjUxzMEw5IXtIBod/HMCQxezB2nNn7pw==",
-      "node_modules/@openai/codex-win32-x64": "sha512-m5YCGmkfS6hGCmeuibojoIjSPfpklLeiCsp3JVXtq4+dshlMAc1cX+jJ1SNVet5hSCNvO1/GantvXjbJazZJPQ==",
+      "node_modules/@openai/codex": "sha512-90tr4hE1orjRuEGOpDnnhZgKhD/pLd/bmHXo79ZCu1JwQy1P8r2iyIbC2ReOC/eHphW0s9rvMmtGSHmBCRQVYA==",
+      "node_modules/@openai/codex-win32-x64": "sha512-o/nWFQg8XjCLOZh+VU4iISUlZcosDO1kxY3e58Jr7ZCzXi5NH8num7XjAUudzPsXtXOPTl1HPmzhmGMU9VrYmg==",
     },
     native: { path: "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe", signer: { cn: "OpenAI OpCo, LLC", o: "OpenAI OpCo, LLC" } },
   },
@@ -114,10 +116,14 @@ export const INSTALLABLE_CLIS = Object.freeze({
   // host; the signer check is at install).
   // M-4288: 1.5.27, the windows_amd64 manifest read 2026-12-09 (version 1.5.27, this url, this sha512): the file downloaded is 285342472 bytes (the bucket's
   // stored length) with that sha512 (checked by download on the host; the signer check is at install).
+  // M-4361: 1.5.28, the windows_amd64 manifest read 2026-12-11 (version 1.5.28, this url, this sha512): the file downloaded is 291474168 bytes (the bucket's
+  // stored length) with that sha512 (checked by download on the host; the signer check is at install).
+  // M-4412: 1.5.29, the windows_amd64 manifest read 2026-12-11 (version 1.5.29, this url, this sha512): the file downloaded is 297797400 bytes (the bucket's
+  // stored length) with that sha512 (checked by download on the host; the signer check is at install).
   antigravity: {
-    id: "antigravity", kind: "download", version: "1.5.27",
-    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.27-6126849739325440/windows-x64/cli_windows_x64.exe", bytes: 285342472,
-    sha512: "de9b1eb9e7d32996152a3432ad3a6eadce4ca29ee60356e002a6d16849ffc15976bc8b3455d2289b2b661ec31c35e7ad7efb8cd58ecd495df73499493cdd0b39",
+    id: "antigravity", kind: "download", version: "1.5.29",
+    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/windows-x64/cli_windows_x64.exe", bytes: 297797400,
+    sha512: "63eefc00e67f8ccde8a0d24abcb1af4a6ebb275f81391ffd2d6393f67048e5368b4bcfa3fcf8eeb73ab219a8ca4ac03fc56eae12ac1154f2507805cc9a0bd4ab",
     native: { path: "agy.exe", signer: { cn: "Google LLC", o: "Google LLC" } },
   },
   // AGEND-133 (#3521): OpenCode — npm `opencode-ai` (published from GitHub Actions by npm trusted publishing) and its per-platform packages. npm installs BOTH Windows x64

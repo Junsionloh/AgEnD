@@ -1,5 +1,7 @@
+import { creatorGrant, pinCreator } from "./instance-provenance.js";
 import {requireRequestContextPolicy,type RequestContextPolicyPort} from "./request-context-policy.js";
 import { redactForAgent } from "./settings-redaction.js";
+import { ROOM_HISTORY_AGENT_NOTE } from "./hub/room-history-model.js";
 import { ProposeContactChangeArgs, ContactStateArgs, contactProposalRefusal } from "./contact-change-proposals.js";
 import { compactDeliveryStatus, compactSendAck } from "./tool-receipt-output.js";
 import { ContactHeldError } from "./contact-auth-service.js";
@@ -64,6 +66,7 @@ import {
   GetEffortArgs,
   ProposeUpdateArgs,
   ClosePollArgs,
+  ProposeSubTopicArgs,
   KiroEngineStatusArgs,
   MigrateKiroInstanceArgs,
   ReconcileKiroInstanceArgs,
@@ -1375,6 +1378,18 @@ const closePoll: Handler = async (ctx, rawArgs, respond, meta) => {
   else respond(null, `close_poll: ${r.error}`);
 };
 
+/** M-4350 PR 2: an agent proposes a sub-topic of itself — a card in its web chat; a person's Start click opens it. */
+const proposeSubTopic: Handler = (ctx, rawArgs, respond, meta) => {
+  const v = validateArgs(ProposeSubTopicArgs, rawArgs, "propose_sub_topic");
+  if (!v.ok) { respond(null, v.error); return; }
+  const fm = ctx as unknown as { subTopics?(): import("./sub-topic-controller.js").SubTopicController };
+  const instance = meta?.instanceName;                                     // the caller's own, never an argument
+  if (!instance || !fm.subTopics) { respond(null, "propose_sub_topic is not available here"); return; }
+  const r = fm.subTopics().propose(instance, v.data);
+  if ("error" in r) respond(null, `propose_sub_topic: ${r.error}`);
+  else respond({ proposed: true, id: r.id, note: "A card with Start and Not now is in your web chat. Nothing starts until a person clicks Start." });
+};
+
 /** M-3694 (S-265): General proposes an AgEnD update; nothing changes until a fleet admin confirms the card. */
 const proposeUpdate: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(ProposeUpdateArgs, rawArgs, "propose_update");
@@ -2232,8 +2247,11 @@ const createInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   // M-4326: except General's own, which applies at once (its tool_set included); FleetManager decides it by the caller.
   if ((rawArgs as any)?.runtime === "windows") {
     if ((rawArgs as any)?.tool_set !== undefined && !(meta?.instanceName && isGeneralInstance(ctx.fleetConfig, meta.instanceName))) { respond(null, WINDOWS_TOOL_SET_REFUSED); return; }
+    // #5051 review: reporting lines are for ordinary agents' creates; a Windows request gets no default and no parent.
+    const { reports_to: windowsParent, ...windowsArgs } = rawArgs as Record<string, unknown>;
+    if (windowsParent !== undefined && windowsParent !== null) { respond(null, WINDOWS_REPORTS_TO_REFUSED); return; }
     if (!ctx.requestWindowsCreate || !meta?.instanceName) { respond(null, WINDOWS_CREATE_REFUSED); return; }
-    try { respond(windowsRequestAnswer(await ctx.requestWindowsCreate(meta.instanceName, rawArgs as Record<string, unknown>))); }
+    try { respond(windowsRequestAnswer(await ctx.requestWindowsCreate(meta.instanceName, windowsArgs))); }
     catch (err) { respond(null, err instanceof Error ? err.message : WINDOWS_CREATE_REFUSED); }
     return;
   }
@@ -2244,6 +2262,8 @@ const createInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   if ((rawArgs as any)?.sandbox !== undefined) { respond(null, WINDOWS_CREATE_REFUSED); return; }
   const v = validateArgs(CreateInstanceArgs, rawArgs, "create_instance");
   if (!v.ok) { respond(null, v.error); return; }
+  // #5051: an agent's new instance reports to it unless the call names another parent or null.
+  if (v.data.reports_to === undefined) v.data.reports_to = defaultReportsTo(ctx, meta?.instanceName);
   // Reject dangerous working directories
   const dir = v.data.directory;
   if (dir) {
@@ -2263,6 +2283,17 @@ const createInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   else await ctx.lifecycle.handleCreate(v.data, respond, callerAdapterId);
 };
 
+export const WINDOWS_REPORTS_TO_REFUSED = "reports_to is not available when creating a Windows agent. After it's created, set its reports_to in Settings › Advanced › Configuration editor.";
+
+/**
+ * #5051: the creating agent, when it is an instance of this fleet. General is the front desk, not a manager: its
+ * creations stay top-level (leader 12-10). Anyone else's create has no default parent.
+ */
+function defaultReportsTo(ctx: Pick<OutboundContext, "fleetConfig">, caller: string | undefined): string | undefined {
+  if (!caller || !Object.hasOwn(ctx.fleetConfig?.instances ?? {}, caller) || isGeneralInstance(ctx.fleetConfig, caller)) return undefined;
+  return caller;
+}
+
 const deleteInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(DeleteInstanceArgs, rawArgs, "delete_instance");
   if (!v.ok) { respond(null, v.error); return; }
@@ -2271,11 +2302,16 @@ const deleteInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   const callerConfig = ctx.fleetConfig?.instances[caller];
   const isSelf = targetName === caller;
   const isCoordinator = callerConfig?.general_topic === true;
-  if (!isSelf && !isCoordinator) {
-    respond(null, `delete_instance denied: '${caller}' may only delete itself (coordinator instances may delete any)`);
+  // M-4372: or the agent that created it, by the nonces only the Fleet writes on both entries (instance-provenance.ts;
+  // never from arguments or Settings). The grant is bound to both agents and asked again before every destructive step
+  // of the removal (#5104 review).
+  const grant = !isSelf && !isCoordinator && !!callerConfig ? creatorGrant(() => ctx.fleetConfig?.instances, caller, targetName) : null;
+  if (!isSelf && !isCoordinator && !grant) {
+    respond(null, `delete_instance denied: '${caller}' may delete only itself and the agents it created (General may delete any)`);
     return;
   }
-  await ctx.lifecycle.handleDelete(v.data, respond);
+  if (grant) await ctx.lifecycle.handleDelete(v.data, respond, grant);
+  else await ctx.lifecycle.handleDelete(v.data, respond);
 };
 
 const replaceInstance: Handler = async (ctx, rawArgs, respond) => {
@@ -2561,9 +2597,15 @@ const deployTemplate: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(DeployTemplateArgs, rawArgs, "deploy_template");
   if (!v.ok) { respond(null, v.error); return; }
   const { template: templateName, directory: rawDirectory, name: deploymentNameArg, branch } = v.data;
+  // #5051: every deployed agent reports to the caller unless the call names another parent or null.
+  const reportsTo = v.data.reports_to === undefined ? defaultReportsTo(ctx, meta?.instanceName) : v.data.reports_to;
+  if (reportsTo && !Object.hasOwn(ctx.fleetConfig?.instances ?? {}, reportsTo)) { respond(null, `reports_to: unknown instance "${reportsTo}"`); return; }
   const deploymentName = deploymentNameArg || templateName;
   // Its topics are made in the caller's world and the instances bound to it, as create_instance does.
   const callerAdapterId = meta?.instanceName ? ctx.getWorldForInstance?.(meta.instanceName)?.id : undefined;
+  // M-4372 (#5104 review): the caller pinned once, before any await, for every member: a caller replaced partway through
+  // the deployment is credited with none of the members created after it.
+  const deploymentCreator = meta?.instanceName ? pinCreator(ctx.fleetConfig?.instances, meta.instanceName) : null;
 
   // Reject relative paths; require absolute or ~-prefixed. Resolve and normalize (collapses `..`).
   const expanded = rawDirectory.replace(/^~/, process.env.HOME || "~");
@@ -2639,6 +2681,7 @@ const deployTemplate: Handler = async (ctx, rawArgs, respond, meta) => {
         ...(instanceDef.lightweight != null ? { lightweight: instanceDef.lightweight } : {}),
         ...(instanceDef.workflow !== undefined ? { workflow: instanceDef.workflow } : {}),
         tags: deploymentTags,
+        ...(reportsTo ? { reports_to: reportsTo } : {}),
         ...(branch ? { branch: `${deploymentName}-${role}`, start_point: branch } : {}),
       };
 
@@ -2650,7 +2693,7 @@ const deployTemplate: Handler = async (ctx, rawArgs, respond, meta) => {
             const r = res as { name: string; status?: string };
             resolve({ success: true, name: r.name, status: r.status });
           }
-        }, callerAdapterId, undefined, undefined, meta?.instanceName, meta?.instanceName);
+        }, callerAdapterId, undefined, undefined, meta?.instanceName, meta?.instanceName, undefined, deploymentCreator);
       });
 
       if (!result.success) {
@@ -2723,57 +2766,77 @@ const teardownDeployment: Handler = async (ctx, rawArgs, respond, meta) => {
 
   if (!ctx.fleetConfig) { respond(null, "Fleet config not available"); return; }
 
-  // Find instances by deployment tag
   const deploymentTag = `deployment:${name}`;
-  const deploymentInstances = Object.entries(ctx.fleetConfig.instances)
-    .filter(([_, config]) => config.tags?.includes(deploymentTag))
-    .map(([instanceName]) => instanceName);
-
-  if (deploymentInstances.length === 0) {
+  const members = Object.entries(ctx.fleetConfig.instances).filter(([, entry]) => entry.tags?.includes(deploymentTag));
+  if (members.length === 0) {
     respond(null, `No deployment found with name "${name}"`);
     return;
   }
-  // M-4283 (H2): as delete_instance — General, or the agent that deployed every one of its instances. The tag alone proves
-  // nothing (any create_instance can carry it); deployed_by is written only by deploy_template.
+
   const caller = meta?.instanceName ?? "";
-  if (ctx.fleetConfig.instances[caller]?.general_topic !== true) {
-    const creators = deploymentInstances.map(n => ctx.fleetConfig!.instances[n]?.deployed_by);
-    if (creators.some(c => !c)) {
-      respond(null, `teardown_deployment denied: AgEnD has no record of who deployed "${name}", so only General can tear it down. Nothing was deleted.`);
-      return;
-    }
-    if (creators.some(c => c !== caller)) {
-      respond(null, `teardown_deployment denied: only the agent that deployed "${name}", or General, can tear it down. Nothing was deleted.`);
-      return;
-    }
+  const instances = () => ctx.fleetConfig?.instances;
+  const callerEntry = Object.hasOwn(ctx.fleetConfig.instances, caller) ? ctx.fleetConfig.instances[caller] : undefined;
+  const general = callerEntry?.general_topic === true;
+  const callerNonce = callerEntry?.agent_nonce;
+  const notDeployer = `teardown_deployment denied: only the agent that deployed "${name}", or General, can tear it down.`;
+  if (!general && members.some(([, entry]) => !entry.deployed_by)) {
+    respond(null, `teardown_deployment denied: AgEnD has no record of who deployed "${name}", so only General can tear it down. Nothing was deleted.`);
+    return;
   }
 
+  // deploy_template stamps deployed_by and the existing creator nonce from the same pinned caller. A tag alone, or
+  // a legacy entry with just the deployer's name, cannot grant access to a deployment.
+  const grants = members.map(([instanceName, entry]) => {
+    const creator = general ? null : creatorGrant(instances, caller, instanceName);
+    return () => {
+      const live = instances();
+      return live?.[instanceName] === entry && entry.tags?.includes(deploymentTag) === true &&
+        (general ? live[caller] === callerEntry && callerEntry?.general_topic === true
+          : entry.deployed_by === caller && creator?.() === true);
+    };
+  });
+  if (grants.some(granted => !granted())) {
+    respond(null, `${notDeployer} Nothing was deleted.`);
+    return;
+  }
+
+  const team = ctx.fleetConfig.teams && Object.hasOwn(ctx.fleetConfig.teams, name) ? ctx.fleetConfig.teams[name] : undefined;
+  const memberNames = new Set(members.map(([instanceName]) => instanceName));
+  const ownsTeam = team && team.members.length > 0 && team.members.every(member => memberNames.has(member));
   const deleted: string[] = [];
   const errors: string[] = [];
 
-  for (const instanceName of deploymentInstances) {
+  for (const [index, [instanceName]] of members.entries()) {
+    const granted = grants[index]!;
+    if (!granted()) {
+      errors.push(`${instanceName}: ${notDeployer}`);
+      continue;
+    }
     try {
-      await new Promise<void>((resolve) => {
-        ctx.lifecycle.handleDelete(
-          { name: instanceName, delete_topic: true },
-          (_res, err) => {
-            if (err) errors.push(`${instanceName}: ${err}`);
-            else deleted.push(instanceName);
-            resolve();
-          },
-        );
-      });
+      await ctx.lifecycle.handleDelete({ name: instanceName, delete_topic: true }, (_res, err) => {
+        if (err) errors.push(`${instanceName}: ${err}`);
+        else deleted.push(instanceName);
+      }, granted);
     } catch (e) {
       errors.push(`${instanceName}: ${sanitizeError(e, ctx, `teardown_deployment(${instanceName})`)}`);
     }
   }
 
-  // Delete team if exists (best-effort)
+  // Removing the last member can already have removed the team. A surviving member or replacement team keeps
+  // its place, even if it has the same name as this deployment.
   let teamDeleted = false;
-  if (ctx.fleetConfig.teams?.[name]) {
-    delete ctx.fleetConfig.teams[name];
-    ctx.saveFleetConfig();
-    teamDeleted = true;
+  const teams = ctx.fleetConfig?.teams;
+  const currentTeam = teams && Object.hasOwn(teams, name) ? teams[name] : undefined;
+  const stillDeployer = general ? instances()?.[caller] === callerEntry && callerEntry?.general_topic === true
+    : !!callerNonce && instances()?.[caller]?.agent_nonce === callerNonce;
+  if (ownsTeam && errors.length === 0 && deleted.length === members.length && stillDeployer &&
+    members.every(([instanceName]) => !Object.hasOwn(instances() ?? {}, instanceName))) {
+    if (!currentTeam) teamDeleted = true;
+    else if (currentTeam === team && currentTeam.members.every(member => memberNames.has(member))) {
+      delete teams![name];
+      try { ctx.saveFleetConfig(); teamDeleted = true; }
+      catch (err) { teams![name] = currentTeam; throw err; }
+    }
   }
 
   respond({
@@ -2902,7 +2965,9 @@ const hubRoom = (kind: "list"|"post"|"members"|"history"|"people"|"intro"): Hand
       ...(value.receipt_id ? {receiptId:value.receipt_id} : {})}) ?? {ok:false as const,code:"unavailable"};
     const reasons:Record<string,string>={uncertain:"Not confirmed: this message may already have arrived; do not resend as a fresh call.",stale:"The sending agent or its sharing changed; check hub_room_list before trying again.",invalid:"Check the room, message and files; files are supported only in a compatible one-to-one chat.",conflict:"This operation or duplicate message was already used; check the chat before sending anything else.",unavailable:"No compatible connected Hub is available for this agent.",denied:"This agent is not allowed to post in that chat.",revoked:"The person's permission to ask this agent is no longer current.","not-found":"Use a current chat ID from hub_room_list."};
     respond(!result.ok&&!("message" in result)?{...result,message:reasons[result.code]??"This Hub refused the message; check hub_room_list before trying again."}:result);
-  } else if(kind === "history") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-history-model.js").RoomHistoryOptions;respond(await ctx.hubRoomHistory?.(caller,room,options)??{ok:false,code:"unavailable"});}
+  } else if(kind === "history") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-history-model.js").RoomHistoryOptions;const result=await ctx.hubRoomHistory?.(caller,room,options)??{ok:false as const,code:"unavailable" as const};
+    // M-4354: the agent reads the note in today's words; the wire keeps ROOM_HISTORY_NOTE so Hubs and Fleets of either version still agree.
+    respond(result.ok?{...result,note:ROOM_HISTORY_AGENT_NOTE}:result);}
   else if(kind === "members") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-members-model.js").RoomMemberOptions;respond(await ctx.hubRoomMembers?.(caller,room,...(Object.keys(options).length?[options]:[]))??{ok:false,code:"unavailable"});}
   else if(kind === "people") respond(await ctx.hubPeopleSearch?.(caller,(parsed.data as {q:string}).q)??{ok:false,code:"unavailable"});
   else respond(await ctx.hubRoomList?.(caller) ?? {ok:false,code:"unavailable"});
@@ -2934,6 +2999,7 @@ export const outboundHandlers = new Map<string, Handler>([
   ["get_effort", getEffort],
   ["propose_update", proposeUpdate],
   ["close_poll", closePoll],
+  ["propose_sub_topic", proposeSubTopic],
   ["kiro_engine_status", kiroEngineStatusHandler],
   ["propose_contact_change", proposeContactChange],
   ["contact_state", contactState],

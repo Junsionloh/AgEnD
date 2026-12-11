@@ -708,6 +708,17 @@ interface PaneEvidence {
   collapsedPastes: number;
   /** Whether this snapshot had an input box/prompt region the backend could read. */
   inputReadable: boolean;
+  /** #5068: the box read and held nothing at all (no text, no collapsed paste). */
+  inputEmpty: boolean;
+  /**
+   * #5068: whether `queued` is a count the reader stands behind. false: a queue may be on screen that the reader could
+   * not count (clipped or unparseable, InputBox.queueKnown false); such a count proves nothing either way.
+   */
+  queueKnown: boolean;
+  /** #5068: the queue's last entry as the reader shows it (InputBox.lastQueuedEntry). */
+  queueTail: string | null;
+  /** #5068: the reader counts queue entries (it reports InputBox.queueKnown): growth must then be attributed. */
+  queueCounted: boolean;
   /** The composer's interrupt mode on this snapshot (CliBackend.readSteerComposer, #1405); null when not readable. */
   steerComposer: SteerComposerMode | null;
   /** #2682: a busy composer's input reaches the CLI's own turn on this snapshot (Daemon.busyInputReachesTurn). */
@@ -727,6 +738,11 @@ interface SubmissionSignature {
    * (CliBackend.readTakenMarkers: echoed or queued above a readable box); never evidence of a strand or of a loss.
    */
   takenMarker?: string;
+  /**
+   * #5068: set by a busy hand-off into a reader that counts queue entries (muse), once the box showed THIS paste before
+   * the Enter: whether a queue entry is that paste. Without it a new entry in such a queue proves nothing.
+   */
+  queueEntryIsOurs?: (entry: string) => boolean;
   humanPositive?: (tag: HumanPositiveTag) => void;
   /**
    * The CLI's own record of this delivery (set once the durable begin has a transcript checkpoint): the transcript from
@@ -2859,6 +2875,13 @@ export class Daemon extends EventEmitter {
   private nativeFleetBridge?: { current(): boolean; send(message: Record<string, unknown>): void };
   private nativeTranscriptSource?: TranscriptSource;
   usesNativePane(): boolean { return !!this.nativePaneLifecycle; }
+  /** M-4350: the agent's own process group (its tmux pane's process); null for a native pane or with no pane. */
+  async processGroup(): Promise<number | null> {
+    const windowId = this.nativePaneLifecycle ? null : this.tmux?.getWindowId();
+    if (!windowId?.trim()) return null;
+    const pid = await this.paneHost.getPanePid(this.tmuxSessionName, windowId).catch(() => null);
+    return pid && Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+  }
   /** cc3ce4fe: the CLI version this pane's launch actually ran, as its helper recorded it (undefined: not known). */
   nativePaneCliVersion(): string | undefined { try { return this.nativePaneLifecycle?.snapshot?.()?.cliVersion; } catch { return undefined; } }
   logNativeInputRefusal(details: import("./pane-port.js").PaneInputDiagnostic): void {
@@ -5618,7 +5641,11 @@ export class Daemon extends EventEmitter {
             const SPECIAL_KEYS = new Set(["Up", "Down", "Enter", "Escape", "Right", "Left"]);
             for (const [keyIndex, key] of dialog.keys.entries()) {
               if (stale()) return;
-              const keyScreen = this.nativePaneLifecycle ? await pollTmux.capturePane() : currentPane;
+              // M-4417 (Prism #5144): a proof-bearing answer's baseline first, then the screen read and checked at the key —
+              // fresh (not the earlier capture) whatever the pane lifecycle, since the read in between takes time.
+              const proofKey = keyIndex === dialog.keys.length - 1 && !!dialog.answerConfirmed;
+              if (proofKey) { await this.takeAnswerBaseline(dialog, pollTmux); if (stale()) return; }
+              const keyScreen = this.nativePaneLifecycle || proofKey ? await pollTmux.capturePane() : currentPane;
               if (stale() || !Daemon.dialogMatches(dialog, keyScreen)) return;
               let sent = false;
               if (SPECIAL_KEYS.has(key)) {
@@ -6837,7 +6864,7 @@ export class Daemon extends EventEmitter {
     return true;
   }
 
-  async stop(options: { nativePane?: "detach" | "close" } = {}): Promise<void> {
+  async stop(options: { nativePane?: "detach" | "close"; preserveWorkspace?: boolean } = {}): Promise<void> {
     this.publishWorkingState("before_stop");
     this.logger.info("Stopping daemon instance");
     this.clearQuitRelaunchWatch();
@@ -6927,7 +6954,7 @@ export class Daemon extends EventEmitter {
     await this.ipcServer?.close();
 
     // Clean up backend config files
-    if (this.backend?.cleanup) {
+    if (!options.preserveWorkspace && this.backend?.cleanup) {
       this.backend.cleanup(this.buildBackendConfig(false));
     }
     // Clean up checked-out repos
@@ -7025,6 +7052,21 @@ export class Daemon extends EventEmitter {
   private workingRecoveryInputOwner: string | null = null;
 
   noteLegacyRestartReminder(): void { this.recoveryLegacyCovered = true; }
+  /** M-4350: inputs received over IPC and not yet in the paste queue (waiting on the wake). */
+  private admittedInputs = 0;
+  /** M-4350: when every received input last finished (none admitted, none queued for the pane): epoch ms. */
+  private inputsSettledAt = 0;
+  /** M-4350: /raw pastes waiting on the paste lock (they bypass the paste queue's count). */
+  private rawPastesPending = 0;
+  private noteInputsSettled(): void { if (this.admittedInputs === 0 && this.pasteQueueDepth === 0 && this.rawPastesPending === 0) this.inputsSettledAt = Date.now(); }
+  /**
+   * M-4350: whether any received input is still on its way into the pane (admitted, queued, or being written), and
+   * when the last one finished. A sub-topic's conclusion prompt goes in only on an idle observed after that moment:
+   * every earlier input was then pasted and its turn ended before the prompt's stamp.
+   */
+  deliveryQueueState(): { empty: boolean; settledAt: number } {
+    return { empty: this.admittedInputs === 0 && this.pasteQueueDepth === 0 && this.rawPastesPending === 0 && !this.paneWriteLock.isBusy, settledAt: this.inputsSettledAt };
+  }
 
   getWorkingRecoveryState(): RecoveryLive {
     const observation = this.getWorkingStateObservation();
@@ -7253,15 +7295,23 @@ export class Daemon extends EventEmitter {
       const meta = msg.meta as Record<string, string>;
       const targetSession = msg.targetSession as string | undefined;
       const deliveryEpoch = this.captureDeliveryEpoch(msg.delivery_epoch);
+      // M-4350: counted from receipt (before the wake), until the paste queue holds it (released once, with no extra
+      // microtask before the hand-off).
+      this.admittedInputs++;
+      let admitted = true;
+      const released = (): void => { if (admitted) { admitted = false; this.admittedInputs--; } };
       void this.wake().then(() => {
-        if (!current()) { this.deferDurableDelivery(meta, "native channel owner changed before pane submission"); return; }
+        released();
+        if (!current()) { this.noteInputsSettled(); this.deferDurableDelivery(meta, "native channel owner changed before pane submission"); return; }
         const inputId=this.requestContextLifecycle&&isHubQuestionMeta(meta)&&typeof msg.request_context_input_id==="string"?msg.request_context_input_id:undefined;
         const hubReplyId=typeof msg.hub_reply_input_id==="string"?msg.hub_reply_input_id:undefined;
         if(msg.hub_contact_input === true)this.pushChannelMessage(msg.content as string,meta,targetSession,deliveryEpoch,inputId,hubReplyId,true);
         else if(hubReplyId)this.pushChannelMessage(msg.content as string,meta,targetSession,deliveryEpoch,inputId,hubReplyId);
         else if(inputId)this.pushChannelMessage(msg.content as string,meta,targetSession,deliveryEpoch,inputId);
         else this.pushChannelMessage(msg.content as string,meta,targetSession,deliveryEpoch);
+        this.noteInputsSettled();
       }).catch(err => {
+        released(); this.noteInputsSettled();
         this.deferDurableDelivery(meta, `target wake failed before pane submission: ${(err as Error).message}`);
         this.logger.error({ err: (err as Error).message }, "Wake failed for inbound delivery");
       });
@@ -7284,6 +7334,9 @@ export class Daemon extends EventEmitter {
       });
     } else if (msg.type === "query_instance_state") {
       void this.respondToInstanceStateQuery(msg, undefined, send);
+    } else if (msg.type === "sub_topic_quiet_probe") {
+      // M-4350: answered in order on this connection, so every input the Fleet wrote before it is counted, or settled.
+      send({ type: "sub_topic_quiet", id: msg.id, ...this.deliveryQueueState() });
     } else return false;
     return true;
   }
@@ -8726,7 +8779,7 @@ export class Daemon extends EventEmitter {
           this.reportUnrecoveredReplyDrop(turn, "recovery_prompt_delivery_failed");
         }
       } finally {
-        this.pasteQueueDepth--;
+        this.pasteQueueDepth--; this.noteInputsSettled();
       }
     }).catch(err => {
       this.logger.error({ err: (err as Error).message }, "Reply-drop recovery prompt failed");
@@ -8774,7 +8827,7 @@ export class Daemon extends EventEmitter {
           this.reportReplyDropWithoutRetry(turn, "reply_failed_or_unknown");
         }
       } finally {
-        this.pasteQueueDepth--;
+        this.pasteQueueDepth--; this.noteInputsSettled();
       }
     }).catch(err => {
       this.logger.error({ err: (err as Error).message }, "Malformed tool-call recovery attempt failed");
@@ -10151,12 +10204,13 @@ export class Daemon extends EventEmitter {
       this.sceneTurns?.noteInput(null);   // #4657: a raw paste is input too; it ends any scene turn (as the IPC raw route does)
       const rawText = content.slice(5);
       this.logger.info({ user }, "Raw paste from topic mode user");
+      this.rawPastesPending++;   // M-4350: on its way into the pane, for the conclusion fence (deliveryQueueState)
       this.pasteLock = this.pasteLock.then(async () => {
         if (!this.isDeliveryEpochCurrent(deliveryEpoch)) return;
         await this.deliverMessage(rawText, undefined, { deliveryEpoch });
       }).catch(err => {
         this.logger.warn({ err: (err as Error).message }, "pasteLock raw delivery error");
-      });
+      }).finally(() => { this.rawPastesPending--; this.noteInputsSettled(); });
       return;
     }
 
@@ -10293,7 +10347,7 @@ export class Daemon extends EventEmitter {
         if(ownedHubReply&&!delivered)this.hubReplyInputs.release(ownedHubReply.binding);
         this.finishHumanReceipt(meta, verdict);
         if (!delivered && !verdict.paneWriteStarted && !this.isDeliveryEpochCurrent(deliveryEpoch)) this.noteCancelledHuman(meta);
-        this.pasteQueueDepth--;
+        this.pasteQueueDepth--; this.noteInputsSettled();
       }
     }).catch(err => {
       this.logger.warn({ err: (err as Error).message }, "pasteLock delivery error — chain continues");
@@ -10417,7 +10471,11 @@ export class Daemon extends EventEmitter {
     // M-3660: a Hub question is never handed into a running turn (Claude would merge it into that turn's work), and while
     // a Hub answer turn runs, nothing else is handed into it: each waits for the idle pane and becomes a turn of its own.
     const exclusiveTurn = opts?.hubQuestion !== undefined || this.hubAnswerTurnMayRun();
-    const handOffEligible = !exclusiveTurn && (!this.requestContextLifecycle || opts?.steer === true) && !!(supportsQueuedInput || opts?.steer || composerQueue);
+    // #5068: a paste the CLI would show collapsed (muse: `[Pasted Content N chars]`, a length, not an identity) is never
+    // pasted into a busy box — an ordinary message or a /steer alike: nothing on screen could tell it from another paste
+    // of that size, so its Enter would be withheld and the paste stranded. It waits for idle.
+    const handOffEligible = !exclusiveTurn && (!this.requestContextLifecycle || opts?.steer === true) && !!(supportsQueuedInput || opts?.steer || composerQueue)
+      && this.backend?.busyHandOffShowsWhole?.(formatted) !== false;
     const handOffAdmissible = async (): Promise<boolean> => (await this.probeBlockingDialog()).state === "clear"
       && await this.hasPositiveDeliveryInput(true)
       && ((!opts?.steer && !composerQueue) || (this.launchTakesSteer() && await this.steerComposerAdmits(false, opts?.steer === true)));
@@ -10425,9 +10483,12 @@ export class Daemon extends EventEmitter {
     // on a cancel, and as soon as the busy pane can take it the way it would have on arrival (a box that reads again, a
     // dialog gone) — rather than for the end of whatever keeps the pane moving (2026-10-27: 11 minutes).
     let handOffCheckedAt = -Infinity;
+    // #5068: the wire actually written (a human receipt's prepared wire) turned out too long for a busy hand-off: this
+    // delivery waits for idle from then on, and the wait never reselects the busy route.
+    let handOffWireTooLong = false;
     const waitStop = async (): Promise<boolean> => {
       if (cancelled()) return true;
-      if (!handOffEligible || !gateWindowId || performance.now() - handOffCheckedAt < HANDOFF_RECHECK_MS) return false;
+      if (!handOffEligible || handOffWireTooLong || !gateWindowId || performance.now() - handOffCheckedAt < HANDOFF_RECHECK_MS) return false;
       handOffCheckedAt = performance.now();
       return (await this.paneReadinessForDelivery(gateWindowId)) === "busy" && await handOffAdmissible() && !cancelled();
     };
@@ -10532,7 +10593,7 @@ export class Daemon extends EventEmitter {
     // it clears by itself and closes a repaint race immediately before paste.
     let hubContactCurrent: (() => boolean) | undefined;
     for (let round = 0; ; round++) {
-      const outcome = await this.paneWriteLock.run(async (): Promise<boolean | "dialog" | "spawn-started" | "request-context-held" | KiroPendingDelivery> => {
+      const outcome = await this.paneWriteLock.run(async (): Promise<boolean | "dialog" | "spawn-started" | "request-context-held" | "handoff-wire-too-long" | KiroPendingDelivery> => {
         if (cancelled()) return false;
         if (this.requestContextAdmission && !this.requestContextAdmission.available(continuation) && !verdict.paneWriteStarted && !verdict.durableBeginCommitted) return "request-context-held";
         // A spawn that started after the settle wait above invalidates the
@@ -10634,6 +10695,8 @@ export class Daemon extends EventEmitter {
         if (verdict.paneWriteStarted) opts?.onPaneWritten?.();
         // The hand-off's last capture had no box: nothing was begun or written — wait for readiness, then try again.
         if (written === "handoff-box-unread") return "dialog";
+        // #5068: the prepared wire is one the CLI would collapse — nothing written: wait for idle, never the busy route.
+        if (written === "handoff-wire-too-long") return written;
         // M-2267: the pane is in a tmux mode: nothing written — wait for readiness (it holds while the mode lasts), retry.
         if (written === "pane-in-mode") return "dialog";
         // A publication fence before input keeps this attempt at its producer; never turn the wait into failure.
@@ -10641,6 +10704,15 @@ export class Daemon extends EventEmitter {
         // Fenced before its first write: not attempted — redo after a spawn, else drop without a ❌.
         return written === false && verdict.fenced ? stale() : written;
       });
+      if (outcome === "handoff-wire-too-long") {
+        handOffWireTooLong = true;
+        handingOffToNativeQueue = false;
+        this.logger.info("The delivery's final text is too long for the busy CLI's queue — waiting for idle (#5068)");
+        const idle = gateWindowId ? await this.waitForPaneReadyForDelivery(gateWindowId, undefined, waitStop) : false;
+        if (cancelled()) return false;
+        if (idle !== true) return this.failDelivery(verdict, status, "readiness", "timeout-before-write");
+        round--; continue; // nothing was written: the round is not used up
+      }
       if (outcome === "request-context-held") {
         if (!this.requestContextAdmission || !await waitAdmission()) return false;
         round--; continue; // Waiting on admission consumes neither a dialog retry nor any input intent.
@@ -11457,9 +11529,73 @@ export class Daemon extends EventEmitter {
     try { dialog.onAnswered?.(); } catch { /* bookkeeping never breaks the poller */ }
     if (logged) {
       this.logger.info({ dialog: dialog.description, ...logged.detail }, `Answered a CLI dialog: ${logged.event}`);
-      this.emit("dialog_answer_logged", { name: this.name, event: logged.event, detail: logged.detail });
+      // M-4417 (Prism #5144): an answer with a proof is put on the Log tab and in the chat only once proved, against the
+      // baseline taken on the answering pane BEFORE its final key (takeAnswerBaseline). No baseline: no proof.
+      if (dialog.answerConfirmed) {
+        const base = this.answerProofBaseline;
+        this.answerProofBaseline = null;
+        if (base && base.dialog === dialog && this.tmux === base.tmux && this.spawnGeneration === base.spawn && this.launchFenceEpoch === base.fence) this.watchAnswerConfirmed(base, logged);
+        else this.answerUnconfirmed(logged);
+      } else this.emit("dialog_answer_logged", { name: this.name, event: logged.event, detail: logged.detail });
     }
   }
+
+  /** M-4417: the proof and its scrollback baseline for the answer whose final key is about to be sent (null: none). */
+  private answerProofBaseline: { dialog: RuntimeDialog; proof: { count(pane: string): number; newest(pane: string): boolean }; baseline: number;
+    tmux: NonNullable<Daemon["tmux"]>; spawn: number; fence: number } | null = null;
+
+  /**
+   * M-4417 (Prism #5144): right before a dialog's final key, on the pane about to get it, how many proof rows its scrollback
+   * already holds — so a success row that appears the moment the key lands is new, and an old one never is. Read only.
+   * Nothing is kept when the dialog has no proof or the capture fails (then the answer cannot be proved: fail closed).
+   */
+  private async takeAnswerBaseline(dialog: RuntimeDialog, tmux: NonNullable<Daemon["tmux"]>): Promise<void> {
+    this.answerProofBaseline = null;
+    if (!dialog.answerConfirmed) return;
+    let proof: { count(pane: string): number; newest(pane: string): boolean } | null = null;
+    try { proof = dialog.answerConfirmed() ?? null; } catch { proof = null; }
+    if (!proof) return;
+    const spawn = this.spawnGeneration, fence = this.launchFenceEpoch;
+    let text: string | null = null;
+    try { text = await tmux.capturePaneWithHistory(Daemon.ANSWER_CONFIRM_HISTORY); } catch { text = null; }
+    if (text === null || this.tmux !== tmux || this.spawnGeneration !== spawn || this.launchFenceEpoch !== fence) return;
+    let baseline: number;
+    try { baseline = proof.count(text); } catch { return; }
+    this.answerProofBaseline = { dialog, proof, baseline, tmux, spawn, fence };
+  }
+
+  private answerUnconfirmed(logged: { event: string; detail: Record<string, unknown> }): void {
+    this.logger.warn({ event: logged.event }, "A CLI dialog answer was not confirmed on screen; nothing is said in the chat");
+    this.emit("dialog_answer_unconfirmed", { name: this.name, event: logged.event, detail: logged.detail });
+  }
+
+  /**
+   * M-4417 (Prism #5144): proof that a logged answer took effect, read only: one more proof row in the scrollback than the
+   * baseline taken before its final key, AND the newest of them on screen, within ANSWER_CONFIRM_MS, on the answering
+   * pane (its tmux, spawn and launch fence checked again after every capture). Proof → `dialog_answer_confirmed`; none
+   * in time → `dialog_answer_unconfirmed`. A capture that fails is no proof.
+   */
+  private watchAnswerConfirmed(base: { proof: { count(pane: string): number; newest(pane: string): boolean }; baseline: number; tmux: NonNullable<Daemon["tmux"]>; spawn: number; fence: number },
+    logged: { event: string; detail: Record<string, unknown> }): void {
+    const { proof, baseline, tmux, spawn, fence } = base, until = performance.now() + Daemon.ANSWER_CONFIRM_MS;
+    const ours = () => this.tmux === tmux && this.spawnGeneration === spawn && this.launchFenceEpoch === fence;
+    // Fable #5144: a restart or another launch during the watch ends it with "not confirmed", so the Log still has a line.
+    const check = async (): Promise<void> => {
+      if (!ours()) { this.answerUnconfirmed(logged); return; }
+      let screen: string | null = null, scroll: string | null = null;
+      try { screen = await tmux.capturePane(); scroll = await tmux.capturePaneWithHistory(Daemon.ANSWER_CONFIRM_HISTORY); } catch { screen = null; }
+      if (!ours()) { this.answerUnconfirmed(logged); return; }
+      let ok = false;
+      try { ok = screen !== null && scroll !== null && proof.count(scroll) > baseline && proof.newest(screen); } catch { ok = false; }
+      if (ok) { this.emit("dialog_answer_confirmed", { name: this.name, event: logged.event, detail: logged.detail }); return; }
+      if (performance.now() >= until) { this.answerUnconfirmed(logged); return; }
+      setTimeout(() => { void check(); }, Daemon.ANSWER_CONFIRM_POLL_MS);
+    };
+    void check();
+  }
+  static ANSWER_CONFIRM_HISTORY = 2_000;
+  static ANSWER_CONFIRM_MS = 20_000;
+  static ANSWER_CONFIRM_POLL_MS = 500;
 
   /** What an answered dialog says about the answer (RuntimeDialog.answerDetail); {} when it gives none. */
   private static answerDetailOf(dialog: RuntimeDialog, pane: string): Record<string, unknown> {
@@ -11680,7 +11816,10 @@ export class Daemon extends EventEmitter {
     if (handOff && this.backend?.readInputRow) {
       if (!this.tmux) return false;
       try {
-        if (this.backend.readInputRow(await this.tmux.capturePane()) === null) return false;
+        const box = this.backend.readInputRow(await this.tmux.capturePane());
+        if (box === null) return false;
+        // #5068: the one Enter would carry anything typed there into the queue with the paste (muse).
+        if (this.backend.busyHandOffNeedsEmptyBox?.() && (box.text !== "" || box.collapsedPastes)) return false;
       } catch {
         return false;
       }
@@ -12639,10 +12778,13 @@ export class Daemon extends EventEmitter {
     /** Carry this internal continuation's currentness through every Enter, including on tmux. */
     hubReplyRecovery = false,
     // "handoff-box-unread": a hand-off's last capture had no readable box — nothing begun or written (#1169).
-  ): Promise<boolean | KiroPendingDelivery | "handoff-box-unread" | "pane-in-mode"> {
+  ): Promise<boolean | KiroPendingDelivery | "handoff-box-unread" | "pane-in-mode" | "handoff-wire-too-long"> {
     if (humanMeta?.human_prepare_token) {
       if (stillCurrent && !stillCurrent()) return false;
       formatted = this.prepareHumanReceiptWrite(humanMeta, formatted);
+      // #5068: the busy gate saw the fallback text; the wire written is this one (reply hint, compatibility notice). One
+      // the CLI would collapse is never pasted into the busy box: nothing begun or written — the caller waits for idle.
+      if (handingOffToNativeQueue && this.backend?.busyHandOffShowsWhole?.(formatted) === false) return "handoff-wire-too-long";
       if (verdict.trackHandoff) {
         const { human_prepare_token: _token, ...kept } = humanMeta;
         Object.assign(verdict.trackHandoff.meta, kept);
@@ -12693,12 +12835,22 @@ export class Daemon extends EventEmitter {
     // #1405: a composer-proven steer is bound to this write's tmux and launch: every read, the Enter and the proof ask
     // this after each await (a respawn swaps this.tmux; a stop, pause or cancel ends the caller's fence).
     const tmuxAtWrite = this.tmux;
+    // #5068: a hand-off into a reader that counts queue entries (muse) — the box must show exactly this paste, on the
+    // capture before the first Enter and on the final capture of EVERY Enter this write sends (sendDeliveryEnter's
+    // acceptsDraft, read after its transient and tmux-mode waits): a person who replaced it with a draft meanwhile
+    // keeps the draft, never submitted by this delivery.
+    const boxIsThisPaste = handingOffToNativeQueue && this.backend?.busyHandOffNeedsEmptyBox?.() && this.backend.pasteShownAs && this.backend.readInputRow
+      ? (pane: string): boolean => { const box = this.backend?.readInputRow?.(pane); return !!box && this.backend!.pasteShownAs!(formatted, box.text); }
+      : undefined;
     const steerCurrent = () => (!stillCurrent || stillCurrent()) && !this.deliveryWritesStopping
       && this.tmux === tmuxAtWrite && this.spawnGeneration === spawnAtWrite;
     // Alpha (S-36, Prism #2989 P2): a NATIVE pane keeps #2958's pre-paste owner fence through the initial Enter and every
     // retry Enter (a pane replaced while the paste awaits never takes this delivery's Enter). An exact Hub reply
     // recovery keeps that same caller fence on tmux too: an ACK or cancellation during paste-settle retires its Enter.
     const nativeOwner = this.nativePaneLifecycle || hubReplyRecovery ? steerCurrent : undefined;
+    // #5068: an Enter that checks the box still shows this write's paste (boxIsThisPaste) also keeps this write's fence:
+    // a matching paste left by an attempt that went stale or was cancelled during the Enter's waits is never submitted.
+    const handOffOwner = nativeOwner ?? (boxIsThisPaste ? steerCurrent : undefined);
     // Bug A: paste with backoff. Transient failures are usually a stale window id
     // after a crash/respawn — recover by name and retry (max 3 attempts, 2s apart).
     const maxAttempts = 3;
@@ -12722,6 +12874,13 @@ export class Daemon extends EventEmitter {
       if (handingOffToNativeQueue && this.backend?.readInputRow && !pasteBaseline?.inputReadable) {
         if (!verdict.durableBeginCommitted) return "handoff-box-unread";
         return this.failDelivery(verdict, status, "paste", "handoff-input-unreadable");
+      }
+      // #5068: …and, where the Enter would take whatever is typed there into the queue too (muse), positively empty on
+      // that same capture: a draft that appeared after the hand-off was chosen is the person's, never part of this
+      // delivery. Not written: the caller waits for idle, where the foreign-draft guard applies.
+      if (handingOffToNativeQueue && this.backend?.busyHandOffNeedsEmptyBox?.() && !pasteBaseline?.inputEmpty) {
+        if (!verdict.durableBeginCommitted) return "handoff-box-unread";
+        return this.failDelivery(verdict, status, "paste", "handoff-input-occupied");
       }
       // #1405: on that same last capture a mode-switched composer (kiro TUI) must still read "steer" — or "idle", the
       // turn over. "queue", text in the box or an unreadable row: not written; handled as the unread box above.
@@ -12940,11 +13099,32 @@ export class Daemon extends EventEmitter {
         // …and so is the Enter: the key is sent only while the reading is still within it.
         steerEnterDeadline = deadline;
       }
+      // #5068: a hand-off into a reader that counts queue entries (muse) is attributed in the box before the Enter: on a
+      // capture after the paste, the box holds exactly this paste and nothing else (pasteShownAs: its whole text, never
+      // a collapsed label). Otherwise no Enter: the paste is not shown to be ours. A queue entry later counts as this
+      // delivery only when it is that same paste (signature.queueEntryIsOurs).
+      if (boxIsThisPaste && tmuxAtWrite) {
+        const backend = this.backend!, deadline = performance.now() + STEER_PASTE_VISIBLE_MS;
+        let pane: string | null = null, late = false;
+        for (;;) {
+          try { pane = await tmuxAtWrite.capturePane(); } catch { pane = null; }
+          if (!steerCurrent()) { verdict.phase = "handoff-paste"; verdict.proof = "fenced-before-enter"; return false; }
+          // A read that came back after the deadline is not used, whatever it shows (#5068 review).
+          if (performance.now() > deadline) { late = true; break; }
+          if (pane !== null && boxIsThisPaste(pane)) break;
+          if (performance.now() >= deadline) break;
+          await new Promise(r => setTimeout(r, Math.min(POST_ENTER_PROOF_POLL_MS, Math.max(0, deadline - performance.now()))));
+        }
+        if (late || pane === null || !boxIsThisPaste(pane)) {
+          return this.failDelivery(verdict, status, "handoff-paste", late ? "box-read-late" : pane === null || backend.readInputRow!(pane) === null ? "box-unread" : "box-not-this-paste");
+        }
+        signature.queueEntryIsOurs = entry => backend.pasteShownAs!(formatted, entry);
+      }
       let enterAt = Date.now();
       const enterMono = performance.now();
       const steerEnterCurrent = () => steerCurrent() && performance.now() <= steerEnterDeadline;
       let inputHeld: EnterHeldReason | null = null;
-      if (!(await this.sendDeliveryEnter("initial-submit", steerComposerProof || nativeOwner ? steerEnterCurrent : undefined, durableAttempt, (why) => { inputHeld = why; }))) {
+      if (!(await this.sendDeliveryEnter("initial-submit", steerComposerProof || nativeOwner || boxIsThisPaste ? steerEnterCurrent : undefined, durableAttempt, (why) => { inputHeld = why; }, boxIsThisPaste))) {
         if (inputHeld) {
           // #2971: held in a tmux mode past the bound; M-2290: a recognised dialog on the pane. The paste may still be in
           // the CLI: keep it uncertain (Needs-you), never re-paste, never answer the dialog.
@@ -12985,7 +13165,7 @@ export class Daemon extends EventEmitter {
       if (!rawPaste && !steerComposerProof && this.backend?.requiresDeliveryEnterRetry?.() === true) {
         await new Promise(r => setTimeout(r, 1_000));
         const retryAt = Date.now();
-        if (await this.sendDeliveryEnter("queue-less-defensive-retry", nativeOwner)) {
+        if (await this.sendDeliveryEnter("queue-less-defensive-retry", handOffOwner, undefined, undefined, boxIsThisPaste)) {
           enterAt = retryAt;
           enterRetry = true;
           this.logger.debug("Sent defensive Enter retry (queue-less TUI can swallow the first)");
@@ -13061,7 +13241,7 @@ export class Daemon extends EventEmitter {
             verdict.proof = proof;
             return false;
           }
-          // A steer into a busy pane of a CLI with no input-row reader (claude-code, grok, muse): it can never be shown to
+          // A steer into a busy pane of a CLI with no input-row reader (claude-code, grok and muse before their readers): it can never be shown to
           // have left the input row, and the idle→busy edge that proves an ordinary submission cannot exist in a pane that
           // is already busy. What it CAN show, and what is enough to call the steer accepted, is its own trusted unique
           // marker on the pane after the one Enter — with the dialog, spawn and window unchanged (#1197).
@@ -13121,7 +13301,7 @@ export class Daemon extends EventEmitter {
           // again. The prompt is back now, so an Enter can land.
           this.logger.warn("Message still in the input row after idle — submitting the existing text instead of pasting it again");
           const strandedAt = Date.now();
-          if (!(await this.sendDeliveryEnter("native-queue-stranded-submit", nativeOwner))) {
+          if (!(await this.sendDeliveryEnter("native-queue-stranded-submit", handOffOwner, undefined, undefined, boxIsThisPaste))) {
             return this.failDelivery(verdict, status, "native-queue-submit", "tmux-send-keys-failed");
           }
           // The recovery Enter can be accepted before Codex paints its new
@@ -13177,7 +13357,7 @@ export class Daemon extends EventEmitter {
         }
         await new Promise(r => setTimeout(r, NORMAL_ENTER_SETTLE_MS));
         const retryAt = Date.now();
-        if (!(await this.sendDeliveryEnter("native-queue-idle-redelivery", nativeOwner))) {
+        if (!(await this.sendDeliveryEnter("native-queue-idle-redelivery", handOffOwner, undefined, undefined, boxIsThisPaste))) {
           return this.failDelivery(verdict, status, "native-queue-redelivery", "tmux-send-keys-failed");
         }
         if (windowId && this.controlClient) {
@@ -13226,7 +13406,7 @@ export class Daemon extends EventEmitter {
           this.logger.warn("Message not submitted after Enter — waiting for the prompt, then re-sending Enter once");
           const promptBack = await this.waitForPaneReadyForDelivery(windowId, STRANDED_RETRY_READY_WAIT_MS);
           const retryAt = Date.now();
-          if (promptBack && !(await this.sendDeliveryEnter("stranded-text-retry", nativeOwner))) {
+          if (promptBack && !(await this.sendDeliveryEnter("stranded-text-retry", handOffOwner, undefined, undefined, boxIsThisPaste))) {
             return this.failDelivery(verdict, status, "stranded-text-retry", "tmux-send-keys-failed");
           }
           submitted = promptBack && await this.confirmSubmittedAfterEnter(windowId, retryAt, formatted);
@@ -13313,7 +13493,7 @@ export class Daemon extends EventEmitter {
         }
         // No control client to observe output: fall back to the legacy double-Enter.
         await new Promise(r => setTimeout(r, 1000));
-        await this.sendDeliveryEnter("unobserved-defensive-retry", nativeOwner);
+        await this.sendDeliveryEnter("unobserved-defensive-retry", handOffOwner, undefined, undefined, boxIsThisPaste);
         if (status) this.emit("message_confirmed", status); // ✅ (best-effort)
       }
       return true;
@@ -13698,7 +13878,7 @@ export class Daemon extends EventEmitter {
     if (baseline) {
       // A queue is new only against a box that was read before the paste (a reader backend): an unreadable baseline
       // says nothing about whether the queue was already there.
-      if (after.queued > baseline.queued && (!this.backend?.readInputRow || baseline.inputReadable)) return this.submittedProof();
+      if (after.queued > baseline.queued && (!this.backend?.readInputRow || baseline.inputReadable) && this.queueGrowthIsOurs(baseline, after, signature)) return this.submittedProof();
       if (after.payload > baseline.payload) return this.submittedProof();
       // 4. Nothing new of ours anywhere: the paste was swallowed by a redraw.
       return "unproven";
@@ -13780,6 +13960,17 @@ export class Daemon extends EventEmitter {
     return null;
   }
 
+  /**
+   * #5068: queue growth counts as this delivery. For a reader that counts entries (muse): both counts known, exactly one
+   * entry more, and that last entry is this paste as shown in the box before the Enter — never a count alone, which a
+   * clipped queue later revealed whole, or another sender's entry, would also raise. Other readers: unchanged.
+   */
+  private queueGrowthIsOurs(baseline: PaneEvidence, after: PaneEvidence, signature: SubmissionSignature): boolean {
+    if (!after.queueCounted && !baseline.queueCounted) return true;
+    return baseline.queueKnown && after.queueKnown && after.queued === baseline.queued + 1
+      && after.queueTail !== null && signature.queueEntryIsOurs?.(after.queueTail) === true;
+  }
+
   private paneEvidence(pane: string, signature: SubmissionSignature): PaneEvidence {
     const input = this.inputRegion(pane);
     // A structural box reader vouches for the queue itself (InputBox.queued): a marker's words elsewhere on the pane —
@@ -13787,12 +13978,16 @@ export class Daemon extends EventEmitter {
     const marker = this.backend?.readInputRow ? null : this.backend?.getQueuedInputMarker?.();
     return {
       queued: this.backend?.readInputRow
-        ? (input?.queued ? 1 : 0)
+        ? (input?.queued ? input.queuedEntries ?? 1 : 0)
         : marker ? pane.split(/\r?\n/).filter(row => marker.test(row)).length : 0,
       payload: countOccurrences(pane.replace(/\s+/g, ""), signature.value),
       strandedInput: input != null && inputShowsPastedText(input.text, signature.value),
       collapsedPastes: input?.collapsedPastes ?? 0,
       inputReadable: input != null,
+      inputEmpty: input != null && input.text === "" && !input.collapsedPastes,
+      queueKnown: input?.queueKnown !== false,
+      queueCounted: input?.queueKnown !== undefined,
+      queueTail: input?.lastQueuedEntry ?? null,
       steerComposer: this.backend?.readSteerComposer?.(pane) ?? null,
       busyInputReachesTurn: this.busyInputReachesTurn(pane),
     };
@@ -16368,12 +16563,15 @@ export class Daemon extends EventEmitter {
                 this.claimAutoDialog(dialog);
               }
               this.noteRetrySafeSend(dialog);
-              for (const key of dialog.keys) {
+              for (const [keyIndex, key] of dialog.keys.entries()) {
                 this.startupAdmission?.();
                 // Before every key, synchronously: the lock wait, the capture and the gap after the previous key can
                 // each have seen a respawn, pause or stop.
                 if (!owned()) return false;
-                const keyScreen = this.nativePaneLifecycle ? await this.tmux!.capturePane() : answeredPane;
+                // M-4417 (Prism #5144): as in the runtime loop — the baseline first, then a fresh screen check at the key.
+                const proofKey = keyIndex === dialog.keys.length - 1 && !!dialog.answerConfirmed;
+                if (proofKey) { await this.takeAnswerBaseline(dialog, this.tmux!); if (!owned()) return false; }
+                const keyScreen = this.nativePaneLifecycle || proofKey ? await this.tmux!.capturePane() : answeredPane;
                 if (!owned() || !Daemon.dialogMatches(dialog, keyScreen)) return false;
                 if (key === "Up" || key === "Down" || key === "Enter" || key === "Escape" || key === "Right") {
                   if (!await (this.nativePaneLifecycle ? this.tmux!.sendSpecialKey(key, undefined, { kind: "dialog", screen: keyScreen }) : this.tmux!.sendSpecialKey(key))) return false;

@@ -508,11 +508,13 @@ describe("a room on the page", () => {
       fire(doc, "selectionchange"); await new Promise((r) => setTimeout(r, 200)); await settle(5);
       const pill = doc.querySelector(".quote-pop button") as any;
       expect(pill?.textContent).toBe(lang === "en" ? "Quote" : "引用");
-      expect((pg.root.querySelector(".hub-room-page #sendBtn") as any).disabled, "an empty box: Send off").toBe(true);
+      // M-4399: my @all question in this room still has answers waiting, so the empty box's button is Withdraw, not Send.
+      expect((pg.root.querySelector(".hub-room-page #sendBtn") as any).className, "an empty box: Withdraw, not Send").toContain("is-stop");
       pill.click(); await settle(10);
       expect((pg.root.querySelector(".hub-room-page #msgIn") as any).value).toBe(`> ${passage}\n`);
       // Fable on #4155: through the box's own typing path — the composer's state took the quote, so Send is on.
       expect((pg.root.querySelector(".hub-room-page #sendBtn") as any).disabled).toBe(false);
+      expect((pg.root.querySelector(".hub-room-page #sendBtn") as any).className).not.toContain("is-stop");
     } finally { restore(); }
   });
   it("M-3311 (2): no Quote in a room that is closed (archived)", async () => {
@@ -773,6 +775,42 @@ describe("a room on the page", () => {
       await new Promise((r) => setTimeout(r, 80)); await settle(4);
       expect(pg.document.querySelector(".hub-room-pins-dlg")).toBeNull();
       expect(msg.classList.contains("flash"), "revealed: flashed (the thread's reveal)").toBe(true);
+    } finally { restore(); }
+  });
+  it("M-4395: the Hub assistant's one-to-one — Pin in a message's menu, the 📌 counts it, Unpin from the list; mine only (PUT/DELETE on its room)", async () => {
+    const { pg, fx, restore } = await roomPage("room-assistant", "en", undefined, { features: PINS });
+    try {
+      const box = pg.root.querySelector(".hub-room-page textarea") as any;
+      box.value = "Where are this week's notes?"; fire(box, "input"); await settle(4);
+      fire(pg.root.querySelector(".hub-room-page #sendBtn") as any, "click");
+      await until(() => msgs(pg).some((m) => !m.classList.contains("status-line") && (m.textContent || "").includes("this week's notes") && m.getAttribute("data-key")));
+      const msg = msgs(pg).filter((m) => !m.classList.contains("status-line") && (m.textContent || "").includes("this week's notes")).at(-1);
+      expect(pg.root.querySelector(".hub-room-pins-btn"), "nothing pinned: no 📌").toBeNull();
+      fire((await menuOf(pg, msg)).find((b) => b.textContent === "Pin"), "click"); await settle(8);
+      expect(fx.pinCalls.map((c: any) => [c[0], c[1]])).toEqual([["PUT", "room-assistant"]]);
+      expect((pg.root.querySelector(".hub-room-pins-btn") as any)?.textContent).toBe("1");
+      fire(pg.root.querySelector(".hub-room-pins-btn") as any, "click"); await settle(4);
+      const dlg = pg.document.querySelector(".hub-room-pins-dlg") as any;
+      expect(dlg.querySelectorAll(".chat-pin")).toHaveLength(1);
+      fire(dlg.querySelector(".chat-pin-x"), "click"); await settle(8);
+      expect(fx.pinCalls.map((c: any) => c[0])).toEqual(["PUT", "DELETE"]);
+      expect(pg.root.querySelector(".hub-room-pins-btn")).toBeNull();
+    } finally { restore(); }
+  });
+  it("M-4395: an agent's one-to-one (an ask chat) — Pin in a message's menu, the 📌 counts it, Unpin from the list; on its own room", async () => {
+    const { pg, fx, restore } = await roomPage("room-helper", "en", undefined, { features: PINS });
+    try {
+      const msg = msgs(pg).filter((m) => !m.classList.contains("status-line")).at(-1);
+      expect(pg.root.querySelector(".hub-room-pins-btn"), "nothing pinned: no 📌").toBeNull();
+      fire((await menuOf(pg, msg)).find((b) => b.textContent === "Pin"), "click"); await settle(8);
+      expect(fx.pinCalls.map((c: any) => [c[0], c[1]])).toEqual([["PUT", "room-helper"]]);
+      expect((pg.root.querySelector(".hub-room-pins-btn") as any)?.textContent).toBe("1");
+      fire(pg.root.querySelector(".hub-room-pins-btn") as any, "click"); await settle(4);
+      const dlg = pg.document.querySelector(".hub-room-pins-dlg") as any;
+      expect(dlg.querySelectorAll(".chat-pin")).toHaveLength(1);
+      fire(dlg.querySelector(".chat-pin-x"), "click"); await settle(8);
+      expect(fx.pinCalls.map((c: any) => c[0])).toEqual(["PUT", "DELETE"]);
+      expect(pg.root.querySelector(".hub-room-pins-btn")).toBeNull();
     } finally { restore(); }
   });
   it("M-3340: a Hub without room-pins-v1 (an older one): no Pin, no 📌, and its pins are never asked for", async () => {

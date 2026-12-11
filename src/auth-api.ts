@@ -193,7 +193,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
   // Preact + htm (shared/vendor/vendor.json, byte-checked). Static code with no data, like signin.js; the panels that
   // need a session stay behind the gate under /ui/js/ and are reached only by a dynamic import.
   ...Object.fromEntries([
-    "app.js", "app-html.js", "app-i18n.js", "clock-text.js", "app-route.js", "app-nav.js", "app-ctx.js", "app-stream.js", "app-store.js",
+    "app.js", "app-html.js", "app-i18n.js", "clock-text.js", "prompt-words.js", "app-route.js", "app-nav.js", "app-ctx.js", "app-stream.js", "app-store.js",
     "model-observation.js", "app-shell.js", "app-session.js", "web-authorize.js", "device-roles.js", "app-needs.js", "app-install.js", "app-swipe.js", "text-undo.js", "composer-focus.js", "ui-confirm.js", "ui-dialog.js", "ui-menu.js", "ui-states.js", "ui-icons.js", "ui-toast.js",
     // #3822: the in-place "this tab is older than AgEnD — reload" prompt the Outlet and lazy panels show (static, no data).
     "stale-tab.js",
@@ -206,7 +206,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // history is read through the pane's own route and gate).
     "view-history.js",
     // alpha.2 (N1): the sidebar's one instance list, and View's roster read it shows to an anonymous reader.
-    "instance-nav.js", "view-roster-store.js",
+    "instance-nav.js", "view-roster-store.js", "reporting-tree.js",
     // #1523 N2: the instance view switch (Chat | View | Details), in Chat's, View's and Details' headers.
     "instance-switch.js", "chat-workspace-model.js", "chat-workspace-memory.js", "pane-geometry.js",
     // #1523 N3: every page's header tools (text size, usage), the usage dialog they open, and the read stream it shares with View.
@@ -214,7 +214,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // M-3443: the one info icon (ⓘ), used by the usage dialog and Settings.
     "info-tip.js",
     // M-4002: the usage rows' ⓘ that lists each login's agents (from the page's own status frame).
-    "usage-agents.js",
+    "usage-agents.js", "usage-window.js",
     // M-3492/M-3493: 最新's fade after scrolling, one behaviour for the Fleet chat and the Hub's threads.
     "jump-idle.js",
     // M-3166: a phone's ⋯ sheet on an agent's pages (Chat, View, Log, Details) — static code, no data.
@@ -225,6 +225,8 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     "app-prefs.js",
     // M-2738: the update line and its confirmation (static code; the update state is read behind the gate).
     "app-update.js",
+    // M-4381 PR2: a reload only when the page can't be trusted, keeping unsent text (static code and words; no data).
+    "page-reload.js",
     // M-3770 1.4: the update card — its line, answers, pre-flight words and Settings controls (static code; the card is read behind the gate).
     "update-card-ui.js",
     // #2726: the setup host's words and codes in both languages (static tables, no data), for the Setup wizard and Apply.
@@ -265,7 +267,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // with it from the fleet's /ui/js/preview-panel.js; the Hub never loads those.
     "preview-panel.js", "preview-panel-actions.js", "preview-versions.js", "preview-pages.js",
     // …and the chat's words (static tables), so the Hub draws the same thread in the same words.
-    "chat-strings.js", "chat-md-strings.js",
+    "chat-strings.js", "chat-md-strings.js", "page-share-strings.js",
     "preact.module.js", "preact-hooks.module.js", "htm.module.js",
     // #3008: the QR code of an authenticator's setup (qrcode-generator 2.0.4, MIT; shared/vendor/vendor.json, byte-checked).
     // Static code, no data — the secret is drawn by Settings behind the gate; loaded only when an app is being set up.

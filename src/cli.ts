@@ -22,6 +22,7 @@ import { Command, Option } from "commander";
 import { registerBuildInfoCommand } from "./build-provenance-cli.js";
 import { launchdServiceDomain } from "./launchd-service-domain.js";
 import { registerBugReportCommand } from "./bug-report-cli.js";
+import { registerAgentSecretCommand } from "./agent-secret-cli.js";
 import { basename, join, dirname, parse } from "node:path";
 import { SchedulerDb } from "./scheduler/db.js";
 import { Cron } from "croner";
@@ -78,6 +79,7 @@ import { FLEET_STOP_TIMEOUT_MS, stopDetachedOwner, systemdStopTimeoutMs, detache
 import { fleetServiceOwner } from "./fleet-service-owner.js";
 import { acquireFleetLock, isFleetStartCommandLine, readProcessCommandLine, releaseProcessFleetLock, setProcessFleetLock } from "./fleet-lock.js";
 import { limitFleetCoreDumps } from "./coredump-filter.js";
+import { loadYamlKeepingIds } from "./yaml-id-safe.js";
 import { SYSTEMD_RESTART_TIMEOUT_MS, getServicePath, getSystemServicePath, serviceDefinitionHome } from "./service-installer.js";
 import { withFsPlanLock } from "./service-plan.js";
 import {
@@ -91,7 +93,7 @@ import { DeliveryOutbox, deliveryStatusSelector, type DeliveryStatusSelector } f
 import { DeliveryStatusArgs } from "./outbound-schemas.js";
 import type { CpuProfile } from "./cpu-profile.js";
 import { requestCpuProfile } from "./profile-control.js";
-import { requestSettingsConfirmation, type SettingsInspection } from "./settings-control.js";
+import { confirmInspectedSettingsChange, requestSettingsConfirmation, type SettingsInspection } from "./settings-control.js";
 import { canonicalCliEntry, selfCommand } from "./cli-entry.js";
 import { DIRECT_FLEET_START_ENV, redirectsToService, serviceRunsHome, startedByServiceManager } from "./service-owner.js";
 import { handOff, shouldHandOff } from "./launchd-handoff.js";
@@ -448,6 +450,7 @@ program
 
 registerBugReportCommand(program, pkgVersion);
 registerBuildInfoCommand(program);
+registerAgentSecretCommand(program, DATA_DIR);
 
 function signalFleetReload(): void {
   const pidPath = join(DATA_DIR, "fleet.pid");
@@ -469,18 +472,23 @@ settingsCommand.command("confirm <id>").option("--yes", "Explicit noninteractive
     try {
       const inspected = await requestSettingsConfirmation(DATA_DIR, { action: "inspect", id }) as SettingsInspection;
       console.log([t("settings_confirm.source", settingsSourceLabel(inspected.pending_change.source)), t("settings_confirm.requester", inspected.pending_change.requested_by), ...inspected.pending_change.summary].join("\n"));
-      let confirmed = options.yes === true;
-      if (!confirmed) {
-        if (!process.stdin.isTTY) throw new Error(t("settings_confirm.cli_interactive"));
-        const { createInterface } = await import("node:readline/promises");
-        const input = createInterface({ input: process.stdin, output: process.stdout });
-        try { confirmed = (await input.question(t("settings_confirm.cli_question"))).trim().toLowerCase() === "y"; } finally { input.close(); }
+      let change = inspected.pending_change;
+      let declined = false;
+      if (change.state === "pending") {
+        let confirmed = options.yes === true;
+        if (!confirmed) {
+          if (!process.stdin.isTTY) throw new Error(t("settings_confirm.cli_interactive"));
+          const { createInterface } = await import("node:readline/promises");
+          const input = createInterface({ input: process.stdin, output: process.stdout });
+          try { confirmed = (await input.question(t("settings_confirm.cli_question"))).trim().toLowerCase() === "y"; } finally { input.close(); }
+        }
+        declined = !confirmed;
+        change = confirmed ? await confirmInspectedSettingsChange(DATA_DIR, inspected)
+          : (await requestSettingsConfirmation(DATA_DIR, { action: "reject", ticket: inspected.ticket })).pending_change;
       }
-      const result = await requestSettingsConfirmation(DATA_DIR, { action: confirmed ? "confirm" : "reject", ticket: inspected.ticket });
-      console.log(settingsOutcomeText(result.pending_change));
-      // S-35: the reason a confirmed change failed, on its own line.
-      if (result.pending_change.outcome?.detail) console.log(`  ${result.pending_change.outcome.detail}`);
-      if (result.pending_change.state !== "applied" && confirmed) process.exitCode = 1;
+      console.log(settingsOutcomeText(change));
+      if (change.outcome?.detail) console.log(`  ${change.outcome.detail}`);
+      if (change.state !== "applied" && !declined) process.exitCode = 1;
     } catch (err) { console.error((err as Error).message); process.exitCode = 1; }
   });
 settingsCommand.command("reject <id>").description("Reject a pending Settings change on this host").action(async (id: string) => {
@@ -1142,8 +1150,7 @@ backend
     const fleetYamlPath = join(DATA_DIR, "fleet.yaml");
     if (existsSync(fleetYamlPath)) {
       try {
-        const yaml = await import("js-yaml");
-        yaml.default.load(readFileSync(fleetYamlPath, "utf-8"));
+        loadYamlKeepingIds(readFileSync(fleetYamlPath, "utf-8"));
         ok(`fleet.yaml${" ".repeat(10)} valid syntax`);
       } catch (e) {
         fail(`fleet.yaml${" ".repeat(10)} parse error: ${(e as Error).message?.split("\n")[0]}`);
@@ -1232,8 +1239,7 @@ backend
     // working_directory existence
     if (existsSync(fleetYamlPath)) {
       try {
-        const yaml = await import("js-yaml");
-        const fleet = yaml.default.load(readFileSync(fleetYamlPath, "utf-8")) as any;
+        const fleet = loadYamlKeepingIds(readFileSync(fleetYamlPath, "utf-8")) as any;
         if (fleet?.instances) {
           let missing = 0;
           for (const [name, cfg] of Object.entries(fleet.instances) as [string, any][]) {
@@ -1322,14 +1328,13 @@ program
 async function doctorMcp(): Promise<void> {
   const { execSync } = await import("node:child_process");
   const net = await import("node:net");
-  const yaml = await import("js-yaml");
 
   const fleetYamlPath = join(DATA_DIR, "fleet.yaml");
   if (!existsSync(fleetYamlPath)) {
     console.error("  fleet.yaml not found at " + fleetYamlPath);
     process.exit(1);
   }
-  const fleet = yaml.default.load(readFileSync(fleetYamlPath, "utf-8")) as any;
+  const fleet = loadYamlKeepingIds(readFileSync(fleetYamlPath, "utf-8")) as any;
   const instances: Record<string, any> = fleet?.instances ?? {};
   const names = Object.keys(instances);
 
@@ -3253,7 +3258,7 @@ program
     if (opts.connections) {
       // #2233: the Windows installer's question — did the setup page make a web-only fleet? Parsed, never grepped.
       let count: number | null = null;
-      try { count = configuredConnectionCount(yaml.load(readFileSync(FLEET_CONFIG_PATH, "utf-8"))); } catch { count = null; }
+      try { count = configuredConnectionCount(loadYamlKeepingIds(readFileSync(FLEET_CONFIG_PATH, "utf-8"))); } catch { count = null; }
       console.log(`CONNECTIONS=${count ?? "unknown"}`);
       if (count === null) process.exit(1);
       return;
@@ -3268,7 +3273,7 @@ program
       console.log(`\n${label} ${dim(path)}`);
       if (!existsSync(path)) { console.log(`  ${dim("(not found — skipped)")}`); return; }
       let parsed: unknown;
-      try { parsed = yaml.load(readFileSync(path, "utf-8")); }
+      try { parsed = path === FLEET_CONFIG_PATH ? loadYamlKeepingIds(readFileSync(path, "utf-8")) : yaml.load(readFileSync(path, "utf-8")); }
       catch (e) { totalErrors++; console.log(`  ${red("✗")} YAML parse error: ${(e as Error).message}`); return; }
       const r = validator(parsed);
       for (const err of r.errors) { totalErrors++; console.log(`  ${red("✗")} ${err.path ? dim(err.path + ": ") : ""}${err.message}`); }
@@ -3710,7 +3715,7 @@ async function listInstanceNames(config: import("./types.js").FleetConfig): Prom
 
 async function lsAction(opts: { json?: boolean; namesOnly?: boolean; resources?: boolean; running?: boolean; team?: string; backend?: string; display?: boolean }): Promise<void> {
     const yaml = (await import("js-yaml")).default;
-    const config = (yaml.load(readFileSync(FLEET_CONFIG_PATH, "utf-8")) ?? {}) as import("./types.js").FleetConfig;
+    const config = (loadYamlKeepingIds(readFileSync(FLEET_CONFIG_PATH, "utf-8")) ?? {}) as import("./types.js").FleetConfig;
     // A fleet.yaml without an `instances:` section is an empty fleet (as `agend doctor` and the fleet read it), not a crash.
     if (!config.instances || typeof config.instances !== "object") config.instances = {};
     const names = Object.keys(config.instances);
@@ -4349,8 +4354,7 @@ program
   .description("Attach to an instance's tmux window. Accepts display name, instance name, row number from ls, or a substring. No argument: interactive picker.")
   .argument("[name]", "Instance name, display name, row number, or substring (omit for interactive picker)")
   .action(async (query: string | undefined) => {
-    const yaml = (await import("js-yaml")).default;
-    const config = yaml.load(readFileSync(FLEET_CONFIG_PATH, "utf-8")) as import("./types.js").FleetConfig;
+    const config = loadYamlKeepingIds(readFileSync(FLEET_CONFIG_PATH, "utf-8")) as import("./types.js").FleetConfig;
     const name = await resolveInstance(query, config);
     const status = getInstanceStatusStandalone(name);
 

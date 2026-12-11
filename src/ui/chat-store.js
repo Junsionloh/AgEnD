@@ -9,6 +9,7 @@
 // navigation — it counts as use, as the old click did). Coming back to it reads nothing; the stream keeps it current.
 import "/assets/chat-render.js";
 import { createLiveAgentReplies } from "./chat-live-replies.js";
+import { promptRefusalText, showPromptResult } from "/assets/prompt-words.js";
 import { usageCreditsActions } from "./usage-credits-card.js";
 import { register } from "/assets/app-i18n.js";
 
@@ -25,6 +26,8 @@ const msgKeyOf = (m) => `${m.boot}-${m.id}`;
 const R = () => globalThis.AgendChatRender;
 /** M-3272: a page of older (or newer) messages, and the most a chat holds on screen. */
 const PAGE_SIZE = 100, SCREEN_MAX = 1000;
+/** M-4381: what a chat at its newest end holds — what a reload reads (openHistory's limit). */
+export const LIVE_HELD = 200;
 
 // #1823: this device's own votes on polls (set id → options), so a reload still marks them. A convenience only: the
 // server holds the ballot; storage may be missing or throw (private window), and then marks last for the page.
@@ -150,7 +153,28 @@ export function createChatStore(deps) {
   function noteServerClock(c) {
     if (c && typeof c.now === "number" && Number.isFinite(c.now)) s.clockSkew = c.now - Date.now();
   }
+  // M-4381 (#5157 review): the objects of the last catch-up taken as one `messages`; the stream hands each to `message`
+  // listeners after it, and those copies are this store's already.
+  let batch = new WeakSet();
   function ingest(m, extra) {
+    if (batch.has(m)) return;                          // M-4381: this catch-up's message, taken already as one `messages`
+    const touched = new Map();
+    take(m, extra, touched);
+    settle(touched);
+  }
+  /**
+   * M-4381: a catch-up's messages at once: each is taken as ingest() takes it, and each chat they touched is drawn (and
+   * announced) once, after the last of them — not once per message (a hundred redraws of the chat on screen).
+   */
+  function ingestMany(list, extra) {
+    batch = new WeakSet(Array.isArray(list) ? list.filter((m) => m && typeof m === "object") : []);
+    if (!Array.isArray(list)) return;
+    const touched = new Map();
+    for (const m of list) take(m, extra, touched);
+    settle(touched);
+  }
+  /** One message into its chat; `touched`: instance → { changed, replied (the sender to announce) }. */
+  function take(m, extra, touched) {
     if (!m || typeof m.instance !== "string") return;
     liveReplies.message(m, extra);
     // M-3272: scrolled back past what was unloaded at the newest end — the live message waits (the next page down, or
@@ -160,10 +184,21 @@ export function createChatStore(deps) {
     const before = s.msgs[m.instance];
     s.msgs[m.instance] = R().mergeMessages(before, [m], capOf(m.instance));
     if (paging && (before || []).length >= capOf(m.instance)) paging.olderMore = true;          // the oldest went: older ones exist
+    const t = touched.get(m.instance) || { changed: false, replied: null };
+    touched.set(m.instance, t);
     // The live copy of a message this page sent carries its clientId: its pending bubble goes in this same redraw.
-    if (settleOutgoing(m.instance, m.role === "user" ? m.clientId : undefined) && s.msgs[m.instance] === before) changed(m.instance, "msgs");
-    if (m.instance === s.current && s.msgs[m.instance] !== before && m.role !== "status" && !isUser(m, m.instance) && (s.msgs[m.instance] || []).length > (before || []).length) deps.announce(tf("chat.a11yReplied", m.sender));
-    if (s.msgs[m.instance] !== before) changed(m.instance, "msgs");
+    if (settleOutgoing(m.instance, m.role === "user" ? m.clientId : undefined) && s.msgs[m.instance] === before) t.changed = true;
+    // A new reply is a row this chat did not hold and now does (#5135 review: at the cap a new row evicts an old one, so the
+    // count stays flat — counting rows went silent once a chat held its first LIVE_HELD).
+    const same = (x) => x && x.boot === m.boot && x.id === m.id;
+    if (m.instance === s.current && s.msgs[m.instance] !== before && m.role !== "status" && !isUser(m, m.instance) && !(before || []).some(same) && (s.msgs[m.instance] || []).some(same)) t.replied = m.sender;
+    if (s.msgs[m.instance] !== before) t.changed = true;
+  }
+  function settle(touched) {
+    for (const [instance, t] of touched) {
+      if (t.replied !== null) deps.announce(tf("chat.a11yReplied", t.replied));
+      if (t.changed) changed(instance, "msgs");
+    }
   }
   function applyDeliveries(list) {
     if (!Array.isArray(list)) return;
@@ -237,7 +272,7 @@ export function createChatStore(deps) {
     // only what arrived while the read was out (the live stream) is kept beside it — exactly what a reload would show.
     const stale = s.gapped.has(name) ? new Set((s.msgs[name] || []).map(msgKeyOf)) : null;
     try {
-      const r = await api("GET", `/ui/history?instance=${encodeURIComponent(name)}&limit=200`, undefined, signal);
+      const r = await api("GET", `/ui/history?instance=${encodeURIComponent(name)}&limit=${LIVE_HELD}`, undefined, signal);
       if (!current()) return false;
       if (signal?.aborted) { s.historyRead.delete(name); return false; }
       if (!r || !Array.isArray(r.messages)) { s.historyRead.delete(name); return true; }
@@ -259,18 +294,19 @@ export function createChatStore(deps) {
   }
 
   // ── Prompts the fleet has open (hang / clean exit / interactive input): the same buttons the platform shows.
+  const endedPrompts = new Set();
   function onPrompt(p) {
-    if (!p || typeof p.nonce !== "string") return;
+    if (!p || typeof p.nonce !== "string" || endedPrompts.has(p.nonce)) return;
     const had = s.prompts[p.nonce];
     const fresh = !had;
     // A prompt already held (being answered, or claimed from Needs you) keeps its busy/answered state: a repeat of it
     // only refreshes its text and buttons (#1463 review).
     if (!had) s.prompts[p.nonce] = { ...p, resolved: false, busy: false };
-    else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, view: p.view, expiresAt: p.expiresAt });
+    else if (!had.resolved) Object.assign(had, p);
     // #4936 review: its chat redraws whenever the prompt changed — also in the moment a chat is drawn but not yet counted as
     // shown (store.show runs in an effect, after the first render). A chat elsewhere also gets the toast.
     if (fresh || !had.resolved) changed(p.instance);
-    if (fresh && !shown().has(p.instance)) deps.toast(tf("chat.promptFor", p.instance, p.text), false);
+    if (fresh && p.kind !== "status" && !shown().has(p.instance)) deps.toast(tf("chat.promptFor", p.instance, p.text), false);
   }
   /** The open prompts, on every stream (re)connect and with every poll: a prompt answered or expired while this page
    *  was not listening is caught up here, and no timer ever re-reads anything. */
@@ -278,16 +314,29 @@ export function createChatStore(deps) {
     if (!Array.isArray(list)) return;
     const open = new Set(list.map(p => p.nonce));
     for (const p of list) {
+      if (endedPrompts.has(p.nonce)) continue;
       const had = s.prompts[p.nonce];
       if (!had) s.prompts[p.nonce] = { ...p, resolved: false, busy: false };
-      else if (!had.resolved) Object.assign(had, { text: p.text, links: p.links, actions: p.actions, view: p.view, expiresAt: p.expiresAt });
+      else if (!had.resolved) Object.assign(had, p);
     }
-    for (const n of Object.keys(s.prompts)) if (!s.prompts[n].resolved && !open.has(n)) s.prompts[n].resolved = true;
+    for (const n of Object.keys(s.prompts)) if (!s.prompts[n].resolved && !open.has(n)) {
+      if (s.prompts[n].kind) delete s.prompts[n];
+      else s.prompts[n].resolved = true;
+    }
     changed(null);
   }
   function resolvePrompt(d) {
+    if (d?.webPrompt && typeof d.nonce === "string") {
+      endedPrompts.add(d.nonce);
+      if (endedPrompts.size > 1024) endedPrompts.delete(endedPrompts.values().next().value);
+    }
     const p = d && s.prompts[d.nonce];
     if (!p) return;
+    if (p.kind) {
+      delete s.prompts[d.nonce];
+      changed(p.instance);
+      return;
+    }
     p.resolved = true; p.busy = false;
     if (d.outcome) p.outcome = d.outcome;
     deps.setTimeout(() => { if (s.prompts[d.nonce] === p) { delete s.prompts[d.nonce]; changed(p.instance); } }, 60000);
@@ -295,7 +344,7 @@ export function createChatStore(deps) {
   }
   /** `text`: #2675 — the typed answer, for an action the prompt shows a text box for. */
   async function answerPrompt(p, action, text) {
-    if (p.busy || p.resolved) return;
+    if (p.busy || p.resolved || p.kind === "status") return;
     const confirmation = (p.view && p.view.kind === "usage-credits" ? usageCreditsActions(p.view, p.actions) : p.actions)?.find(a => a.id === action)?.confirmation;
     p.busy = true; p.confirming = !!confirmation; p.answerAction = action; changed(p.instance);
     if (confirmation) {
@@ -309,28 +358,33 @@ export function createChatStore(deps) {
     let r;
     try { r = await api("POST", "/ui/prompt", { instance: p.instance, nonce: p.nonce, action, ...(text !== undefined ? { text } : {}) }); }
     catch (err) { r = { error: err && err.message ? err.message : t("chat.disconnected") }; }
-    if (r && r.answered) return;   // the outcome arrives as prompt_resolved
+    if (showPromptResult(r?.completion, deps.toast)) {
+      resolvePrompt({ webPrompt: true, nonce: p.nonce });
+      return;
+    }
+    if (r && r.answered) return;   // a scoped outcome also arrives as prompt_resolved
     const latest = s.prompts[p.nonce];
     for (const q of latest && latest !== p ? [p, latest] : [p]) { q.busy = false; if (r && r.gone) q.resolved = true; }
+    if (r?.gone && (latest ?? p).kind) delete s.prompts[p.nonce];
     changed(p.instance);
-    deps.toast(r && r.error ? r.error : t("chat.disconnected"), false);
+    deps.toast(r?.reason || p.kind ? promptRefusalText(r?.reason) : r?.error || t("chat.disconnected"), false);
   }
   /**
    * Answer a prompt known only by its nonce (Needs you, #1386): the page's one claim on it. A prompt this store does not
    * hold yet is entered now, busy, so the chat, a second click and a later hydration all see the same claim; the next
    * prompts list or prompt_resolved settles it, as for any prompt.
    */
-  function answerByNonce(item, action) {
+  function answerByNonce(item, action, text) {
     if (!item || typeof item.nonce !== "string") return Promise.resolve();
     let p = s.prompts[item.nonce];
-    if (!p) p = s.prompts[item.nonce] = { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], ...(item.view ? { view: item.view } : {}), resolved: false, busy: false };
-    return answerPrompt(p, action);
+    if (!p) p = s.prompts[item.nonce] = item.prompt ? { ...item.prompt, resolved: false, busy: false } : { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], ...(item.view ? { view: item.view } : {}), resolved: false, busy: false };
+    return answerPrompt(p, action, text);
   }
   /** A claim taken elsewhere before this store existed (Needs you, before Chat booted): held here from now on. */
   function holdPrompt(item, confirming = false, answerAction) {
     if (!item || typeof item.nonce !== "string") return;
     let p = s.prompts[item.nonce];
-    if (!p) p = s.prompts[item.nonce] = { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], resolved: false, busy: false };
+    if (!p) p = s.prompts[item.nonce] = item.prompt ? { ...item.prompt, resolved: false, busy: false } : { instance: item.instance, nonce: item.nonce, text: item.text || item.detail || "", actions: item.actions || [], resolved: false, busy: false };
     if (!p.resolved) { p.busy = true; p.confirming = confirming; p.answerAction = answerAction; changed(p.instance); }
   }
   /** That claim's answer was refused: the prompt can be answered again (unless it was settled meanwhile). */
@@ -591,6 +645,49 @@ export function createChatStore(deps) {
   const isPasted = (f) => pastedTexts.has(f);
   /** Typing stays local. */
   function setDraft(target, value) { editDraft(target); s.drafts[target] = value; }
+  // M-4381 PR2: what a reload would lose. Text: a draft, or a message not sent yet (queued, failed). Files: ones attached,
+  // or riding on a message not sent yet. Sending: a message out and not answered (#5160 review: its text is in no draft
+  // until it is — a reload waits for it).
+  function unsentWork() {
+    let text = false, sending = false;
+    const fileItems = [];
+    for (const v of Object.values(s.drafts)) if (typeof v === "string" && v.trim()) text = true;
+    for (const v of Object.values(s.pendingFiles)) if (Array.isArray(v)) fileItems.push(...v);
+    for (const list of Object.values(s.outgoing)) for (const e of list || []) {
+      const st = e.outgoing?.state;
+      if (st === "sent") continue;
+      if (st === "sending") sending = true; else text = true;
+      if (e.files?.length) fileItems.push(...e.files);
+    }
+    return { text, files: fileItems.length, fileItems, sending };
+  }
+  /** M-4381 PR2: each chat's text to keep across a reload: its draft, after any message not sent yet (as put back). */
+  function keptDrafts() {
+    const out = {};
+    for (const name of new Set([...Object.keys(s.drafts), ...Object.keys(s.outgoing)])) {
+      const unsentTexts = (s.outgoing[name] || []).filter((e) => e.outgoing?.state === "queued" || e.outgoing?.state === "failed").map((e) => e.text).filter(Boolean);
+      const text = [...unsentTexts, s.drafts[name] || ""].filter((x) => x && x.trim()).join("\n");
+      if (text) out[name] = text;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  /**
+   * M-4381 PR2: this store as page-reload.js's source. #5160 leader: kept for this sign-in only — the page knows no person,
+   * only its session's handle (new at every sign-in), so the text comes back after a plain reload in the same session,
+   * never after another sign-in; no handle, nothing kept.
+   */
+  function draftSource(auth = () => globalThis.AgendAuth) {
+    return { id: "chat", save: () => keptDrafts(), restore: (kept) => restoreDrafts(kept), unsent: () => unsentWork(),
+      who: async () => { const h = await auth()?.sessionHandle?.(); return typeof h === "string" && h ? `fleet-session:${h}` : null; } };
+  }
+  /** M-4381 PR2: the text a reload kept, back in its chats (never over something typed since). */
+  function restoreDrafts(kept) {
+    if (!kept || typeof kept !== "object") return;
+    for (const [name, text] of Object.entries(kept)) {
+      if (typeof text !== "string" || !text || (s.drafts[name] || "").trim()) continue;
+      s.drafts[name] = text; changed(name);
+    }
+  }
   /** #3637: one page-local, compare-and-clear ticket. No outgoing requests or persistent storage. */
   function captureDraft(name) {
     const ticket = { name, version: draftVersions.get(name) || 0, reply: s.replies[name],
@@ -648,18 +745,26 @@ export function createChatStore(deps) {
    * #2272: the quoted message, drawn for a jump: in what this chat holds, or after reading the longest history the
    * server keeps for it (the newest 500). false: no longer kept.
    */
-  async function findQuoted(name, key) {
+  async function findQuoted(name, key, own) {
     const has = () => (s.msgs[name] || []).some(m => `${m.boot}-${m.id}` === key);
     if (has()) return true;
+    // #5135 review: this lookup owns a hold on the live 500 from its read — a guest's or a read-only page has no archive to
+    // fall back on, so what the read brought must stay to be shown, whatever the reader scrolls or the thread redraws
+    // meanwhile. `own`: the caller's token — it keeps the hold past the lookup until it settles it (quoteSettled, at the
+    // reveal); without one, the hold ends with the lookup. Its own merge keeps the full window regardless.
+    const token = own || {};
+    holdQuote(name, token);
     try {
       if (!s.paging[name]?.detached) {
         const r = await api("GET", `/ui/history?instance=${encodeURIComponent(name)}&limit=500`);
-        if (r && Array.isArray(r.messages)) { s.msgs[name] = R().mergeMessages(s.msgs[name], r.messages, capOf(name)); settleOutgoing(name); changed(name, "msgs"); }
+        if (r && Array.isArray(r.messages)) { s.msgs[name] = R().mergeMessages(s.msgs[name], r.messages, Math.max(capOf(name), 500)); settleOutgoing(name); changed(name, "msgs"); }
       }
       // M-3272: past the newest 500 — the archive's page around it (a search or pin jump to an older message).
       if (!has()) await loadAround(name, key);
     } catch { /* the jump says it is not there */ }
-    return has();
+    const found = has();
+    if (!found || !own) quoteSettled(name, token, false);
+    return found;
   }
 
   // ── M-3272: scroll-back. Older pages come only when the reader reaches the very top (loadOlder, no prefetch); at most
@@ -678,8 +783,35 @@ export function createChatStore(deps) {
   const genOf = (name) => pageGen.get(name) ?? 0;
   const bumpGen = (name) => { pageGen.set(name, genOf(name) + 1); return genOf(name); };
   const stale = (name, gen, p) => genOf(name) !== gen || s.paging[name] !== p;
-  /** How many messages a chat holds: the live 500, or SCREEN_MAX once the reader has paged back. */
-  function capOf(name) { return s.paging[name]?.olderMore !== undefined || s.paging[name]?.detached ? SCREEN_MAX : 500; }
+  /**
+   * How many messages a chat holds: SCREEN_MAX once the reader has paged back; while they read up the live chat, 500;
+   * else what a reload reads (LIVE_HELD). M-4381: a chat left open on a busy agent filled to 500 and stayed there (F5
+   * starts from 200), and every redraw of it cost two and a half times as much — typing lagged until F5. At the newest
+   * end the oldest go as new ones come, as a reload would have them; reaching the top reads them again (loadOlder).
+   */
+  function capOf(name) {
+    if (s.paging[name]?.olderMore !== undefined || s.paging[name]?.detached) return SCREEN_MAX;
+    return readingUp.has(name) || quoteHolds.has(name) ? 500 : LIVE_HELD;
+  }
+  /** M-4381: the chats whose reader is scrolled up from the newest (the thread says so as it reports its Jump pill). */
+  const readingUp = new Set();
+  function setReadingUp(name, up) { if (up) readingUp.add(name); else readingUp.delete(name); }
+  /**
+   * #5135 review: each quote lookup's own hold on the live 500 (name → the lookups' tokens), from its read until its quote
+   * is shown or given up. Scrolling and redraws never touch it; a token releases only its own hold.
+   */
+  const quoteHolds = new Map();
+  function holdQuote(name, token) {
+    const held = quoteHolds.get(name) || new Set();
+    held.add(token); quoteHolds.set(name, held);
+  }
+  /** A lookup's quote was shown (`shown`: the reader is up there now — the scroll state holds from here) or given up. */
+  function quoteSettled(name, token, shown) {
+    if (shown) readingUp.add(name);
+    const held = quoteHolds.get(name);
+    if (!held || !token || !held.delete(token)) return;
+    if (!held.size) quoteHolds.delete(name);
+  }
   const keyOfRow = (m) => `${m.boot}-${m.id}`;
   /** The reader is at the very top: the PAGE_SIZE messages before the oldest held. False: none (more), or busy. */
   async function loadOlder(name) {
@@ -868,6 +1000,7 @@ export function createChatStore(deps) {
     stream.on("status", applyStatus);
     stream.on("activity", applyActivity);
     stream.on("message", ingest);
+    stream.on("messages", ingestMany);                                  // M-4381: a catch-up, one redraw per chat
     stream.on("agent_reply_live", liveReplies.receipt);
     stream.on("delivery", (d) => applyDeliveries([d]));
     stream.on("deliveries", applyDeliveries);
@@ -886,9 +1019,11 @@ export function createChatStore(deps) {
     subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
     rev: () => rev,
     setCurrent(name) { focused = null; s.current = name; },
+    setReadingUp, quoteSettled,
     show,
     onAgentReply: liveReplies.subscribe,
-    attach, applyStatus, applyActivity, ingest, applyDeliveries, openHistory, onGap,
+    unsentWork, keptDrafts, restoreDrafts, draftSource,
+    attach, applyStatus, applyActivity, ingest, ingestMany, applyDeliveries, openHistory, onGap,
     onPrompt, applyPrompts, resolvePrompt, answerPrompt, answerByNonce, holdPrompt, releasePrompt, promptsFor,
     applyReplyButtons, clickReplyButton, applySecretRequest, answerSecretRequest,
     uploadFile, send, retryOutgoing, resendMessage, canResend, deleteOutgoing, putBackOutgoing, threadRows, addFiles, removeFile, attachPastedText, fileBackAsText, isPasted, setDraft,

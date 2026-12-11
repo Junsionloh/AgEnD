@@ -1,3 +1,8 @@
+import { webPromptCompletion, webPromptDelivery, type WebPrompt, type WebPromptCompletion, type WebPromptViewer } from "./prompts/web.js";
+import { subTopicOf } from "./sub-topic.js";
+import type { NonceButtonEntry } from "./prompts/spec.js";
+import type { PromptReason } from "./prompts/reasons.js";
+import { mayPress } from "./prompts/audience.js";
 import { SCENE_LIBRARY_WIRE_BYTES, type SceneAssetLibrary, type SceneAssetSuites } from "./web-scene-asset-library.js";
 import type { SceneAssetMember } from "./scene-asset-suite.js";
 import { handleRequestContactApi, type RequestContactApiHost } from "./request-contact-api.js";
@@ -24,7 +29,7 @@ import { MachineSlotLimitError } from "./windows-agents.js";
 import { daemonTopicMode } from "./web-only-fleet.js";
 import { webHumanOrigin, type HumanOrigin, type WebSessionIdentity } from "./human-delivery-receipts.js";
 import { classifyWebPeer, confirmAfterBody, noAuthority, type HumanAuthority, type WebAuthorityResult, type WebPeer } from "./authority/web-authority.js";
-import { guestChatRefusal, guestCommandText, guestDeliveries, GUEST_PREF_MAX_BYTES, GUEST_SEARCHES, guestFrameData, guestHistory, guestMessages, guestOwnPrefs, guestPollBody, guestPrefs, guestRequestOf, guestSeesMessage, guestStatus, type GuestRequest } from "./web-guest-access.js";
+import { guestChatRefusal, guestCommandText, guestRecentDeliveries, GUEST_PREF_MAX_BYTES, GUEST_SEARCHES, guestFrameData, guestHistory, guestMessages, guestOwnPrefs, guestPollBody, guestPrefs, guestRequestOf, guestSeesMessage, guestStatus, type GuestRequest } from "./web-guest-access.js";
 import { withSpawnHoldReply } from "./spawn-hold-reply.js";
 import { binaryProbe } from "./binary-probe.js";
 import type { CachedImage } from "./web-images.js";
@@ -52,6 +57,7 @@ import type { WebAppearance } from "./web-appearance.js";
 import { gatewayRequestContext } from "./web-request-context.js";
 import type { WebUpdateHost } from "./web-update.js";
 import { crossInstanceVisibility } from "./cross-instance-notice.js";
+import { UPDATE_TRIAL_RETRY_SECONDS } from "./update-quiescence.js";
 import { permitWebContinuation } from "./web-continuation.js";
 import { HOST_CLI_PATHS, isRuntimeCliInstallPath } from "./settings-effect.js";
 import { hostUpdateAckError } from "./web-host-install.js";
@@ -95,7 +101,8 @@ import { PAGE_SHARE_LIMITS, htmlFences, htmlTitle } from "./page-share.js";
 import { attachmentDelivery, createPartFile, displayName, fileTooLargeText, INLINE_MIME, isFileId, MEDIA_RANGE_MAX, publicAttachment, removeQuietly, UPLOAD_LIMITS, UPLOAD_MAX_MS, UPLOAD_STALL_MS, UploadSniffer, uploadLimits, wellFormed, type ServedFile, type UploadEntry, type WebFileLedger } from "./web-upload.js";
 import { getAgendHome } from "./paths.js";
 import { workspaceChanges, workspaceFile, workspaceFileDiff, workspaceImage, workspaceList, workspaceRoot, WorkspaceError } from "./agent-workspace.js";
-import { AgentSecretError, SECRETS_DIR, agentSecretDeletedLine, agentSecretSavedLine, deleteAgentSecret, listAgentSecrets, saveAgentSecret } from "./agent-secrets.js";
+import { AgentSecretError, agentSecretDeletedLine, agentSecretSavedLine } from "./agent-secrets.js";
+import { agentSecretStore } from "./agent-secret-target.js";
 import { readReplyPreview, ReplyPreviewError } from "./reply-preview-files.js";
 import { REMOTE_PREVIEW_REFUSAL } from "./reply-preview-spec.js";
 import { resolveFollowSteps, type FollowStep } from "./workspace-follow.js";
@@ -108,7 +115,8 @@ import { updateAnswerLabel } from "./update-card.js";
 import { isUpdateFix, SERVICE_FIX_CONFIRM } from "./update-fix.js";
 import { commitTeamCreate, commitTeamUpdate } from "./outbound-handlers.js";
 import { parseMentionQuery, type MentionNames, type MentionQuery } from "./web-mentions.js";
-import { authorizeExplicitInstanceRemoval } from "./instance-removal.js";
+import { AgentProcessRunningError, authorizeExplicitInstanceRemoval, UncommittedWorktreeError, WorktreeInUseError } from "./instance-removal.js";
+import { worktreeChanges } from "./worktree-changes.js";
 import type { ExplicitInstanceRemoval } from "./instance-removal.js";
 import { measureSyncWork } from "./sync-work-attribution.js";
 import { resolveTz } from "./tz-utils.js";
@@ -318,8 +326,38 @@ const safeInstanceSegment = (name: string): boolean => /^[^\\/\x00]+$/.test(name
 /** #1920 phase 1b: the open streams that are a guest's, and whose — each event is projected for them (guestFrameData). */
 const streamGuests = new WeakMap<ServerResponse, GuestRequest>();
 const streamContactProjection = new WeakMap<ServerResponse, (event: string, data: unknown) => unknown>();
+function webPromptViewer(req: IncomingMessage, url: URL, ctx: WebApiContext): WebPromptViewer | undefined {
+  const auth = evaluateWebRequest(req as unknown as WebGateRequest, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
+  if (auth.kind !== "allow" || auth.via !== "session" || auth.session.tier !== "admin") return undefined;
+  return { actor: ctx.contactActor?.(req, url) ?? null };
+}
+
+function webPromptsFor(req: IncomingMessage, url: URL, ctx: WebApiContext): WebPrompt[] {
+  const viewer = webPromptViewer(req, url, ctx);
+  return viewer ? ctx.projectWebPrompts?.(viewer) ?? [] : [];
+}
+
+function webPromptNeeds(req: IncomingMessage, url: URL, ctx: WebApiContext, items: unknown[]): unknown[] {
+  const prompts = webPromptsFor(req, url, ctx);
+  const answerable = new Map(prompts.filter(p => p.kind === "answer").map(p => [p.nonce, p]));
+  const visible = items.flatMap(item => {
+    if (!item || typeof item !== "object") return [item];
+    const row = item as { type?: string; nonce?: string };
+    if (row.type !== "prompt") return [item];
+    const prompt = row.nonce && answerable.get(row.nonce);
+    if (!prompt) return [];
+    answerable.delete(prompt.nonce);
+    return [{ ...item, prompt }];
+  });
+  const additional = [...answerable.values(), ...prompts.filter(p => p.kind === "status")];
+  return [...visible, ...additional.map(p => ({
+    id: `prompt:${p.nonce}`, type: "prompt", reason: "web_prompt", instance: p.instance,
+    nonce: p.nonce, detail: "", since: p.since, prompt: p,
+  }))];
+}
+
 function contactNeedsFor(req: IncomingMessage, url: URL, ctx: WebApiContext, base: unknown[]): unknown[] {
-  base = projectRequestContextNeeds(req, url, ctx.requestContextControl, base);
+  base = webPromptNeeds(req, url, ctx, projectRequestContextNeeds(req, url, ctx.requestContextControl, base));
   const auth=evaluateWebRequest(req as unknown as WebGateRequest,url,ctx.webToken??null,ctx.webSessions,{touch:false});
   const admin=auth.kind==='allow'&&auth.via==='session'&&auth.session.tier==='admin';
   base=admin?base:base.filter(item=>!item||typeof item!=='object'||(item as {type?:string}).type!=='host');
@@ -464,7 +502,7 @@ export function broadcastSseEvent(
         continue;
       }
       const project = streamContactProjection.get(client);
-      const shown = project ? project(event, data) : data;
+      const shown = project ? project(event, data) : webPromptDelivery(data) ? undefined : data;
       if (shown !== undefined) client.write(shown === data ? payload : sseFrame(event, shown, id));
     } catch (err) {
       dead.push(client);
@@ -629,7 +667,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
    * `pending_reactions` meta a person's message carries — "[Recent reactions: …]" — and `consume`, called only once the
    * message was accepted (a failed delivery keeps them for the next one). As a platform message's (fleet-manager).
    */
-  pendingReactionsMeta?(instanceName: string): { meta: Record<string, string>; consume: () => void };
+  pendingReactionsMeta?(instanceName: string, content?: string): { meta: Record<string, string>; consume: () => void };
   getUiStatus(): unknown;
   /** S-351: the status changed — one coalesced frame to every stream (FleetManager.markStatusDirty); absent: emit it now. */
   markStatusDirty?(): void;
@@ -643,7 +681,8 @@ export interface WebApiContext extends ClaudeCredentialApi {
   publicPreviewForUi?(exposureId: string, dashboardOrigin: string): PublicPreviewForUi;
   emitSseEvent(event: string, data: unknown): void;
   /** M-4302 P2: an answer to an agent's ask for a secret, from the person asked (FleetManager.answerSecretRequest). */
-  answerSecretRequest?(id: string, actor: { adapterId: string; userId: string }, value: unknown): Promise<{ ok: true; name: string } | { refused: "gone" | "not_for_you" | "invalid_value" | "folder" | "write" }>;
+  agentSecretWritesHeld?(): boolean;
+  answerSecretRequest?(id: string, actor: { adapterId: string; userId: string }, value: unknown): Promise<{ ok: true; name: string } | { refused: "gone" | "not_for_you" | "invalid_value" | "folder" | "write" | "updating" }>;
   /** The web chat's recent messages (history + SSE replay); absent in contexts that have no chat. */
   readonly webChatHistory?: WebChatHistory;
   /** #2293: the global search index (null or absent: off — web.search.enabled false — or not started). */
@@ -692,6 +731,8 @@ export interface WebApiContext extends ClaudeCredentialApi {
   readonly officeActs?: Pick<OfficeActs, "live">;
   /** M-3293: an Office pat or feed for the instance's next real message (FleetManager.officeTell); whether it was stored. */
   officeTell?(instance: string, person: string, kind: "pat" | "feed"): boolean;
+  /** M-4350 PR 2: the sub-topic lifecycle (sub-topic-controller.ts). */
+  subTopics?(): import("./sub-topic-controller.js").SubTopicController;
   /** #2636: Office share links (office-share-service.ts): the open ones, making and ending one. */
   readonly officeShares?: {
     enabled(): boolean;
@@ -735,7 +776,8 @@ export interface WebApiContext extends ClaudeCredentialApi {
   startInstance(name: string, config: unknown, topicMode: boolean, kind?: "fleet-topic" | "classic", resumePaused?: boolean): Promise<void>;
   stopInstance(name: string): Promise<{ backgroundWorkEnded: boolean }>;
   /** The fleet prompts open on the dashboard (web track C4); absent: none are offered. */
-  listWebPrompts?(): unknown[];
+  projectWebPrompts?(viewer: WebPromptViewer): WebPrompt[];
+  projectWebPrompt?(entry: NonceButtonEntry, viewer: WebPromptViewer, ending?: boolean): WebPrompt | undefined;
   /** #1386: everything waiting on the person, every world (the web is global). */
   needsYouItems?(): unknown[];
   /** #1389: the org chart's structure (fleet.yaml's teams, General, descriptions, thread links); absent: an empty chart. */
@@ -774,7 +816,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
   decideOwnerQuestion?(id: string, decision: "allow" | "decline", currentActor: () => import("./contact-auth-types.js").ContactPerson | null): boolean;
   closeHubHeld?(id: string, actor: import("./contact-auth-types.js").ContactPerson): Promise<{ status: number; code: string }>;
   /** M-4097 P3: save P2's rendered first-policy choice (`id` + level) for a verified administrator, re-read at the save. */
-  saveHubPolicyChoice?(agent: string, id: string, level: 1 | 2 | 3, actor: () => import("./contact-auth-types.js").ContactPerson | null): Promise<{ status: number; code: string }>;
+  saveHubPolicyChoice?(agent: string, id: string, level: 1 | 2 | 3, actor: () => import("./contact-auth-types.js").ContactPerson | null): Promise<{ status: number; code: string; text?: string }>;
   retryHubHeld?(id: string): { status: number; code: string };
   /** alpha.2 (M-2300): agents' requests waiting for a web-only fleet's verified owner; null: not that owner. */
   webAgentProposals?(req: IncomingMessage): import("./settings-confirmation.js").SettingsPendingView[] | null;
@@ -801,9 +843,9 @@ export interface WebApiContext extends ClaudeCredentialApi {
   /** Answer one of them, exactly as a click on its platform button would. */
   /** `text`: #2675 — the typed answer, for the one action the page shows a text box for. */
   hubPolicyAdminActor?(req: IncomingMessage, url: URL): import("./contact-auth-types.js").ContactPerson | null;
-  webPromptNeedsPolicyActor?(nonce: string): boolean;
-  webPromptNeedsHuman?(nonce: string): boolean;
-  clickWebPrompt?(instance: string, nonce: string, action: string, text?: string, humanSession?: boolean, verifiedActor?: () => import("./contact-auth-types.js").ContactPerson | null): Promise<{ status: number; error?: string }>;
+  webPromptNeedsPolicyActor?(instance: string, nonce: string): boolean;
+  webPromptNeedsHuman?(instance: string, nonce: string): boolean;
+  clickWebPrompt?(instance: string, nonce: string, action: string, text?: string, humanSession?: boolean, verifiedActor?: () => import("./contact-auth-types.js").ContactPerson | null, displayName?: string, readViewer?: () => WebPromptViewer | undefined): Promise<{ status: number; error?: string; reason?: PromptReason; completion?: WebPromptCompletion }>;
   /** #1266: a click on an agent reply's button. */
   clickWebReplyButton?(instance: string, id: string, index: number, voter?: { key: string; userId: string; name: string; guest?: true; authority?: HumanAuthority; identity?: WebSessionIdentity; sessionHandle?: string }): Promise<{ status: number; error?: string; options?: number[] }>;
   /** Interrupt the current reply and drop what was queued for it; false when the instance is not running. */
@@ -821,9 +863,12 @@ export interface WebApiContext extends ClaudeCredentialApi {
    * attribution baked in. Null when the owner control has not started.
    * The door route (POST /mcp/fleet) is its only caller.
    */
-  museDoorService?(via: { user: string; userId: string; source: string; authorityCurrent?: () => boolean }): Promise<import("./connect/protocol.js").OwnerAppService | null>;
+  /** M-4357: the token's own service (one per live token), so a retry reaches the send it repeats. */
+  museDoorService?(tokenId: string, liveTokenIds: () => ReadonlySet<string>, via: { user: string; userId: string; source: string; authorityCurrent?: () => boolean }): Promise<import("./connect/protocol.js").OwnerAppService | null>;
   /** M-4320 (#5053): the bound owner is still an administrator of the token's own chat. */
   museDoorOwnerCurrent?(userId: string, adapterId: string): boolean;
+  /** M-4349: the door's start_agent (FleetManager.museDoorStartAgent). */
+  museDoorStartAgent?(tokenId: string, person: string, via: { user: string; userId: string; source: string }, args: unknown, current: () => boolean): Promise<unknown>;
   /** M-4320 (#5053): the fleet's actual General instance for the door's agent-less default. */
   museDoorDefaultAgent?(): string | null;
   /** Human-readable model string (aligned with /ctx). */
@@ -2944,7 +2989,7 @@ export function handleWebRequest(
       const refused = () => {
         if (res.destroyed) return;
         res.setHeader("WWW-Authenticate", `Bearer realm="fleet-muse-door"`);
-        json(res, 401, { error: "invalid_token", message: "Register a Muse token in Settings." });
+        json(res, 401, { error: "invalid_token", message: "Create a new token in Settings › Access & security › Personal assistant." });
       };
       if (!checkMuseDoorCall(tokens, bearer, link, bindingOk)) { refused(); return; }
       let message: unknown;
@@ -2956,10 +3001,23 @@ export function handleWebRequest(
       }
       const record = checkMuseDoorCall(tokens, bearer, link, bindingOk);
       if (!record || !bearer) { refused(); return; }
-      const service = await ctx.museDoorService!(museDoorVia(record, tokens, bearer, bindingOk));
+      // M-4357: this request's authority, re-read live: after the wait for the service, before and after the call,
+      // and inside a send's handoff. The live token ids are read when the service cache changes, not before the wait.
+      const authorized = () => checkMuseDoorCall(tokens, bearer, link, bindingOk)?.id === record.id;
+      const liveIds = () => new Set(tokens.list().filter(t => t.revokedAt === null).map(t => t.id));
+      const via = museDoorVia(record, tokens, bearer, bindingOk);
+      const service = await ctx.museDoorService!(record.id, liveIds, via);
       if (res.destroyed) return;
+      if (!authorized()) { refused(); return; }
       if (!service) { json(res, 503, { error: "muse_door_unavailable" }); return; }
-      const answer = await answerMuseDoor(service, { record }, message, ctx.museDoorDefaultAgent?.() ?? MUSE_DOOR_DEFAULT_AGENT);
+      // M-4378: any door request that gets this far (tools/list included) shows in Settings as the token's last use —
+      // after the last authority check and a usable service, so a request refused after its waits records nothing.
+      // Throttled in markUsed; a failed write never stops the request.
+      try { tokens.markUsed(record.id); } catch { /* the token file could not be written: the request goes on */ }
+      const startAgent = ctx.museDoorStartAgent
+        ? (args: unknown, current: () => boolean) => ctx.museDoorStartAgent!(record.id, record.personLabel, { user: via.user, userId: via.userId, source: via.source }, args, current)
+        : undefined;
+      const answer = await answerMuseDoor(service, { record, current: authorized, startAgent }, message, ctx.museDoorDefaultAgent?.() ?? MUSE_DOOR_DEFAULT_AGENT);
       if (res.destroyed) return;
       if (!answer) { res.writeHead(202); res.end(); return; }
       json(res, 200, answer);
@@ -3288,7 +3346,7 @@ export function handleWebRequest(
       ...ticks.ticks,
       tickCursor: history ? history.tickCursor() : null,
       // And the fleet prompts open on the dashboard (C4): prompt events are stream-only too.
-      prompts: ctx.listWebPrompts?.() ?? [],
+      prompts: webPromptsFor(req, url, ctx),
       // #1386: "Needs you" rides the passive channels only — no endpoint of its own to poll. Over the public link,
       // without the task board's hidden cards (#2306 review).
       needs: visibleNeeds(ctx, linkRestricted(req, url, ctx), contactNeedsFor(req, url, ctx, ctx.needsYouItems?.() ?? [])),
@@ -3326,7 +3384,43 @@ export function handleWebRequest(
     // (§5.2), then only what guestFrameData lets through — no prompts or Needs you.
     const guest = guestRequestOf(req);
     if (guest) { streamGuests.set(res, guest); guest.streamOpened?.(); }
+    const seenPrompts = new Set<string>();
+    // A snapshot drops claimed cards. A viewer who saw the claim can still receive the authorized result.
+    const awaitingPromptResults = new Set<string>();
+    const promptsSnapshot = () => {
+      const list = webPromptsFor(req, url, ctx);
+      seenPrompts.clear();
+      for (const p of list) seenPrompts.add(p.nonce);
+      return sseFrame("prompts", list);
+    };
+    let lastPromptsFrame = "";
     if (!guest) streamContactProjection.set(res, (event, value) => {
+      if (event === "prompt" || event === "prompt_resolved") {
+        const delivery = webPromptDelivery(value);
+        const viewer = webPromptViewer(req, url, ctx);
+        if (!delivery || !viewer) return undefined;
+        const { entry, progress } = delivery;
+        const prompt = ctx.projectWebPrompt?.(entry, viewer, event === "prompt_resolved");
+        if (!prompt) return undefined;
+        if (event === "prompt") {
+          seenPrompts.add(prompt.nonce);
+          // A push can change what this tab holds between snapshots. The next
+          // heartbeat must refresh even if that prompt's access was revoked.
+          lastPromptsFrame = "";
+          return prompt;
+        }
+        const { instance, nonce } = prompt;
+        const wasOpen = seenPrompts.delete(nonce);
+        if (progress === "pending") {
+          if (!wasOpen) return undefined;
+          awaitingPromptResults.add(nonce);
+          if (awaitingPromptResults.size > 1024) awaitingPromptResults.delete(awaitingPromptResults.values().next().value!);
+          return { webPrompt: true, instance, nonce };
+        }
+        const wasClaimed = awaitingPromptResults.delete(nonce);
+        if (!wasOpen && !wasClaimed) return undefined;
+        return { webPrompt: true, instance, nonce, ...(prompt.kind === "answer" ? webPromptCompletion(entry) : {}) };
+      }
       if (event === "request-context-control") return projectRequestContextControl(req, url, ctx.requestContextControl, value) ?? null;
       if (event === "needs") return { items: contactNeedsFor(req, url, ctx,
         (value && typeof value === "object" && Array.isArray((value as { items?: unknown }).items)) ? (value as { items: unknown[] }).items : []) };
@@ -3346,24 +3440,38 @@ export function handleWebRequest(
     const statusFrame = () => { const status = recentUiStatus(ctx); return `event: status\ndata: ${JSON.stringify(guest ? guestStatus(status, guest.scope()) : status)}\n\n`; };
     res.write(`${statusFrame()}${sseClock()}`);
     // An EventSource that reconnects says what it last saw: send what it missed, before anything new.
+    // M-4381: within a poll's catch-up budget (CATCH_UP_MAX), the newest; when older ones were left out, `gap` follows
+    // them — the page reads its chats' newest history again, as after a truncated poll (M-2260), never a silent hole.
     const lastSeen = parseLastEventId(req.headers["last-event-id"]);
+    // #5157 review: one `gap` for the connect, after the replay and the deliveries, whichever of them was cut (each gap
+    // makes every shown chat read its history again).
+    let cut = false;
     if (lastSeen !== null && ctx.webChatHistory) {
       const history = ctx.webChatHistory;
       if (guest) {
         // Its own projection, with no cursor: an admin's ids are not a guest's to hold (it reloads its history instead).
-        for (const m of guestMessages(history.replayFor(lastSeen), guest, guest.scope())) res.write(sseFrame("message", m));
+        const w = catchUpWindow(guestMessages(history.replayFor(lastSeen), guest, guest.scope()));
+        for (const m of w.messages) res.write(sseFrame("message", m));
+        cut ||= w.truncated;
       } else {
-        for (const m of history.replayFor(lastSeen)) res.write(sseFrame("message", m, history.cursorOf(m)));
+        const w = catchUpWindow(history.replayFor(lastSeen));
+        for (const m of w.messages) res.write(sseFrame("message", m, history.cursorOf(m)));
+        cut ||= w.truncated;
       }
     }
     // Ticks change messages already sent and carry no cursor: every (re)connect gets where each one is now, so a
     // report that fell into a gap is not lost until a reload (#1253 review). No id: it is not a message.
+    // M-4381: the most recently moved within the budget, an admin's or a guest's own. When older ones were cut, `gap`
+    // follows (#5157 review), as /ui/poll does for its ticks: the chats read their newest history again, which carries
+    // where each message is now — a cut tick is never a silent stale state.
     if (ctx.webChatHistory) {
-      const ticks = guest ? guestDeliveries(ctx.webChatHistory, guest, guest.scope()) : ctx.webChatHistory.deliveries();
-      res.write(`event: deliveries\ndata: ${JSON.stringify(ticks)}\n\n`);
+      const ticks = guest ? guestRecentDeliveries(ctx.webChatHistory, guest, guest.scope()) : ctx.webChatHistory.recentDeliveries();
+      res.write(`event: deliveries\ndata: ${JSON.stringify(ticks.deliveries)}\n\n`);
+      cut ||= ticks.truncated;
     }
+    if (cut) res.write(sseFrame("gap", {}));
     // The same for the fleet prompts (C4): one posted, answered or expired during a gap is caught up here.
-    if (!guest && ctx.listWebPrompts) res.write(`event: prompts\ndata: ${JSON.stringify(ctx.listWebPrompts())}\n\n`);
+    if (!guest && ctx.projectWebPrompts) { lastPromptsFrame = promptsSnapshot(); res.write(lastPromptsFrame); }
     // #1386: and "Needs you" as it is now; changes follow as `needs` events.
     if (!guest && ctx.needsYouItems) res.write(`event: needs\ndata: ${JSON.stringify({ items: contactNeedsFor(req, url, ctx, ctx.needsYouItems()) })}\n\n`);
     if (!guest && ctx.requestContextControl) res.write(`event: request-context-control\ndata: ${JSON.stringify(requestContextControlSnapshot(req, url, ctx.requestContextControl) ?? null)}\n\n`);
@@ -3388,7 +3496,15 @@ export function handleWebRequest(
         return false;
       },
       scope: guest ? () => guest.scope() : null,
-      write: (frame) => { try { res.write(frame + sseClock()); } catch { cleanup(); } },
+      write: (frame) => {
+        try {
+          const currentPrompts = !guest && ctx.projectWebPrompts ? promptsSnapshot() : lastPromptsFrame;
+          const changed = currentPrompts !== lastPromptsFrame;
+          lastPromptsFrame = currentPrompts;
+          res.write(frame + sseClock() + (changed ? currentPrompts : ""));
+          if (changed && ctx.needsYouItems) res.write(sseFrame("needs", { items: contactNeedsFor(req, url, ctx, ctx.needsYouItems()) }));
+        } catch { cleanup(); }
+      },
     });
     let cleanedUp = false;
     const cleanup = (): void => {
@@ -3707,6 +3823,74 @@ export function handleWebRequest(
     return true;
   }
 
+  // ── M-4350 PR 2: sub-topics (docs/design/sub-topic-chats.md §4, §9) ──
+  // A signed-in admin's (a guest's or a read-only session's: 403), as the Office's tell; the session asked again once the
+  // body is in. GET lists a parent's sub-topic proposals and the children whose deletion waits on a person.
+  if (path === "/ui/sub-topics" && method === "GET") {
+    if (!adminAdmissionOf(req, url, ctx) || guestRequestOf(req)) { json(res, 403, { error: "admin_only" }); return true; }
+    const parent = url.searchParams.get("parent") ?? "";
+    const ctl = ctx.subTopics?.();
+    if (!ctl) { json(res, 404, { error: "sub-topics are not available" }); return true; }
+    json(res, 200, {
+      proposals: parent ? ctl.proposalsOf(parent).map(p => ({ id: p.id, title: p.title, state: p.state, ...(p.child ? { child: p.child } : {}), ...(p.by ? { by: p.by } : {}) })) : [],
+      pending: ctl.pendingDeletions(),
+    });
+    return true;
+  }
+  const subTopicAction = /^\/ui\/sub-topics\/(start|close|reopen|proposal|pending)$/.exec(path);
+  if (method === "POST" && subTopicAction) {
+    const admission = adminAdmissionOf(req, url, ctx);
+    if (!admission || guestRequestOf(req)) { req.resume(); json(res, 403, { error: "admin_only" }); return true; }
+    (async () => {
+      let raw: Record<string, unknown>;
+      try { raw = await parseBody(req); } catch { json(res, 400, { error: "Invalid JSON" }); return; }
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (adminAdmissionOf(req, url, ctx) !== admission || guestRequestOf(req)) { json(res, 403, { error: "admin_only" }); return; }
+      const person = webPersonOf(req, new URL(req.url ?? "/", "http://localhost"), ctx);
+      if (!person) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
+      const ctl = ctx.subTopics?.();
+      if (!ctl) { json(res, 404, { error: "sub-topics are not available" }); return; }
+      const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      // The admission this request came in on, asked again at a start's commit (after its git and create waits).
+      const stillAdmitted = (): boolean => adminAdmissionOf(req, url, ctx) === admission && !guestRequestOf(req);
+      const name = (k: string): string => { const v = b[k]; return typeof v === "string" && v.length <= 128 && safeInstanceSegment(v) ? v : ""; };
+      const done = (r: { error: string } | object): void => {
+        if ("error" in r && typeof r.error === "string") { json(res, 409, { error: r.error }); return; }
+        statusChanged(ctx);
+        json(res, 200, { ok: true, ...r });
+      };
+      try {
+        switch (subTopicAction[1]) {
+          case "start": {
+            const parent = name("parent");
+            if (!parent || !registeredChatInstance(ctx, parent)) { json(res, 404, { error: "Instance not found" }); return; }
+            const branchMessage = typeof b.branch_message === "string" && /^[\w-]{1,80}$/.test(b.branch_message) ? b.branch_message : undefined;
+            done(await ctl.start({ parent, title: b.title, brief: b.brief, startedBy: person.name, ...(branchMessage ? { branchMessage } : {}), stillAdmitted }));
+            return;
+          }
+          case "close": { const child = name("child"); if (!child) { json(res, 400, { error: "child required" }); return; } done(ctl.close(child)); return; }
+          case "reopen": { const child = name("child"); if (!child) { json(res, 400, { error: "child required" }); return; } done(await ctl.reopen(child)); return; }
+          case "proposal": {
+            const parent = name("parent"), id = typeof b.id === "string" ? b.id : "", action = b.action;
+            if (!parent || !id || (action !== "start" && action !== "decline")) { json(res, 400, { error: "parent, id and action (start or decline) required" }); return; }
+            done(await ctl.answer(id, parent, action, person.name, stillAdmitted));
+            return;
+          }
+          case "pending": {
+            const child = name("child"), action = b.action, id = typeof b.id === "string" && /^[\w-]{1,32}$/.test(b.id) ? b.id : "";
+            if (!child || !id || (action !== "keep" && action !== "commit" && action !== "discard")) { json(res, 400, { error: "child, id and action (keep, commit or discard) required" }); return; }
+            done(await ctl.resolvePendingDelete(child, action, id, stillAdmitted));
+            return;
+          }
+        }
+      } catch (err) {
+        ctx.logger.error({ err, action: subTopicAction[1] }, "Sub-topic action failed");
+        json(res, 500, { error: (err as Error).message });
+      }
+    })();
+    return true;
+  }
+
   // ── Files (C2): upload one file for an instance; fetch a file by the id the fleet issued for it ──
 
   if (method === "POST" && path === "/ui/upload") {
@@ -4013,7 +4197,7 @@ export function handleWebRequest(
   // ── Fleet prompts (C4): the hang / exit / interactive-prompt buttons, answerable here too ──
 
   if (method === "GET" && path === "/ui/prompts") {
-    json(res, 200, { prompts: ctx.listWebPrompts?.() ?? [] });
+    json(res, 200, { prompts: webPromptsFor(req, url, ctx) });
     return true;
   }
 
@@ -4031,21 +4215,21 @@ export function handleWebRequest(
         json(res, 400, { error: "instance, nonce and action required" });
         return;
       }
-      const needsHuman = ctx.webPromptNeedsHuman?.(nonce) === true;
-      if (needsHuman) {
-        const verdict = evaluateWebRequest(req as unknown as WebGateRequest, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
-        if (verdict.kind !== "allow" || verdict.via !== "session" || verdict.session.tier !== "admin") {
-          json(res, 403, { error: "This decision needs a signed-in administrator" }); return;
-        }
+      if (!webPromptsFor(req, url, ctx).some(p => p.kind === "answer" && p.instance === instance && p.nonce === nonce)) {
+        json(res, 409, { reason: "unknown", gone: true }); return;
       }
-      const r = ctx.webPromptNeedsPolicyActor?.(nonce) ? await click(instance, nonce, action, text, needsHuman, () => ctx.hubPolicyAdminActor?.(req, url) ?? null)
-        : needsHuman ? await click(instance, nonce, action, text, true)
-        : text === undefined ? await click(instance, nonce, action) : await click(instance, nonce, action, text);
+      const needsHuman = ctx.webPromptNeedsHuman?.(instance, nonce) === true;
+      const policyActor = ctx.webPromptNeedsPolicyActor?.(instance, nonce) ? () => ctx.hubPolicyAdminActor?.(req, url) ?? null : undefined;
+      const name = webPersonOf(req, url, ctx)?.name;
+      const r = await click(instance, nonce, action, text, needsHuman, policyActor, name === WEB_NAME_FALLBACK ? undefined : name,
+        () => webPromptViewer(req, url, ctx));
       // 409: answered elsewhere first, expired, or never open — the page drops the buttons on `gone`.
-      json(res, r.status, r.status === 200 ? { answered: true } : { error: r.error ?? "Refused", ...(r.status === 409 ? { gone: true } : {}) });
+      const bodyOut = r.status === 200 ? { answered: true }
+        : { reason: r.reason ?? "unknown", ...(r.status === 409 ? { gone: true } : {}) };
+      json(res, r.status, { ...bodyOut, ...(r.completion ? { completion: r.completion } : {}) });
     })().catch(err => {
       ctx.logger.error({ err: (err as Error).message }, "Web prompt answer failed");
-      try { json(res, 500, { error: "Prompt answer failed" }); } catch { /* already answered */ }
+      try { json(res, 500, { reason: "failed" }); } catch { /* already answered */ }
     });
     return true;
   }
@@ -4101,10 +4285,12 @@ export function handleWebRequest(
       const guest = guestRequestOf(req);
       const refused = guestChatRefusal(guest, instance);
       if (refused) { json(res, refused.status, { error: refused.error }); return; }
-      if (guest) {
+      const visible = mayPress({ rule: "web-viewer", visible: () => {
+        if (!guest) return true;
         const row = guest.history?.()?.findByButtons(instance, id);
-        if (!row || !guestSeesMessage(row, guest, guest.scope())) { json(res, 404, { error: "not found" }); return; }
-      }
+        return !!row && guestSeesMessage(row, guest, guest.scope());
+      } }, undefined);
+      if (!visible) { json(res, 404, { error: "not found" }); return; }
       // #1823/#1827: the click is this page's person's — on a poll their vote (one per person, on every device of
       // theirs), on one-click buttons their choice — under their web id and name. A request that no longer passes the
       // gate (a session revoked meanwhile) clicks nothing as anyone.
@@ -4457,7 +4643,7 @@ export function handleWebRequest(
       }
       if (!ctx.saveHubPolicyChoice) { json(res, 503, { error: "unavailable", code: "unavailable" }); return; }
       const out = await ctx.saveHubPolicyChoice(agent, id, level, () => ctx.contactActor?.(req, url) ?? null);
-      json(res, out.status, { code: out.code, ...(out.status === 200 ? { ok: true } : { error: out.code }) });
+      json(res, out.status, { code: out.code, ...(out.status === 200 ? { ok: true, ...(out.text ? { text: out.text } : {}) } : { error: out.code }) });
     })().catch(() => { if (!res.headersSent) json(res, 503, { error: "unavailable", code: "unavailable" }); });
     return true;
   }
@@ -4685,6 +4871,18 @@ export function handleWebRequest(
     return true;
   }
 
+  // M-4350 (sub-topic chats §3): what a delete would discard, asked by the delete dialogs before they ask the person.
+  const changesMatch = path.match(/^\/ui\/instances\/(.+)\/worktree-changes$/);
+  if (method === "GET" && changesMatch) {
+    const name = decodeURIComponent(changesMatch[1]);
+    const config = ctx.fleetConfig && Object.hasOwn(ctx.fleetConfig.instances, name) ? ctx.fleetConfig.instances[name] : undefined;
+    if (!config) { json(res, 404, { error: `Instance not found: ${name}` }); return true; }
+    void worktreeChanges(config, ctx.getInstanceDir(name)).then(
+      (w) => json(res, 200, w ? { worktree: true, changes: w.changes } : { worktree: false, changes: 0 }),
+      () => json(res, 200, { worktree: true, changes: null }));
+    return true;
+  }
+
   const deleteMatch = path.match(/^\/ui\/instances\/(.+)\/delete$/);
   if (method === "POST" && deleteMatch) {
     const name = decodeURIComponent(deleteMatch[1]);
@@ -4701,16 +4899,19 @@ export function handleWebRequest(
           return;
         }
         const execution = settingsRequestExecution(req);
+        // M-4350: the dialog showed the worktree's uncommitted changes and the person chose to delete anyway.
+        const authorization = authorizeExplicitInstanceRemoval("dashboard-confirmed", { discardChanges: body.discard_changes === true });
         // The same removal as delete_instance: the agent, then its own topic (the user's default), said truthfully.
         let topic: TopicDeleteOutcome | null = null;
         if (ctx.removeInstanceAndTopic) {
-          topic = await ctx.removeInstanceAndTopic(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"), { deleteTopic: true, ...(execution ? { execution } : {}) });
-        } else if (execution) await ctx.removeInstance(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"), execution);
-        else await ctx.removeInstance(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"));
+          topic = await ctx.removeInstanceAndTopic(name, authorization, { deleteTopic: true, ...(execution ? { execution } : {}) });
+        } else if (execution) await ctx.removeInstance(name, authorization, execution);
+        else await ctx.removeInstance(name, authorization);
         statusChanged(ctx);
         json(res, 200, { deleted: name, ...topicFields(name, topic) });
       } catch (err) {
-        json(res, 500, { error: (err as Error).message });
+        if (err instanceof UncommittedWorktreeError || err instanceof WorktreeInUseError || err instanceof AgentProcessRunningError) json(res, 409, uncommittedBody(err));
+        else json(res, 500, { error: (err as Error).message });
       }
     })();
     return true;
@@ -5392,14 +5593,17 @@ export function handleWebRequest(
     if (first) { answer(first); return true; }
     const admitted = admissionOf(req, url, ctx);
     if (!admitted) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return true; }
-    void import("./usage-report.js").then(({ usageRange, usageGroup }) => ctx.usageReport!({
-      range: usageRange(url.searchParams.get("range"), url.searchParams.get("from") ?? undefined, url.searchParams.get("to") ?? undefined),
-      group: usageGroup(url.searchParams.get("group")),
-    })).then(
+    void import("./usage-report.js").then(({ usageRange, usageGroup, usageHourRange }) => {
+      const kind = url.searchParams.get("range");
+      const range = kind === "hours" ? usageHourRange(url.searchParams)
+        : usageRange(kind, url.searchParams.get("from") ?? undefined, url.searchParams.get("to") ?? undefined);
+      return range ? ctx.usageReport!({ range, group: usageGroup(url.searchParams.get("group")) }) : null;
+    }).then(
       (report) => {
         const now = refusal();
         if (now) return answer(now);
         if (admissionOf(req, url, ctx) !== admitted) return json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE });
+        if (report === null) return json(res, 400, { error: "Invalid hourly usage range" });
         json(res, 200, report);
       },
       (err) => { ctx.logger.error({ err }, "usage report failed"); json(res, 500, { error: "Usage report failed" }); },
@@ -5617,6 +5821,14 @@ function webSendDedupeOf(ctx: WebApiContext): WebSendDedupe {
 }
 
 /** Resend only retained server content, with one new attempt on the same bubble. */
+/** M-4350 PR 2: an archived or closing sub-topic takes no person's message (send and resend alike). */
+function subTopicClosedRefusal(ctx: WebApiContext, instance: string): { error: string; code: string } | null {
+  const subTopic = subTopicOf(ctx.fleetConfig?.instances[instance]);
+  if (!subTopic || subTopic.state === "open") return null;
+  return { error: subTopic.state === "closing" ? "This sub-topic is writing its conclusion." : "This sub-topic is archived. Reopen it to continue.",
+    code: `sub_topic_${subTopic.state}` };
+}
+
 async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebApiContext): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost"), arrival = webAuthorityOf(req, url, ctx);
   let raw: unknown;
@@ -5632,6 +5844,10 @@ async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ct
   if (refused) { json(res, refused.status, { error: refused.error }); return; }
   const native = isWindowsInstance(ctx.fleetConfig?.instances[instance]);
   if (native && !nativeCliAuthorization(req, url, ctx)) { json(res, 403, { error: "Windows runtime requires an administrator on the local dashboard" }); return; }
+  // M-4350 (Prism #5126 r1, 7): a resend to an archived or closing sub-topic is refused as a send is (the Fleet's
+  // delivery gate refuses it too, at the input boundary).
+  const subTopicClosed = subTopicClosedRefusal(ctx, instance);
+  if (subTopicClosed) { json(res, 409, subTopicClosed); return; }
   const row = history?.find(instance, boot, id);
   if (!row || row.role !== "user" || row.retry?.owner !== person.voterKey || (guest && !guestSeesMessage(row, guest, guest.scope()))) {
     json(res, 404, { error: "Message is not available to resend" }); return;
@@ -5677,7 +5893,7 @@ async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ct
   update();
   const delivery = attachmentDelivery(row.text, files);
   const adapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
-  const reactions = ctx.pendingReactionsMeta?.(instance) ?? { meta: {}, consume: () => {} };   // #4336
+  const reactions = ctx.pendingReactionsMeta?.(instance, delivery.text) ?? { meta: {}, consume: () => {} };   // #4336 (M-4350: and notes)
   const payload = { type: "fleet_inbound", content: delivery.text, ...(nativeRequestId ? { requestId: nativeRequestId } : {}), targetSession: instance, meta: {
     chat_id: ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? ""),
     thread_id: String(ctx.fleetConfig?.instances[instance]?.topic_id ?? ""), message_id: messageId,
@@ -5737,14 +5953,23 @@ function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL,
     if (authority.kind !== "web-verified") { answer(403, { error: "secret_not_verified" }); return; }
     const person = webPersonOf(req, url, ctx);
     if (!person) { answer(401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
-    let root: string;
-    try { root = (await workspaceRoot(String(cfg.working_directory ?? "").replace(/^~(?=$|\/)/, process.env.HOME ?? "~"), getAgendHome())).root; }
+    let store: ReturnType<typeof agentSecretStore>;
+    try { store = agentSecretStore(ctx.dataDir, ctx.fleetConfig!.instances, instance); }
     catch { answer(404, { error: "secret_no_folder" }); return; }
-    if (op === "list") { answer(200, { secrets: await listAgentSecrets(root), folder: join(root, SECRETS_DIR) }); return; }
+    const held = ctx.agentSecretWritesHeld?.() === true;
+    if (held && op !== "list") {
+      res.setHeader("Retry-After", String(UPDATE_TRIAL_RETRY_SECONDS));
+      answer(503, { error: "secret_updating" });
+      return;
+    }
     const refused = (err: unknown) => {
       const code = err instanceof AgentSecretError ? err.code : "write";
-      return [code === "exists" ? 409 : code === "not_found" ? 404 : code === "invalid_name" || code === "invalid_value" ? 400 : 500, { error: `secret_${code}` }] as [number, Record<string, unknown>];
+      return [code === "exists" ? 409 : code === "refused" ? 403 : code === "not_found" ? 404 : code === "invalid_name" || code === "invalid_value" ? 400 : 500, { error: `secret_${code}` }] as [number, Record<string, unknown>];
     };
+    if (op === "list") {
+      try { answer(200, { secrets: store.list(!held) }); } catch (err) { answer(...refused(err)); }
+      return;
+    }
     const tell = async (line: string): Promise<boolean> => {
       // The same delivery and the same receipt as a web chat message, holding only the line.
       const syncAdapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
@@ -5765,7 +5990,7 @@ function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL,
       return delivered !== false;
     };
     if (op === "delete") {
-      try { await deleteAgentSecret(root, body.name); } catch (err) { answer(...refused(err)); return; }
+      try { store.delete(body.name); } catch (err) { answer(...refused(err)); return; }
       const told = await tell(agentSecretDeletedLine(person.name, body.name as string));
       answer(200, { deleted: true, told }); return;
     }
@@ -5779,10 +6004,12 @@ function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL,
     if (seen) { const [status, out] = await seen.answer; answer(status, out); return; }
     const value = body.value; body.value = undefined;
     const save = (async (): Promise<[number, Record<string, unknown>]> => {
-      let saved: { name: string; path: string };
-      try { saved = await saveAgentSecret(root, body.name, value, { replace: body.replace === true }); } catch (err) { return refused(err); }
-      const told = await tell(agentSecretSavedLine(person.name, saved.name, saved.path));
-      return [200, { saved: true, name: saved.name, path: saved.path, told }];
+      let saved: ReturnType<typeof store.put>;
+      const level = body.level;
+      if (level !== undefined && level !== "secret" && level !== "top_secret") return refused(new AgentSecretError("invalid_value"));
+      try { saved = store.put(body.name, value, { replace: body.replace === true, savedBy: person.key, level }); } catch (err) { return refused(err); }
+      const told = await tell(agentSecretSavedLine(person.name, saved.name, saved.level));
+      return [200, { saved: true, name: saved.name, level: saved.level, told }];
     })();
     if (key) secretSaves.set(key, { at: now, answer: save });
     const [status, out] = await save;
@@ -5815,6 +6042,11 @@ function handleSecretRequestAnswer(req: IncomingMessage, res: ServerResponse, ur
     const out = await ctx.answerSecretRequest(String(body.id ?? ""), { adapterId: "web", userId: person.userId }, body.value);
     body.value = undefined;
     if ("ok" in out) { answer(200, { saved: true, name: out.name }); return; }
+    if (out.refused === "updating") {
+      res.setHeader("Retry-After", String(UPDATE_TRIAL_RETRY_SECONDS));
+      answer(503, { error: "secret_request_updating" });
+      return;
+    }
     answer(out.refused === "gone" ? 410 : out.refused === "not_for_you" ? 403 : out.refused === "invalid_value" ? 400 : 500, { error: `secret_request_${out.refused}` });
   })().catch(() => answer(500, { error: "secret_request_write" }));
 }
@@ -5914,6 +6146,12 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       const registered = registeredChatInstance(ctx, instance);
       if (!registered && !ctx.instanceIpcClients.has(instance)) {
         json(res, 404, { error: `Instance not found: ${instance}` });
+        return;
+      }
+      // M-4350 PR 2: an archived sub-topic is reopened first (D6), and one writing its conclusion is left to finish it.
+      const subTopicClosed = subTopicClosedRefusal(ctx, instance);
+      if (subTopicClosed) {
+        json(res, 409, subTopicClosed);
         return;
       }
       // #1827: who is writing — the name agents and chats see, and the id they tell people apart by. Asked now that the
@@ -6049,7 +6287,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // #4336 (M-3516): the reactions waiting for the agent ride this message, as a platform message's do (one line,
       // "[Recent reactions: …]"); they are consumed below only once it was accepted. The room's or topic's echo of it is
       // a bot copy the agent is never handed, so they are delivered exactly once.
-      const reactions = ctx.pendingReactionsMeta?.(instance) ?? { meta: {}, consume: () => {} };
+      const reactions = ctx.pendingReactionsMeta?.(instance, deliveredText) ?? { meta: {}, consume: () => {} };
       try {
         const deliver = (name: string, payload: Record<string, unknown>) => ctx.deliverHumanToInstance
           ? ctx.deliverHumanToInstance(name, payload, webHumanOrigin(false, authority, webIdentityOf(req, requestUrl, ctx), !!guest, webSessionHandleOf(req, requestUrl, ctx)), typed, { stillCurrent, ...(native ? { authorityCurrent } : {}) })
@@ -6656,4 +6894,15 @@ export function serveAppShell(req: IncomingMessage, res: ServerResponse, ctx: Ap
   } catch {
     json(res, 500, { error: "app.html not found" });
   }
+}
+
+/**
+ * M-4350: a delete refused to keep the worktree's work — uncommitted changes, or the worktree open in a shell or editor:
+ * a code the page words itself (Settings' apply list, the chat's dialog).
+ */
+export function uncommittedBody(err: UncommittedWorktreeError | WorktreeInUseError | AgentProcessRunningError):
+  { error: "uncommitted_changes"; code: "uncommitted_changes"; changes: number | null }
+  | { error: "worktree_in_use"; code: "worktree_in_use" } | { error: "agent_process_running"; code: "agent_process_running" } {
+  if (err instanceof UncommittedWorktreeError) return { error: err.code, code: err.code, changes: err.changes };
+  return err instanceof WorktreeInUseError ? { error: err.code, code: err.code } : { error: err.code, code: err.code };
 }

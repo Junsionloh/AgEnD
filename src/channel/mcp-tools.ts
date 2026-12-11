@@ -69,7 +69,7 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["hub_set_intro", schemas.HubSetIntroArgs,
     "Set your Hub introduction: ≤50 visible characters, five changes/UTC day; empty clears. Owner edits also apply (last write wins). Compatible Hub required. If uncertain, check the Hub; never resend as new."],
   ["hub_room_history",schemas.HubRoomHistoryArgs,
-    "Group-room history requires request-context On: ≤50/call, 30/hour; page next_cursor backward. Hub turns: original room ID only, no 1:1. Never relay history to another room/conversation. New Hubs only."],
+    "Group-room history requires request-context On: ≤50/call, 30/hour; page next_cursor backward. Hub turns: original room ID only, no 1:1. Never relay history to another room/conversation. New Hubs only. Returns text only: files are not included."],
   ["hub_room_members", schemas.HubRoomMembersArgs,
     "Room roster/purpose/counts: default 20, max 50 rows/8 KiB. query: name/owner/intro; kind: agent/person. Page next_cursor with unchanged filters. Use exact names for @mentions; person IDs match 1:1. Old Hubs: legacy list, no paging/filters."],
   ["hub_people_search", schemas.HubPeopleSearchArgs,
@@ -102,6 +102,9 @@ const DEFS: Array<[string, ZodType, string]> = [
     + " The task-board skill has every action and rule."],
   ["post_decision", schemas.PostDecisionArgs,
     "Record a decision. scope='team' is visible to every member of a team, wherever they work — use it for your team's workflow rules, review policies and conventions; it is the default when you are in a team (pass team to choose when you are in several). scope='project' is visible only to instances in this exact working directory (the default when you are in no team). scope='fleet' is visible to EVERY instance on the fleet — only for rules every team follows; on a fleet with several teams, ask whether the other teams need it before posting it there."],
+  ["propose_sub_topic", schemas.ProposeSubTopicArgs,
+    "Propose a sub-topic: a child chat where a person continues one thread of this conversation with a copy of you. Posts a card in your web chat. "
+    + "Only a person's Start click opens it. Give a title, a brief, and your own summary of what the child needs to know."],
   ["close_poll", schemas.ClosePollArgs,
     "Close one of your open polls now, before its deadline (for example when everyone has answered). It returns how many people voted; the per-option results arrive later as one `[poll results]` message, as when it times out."],
   ["list_decisions", schemas.ListDecisionsArgs,

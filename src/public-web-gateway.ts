@@ -90,6 +90,9 @@ export function isPublicWebRoute(method: string, path: string): boolean {
   // #1630: avatars and server emoji, read-only — nothing a signed-in public user cannot already see in the page.
   if (method === "GET" && /^\/ui\/(?:img\/(?:bot|avatar|emoji)\/[^/]+|emojis|mentions|people)$/.test(path)) return true;
   if (method === "POST" && /^\/ui\/(send|resend|office-tell|upload|prompt|reply-button|command|needs\/ack|cancel\/[^/]+|stop\/[^/]+|start\/[^/]+|instances\/[^/]+\/delete|restart\/[^/]+|instances|config)$/.test(path)) return true;
+  // M-4350 PR 2: sub-topics, as creating and deleting an agent above (the handlers refuse guests and read-only sessions).
+  if (method === "GET" && path === "/ui/sub-topics") return true;
+  if (method === "POST" && /^\/ui\/sub-topics\/(?:start|close|reopen|proposal|pending)$/.test(path)) return true;
   // The task board (scheduler/task-board.ts) is read over the public link — a card too — and changed only on the local
   // page, the old /ui/tasks create and update included: the handlers refuse a write over the public link too
   // (confirming, sending back and assigning are the person's authority, never carried here).
@@ -184,6 +187,8 @@ function isPublicPrivilegedRoute(method: string, path: string): boolean {
   if (["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method) && /^\/ui\/(?:runtimes|windows-cli)(?:\/[A-Za-z0-9_-]+)*$/.test(path)) return true;
   if (reads && /^\/ui\/windows-agents\/[a-f0-9-]{36}$/i.test(path)) return true;
   if ((method === "GET" || method === "POST") && /^\/ui\/instances\/[^/]+\/runtime$/.test(path)) return true;
+  // M-4350: the delete dialogs ask what a delete would discard (a count only, never the path or file names).
+  if (method === "GET" && /^\/ui\/instances\/[^/]+\/worktree-changes$/.test(path)) return true;
   if ((method === "GET" || method === "PATCH") && /^\/ui\/instances\/[^/]+$/.test(path)) return true;
   if (method === "POST" && /^\/ui\/instances\/[^/]+\/(?:messages|cancel|recover|recover-pane|new-conversation)$/.test(path)) return true;
   return false;

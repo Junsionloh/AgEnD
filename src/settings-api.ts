@@ -14,7 +14,8 @@ import { setNoticeMode } from "./notice-delivery.js";
 import { DEFAULT_REPLY_TRIGGERS } from "./reply-triggers.js";
 import { PUBLIC_TUNNEL_SECRET_ID, PUBLIC_TUNNEL_TOKEN_HINT } from "./public-tunnel-config.js";
 import { withSpawnHoldReply } from "./spawn-hold-reply.js";
-import { normalizeSettingsInstancePatch, removesInstanceOverride } from "./settings-instance-patch.js";
+import { clearReportingParent } from "./reporting-lines.js";
+import { FLEET_WRITTEN_INSTANCE_KEYS, normalizeSettingsDefaultsPatch, normalizeSettingsInstancePatch, removesInstanceOverride } from "./settings-instance-patch.js";
 import { credentialHomeSpec, credentialProfileHome, instanceCredentialProfile, isSharedCredentialProfile, signedOutCredentialProfile } from "./backend/credential-profile.js";
 import { isSettingsReplay, settingsRequestExecution, settingsRequestLocalAdmin, settingsRequestLocalAdminCurrent, settingsRequestJoinAuthority, settingsWrite } from "./settings-request-capability.js";
 import { noteSettingsWrite, settingsUndo, undoSettingsPaths, type SettingsExecution } from "./settings-transaction.js";
@@ -62,9 +63,9 @@ import { redactInlineSecrets, restoreRedactedSecrets } from "./settings-redactio
  * Writes are validated first (config-validator): any error → 400 and nothing is
  * written; warnings are non-blocking and returned alongside the result.
  */
-import { serveAppShell, type AppShellContext } from "./web-api.js";
+import { serveAppShell, uncommittedBody, type AppShellContext } from "./web-api.js";
 import { handleRequestContextControlApi, type RequestContextControlHost } from "./request-context-control-api.js";
-import { authorizeExplicitInstanceRemoval, type ExplicitInstanceRemoval } from "./instance-removal.js";
+import { AgentProcessRunningError, authorizeExplicitInstanceRemoval, UncommittedWorktreeError, WorktreeInUseError, type ExplicitInstanceRemoval } from "./instance-removal.js";
 import { isSettingsPage } from "./web-shell-routes.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFileSync, writeFileSync, existsSync, renameSync, unlinkSync, statSync } from "node:fs";
@@ -243,6 +244,7 @@ export interface SettingsApiContext extends AppShellContext {
   hubWebAliases?():Promise<import("./hub/settings-web-aliases-http.js").HubWebAliasesControl>;
   hubMemberAddress?():Promise<import("./hub/settings-member-address-control.js").HubMemberAddressControl>;
   hubSetupSession?(req:IncomingMessage):import("./hub/init/types.js").HubInitHostOwner|null;
+  hubLinkHostSession?(req: IncomingMessage): import("./hub/init/types.js").HubInitHostOwner | null;
   hubSetup?():Promise<import("./hub/init/web.js").HubWebInitializer>;
   hubDirectoryNotices?(): Promise<import("./hub/settings-directory-host-notices.js").HubDirectoryHostNotices>;
   hubDirectorySettings?(): Promise<import("./hub/settings-directory-control.js").HubDirectorySettingsControl>;
@@ -814,7 +816,7 @@ export function handleSettingsRequest(
     if (!caller()) { json(res, 403, { error: "admin_required" }, true); return true; }
     if (method === "GET" && path === "/api/settings/muse-door") {
       const rows = new MuseDoorTokens(ctx.dataDir).list().map(t => ({ id: t.id, label: t.label,
-        person: t.personLabel, created_at: t.createdAt, revoked_at: t.revokedAt }));
+        person: t.personLabel, created_at: t.createdAt, revoked_at: t.revokedAt, last_used_at: t.lastUsedAt ?? null }));
       json(res, 200, { tokens: rows }, true); return true;
     }
     if (method !== "POST") { json(res, 405, { error: "method_not_allowed" }, true); return true; }
@@ -1344,18 +1346,20 @@ export function handleSettingsRequest(
     // M-3278 (decision 7933bf90): the public link's admin session too (each method asks for an admin below).
     if (method === "GET") {
       if (!guestSettingsCaller(req, url, ctx)) { json(res, 403, { error: "admin_required" }); return true; }
-      // v2 is an explicit local-owner read. Older clients keep the pure boolean response and lazy-off behavior.
+      // v2 reads pairing for the direct owner or the fixed link's verified admin. Company join keeps its own session.
       if (!pilot && url.searchParams.has("v")) {
         if (url.searchParams.get("v") !== "2" || [...url.searchParams.keys()].length !== 1) { json(res, 400, { ok: false, error: invalid }); return true; }
-        const owner = ctx.hubCompanySession?.(req), read = ctx.hubMemberPairingView?.bind(ctx), raw = ctx.getRawFleetConfig(), configPath = ctx.configPath;
+        const link = gatewayRequestContext(req);
+        const owner = link ? (link.named === true ? ctx.hubLinkHostSession?.(req) : null) : ctx.hubCompanySession?.(req);
         if (!owner?.current()) { json(res, 403, { ok: false, error: "admin_required" }); return true; }
+        const read = ctx.hubMemberPairingView?.bind(ctx), raw = ctx.getRawFleetConfig(), configPath = ctx.configPath;
         if (!read) { json(res, 404, { ok: false, error: "unavailable" }); return true; }
         void (async () => {
           const pairing = await read();
           if (!owner.current() || !guestSettingsCaller(req, url, ctx) || ctx.fleetConfig !== cfg || ctx.configPath !== configPath || hubMembershipSettings(ctx.getRawFleetConfig()).enabled !== hubMembershipSettings(raw).enabled) {
             json(res, 409, { ok: false, error: "unavailable" }); return;
           }
-          json(res, 200, { ok: true, connectionCardV1: true, ...hubMembershipSettings(raw), pairing });
+          json(res, 200, { ok: true, connectionCardV1: true, ...hubMembershipSettings(raw), pairing, ...(link ? { companySignInOnHost: true } : {}) });
         })().catch(() => json(res, 503, { ok: false, error: "unavailable" }));
         return true;
       }
@@ -2236,9 +2240,9 @@ export function handleSettingsRequest(
       let body: Record<string, unknown>;
       try { body = JSON.parse(buf.toString("utf-8") || "{}"); } catch { return json(res, 400, { error: "invalid JSON" }); }
       if (typeof body !== "object" || body === null || Array.isArray(body)) return json(res, 400, { error: "expected an object" });
-      const restored = restoreRedactedSecrets(body, cfg.defaults);
+      const restored = restoreRedactedSecrets(normalizeSettingsDefaultsPatch(body), cfg.defaults);
       if ("path" in restored) return json(res, 400, { error: `redacted value has no stored credential: defaults.${restored.path}` });
-      const merged = { ...cfg.defaults, ...officeInputPatch(restored.value) };
+      const merged = { ...cfg.defaults, ...restored.value };
       // A backend-only edit must not relabel the previous backend's model as a
       // default for the new CLI. An explicitly supplied model still passes through.
       if ((body.backend !== undefined && body.backend !== cfg.defaults.backend && !Object.hasOwn(body, "model"))
@@ -2712,7 +2716,10 @@ export function handleSettingsRequest(
     const base = (exists ? cfg!.instances[name] : {}) as Record<string, unknown>;
     const restored = restoreRedactedSecrets(body as Record<string, unknown>, base);
     if ("path" in restored) { json(res, 400, { error: `redacted value has no stored credential: instances.${name}.${restored.path}` }); return; }
-    const patch = officeInputPatch(restored.value);
+    // M-4349, M-4372: what only the Fleet writes (FLEET_WRITTEN_INSTANCE_KEYS) is never taken from a Settings request;
+    // a Settings write keeps the stored values, whatever it sends.
+    const patch = { ...(officeInputPatch(restored.value) as Record<string, unknown>) };
+    for (const key of FLEET_WRITTEN_INSTANCE_KEYS) delete patch[key];
     let mergedInst: Record<string, any>;
     try { mergedInst = normalizeSettingsInstancePatch(base, patch); }
     catch { json(res, 400, { error: "unsupported_instance_null" }); return; }
@@ -2735,6 +2742,11 @@ export function handleSettingsRequest(
     // lose it. Asked at commit, by physical destination; try again once the deletion is over.
     if (ctx.topicBindingInFlight?.(mergedInst)) { json(res, 409, { error: "topic_deletion_in_flight" }); return; }
     settingsWrite(req, () => {
+      // M-4372 (#5104 review): what only the Fleet writes is taken from the entry as it is NOW, never from the copy this
+      // request read (a change held for confirmation and applied after a replace would bring the old agent's nonces
+      // back). A new agent gets none.
+      const live = exists && Object.hasOwn(cfg!.instances, name) ? cfg!.instances[name] as unknown as Record<string, unknown> : undefined;
+      for (const key of FLEET_WRITTEN_INSTANCE_KEYS) { delete mergedInst[key]; if (live && Object.hasOwn(live, key)) mergedInst[key] = live[key]; }
       Object.defineProperty(cfg!.instances, name, { value: mergedInst, writable: true, enumerable: true, configurable: true });
       if (!exists) clearPausedMarker(join(ctx.dataDir, "instances", name));
       ctx.saveFleetConfig(rawInstancePatches(name, patch));
@@ -2771,19 +2783,24 @@ export function handleSettingsRequest(
       if (ctx.removeInstance) {
         // Settings → Agents → Delete, confirmed: the same removal as delete_instance — the agent stops, nothing of it is
         // left behind (schedules, team places), and its fleet.yaml entry goes.
-        const execution = settingsRequestExecution(req), authorization = authorizeExplicitInstanceRemoval("dashboard-confirmed");
+        // M-4350: `?discard_changes=1` — the page showed the worktree's uncommitted changes and the person went ahead.
+        const discardChanges = url.searchParams.get("discard_changes") === "1";
+        const execution = settingsRequestExecution(req), authorization = authorizeExplicitInstanceRemoval("dashboard-confirmed", { discardChanges });
         // …and its own topic (the user's default), as delete_instance does; the answer says whether the platform took it.
         const removal: Promise<TopicDeleteOutcome | null> = ctx.removeInstanceAndTopic
           ? ctx.removeInstanceAndTopic(name, authorization, { deleteTopic: true, ...(execution ? { execution } : {}) })
           : (execution ? ctx.removeInstance(name, authorization, execution) : ctx.removeInstance(name, authorization)).then(() => null);
         removal.then(
           (topic) => json(res, 200, { ok: true, deleted: name, ...topicFields(name, topic), warnings: validateFleet(cfg).warnings }),
-          (err: unknown) => json(res, 500, { error: (err as Error).message }));
+          (err: unknown) => err instanceof UncommittedWorktreeError || err instanceof WorktreeInUseError || err instanceof AgentProcessRunningError ? json(res, 409, uncommittedBody(err)) : json(res, 500, { error: (err as Error).message }));
         return true;
       }
       // DELETE never blocks on validation; surface any resulting warnings.
       settingsWrite(req, () => {
-        delete cfg.instances[name]; clearPausedMarker(join(ctx.dataDir, "instances", name)); ctx.saveFleetConfig();
+        delete cfg.instances[name];
+        clearReportingParent(cfg.instances, name);
+        clearPausedMarker(join(ctx.dataDir, "instances", name));
+        ctx.saveFleetConfig();
       });
       json(res, 200, { ok: true, warnings: validateFleet(cfg).warnings });
       return true;

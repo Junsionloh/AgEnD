@@ -10,23 +10,24 @@ import {HUB_ROOM_ASKER_IDENTITY_CAPABILITY,type RoomAskerDestination,type Verifi
 import type {HubRoomAskerStore,RoomAskerAccepted} from "./room-asker-store.js";
 import {HUB_ROOM_ANSWER_STATUS_CAPABILITY} from "../room-answer-status-model.js";
 import {HUB_ROOM_BRIEF_CAPABILITY,roomBriefSchema,formatRoomBrief,type RoomBrief} from "../room-brief-model.js";
+import { HUB_ROOM_FILE_COUNT_CAPABILITY } from "../room-file-count-model.js";
 /** Track C / seam2: injectable Fleet adapter. Track R owns the negotiated wire schemas and socket routing. */
 import type Database from "better-sqlite3";
 import {budgetRoomContext} from "./room-context-budget.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { epoch, HubProtocolError, plain, uuid, validated } from "../validation.js";
-import { answerButtonsSchema, HUB_LIMITS, HUB_ROOM_BUTTONS_CAPABILITY, HUB_ROOM_REACT_CAPABILITY, attachmentRefSchema, roomFilesNegotiated } from "../protocol.js";
+import { answerButtonsSchema, HUB_LIMITS, HUB_ROOM_BUTTONS_CAPABILITY, HUB_ROOM_REACT_CAPABILITY, attachmentRefSchema, roomAskSchema, roomContextSchema, roomFilesNegotiated } from "../protocol.js";
 import { prepareHubAnswerButtons } from "../buttons-model.js";
 import { HubFileRefusal, type HubMemberFiles } from "./attachments.js";
-import type { HubAnswerButtons, HubAttachmentChunk, HubAttachmentRef } from "../types.js";
+import type { HubAnswerButtons, HubAttachmentChunk, HubAttachmentRef, HubRoomContextRow } from "../types.js";
 import {HUB_ROOM_MENTION_FEEDBACK_CAPABILITY,type HubRoomMentionFeedback} from "../room-mention-feedback-model.js";
 import type {RoomFeedbackSource} from "./room-mention-feedback.js";
 import type { HubRepresentativeDelivery } from "../representative.js";
 import type { HubReportExtras, HubReportOutcome } from "../../hub-report-target.js";
 import { HUB_ROOM_CONTEXT_CAPABILITY, roomContextStateSchema, type HubRoomContextState, type HubRoomContextRequest,
   type HubRoomContextResult, type HubRoomContextInput, type HubRoomContextInputResult } from "../room-context-model.js";
-export interface RoomContextRow { author: string; text: string; at: number; repliedTo?: true }
+export type RoomContextRow = HubRoomContextRow;
 export interface RoomAsk {
   messageId: string; roomId: string; roomName: string; exposureId: string;
   asker: { name: string }; text: string; context: readonly RoomContextRow[];
@@ -65,6 +66,8 @@ export interface RoomAskLink {
 export interface RoomAskOptions {
   ownerGate?: OwnerQuestionGate;
   sharingPolicyMissing?(exposureId: string): boolean;
+  /** M-4370: the share has a sharing policy, so its question's turn answers only with report_result (a react is refused). */
+  sharingAnswerOnly?(exposureId: string): boolean;
   policyWait?(messageId: string, exposureId: string, consentId: string, admittedAt?: number): void;
   endPolicyWait?(messageId: string): void;
   hubId?:string;
@@ -103,7 +106,7 @@ export const HUB_ROOM_CONTEXT_RECEIPTS_MIGRATION = Object.freeze({ component: "r
 // Persisted payload shape matches Track R #3858. R2 validates frames with its shared roomAskSchema before dispatch.
 const askSchema = z.strictObject({ messageId: uuid, roomId: uuid, exposureId: uuid, roomName: plain(120),
   asker: z.strictObject({ name: plain(256) }), text: plain(HUB_LIMITS.question),
-  context: z.array(z.strictObject({ author: plain(256), text: plain(HUB_LIMITS.question), at: epoch, repliedTo: z.literal(true).optional() })).max(31)
+  context: z.array(roomContextSchema).max(31)
     .refine(rows => rows.length <= 30 || rows.filter(r => r.repliedTo).length === 1),
   attachments: z.array(attachmentRefSchema).min(1).max(10).optional(),
   contextState: roomContextStateSchema.optional(),
@@ -160,7 +163,9 @@ export class HubRoomAskAdapter {
   private readonly binding: string;
   private readonly key: Buffer;
   private readonly reactionAcks: RoomReactionAcks;
-  private readonly admitted = new Map<string, RoomAskLink>();
+  private readonly admitted = new Map<string, { source: RoomAskLink; context: readonly RoomContextRow[] }>();
+  /** M-4353: asks held for a sharing policy, with the admission the Hub sent them on (only that link may release them). */
+  private readonly policyHeld = new Map<string, { source: RoomAskLink; context: readonly RoomContextRow[] }>();
   private readonly running = new Map<string, Promise<void>>();
   private readonly sending = new Map<string, { link: RoomAskLink; work: Promise<void> }>();
   private readonly contexts = new WeakMap<RoomAskLink,Set<string>>();
@@ -263,15 +268,18 @@ export class HubRoomAskAdapter {
       && (!checkGeneration || !saved.generation || this.options.generation?.(was.agent)===saved.generation);
   }
   connected(link: RoomAskLink | null): void {
-    this.link = link; this.admitted.clear(); this.contextFlights.clear();
+    this.link = link; this.admitted.clear(); this.policyHeld.clear(); this.contextFlights.clear();
     // Reconnection can resend a frozen answer, but cannot itself authorize a queued first input.
   }
   /** Synchronous admission only: callers must not await agent work on the socket's control/ACK queue. */
   accept(input: RoomAsk & {askerIdentity?:HubRoomAskerIdentity}, source: RoomAskLink): "accepted" | "duplicate" {
     if (!this.usable(source)) throw new HubProtocolError("stale");
-    const {askerIdentity,...legacy}=input;
+    const {askerIdentity,context,...legacy}=validated(roomAskSchema, input);
     if(askerIdentity!==undefined && (!this.options.askerStore||!source.features?.has(HUB_ROOM_ASKER_IDENTITY_CAPABILITY)||source.linkEpoch===undefined))throw new HubProtocolError("incompatible");
-    const ask = validated(askSchema, legacy);
+    if (!source.features?.has(HUB_ROOM_FILE_COUNT_CAPABILITY) && context.some(row => row.fileCount !== undefined)) throw new HubProtocolError("incompatible");
+    // The legacy journal and retained asker proof bind the same stable payload on all links.
+    const ask = validated(askSchema, { ...legacy, context: context.map(({ fileCount, ...row }) => row) });
+    const admission = { source, context };
     if (!ask.text.trim() || Buffer.byteLength(JSON.stringify(ask)) > HUB_LIMITS.frame - 1024) throw new HubProtocolError("invalid");
     const old = this.row(ask.messageId);
     if (old) {
@@ -288,10 +296,12 @@ export class HubRoomAskAdapter {
       }
       if (old.state === "queued" && this.options.sharingPolicyMissing?.(ask.exposureId)) {
         this.options.policyWait?.(ask.messageId, ask.exposureId, saved.local.consentId, saved.admittedAt);
+        this.policyHeld.set(ask.messageId, admission);
         return "duplicate";
       }
+      this.policyHeld.delete(ask.messageId);
       this.options.endPolicyWait?.(ask.messageId);
-      this.admitted.set(ask.messageId, source);
+      this.admitted.set(ask.messageId, admission);
       if (old.state === "queued") this.kick(ask.messageId);
       return "duplicate";
     }
@@ -310,9 +320,30 @@ export class HubRoomAskAdapter {
       if (waiting) this.options.policyWait?.(ask.messageId, ask.exposureId, local.consentId, saved.admittedAt);
     }).immediate();
     if(askerIdentity!==undefined)this.options.askerStore!.commit(ask.messageId,this.accepted(this.read(this.row(ask.messageId)!)));
-    if (waiting) return "accepted";
-    this.admitted.set(ask.messageId, source); this.kick(ask.messageId);
+    if (waiting) { this.policyHeld.set(ask.messageId, admission); return "accepted"; }
+    this.admitted.set(ask.messageId, admission); this.kick(ask.messageId);
     return "accepted";
+  }
+  /**
+   * M-4353: the owner saved a sharing policy. Each ask held for it on the current link goes to the agent now, rather than
+   * on the Hub's next resend. Returns the asks released, for the Hub's progress.
+   */
+  releasePolicyWaits(): { messageId: string; exposureId: string }[] {
+    const released: { messageId: string; exposureId: string }[] = [];
+    for (const [id, admission] of [...this.policyHeld]) {
+      try {
+        const row = this.row(id);
+        if (!row || row.state !== "queued") { this.policyHeld.delete(id); continue; }
+        const saved = this.read(row);
+        if (admission.source !== this.link || !this.usable(admission.source) || !this.current(saved) || this.options.sharingPolicyMissing?.(saved.ask.exposureId)) continue;
+        if (saved.admittedAt !== undefined && (this.options.now ?? Date.now)() >= saved.admittedAt + SHARING_POLICY_WAIT_MS) continue;
+        this.policyHeld.delete(id);
+        this.options.endPolicyWait?.(id);
+        this.admitted.set(id, admission); this.kick(id);
+        released.push({ messageId: id, exposureId: saved.ask.exposureId });
+      } catch { continue; } // an unreadable row waits for the Hub's resend, as before
+    }
+    return released;
   }
   expirePolicyWait(messageId: string): void {
     const row = this.row(messageId);
@@ -323,6 +354,7 @@ export class HubRoomAskAdapter {
       this.save(messageId, "held", saved);
       this.options.endPolicyWait?.(messageId);
     }).immediate();
+    this.policyHeld.delete(messageId);
   }
   policyDeadline(messageId: string): number | null {
     const row = this.row(messageId);
@@ -331,13 +363,19 @@ export class HubRoomAskAdapter {
   }
   private kick(id: string): void {
     if (this.running.has(id)) return;
+    const source = this.admitted.get(id)?.source;
     const work = Promise.resolve().then(() => this.dispatch(id));
     this.running.set(id, work);
-    void work.finally(() => { if (this.running.get(id) === work) this.running.delete(id); }).catch(() => {});
+    void work.finally(() => {
+      if (this.running.get(id) !== work) return;
+      this.running.delete(id);
+      const next = this.admitted.get(id);
+      if (next && next.source !== source && this.row(id)?.state === "queued") this.kick(id);
+    }).catch(() => {});
   }
   private async dispatch(id: string): Promise<void> {
-    const row = this.row(id), source = this.admitted.get(id);
-    if (!row || row.state !== "queued" || !source || !this.usable(source) || this.options.updateHeld?.()) return;
+    const row = this.row(id), admission = this.admitted.get(id), source = admission?.source;
+    if (!row || row.state !== "queued" || !admission || !source || !this.usable(source) || this.options.updateHeld?.()) return;
     const saved = this.read(row);
     if (!this.current(saved)||!this.provenanceReady(saved)) return;
     const gate = this.options.ownerGate?.inspect({ scope: "room", agent: saved.local.agent, messageId: id, exposureId: saved.ask.exposureId, consentId: saved.local.consentId, deadline: this.policyDeadline(id) });
@@ -348,7 +386,7 @@ export class HubRoomAskAdapter {
       return;
     }
     this.save(id, "dispatching", saved);
-    const current = () => this.usable(source) && this.admitted.get(id) === source && this.current(saved) && this.provenanceReady(saved);
+    const current = () => this.usable(source) && this.admitted.get(id)?.source === source && this.current(saved) && this.provenanceReady(saved);
     try {
       if (saved.generation && source.features?.has(HUB_ROOM_CONTEXT_CAPABILITY) && !await this.ensureContext(source,saved.ask.exposureId,saved.local.agent,saved.generation)) throw new HubProtocolError("stale");
       // M-3125: the asking post's files go to the agent's inbox first, with the 1:1 chat's own safe lines; a file that cannot be
@@ -371,7 +409,7 @@ export class HubRoomAskAdapter {
         ...(saved.generation ? {roomContextGeneration:saved.generation} : {}),
         ...(acceptedHubRequest?{acceptedHubRequest}:{}),
         ...(verifiedHubAsker ? {verifiedHubAsker,roomAskerMessageId:id,roomAskerDestination:Object.freeze(this.accepted(saved).destination)} : {}),
-        text: formatRoomAskPrompt(saved.ask, saved.cid, this.options.locale, { maxContextBytes: this.options.maxCrossInstanceMessageBytes?.(), react: !!source.features?.has(HUB_ROOM_REACT_CAPABILITY) && typeof source.sendReact === "function", reactAck: !!source.features?.has(HUB_ROOM_REACT_ACK_CAPABILITY), fileLines }), stillCurrent: current,
+        text: formatRoomAskPrompt({ ...saved.ask, context: admission.context }, saved.cid, this.options.locale, { maxContextBytes: this.options.maxCrossInstanceMessageBytes?.(), react: !!source.features?.has(HUB_ROOM_REACT_CAPABILITY) && typeof source.sendReact === "function" && !this.answerOnly(saved.ask.exposureId), reactAck: !!source.features?.has(HUB_ROOM_REACT_ACK_CAPABILITY), fileLines }), stillCurrent: current,
         inputCurrent:()=>{if(this.closed)return false;const latest=this.row(id);return !!latest&&["input","delivered"].includes(latest.state)&&this.read(latest).cid===saved.cid&&this.usable(source)&&this.current(saved)&&this.provenanceReady(saved);},
         beforeInput: async () => {
           if (!current() || this.row(id)?.state !== "dispatching" || this.options.updateHeld?.()) return false;
@@ -390,7 +428,9 @@ export class HubRoomAskAdapter {
       if (latest?.state === "input" && this.options.updateHeld?.()) this.save(id, "queued", this.read(latest));
       else if (latest?.state === "input") this.save(id, "held", this.read(latest));
       else if (latest?.state === "dispatching") this.save(id, "queued", this.read(latest));
-    } finally { this.admitted.delete(id); }
+    } finally {
+      if (this.admitted.get(id)?.source === source) this.admitted.delete(id);
+    }
   }
   ownerQuestionDetails(id: string) {
     const row = this.row(id);
@@ -490,9 +530,12 @@ export class HubRoomAskAdapter {
     const zh=this.options.locale==="zh-TW",age=Math.max(0,Math.floor((Date.now()-(saved.inputAt??Date.now()))/60000)),q=JSON.stringify;
     const body=zh?`你還沒有回答 Hub 房間 ${q(saved.ask.roomName)} 的提問（${q(saved.ask.asker.name)}，${age} 分鐘前）。請用 report_result 回答，target_instance="agend-hub"，correlation_id="${saved.cid}"。如果剛才那則就是你的回答，請現在用這個方式再送一次相同的內容。`:
       `You still owe an answer in Hub room ${q(saved.ask.roomName)} (asked by ${q(saved.ask.asker.name)}, ${age}m ago). Send it with report_result, target_instance="agend-hub", correlation_id="${saved.cid}". If this reply was your answer, send the same text that way now.`;
-    const ack = this.link?.features?.has(HUB_ROOM_REACT_ACK_CAPABILITY) ? (zh ? ` 如果只是確認或道謝，也可以用 react，message_id="${saved.cid}"；Hub 接受後就完成回應，不再提醒。需要工作結論仍請用 report_result。` : ` For an acknowledgement or thanks only, react with message_id="${saved.cid}" instead; once accepted by the Hub it completes this ask and stops reminders. Work needing a conclusion still needs report_result.`) : "";
+    const ack = this.answerOnly(saved.ask.exposureId) ? (zh ? ` 依照這個 Agent 的分享原則，確認或道謝也要用 report_result 送出，react 會被拒絕。` : ` Under this agent's sharing policy, send an acknowledgement or thanks with report_result too. A react is refused.`)
+      : this.link?.features?.has(HUB_ROOM_REACT_ACK_CAPABILITY) ? (zh ? ` 如果只是確認或道謝，也可以用 react，message_id="${saved.cid}"；Hub 接受後就完成回應，不再提醒。需要工作結論仍請用 report_result。` : ` For an acknowledgement or thanks only, react with message_id="${saved.cid}" instead; once accepted by the Hub it completes this ask and stops reminders. Work needing a conclusion still needs report_result.`) : "";
     return (sent?(zh?"已傳到你自己的頻道，沒有傳到 Hub。":"Sent to your own chat, not to the Hub. "):(zh?"Hub 房間回答提醒：":"Hub room answer reminder: "))+body+ack;
   }
+  /** M-4370: a share with a sharing policy answers only with report_result, so no react advice there (unknown counts as one). */
+  private answerOnly(exposureId:string):boolean{try{return this.options.sharingAnswerOnly?.(exposureId)??false;}catch{return true;}}
   replyWarning(agent:string):string|undefined{const first=this.obligations(agent)[0];return first?this.owedText(first.saved,true):undefined;}
   async turnEnded(agent:string,generation:string,turn:string):Promise<void>{
     if(!turn||turn.length>256||this.options.generation?.(agent)!==generation)return;
@@ -659,12 +702,20 @@ export class HubRoomAskAdapter {
     const saved = this.read(row);
     if (saved.local.agent === agent) this.save(row.message_id, "held", saved);
   }
-  close(): void { this.closed = true; this.link = null; this.admitted.clear();this.clockHolds.clear(); }
+  close(): void { this.closed = true; this.link = null; this.admitted.clear(); this.policyHeld.clear();this.clockHolds.clear(); }
 }
 
 export function formatRoomAskPrompt(ask: RoomAsk, correlationId: string, locale: "en" | "zh-TW" = "en", { react = false, reactAck = false, fileLines = [], maxContextBytes }: { react?: boolean; reactAck?: boolean; fileLines?: readonly string[]; maxContextBytes?: number } = {}): string {
   const zh = locale === "zh-TW";
-  const bounded=budgetRoomContext(ask.context,maxContextBytes);
+  const context = ask.context.map(row => {
+    const n = row.fileCount;
+    if (n === undefined) return row;
+    const fileNote = zh
+      ? `[${n} 個檔案，沒有交給你。請對方把檔案附在 @ 你的那則訊息。]`
+      : `[${n} ${n === 1 ? "file" : "files"}, not given to you. Ask the sender to attach them to a message that @mentions you.]`;
+    return { ...row, fileNote };
+  });
+  const bounded=budgetRoomContext(context,maxContextBytes);
   const data = JSON.stringify({ ...(bounded.context!==undefined?{context:bounded.context}:{}), question: { asker: ask.asker.name, text: ask.text } }, null, 2);
   return [zh ? `Hub 房間 ${JSON.stringify(ask.roomName)}｜${JSON.stringify(ask.asker.name)} 提問`
     : `Hub room ${JSON.stringify(ask.roomName)} | Question from ${JSON.stringify(ask.asker.name)}`,

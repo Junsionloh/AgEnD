@@ -1,3 +1,6 @@
+import { z } from "zod";
+import { HubAudiencePolicy } from "../mcp/policy.js";
+import { previewPageSchema } from "../preview-share-source.js";
 import { HUB_PAIRING_NOTICE_REVIEW_CAPABILITY } from "../protocol.js";
 import { HubEmail } from "../email/service.js";
 import {HUB_ROOM_HISTORY_CAPABILITY} from "../room-history-model.js";
@@ -47,7 +50,7 @@ import { fileURLToPath } from "node:url";
 import { DIRECTORY_TOTAL } from "../directory/admission.js";
 import type { RoomEvent } from "../rooms/types.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { HubProtocolError, parseStrictJson } from "../validation.js";
+import { HubProtocolError, parseStrictJson, validated, uuid as uuidSchema } from "../validation.js";
 import { personKeyString } from "../identity.js";
 import { causeOf, createLogLimiter, personTag, routePattern } from "../log-lines.js";
 import { parsePersonPrefs, readPersonPrefs, writePersonPrefs } from "../person-prefs.js";
@@ -64,11 +67,13 @@ import { HubGrantSearch } from "../grant-search.js";
 import { HubPolicyService } from "../policy.js";
 import { HubRoomsService } from "../rooms.js";
 import { HubRoomAdmin } from "../rooms/admin.js";
+import { HubButtonRefusal } from "../answer-button-set.js";
 import { HubGroupRooms, HubRoomRefusal } from "../rooms/service.js";
 import { HUB_ROOM_OFFICE_FEATURE, type RoomCharacter, type RoomOfficeLook } from "../rooms/office.js";
 import { SHARE_MODULES } from "../../office-share-page.js";
 import { HubDirectPosts, HUB_DIRECT_POST_CAPABILITY } from "../direct-posts.js";
 import { directMessages, directRoomView, directUnread, directUnreadIn, markDirectRead } from "../rooms/direct-view.js";
+import { DIRECT_PIN_ID } from "../direct-pins.js";
 import { HubAttachmentRefused } from "../attachments/store.js";
 import { HubQuotaService } from "../quota.js";
 import { HubOwnerManage } from "../owner-manage.js";
@@ -126,7 +131,7 @@ export const HUB_UI_MODULES = Object.freeze(["panel-hub.js", "hub-notify-keep.js
   // M-3137: Fleet versions (Connected fleets' columns and summary, the older-Fleet banner) with its own words.
   "hub-fleet-versions.js",
   // M-3162: Administration → Overview (the counts dashboard), its own words.
-  "hub-admin-overview.js", "hub-ai-apps.js", "hub-ai-apps-strings.js", "hub-room-source.js", "hub-room-source-strings.js",
+  "hub-admin-overview.js", "hub-preview-sharing.js", "hub-ai-apps.js", "hub-ai-apps-strings.js", "hub-room-source.js", "hub-room-source-strings.js",
   // M-3592: Administration → Sign-in.
   "hub-session-limits.js", "hub-email.js", "hub-email-strings.js", "hub-email-unsubscribe.js",
   // M-3975: Administration → People search, and the people-search rule the pickers share.
@@ -268,6 +273,8 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
 
   const rooms = new HubRoomsService(core, policy);
   const groupRooms = new HubGroupRooms(core, deps.roomOffice === true);
+  const previewShares = deps.previewShares;
+  const previewPolicy = previewShares && new HubAudiencePolicy(core, () => previewShares.store.endAll(), "previewShares");
   const directPosts=new HubDirectPosts(core,(roomId,asker,id)=>{
     if(id){groupRooms.publish({type:"message.added",roomId,data:{roomId,messageId:id},audiencePerson:asker});groupRooms.publish({type:"unread.changed",roomId,data:{roomId},audiencePerson:asker});}
     else groupRooms.publish({type:"room.changed",roomId,data:{roomId},audiencePerson:asker});
@@ -414,7 +421,101 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
     const guard = async <T>(work: () => Promise<T>): Promise<T> => {
       try { return await work(); } catch (e) { if (e instanceof HubProtocolError && e.code === "revoked" && !sessions.session(ctx.token)) throw new SignedOut(); throw e; }
     };
+    // M-4395: a direct room's pins as its asker sees them now — all of them through one read of the room (readPinned:
+    // both people and the grant re-checked once for the set), each left out when the room no longer shows it (removed,
+    // past retention, or gone).
+    const directPinsView = async (roomId: string, displayName: string) => {
+      const pins = await guard(() => rooms.directPins(ctx, roomId));
+      if (!pins.length) return [];
+      const page = await guard(() => rooms.readPinned(ctx, roomId, pins.map((p) => p.messageId)));
+      const shown = new Map(directMessages(page.room, page.entries, displayName).map((x) => [x.id, x]));
+      return pins.flatMap((pin) => { const message = shown.get(pin.messageId); return message && !message.removed ? [{ messageId: pin.messageId, pinnedAt: pin.pinnedAt, message }] : []; });
+    };
     const m = (re: RegExp) => re.exec(path);
+    if (previewShares && previewPolicy && (path === "/hub/v1/preview-shares" || path.startsWith("/hub/v1/preview-shares/") ||
+        path === "/hub/v1/admin/preview-shares" || path.startsWith("/hub/v1/admin/preview-shares/"))) {
+      const admin = path.startsWith("/hub/v1/admin/");
+      const suffix = path.split("/preview-shares")[1];
+      const exactId = /^\/([0-9a-f]{8})$/.exec(suffix ?? "");
+      if (query.size) throw new HubProtocolError("invalid");
+      if (mutation) csrf(); else signedIn();
+      if (!previewShares.current()) throw new HubProtocolError("unavailable");
+      if (admin && suffix === "/settings" && method === "GET") return send(res, 200, await guard(() => previewPolicy.settings(ctx)));
+      if (admin && suffix === "/settings" && method === "PUT") {
+        const input = await body();
+        return send(res, 200, await guard(() => previewPolicy.save(ctx, input)));
+      }
+      if (admin && (suffix === "/search" || suffix === "/resolve") && method === "POST") {
+        const input = await body();
+        return send(res, 200, suffix === "/search" ? await guard(() => previewPolicy.search(ctx, input)) : await guard(() => previewPolicy.resolve(ctx, input)));
+      }
+      if ((method === "GET" && suffix === "") || (method === "DELETE" && exactId)) {
+        const actor = admin ? await guard(() => ctx.requireAdmin()) : null;
+        const person = admin ? null : await guard(() => ctx.requirePerson());
+        const owner = person && personKeyString(person);
+        const shares = previewShares.store;
+        if (ctx.isCurrent?.() !== true) throw new HubProtocolError("revoked");
+        if (method === "GET") {
+          let canShare = false;
+          if (person && previewPolicy.read().enabled) {
+            try { await previewPolicy.authorize(person, () => ctx.isCurrent?.() === true); canShare = true; }
+            catch (error) { if (!(error instanceof HubProtocolError)) throw error; }
+          }
+          if (ctx.isCurrent?.() !== true) throw new HubProtocolError("revoked");
+          return send(res, 200, { shares: shares.list(owner, admin), canShare, ...(admin ? { origin: previewShares.origin } : {}) });
+        }
+        const id = exactId![1]!;
+        if (!shares.list(owner, admin).some(share => share.id === id)) throw new HubProtocolError("not-found");
+        const directoryActor = person ?? (actor?.kind === "directory" ? actor.person : null);
+        core.atomic((_db, tx) => core.audit(tx, {
+          requestId: ctx.requestId, actor: directoryActor ? { kind: "person", person: directoryActor } : { kind: "local-host" },
+          action: "preview-share.stopped", result: "completed", reasonCode: id,
+        }));
+        shares.revoke(id, owner, admin);
+        return send(res, 200, { ok: true });
+      }
+      if (!admin && method === "POST" && suffix === "") {
+        const input = validated(z.strictObject({
+          kind: z.enum(["direct", "group"]), room: uuidSchema, answer: z.string().max(43),
+          page: previewPageSchema, minutes: z.number().int(),
+        }), await body());
+        const session = signedIn();
+        const who = await guard(() => ctx.requirePerson());
+        const owner = personKeyString(who);
+        const permit = await guard(() => previewPolicy.authorize(who, () => ctx.isCurrent?.() === true));
+        const prepare = input.kind === "group"
+          ? await guard(() => groupRooms.preparePreviewShare(ctx, input.room, input.answer, input.page))
+          : await guard(() => rooms.preparePreviewShare(ctx, input.room, input.answer, input.page));
+        let createdId: string | undefined;
+        try {
+          const output = core.atomic((db, tx) => {
+            if (!previewShares.current() || ctx.isIdentityCurrent?.(who, session.sessionId) !== true)
+              throw new HubProtocolError("revoked");
+            const source = prepare(db);
+            const deadline = Math.min(source.expiresAt, permit.factsUntil);
+            const now = core.now();
+            const current = () => live() && previewShares.current() && core.now() >= now && core.now() < deadline;
+            const result = previewShares.store.create({
+              owner, ownerLabel: session.displayName,
+              html: source.html, title: source.title, minutes: input.minutes, maxLifetimeMs: Math.min(source.expiresAt, deadline) - now,
+              keys: { person: owner, session: session.sessionId, room: input.room, exposure: source.exposure,
+                grant: source.grant, posts: source.posts, content: source.content, attachment: source.attachment },
+              current,
+            });
+            if (!result.ok) return { ...result, code: result.error };
+            createdId = result.share.id;
+            core.audit(tx, { requestId: ctx.requestId, actor: { kind: "person", person: who },
+              action: "preview-share.created", result: "completed", reasonCode: createdId });
+            return { ok: true, share: result.share, url: `${previewShares.origin}/p/${result.token}` } as const;
+          }, permit);
+          return send(res, output.ok ? 201 : 400, output);
+        } catch (error) {
+          if (createdId) previewShares.store.revoke(createdId, owner, false);
+          throw error;
+        }
+      }
+      throw new HttpError(405, "method");
+    }
     if (email && path === "/hub/v1/email/unsubscribe") {
       if (method !== "POST") throw new HttpError(405, "method");
       if (query.size) throw new HubProtocolError("invalid");
@@ -462,7 +563,7 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
         send(res, 200, { fleets });
       });
     }
-    const offered = ["agent-intro-defaults-v1", "agent-sharing-v1", "agent-intros-v1", "admin-dashboard-v1", "rooms-v1", "room-purpose-v1", "room-pins-v1", "person-prefs-v1", "person-directory-check-v1", "person-permissions-v1", ...(email ? ["email-notifications-v1"] : []), ...(deps.peopleIndex ? ["people-index-v1"] : []), ...(roomAgentRequests ? ["room-owner-requests-v1"] : []), ...(roomDiscovery ? ["room-agent-discovery-v1"] : []), ...(teams ? ["teams-v1"] : []), ...(deps.roleAdmin ? ["role-settings-v1"] : []), ...(deps.roomAssistant && deps.assistantAdmin ? ["room-assistant-v1"] : []), ...(deps.refreshAuthorization ? ["sharing-pause-v1"] : []), ...(deps.groupHttp ? [GROUP_POLICY_FEATURE, ...(deps.pairingNotices ? ["quick-pairing-v1", HUB_PAIRING_NOTICE_REVIEW_CAPABILITY] : [])] : []), "owner-who-may-ask-v1", ...(grantSubjectsOffered() ? ["grant-subjects-v1"] : []),
+    const offered = [...(previewPolicy && previewShares?.current() ? ["preview-shares-v1"] : []), "agent-intro-defaults-v1", "agent-sharing-v1", "agent-intros-v1", "admin-dashboard-v1", "rooms-v1", "room-purpose-v1", "room-pins-v1", "person-prefs-v1", "person-directory-check-v1", "person-permissions-v1", ...(email ? ["email-notifications-v1"] : []), ...(deps.peopleIndex ? ["people-index-v1"] : []), ...(roomAgentRequests ? ["room-owner-requests-v1"] : []), ...(roomDiscovery ? ["room-agent-discovery-v1"] : []), ...(teams ? ["teams-v1"] : []), ...(deps.roleAdmin ? ["role-settings-v1"] : []), ...(deps.roomAssistant && deps.assistantAdmin ? ["room-assistant-v1"] : []), ...(deps.refreshAuthorization ? ["sharing-pause-v1"] : []), ...(deps.groupHttp ? [GROUP_POLICY_FEATURE, ...(deps.pairingNotices ? ["quick-pairing-v1", HUB_PAIRING_NOTICE_REVIEW_CAPABILITY] : [])] : []), "owner-who-may-ask-v1", ...(grantSubjectsOffered() ? ["grant-subjects-v1"] : []),
       ...(deps.companyJoin ? ["company-join-v1", "enrolment-code-v1"] : []), ...(deps.directoryNotices ? ["directory-security-notices-v1"] : []), ...(deps.memberAddressNotices ? ["member-address-notices-v1"] : []),
       ...(deps.directorySettings ? [HUB_DIRECTORY_SETTINGS_FEATURE, HUB_DIRECTORY_CA_FEATURE, HUB_DIRECTORY_EDITOR_FEATURE] : [])];
     offered.push("mcp-apps-v1");
@@ -751,7 +852,7 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
         const state = deps.store.read();
         return { ...view, askable: view.askable.map(row => ({ ...row, exposure: { ...row.exposure, ...intros.projection(row.exposure.id, db) } })),
           mine: view.mine.map(e => ({ ...e, ...ownerIntro(e, db, state), quotaVisible: quota.visible(e.id, db), ...quota.projection(e.id, db) })) };
-      }));
+      }, { listingRead: true }));
       return send(res, 200, result);
     }
     if (path === "/hub/v1/roles" || path.startsWith("/hub/v1/roles/")) {
@@ -1152,9 +1253,11 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
       return;
     }
     if (path === "/hub/v1/rooms") {
-      if (method === "GET") { signedIn(); const view = await guard(() => rooms.listAuthorized(ctx));
+      if (method === "GET") { signedIn();
+        const v2 = query.get("v") === "2";
+        const view = await guard(() => rooms.listAuthorized(ctx, v2 ? true : undefined));
         // Cached clients draw every row as a direct agent conversation. New roomList() opts into group rows.
-        if (query.get("v") !== "2") return send(res, 200, { ...(view.hasRemovedChat ? { hasRemovedChat: true } : {}), rooms: view.rooms.map(room => ({ ...room, ...intros.projection(room.exposureId), ...quota.roomProjection(room, view.grantProof) })) });
+        if (!v2) return send(res, 200, { ...(view.hasRemovedChat ? { hasRemovedChat: true } : {}), rooms: view.rooms.map(room => ({ ...room, ...intros.projection(room.exposureId), ...quota.roomProjection(room, view.grantProof) })) });
         const groups = await guard(() => groupRooms.list(ctx, view.chatUse));
         const pending = invitations ? await guard(() => invitations.pending(ctx)) : null;
         const ownerRequests = roomAgentRequests && query.get("ownerRequests") === "1" ? await guard(() => roomAgentRequests.pendingCount(ctx)) : 0;
@@ -1230,18 +1333,35 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
       return send(res, 200, await guard(() => groupRooms.officeState(ctx, roomId)));
     }
     // M-3340: personal pins in a group room — the signed-in person's own (GET), pin (PUT) or unpin (DELETE) one message.
+    // M-4395: and in an agent's one-to-one chat (a direct room): the asker's own, behind the asker's own view of the room
+    // (anyone else: not-found), each shown as the room shows it now (readStreamMessage, directMessages).
     if ((r = m(/^\/hub\/v1\/rooms\/([^/]+)\/pins$/))) {
       if (method !== "GET") throw new HttpError(405, "method");
       if ([...query.keys()].length) throw new HubProtocolError("invalid");
-      signedIn(); const roomId = uuid(r[1]);
-      if (!groupRooms.has(roomId)) throw new HttpError(404, "not-found");
-      return send(res, 200, await guard(() => groupRooms.pins(ctx, roomId)));
+      const s = signedIn(); const roomId = uuid(r[1]);
+      if (groupRooms.has(roomId)) return send(res, 200, await guard(() => groupRooms.pins(ctx, roomId)));
+      return send(res, 200, { pins: await directPinsView(roomId, s.displayName) });
     }
     if ((r = m(/^\/hub\/v1\/rooms\/([^/]+)\/pins\/([^/]+)$/))) {
       if (method !== "PUT" && method !== "DELETE") throw new HttpError(405, "method");
-      csrf(); const roomId = uuid(r[1]);
-      if (!groupRooms.has(roomId)) throw new HttpError(404, "not-found");
-      return send(res, 200, await guard(() => groupRooms.pin(ctx, roomId, r![2], method === "PUT")));
+      csrf(); const s = signedIn(); const roomId = uuid(r[1]);
+      if (groupRooms.has(roomId)) return send(res, 200, await guard(() => groupRooms.pin(ctx, roomId, r![2], method === "PUT")));
+      // A browser sends an answer's id with its colon encoded (`<id>%3Aanswer`): one path segment, decoded once, then checked.
+      let messageId: string;
+      try { messageId = decodeURIComponent(r[2]); } catch { throw new HubProtocolError("invalid"); }
+      if (!DIRECT_PIN_ID.test(messageId)) throw new HubProtocolError("invalid");
+      if (method === "PUT") {
+        // Only what the room shows the asker now: a question, its answer or a post — never a room line or a removed one.
+        const page = await guard(() => rooms.readStreamMessage(ctx, roomId, messageId));
+        const shown = directMessages(page.room, page.entries, s.displayName).find((x) => x.id === messageId);
+        // An answer's id is shown before there is an answer (the "working…" row): only a real one can be pinned.
+        if (!shown || shown.removed || (messageId.endsWith(":answer") && shown.replyTo === undefined)) throw new HubProtocolError("not-found");
+        if (shown.author.kind === "system") throw new HubProtocolError("invalid");
+      }
+      await guard(() => rooms.setDirectPin(ctx, roomId, messageId, method === "PUT"));
+      // The asker's other tabs and devices read their pins again; the event says only which room.
+      groupRooms.publish({ type: "pins.changed", roomId, data: { roomId }, audiencePerson: personKeyString(s.person) });
+      return send(res, 200, { pins: await directPinsView(roomId, s.displayName) });
     }
     if ((r = m(/^\/hub\/v1\/rooms\/([^/]+)\/messages\/([^/]+)$/))) {
       if (method !== "DELETE") throw new HttpError(405, "method");
@@ -1257,6 +1377,24 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
       }
       groupRooms.publish({ type: "room.changed", roomId, data: { roomId }, audiencePerson });
       return send(res, 200, result);
+    }
+    // M-4399: the asker withdraws their own open question (it stays; its open answers end). Group rooms and 1:1 chats.
+    if ((r = m(/^\/hub\/v1\/rooms\/([^/]+)\/messages\/([^/]+)\/withdraw$/))) {
+      if (method !== "POST") throw new HttpError(405, "method");
+      const viewer = signedIn();
+      csrf();
+      const roomId = uuid(r[1]), messageId = uuid(r[2]);
+      if (groupRooms.has(roomId)) {
+        const result = await guard(() => groupRooms.withdrawQuestion(ctx, roomId, messageId));
+        return send(res, 200, { ok: true, withdrawn: result.withdrawn });
+      }
+      const result = await guard(() => rooms.withdrawOwnQuestion(ctx, roomId, messageId));
+      if (!result.ok) return send(res, 409, { code: "not-open" });
+      const audiencePerson = personKeyString(viewer.person);
+      groupRooms.publish({ type: "message.updated", roomId, data: { roomId, messageId }, audiencePerson });
+      groupRooms.publish({ type: "message.updated", roomId, data: { roomId, messageId: messageId + ":answer" }, audiencePerson });
+      groupRooms.publish({ type: "room.changed", roomId, data: { roomId }, audiencePerson });
+      return send(res, 200, { ok: true, withdrawn: 1 });
     }
     if ((r = m(/^\/hub\/v1\/rooms\/([^/]+)\/messages\/([^/]+)\/reactions$/))) {
       if (method !== "POST") throw new HttpError(405, "method");
@@ -1522,6 +1660,7 @@ export function createHubHttp(deps: HubHttpDeps, sql: HubTxDatabase): HubHttp {
     } catch { /* diagnostics cannot replace the response */ }
   }
   function answer(res: ServerResponse, e: unknown, method: string, path: string): void {
+    if (e instanceof HubButtonRefusal) return send(res, e.status, { code: e.code });
     if (e instanceof HubRoomRefusal) return send(res, e.status, { code: e.code, ...e.details });
     if (e instanceof HubEnrolmentCodeLimit) return send(res, 429, { code: "backpressure", reason: e.reason });
     if (e instanceof CompanyJoinCodeRefusal) return send(res, 403, { code: "denied", reason: e.reason });

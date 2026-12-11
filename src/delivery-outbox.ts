@@ -26,6 +26,7 @@ import { dirname } from "node:path";
 import { t } from "./locale.js";
 import type { QueueResumePolicy } from "./delivery-queue-evidence.js";
 import { ContactAuthStore } from "./contact-auth-store.js";
+import { FleetDoorOperationStore } from "./fleet-door-operations.js";
 import { RequestContextStore, requestContextDigest, requestContextJson } from "./request-context-store.js";
 import { RequestContextRecoveryStore } from "./request-context-recovery.js";
 import { RequestOperationBindingV1Schema, type RequestContextV1, type RequestOperationBindingV1 } from "./request-context-protocol.js";
@@ -690,6 +691,12 @@ export class DeliveryOutbox extends EventEmitter {
   private contactAuthStore?: ContactAuthStore;
   /** Shares the outbox transaction: approval cannot commit without its exact delivery. */
   get contactAuthorizations(): ContactAuthStore { return this.contactAuthStore ??= new ContactAuthStore(this.db); }
+  private fleetDoorStore?: FleetDoorOperationStore;
+  /** M-4349: a Fleet door start_agent operation and its first task's admission settle in one outbox transaction. */
+  get fleetDoorOperations(): FleetDoorOperationStore {
+    return this.fleetDoorStore ??= new FleetDoorOperationStore(this.db,
+      task => ({ deliveryId: this.admit(task as unknown as NewOutboxDelivery).delivery.deliveryId }));
+  }
   /** A stale contact approval may drop only work whose input submission never began. */
   cancelUnsubmittedContact(deliveryId: string, reason: string): boolean {
     const changed = this.db.transaction(() => {
@@ -1320,6 +1327,42 @@ export class DeliveryOutbox extends EventEmitter {
       SELECT * FROM reply_obligations WHERE owner_instance=? AND state='open' ORDER BY opened_at, correlation_id
     `).all(ownerInstance) as ReplyObligationRow[];
     return rows.map(mapObligation);
+  }
+
+  /** Liveness needs both delivered reply obligations and admitted requests still waiting to reach their target. */
+  requestLivenessWaits(): Array<{ sender: string; target: string; deliveredAt: number | null }> {
+    const hasReturns = hasTable(this.db, REQUEST_CONTEXT_RETURNS_TABLE);
+    const legacyOnly = hasReturns
+      ? `AND NOT EXISTS (SELECT 1 FROM ${REQUEST_CONTEXT_RETURNS_TABLE} r WHERE r.request_delivery_id=d.delivery_id)` : "";
+    const kinds = REPLY_OBLIGATION_KINDS.map(() => "?").join(",");
+    const pending = DELIVERY_ON_ITS_WAY_STATES.map(() => "?").join(",");
+    const rows = this.db.prepare(`
+      SELECT sender,target,MIN(delivered_at) AS delivered_at FROM (
+        SELECT o.requester_instance AS sender,o.owner_instance AS target,o.last_asked_at AS delivered_at
+        FROM reply_obligations o JOIN deliveries d ON d.delivery_id=o.request_delivery_id
+        WHERE o.state='open' ${legacyOnly}
+        UNION ALL
+        SELECT d.source_instance,d.target_instance,NULL
+        FROM deliveries d WHERE d.state IN (${pending}) AND d.kind IN (${kinds})
+          AND d.correlation_id IS NOT NULL AND json_extract(d.payload_json,'$.meta.requires_reply')='true'
+          ${legacyOnly}
+          AND NOT EXISTS (
+            SELECT 1 FROM deliveries a WHERE a.correlation_id=d.correlation_id AND a.created_seq>d.created_seq
+              AND a.source_instance=d.target_instance AND a.target_instance=d.source_instance AND a.kind IN (${kinds})
+          )
+        ${hasReturns ? `UNION ALL
+        SELECT d.source_instance,d.target_instance,
+          CASE WHEN d.state='delivered' THEN d.finished_at END
+        FROM ${REQUEST_CONTEXT_RETURNS_TABLE} r JOIN deliveries d ON d.delivery_id=r.request_delivery_id
+        WHERE r.state='open' AND r.requester_instance=d.source_instance AND r.responder_instance=d.target_instance
+          AND (d.state='delivered' OR d.state IN (${pending}))
+          AND json_extract(d.payload_json,'$.meta.requires_reply')='true'` : ""}
+      ) WHERE sender<>target GROUP BY sender,target
+    `).all(...DELIVERY_ON_ITS_WAY_STATES, ...REPLY_OBLIGATION_KINDS, ...REPLY_OBLIGATION_KINDS,
+      ...(hasReturns ? DELIVERY_ON_ITS_WAY_STATES : [])) as Array<{ sender: string; target: string; delivered_at: string | null }>;
+    return rows.map(({ sender, target, delivered_at }) => ({
+      sender, target, deliveredAt: delivered_at ? Date.parse(delivered_at) || null : null,
+    }));
   }
 
   getReplyObligation(correlationId: string, requesterInstance: string, ownerInstance: string): ReplyObligation | undefined {

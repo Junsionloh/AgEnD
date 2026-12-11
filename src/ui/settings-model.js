@@ -184,6 +184,8 @@ export function codexSpeedOf(inst) {
 }
 /** what is in effect for the three keys the page adds (types.ts: unset = 1 / the default's, else true / the default's, else false). */
 export const boardCardsOf = (inst) => (Number.isInteger(inst && inst.board_cards_at_once) && inst.board_cards_at_once >= 1 ? inst.board_cards_at_once : 1);
+/** M-4329: the agent's saved org-chart parent (`reports_to`), or null for none. */
+export const reportsToOf = (inst) => (inst && typeof inst.reports_to === "string" && inst.reports_to ? inst.reports_to : null);
 export const resumeWorkOf = (inst, defaults) => (typeof (inst && inst.resume_interrupted_work) === "boolean" ? inst.resume_interrupted_work : (defaults && typeof defaults.resume_interrupted_work === "boolean" ? defaults.resume_interrupted_work : true));
 /** S-341 "Only AgEnD connectors": the agent's own, else the Fleet default's, else off (C23: an existing agent is off). */
 export const onlyAgendConnectorsOf = (inst, defaults) => (typeof (inst && inst.only_agend_connectors) === "boolean" ? inst.only_agend_connectors : (defaults && typeof defaults.only_agend_connectors === "boolean" ? defaults.only_agend_connectors : false));
@@ -221,6 +223,8 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     // S-340 (C7): the agent's own, off unless true; written only when changed.
     mcp_servers_in_hub_answers: form.mcp_servers_in_hub_answers === true,
     only_agend_connectors: form.only_agend_connectors === undefined ? onlyAgendConnectorsOf(inst, defaults) : form.only_agend_connectors === true,
+    // M-4329: the org-chart parent; null removes it. Ticking the General box clears it in the same write (General is a root).
+    reports_to: form.general_topic === true ? null : form.reports_to === undefined ? reportsToOf(inst) : (form.reports_to || null),
   };
   return Object.assign(changedFields(next, {
     backend: inst.backend || defaults.backend || "claude-code",
@@ -253,6 +257,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
     mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
     only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
+    reports_to: reportsToOf(inst),
   }), codexSpeedPatch(form, inst));
 }
 /**
@@ -298,6 +303,7 @@ export function agentForm(inst, defaults, name = "") {
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
     mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
     only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
+    reports_to: reportsToOf(inst) || "",
     inherit: {
       auto_pause_after: inherit("auto_pause_after"), hang: !hasOwn(hang, "timeout_minutes"), agent_mode: inherit("agent_mode"),
       tool_set: inherit("tool_set"), tool_progress: inherit("tool_progress"), cross_instance_visibility: inherit("cross_instance_visibility"),
@@ -336,19 +342,95 @@ export const classicWebEchoEffective = (room, fleet) => (room?.web_echo === unde
 // ── Developer YAML: the config subset's writer and reader, exactly as settings.html had them (round-trip verified) ──
 export function toYaml(value, indent = 0) {
   const pad = "  ".repeat(indent);
-  const scalar = (v) => { if (v === null || v === undefined) return "null"; if (typeof v === "boolean" || typeof v === "number") return String(v); const s = String(v); if (s === "") return '""'; if (/^(true|false|null|~|-?\d+(\.\d+)?)$/i.test(s) || /[:#\[\]{}&*!|>'"%@`]/.test(s) || /^[\s-]/.test(s) || /\s$/.test(s) || s.includes("\n")) return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'; return s; };
+  const scalar = (v) => { if (v === null || v === undefined) return "null"; if (typeof v === "boolean" || typeof v === "number") return String(v); const s = String(v); if (s === "") return '""'; if (needsQuotes(s) || /[:#\[\]{}&*!|>'"%@`]/.test(s) || /^[\s-]/.test(s) || /\s$/.test(s) || s.includes("\n")) return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'; return s; };
   if (Array.isArray(value)) { if (!value.length) return "[]"; return value.map(item => { if (item !== null && typeof item === "object") { const d = toYaml(item, indent + 1); const lines = d.split("\n"); return pad + "- " + lines[0].slice((indent + 1) * 2) + (lines.length > 1 ? "\n" + lines.slice(1).join("\n") : ""); } return pad + "- " + scalar(item); }).join("\n"); }
   if (value !== null && typeof value === "object") { const keys = Object.keys(value); if (!keys.length) return "{}"; return keys.map(k => { const v = value[k]; if (v !== null && typeof v === "object" && (Array.isArray(v) ? v.length : Object.keys(v).length)) return pad + k + ":\n" + toYaml(v, indent + 1); if (v !== null && typeof v === "object") return pad + k + ": " + (Array.isArray(v) ? "[]" : "{}"); return pad + k + ": " + scalar(v); }).join("\n"); }
   return pad + scalar(value);
 }
-function parseScalar(s) { s = s.trim(); if (s === "" || s === "~" || s === "null") return null; if (s === "true") return true; if (s === "false") return false; if (/^-?\d+$/.test(s)) return parseInt(s, 10); if (/^-?\d+\.\d+$/.test(s)) return parseFloat(s); if (s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\"); if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1); if (s === "[]") return []; if (s === "{}") return {}; return s; }
+// M-4386: the editor reads a value as fleet.yaml's loader does (js-yaml's core schema, long IDs kept as text), or refuses
+// the edit: an ID it read differently would be written as a different ID. A bare integer of 16+ digits is a platform ID
+// (a Discord snowflake) and stays its text. A form the loader reads as something this editor does not model (a date, an
+// infinity, an unknown escape) throws an UnsupportedYaml before anything is staged.
+export class UnsupportedYaml extends Error { constructor(value) { super(`unsupported YAML value: ${value}`); this.name = "UnsupportedYaml"; this.value = value; } }
+const ESCAPES = { "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\x85", _: "\xa0", L: " ", P: " " };
+const HEX = { x: 2, u: 4, U: 8 };
+function doubleQuoted(body, whole) {
+  let out = "";
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '"') throw new UnsupportedYaml(whole);
+    if (c !== "\\") { out += c; continue; }
+    const e = body[++i];
+    if (e !== undefined && Object.hasOwn(ESCAPES, e)) { out += ESCAPES[e]; continue; }
+    const n = e !== undefined && HEX[e], hex = n ? body.slice(i + 1, i + 1 + n) : "";
+    if (!n || !new RegExp(`^[0-9a-fA-F]{${n}}$`).test(hex)) throw new UnsupportedYaml(whole);
+    out += String.fromCodePoint(parseInt(hex, 16)); i += n;
+  }
+  return out;
+}
+function unquote(s) {
+  if (s.length > 1 && s.startsWith('"') && s.endsWith('"')) return doubleQuoted(s.slice(1, -1), s);
+  if (s.length > 1 && s.startsWith("'") && s.endsWith("'")) { const body = s.slice(1, -1); if (body.replace(/''/g, "").includes("'")) throw new UnsupportedYaml(s); return body.replace(/''/g, "'"); }
+  return null;
+}
+// A plain (unquoted) value as js-yaml's core schema resolves it; UnsupportedYaml for a form this editor does not model.
+function plain(s) {
+  if (s === "" || s === "~" || /^(null|Null|NULL)$/.test(s)) return null;
+  if (/^(true|True|TRUE)$/.test(s)) return true;
+  if (/^(false|False|FALSE)$/.test(s)) return false;
+  if (/^[-+]?\d{16,}$/.test(s)) return s.replace(/^\+/, "");
+  if (/^[-+]?\d+$/.test(s)) return Number(s);
+  const based = /^([-+]?)0([xob])([0-9a-fA-F]+)$/.exec(s);
+  if (based) { const radix = { x: 16, o: 8, b: 2 }[based[2]], digits = based[3]; if (!new RegExp(radix === 16 ? "^[0-9a-fA-F]+$" : radix === 8 ? "^[0-7]+$" : "^[01]+$").test(digits)) throw new UnsupportedYaml(s); return (based[1] === "-" ? -1 : 1) * parseInt(digits, radix); }
+  if (/^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$/.test(s)) return Number(s);
+  if (/^[-+]?\.(inf|Inf|INF)$|^\.(nan|NaN|NAN)$/.test(s) || /^\d{4}-\d\d?-\d\d?/.test(s)) throw new UnsupportedYaml(s);
+  return s;
+}
+/** Whether a string must be quoted to be read back as that same string. */
+const needsQuotes = (s) => { try { return plain(s) !== s; } catch { return true; } };
+// A flat flow list (`[a, "b", 3]`) is read item by item as YAML reads it (a trailing comma ends it, `[ ]` is empty, a quote
+// escaped inside quotes stays in its item); anything else (an empty item, nesting, a tag, a flow mapping) is refused.
+// YAML trims only spaces and tabs: a no-break space (or any other) around a value is part of it, as the loader keeps it.
+const yt = (s) => s.replace(/^[ \t]+|[ \t]+$/g, "");
+function flowItems(inner, whole) {
+  const out = []; let cur = "", q = "";
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (q === '"' && c === "\\") { cur += c + (inner[i + 1] ?? ""); i++; }
+    else if (q) { cur += c; if (c === q) q = ""; }
+    else if (c === '"' || c === "'") { q = c; cur += c; }
+    else if (c === ",") { out.push(yt(cur)); cur = ""; }
+    else cur += c;
+  }
+  if (q || out.some((item) => item === "")) throw new UnsupportedYaml(whole);
+  const last = yt(cur);
+  if (last !== "") out.push(last);                              // `[a, b,]` ends at b; `[ ]` is empty
+  if (out.some((item) => /^[\[{&*|>]/.test(item) || /^![^!]|^!!(?!int\s|str\s)/.test(item) || /^[^"'!].*:(\s|$)/.test(item))) throw new UnsupportedYaml(whole);
+  return out;
+}
+function parseScalar(s) {
+  s = yt(s);
+  if (/^!!int\s/.test(s)) { const v = yt(s.slice(5)), text = unquote(v) ?? v, n = /^[-+]?\d+$/.test(text) || /^[-+]?0[xob]/.test(text) ? plain(text) : undefined; if (typeof n !== "number" && typeof n !== "string") throw new UnsupportedYaml(s); return n; }
+  if (/^!!str\s/.test(s)) { const v = yt(s.slice(5)); return unquote(v) ?? v; }
+  if (/^[!&*|>]/.test(s)) throw new UnsupportedYaml(s);
+  const quoted = unquote(s); if (quoted !== null) return quoted;
+  if (/^["']/.test(s)) throw new UnsupportedYaml(s);           // a quote that does not close
+  if (s === "[]") return []; if (s === "{}") return {};
+  if (s.startsWith("[") && s.endsWith("]")) { if (/[\[\]{}]/.test(s.slice(1, -1))) throw new UnsupportedYaml(s); return flowItems(s.slice(1, -1), s).map(parseScalar); }
+  if (s.startsWith("{") || s.startsWith("[")) throw new UnsupportedYaml(s);
+  return plain(s);
+}
 export function fromYaml(text) {
   const lines = [];
-  for (const raw of text.replace(/\r/g, "").split("\n")) { let inS = false, inD = false, out = ""; for (let i = 0; i < raw.length; i++) { const c = raw[i]; if (c === "'" && !inD) inS = !inS; else if (c === '"' && !inS) inD = !inD; else if (c === "#" && !inS && !inD) break; out += c; } if (out.trim() === "") continue; lines.push({ indent: out.match(/^ */)[0].length, text: out.trim() }); }
+  for (const raw of text.replace(/\r/g, "").split("\n")) { let inS = false, inD = false, out = ""; for (let i = 0; i < raw.length; i++) { const c = raw[i]; if (c === "\\" && inD) { out += c + (raw[i + 1] ?? ""); i++; continue; } if (c === "'" && !inD) inS = !inS; else if (c === '"' && !inS) inD = !inD; else if (c === "#" && !inS && !inD && (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t")) break; out += c; } if (yt(out) === "") continue; lines.push({ indent: out.match(/^ */)[0].length, text: yt(out) }); }
   let pos = 0;
   function block() { if (pos >= lines.length) return null; const first = lines[pos]; if (first.text.startsWith("- ")) { const arr = []; while (pos < lines.length && lines[pos].indent === first.indent && lines[pos].text.startsWith("- ")) { const at = lines[pos].indent, rest = lines[pos].text.slice(2); if (rest.includes(":") && !/^".*"$/.test(rest) && !rest.startsWith("[") && !rest.startsWith("{")) { lines[pos] = { indent: at + 2, text: rest }; arr.push(map(at + 2)); } else { arr.push(parseScalar(rest)); pos++; } } return arr; } return map(first.indent); }
-  function map(indent) { const obj = {}; while (pos < lines.length && lines[pos].indent === indent) { const line = lines[pos].text, ci = line.indexOf(":"); if (ci < 0) { pos++; continue; } const key = line.slice(0, ci).trim(), val = line.slice(ci + 1).trim(); if (val === "") { pos++; if (pos < lines.length && lines[pos].indent > indent) obj[key] = block(); else obj[key] = null; } else { obj[key] = parseScalar(val); pos++; } } return obj; }
-  return block();
+  function map(indent) { const obj = {}; while (pos < lines.length && lines[pos].indent === indent) { const line = lines[pos].text, ci = line.indexOf(":"); if (ci < 0) throw new UnsupportedYaml(line); const key = yt(line.slice(0, ci)), val = yt(line.slice(ci + 1)); if (val === "") { pos++; if (pos < lines.length && lines[pos].indent > indent) obj[key] = block(); else obj[key] = null; } else { obj[key] = parseScalar(val); pos++; } } return obj; }
+  // M-4386: a document read only in part (a continuation line, an indent this reader does not follow) is refused: the
+  // rest of it would silently not be written.
+  const value = block();
+  if (pos < lines.length) throw new UnsupportedYaml(lines[pos].text);
+  return value;
 }
 
 /** The fleet model the Developer view shows and edits. */
@@ -365,6 +447,36 @@ function canon(v) {
 }
 export const sameConfig = (a, b) => canon(a) === canon(b);
 
+/** #5051: one write for an agent. A PATCH keeps a key it leaves out, so a removed parent is cleared explicitly. */
+function wholeBody(cfg, previous) {
+  if (!previous || typeof previous !== "object" || !cfg || typeof cfg !== "object" || Array.isArray(cfg)) return cfg;
+  const { reports_to, ...fields } = cfg, { reports_to: previousParent, ...previousFields } = previous;
+  if (reports_to === previousParent) return cfg;
+  const reporting = { reports_to: reports_to === undefined ? null : reports_to };
+  // A reporting-only change stays a reporting-only write (it takes effect now, with no restart).
+  return sameConfig(fields, previousFields) ? reporting : { ...cfg, ...reporting };
+}
+
+/**
+ * #5051: the fleet validator's reporting rules, for the edited model as a whole: each parent is another agent in it,
+ * General has none, and no chain loops.
+ */
+function validReportingGraph(instances) {
+  const parents = new Map();
+  for (const [n, cfg] of Object.entries(instances)) {
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg) || cfg.reports_to === undefined) continue;
+    const parent = cfg.reports_to;
+    const general = cfg.general_topic === true || (n === "general" && cfg.general_topic !== false);
+    if (typeof parent !== "string" || !parent.trim() || parent === n || general || !Object.hasOwn(instances, parent)) return false;
+    parents.set(n, parent);
+  }
+  for (const start of parents.keys()) {
+    const seen = new Set();
+    for (let n = start; n !== undefined; n = parents.get(n)) { if (seen.has(n)) return false; seen.add(n); }
+  }
+  return true;
+}
+
 /**
  * The requests an edited full model makes — only for what it changes against the configuration it was edited from
  * (#1408 step 5: an unchanged section is not written again): defaults, channels, then each instance added, changed
@@ -378,11 +490,35 @@ export function fullModelRequests(model, current) {
   if (chs && !sameConfig(chs, channelsOf(fleet))) out.push({ method: "PUT", url: "/api/settings/fleet/channels", body: chs });
   if (model.instances && typeof model.instances === "object") {
     const cur = fleet.instances || {};
+    const url = (n) => `/api/settings/fleet/instances/${encodeURIComponent(n)}`;
+    // #5051 review: the writes apply one by one, stop at the first refusal, and each must leave a valid fleet. For a final
+    // graph that is valid, no parent is ever cleared ahead of its replacement: an existing agent whose parent changes gets
+    // one write with its changed fields and its final parent together (they may be valid only together, e.g. becoming
+    // General while losing its parent). Those writes, and a new agent's parent, go in the final graph's order, roots
+    // first, over every edge, changed or not, after the new agents exist, so no intermediate graph has a cycle or an
+    // unknown parent, and a refusal anywhere leaves every agent not yet written on its old parent. Agents removed go last.
+    // An edit the fleet will refuse is written whole, so the refusal keeps the old parent.
+    const valid = validReportingGraph(model.instances);
+    const ordered = new Map();
     for (const [n, cfg] of Object.entries(model.instances)) {
       if (cur[n] && sameConfig(cfg, cur[n])) continue;
-      out.push({ method: cur[n] ? "PATCH" : "POST", url: `/api/settings/fleet/instances/${encodeURIComponent(n)}`, body: cfg });
+      if (!valid || !cfg || typeof cfg !== "object" || Array.isArray(cfg)) { out.push({ method: cur[n] ? "PATCH" : "POST", url: url(n), body: wholeBody(cfg, cur[n]) }); continue; }
+      const { reports_to, ...fields } = cfg;
+      const previous = cur[n] && typeof cur[n] === "object" ? cur[n] : {};
+      if (!cur[n]) { out.push({ method: "POST", url: url(n), body: fields }); if (reports_to !== undefined) ordered.set(n, { reports_to }); continue; }
+      if (reports_to === previous.reports_to) { out.push({ method: "PATCH", url: url(n), body: cfg }); continue; }
+      ordered.set(n, wholeBody(cfg, previous));
     }
-    for (const n of Object.keys(cur)) if (!(n in model.instances)) out.push({ method: "DELETE", url: `/api/settings/fleet/instances/${encodeURIComponent(n)}` });
+    const placed = new Set();
+    const place = (n) => {
+      if (placed.has(n)) return;
+      placed.add(n);
+      const parent = model.instances[n]?.reports_to;
+      if (typeof parent === "string" && Object.hasOwn(model.instances, parent)) place(parent);
+      if (ordered.has(n)) out.push({ method: "PATCH", url: url(n), body: ordered.get(n) });
+    };
+    for (const n of ordered.keys()) place(n);
+    for (const n of Object.keys(cur)) if (!(n in model.instances)) out.push({ method: "DELETE", url: url(n) });
   }
   return out;
 }

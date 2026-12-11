@@ -50,11 +50,13 @@ describe("H1: what the floor refuses", () => {
 
   it("denies by default (Fable F1): settings, the owner's private reads, channel posts and the rest", () => {
     for (const tool of ["set_web_settings", "update_fleet_defaults", "set_display_name", "set_description", "office_set", "checkout_repo", "release_repo",
-      "propose_update", "propose_contact_change", "hub_set_intro", "hub_offer_policy", "close_poll", "reply", "edit_message", "react", "set_web_theme", "not_a_tool"]) {
+      "propose_update", "propose_contact_change", "hub_set_intro", "hub_offer_policy", "close_poll", "set_web_theme", "not_a_tool"]) {
       expect(hubTurnFloorCode(tool, {}), tool).toBe("settings");
     }
+    // M-4356: a channel post says why (the turn answers a Hub question) and what to do instead.
+    for (const tool of ["reply", "edit_message", "react"]) expect(hubTurnFloorCode(tool, {}), tool).toBe("hubturn");
     for (const tool of ["get_instance_logs", "get_fleet_config", "get_web_settings", "get_usage", "get_cache_report", "hub_policy"]) expect(hubTurnFloorCode(tool, {}), tool).toBe("fleet");
-    expect(hubTurnFloorCode("react", { message_id: "web-1" })).toBe("settings");
+    expect(hubTurnFloorCode("react", { message_id: "web-1" })).toBe("hubturn");
     expect(hubTurnFloorCode("hub_room_post", { room: "r", forwards: ["x"] })).toBe("forwards");
     expect(hubTurnFloorCode("web_appearance", { action: "nope" })).toBe("invalid");
     expect(hubTurnFloorCode("web_appearance", { action: "set", args: {} })).not.toBeNull();
@@ -95,13 +97,12 @@ describe("H1: what the floor refuses", () => {
       ...COMPOSITE_TOOLS.filter(c => c.name === tool).flatMap(c => Object.keys(c.actions).map(action => ({ action, args: {} }))),
     ];
     // Decided by their handlers here: these need the request context the floor doesn't have (delegate_task's team, the
-    // owner's switch for MCP servers, a Hub room post's audience and a room history's room). react on a Hub room question: hubOperation's own rule, which the installed
-    // policy's channel check reaches first.
+    // owner's switch for MCP servers, a Hub room post's audience and a room history's room). A react on a Hub room question
+    // is allowed by both (M-4370), so it is compared like any other call.
     const contextBound = (tool: string, args: Record<string, unknown>, decided: string | null) =>
       decided === "team" && (tool === "delegate_task" || args.request_kind === "task")
       || tool === CONNECTOR_CALL_TOOL && decided === "settings"
-      || tool === "hub_room_post" && decided === "audience" || tool === "hub_room_history" && decided === "room"
-      || tool === "react" && String(args.message_id).startsWith("hub-room-") && decided === "settings";
+      || tool === "hub_room_post" && decided === "audience" || tool === "hub_room_history" && decided === "room";
     let compared = 0;
     const mismatches: string[] = [];
     for (const tool of tools) for (const args of variants(tool)) {
@@ -112,6 +113,17 @@ describe("H1: what the floor refuses", () => {
     }
     expect(mismatches).toEqual([]);
     expect(compared).toBeGreaterThan(800);
+    // M-4370: the react on the question goes on (its owner, hubReact, admits only that question's agent); the owner's chat doesn't.
+    expect(policy("react", { message_id: `hub-room-${randomUUID()}`, emoji: "👍" })).toBeNull();
+    expect(policy("react", { message_id: "web-1", emoji: "👍" })).toBe("hubturn");
+    expect(policy("react", { message_id: "hub-room-not-a-uuid", emoji: "👍" })).toBe("hubturn");
+    // …and only for a Hub person: the same react in a Hub-ingress context whose actor is unknown (the only other actor
+    // Hub ingress takes) is refused by hubOperation.
+    const other: RequestContextV1 = { ...context, initiatingActor: { kind: "unknown", reason: "unidentified" } };
+    const otherLease = captureRequestContextCall({ token: randomUUID(), inputId: "admitted", context: other, wireSha256: requestContextDigest("input"),
+      owner: { instance: "demo-source", incarnation: "v1", workGeneration: "work", daemonBootId: "boot", spawnGeneration: 1, launchFenceEpoch: 0, deliveryEpoch: 0 } }, () => true);
+    expect(() => assertRequestContextOperation({ instance: "demo-source", tool: "react", args: { message_id: `hub-room-${randomUUID()}`, emoji: "👍" }, admission: { coverage: "covered", lease: otherLease } }, "en"))
+      .toThrow(expect.objectContaining({ reason: "uncovered" }));
   });
 });
 
@@ -135,8 +147,10 @@ describe("H1: when the floor applies", () => {
   it("lets the agent answer its own chat while the question only waits, never from the answer turn or an unknown turn", () => {
     for (const tool of ["reply", "edit_message", "react"]) {
       expect(floor(null, true, tool).result, tool).toBeNull();
-      expect(floor("hub-q1", true, tool).result, tool).toBe(copy.settings);
-      expect(floor(undefined, true, tool).result, tool).toBe(copy.settings);
+      expect(floor("hub-q1", true, tool).result, tool).toBe(copy.hubturn);    // M-4356: a known Hub answer turn says so
+      expect(floor("hub-q1", new Error("unreadable"), tool).result, tool).toBe(copy.hubturn);
+      expect(floor(undefined, true, tool).result, tool).toBe(copy.hubunknown);  // an unknown turn: never claims a Hub turn
+      expect(floor(undefined, new Error("unreadable"), tool).result, tool).toBe(copy.hubunknown);   // a failed window read too
     }
     expect(floor(null, true, "set_display_name").result).toBe(copy.settings);
     expect(floor(null, true, "get_fleet_config").result).toBe(copy.fleet);
@@ -252,10 +266,16 @@ describe("H1: sinks 2 and 3", () => {
 describe("H2: teardown_deployment is for General or the agent that deployed it", () => {
   function ctxFor(instances: Record<string, Record<string, unknown>>) {
     const deleted: string[] = [];
+    const team = { members: Object.entries(instances).filter(([, entry]) => (entry.tags as string[] | undefined)?.includes("deployment:pack")).map(([name]) => name) };
     const ctx = {
-      fleetConfig: { defaults: {}, instances, teams: { pack: { members: [] } } as Record<string, unknown> },
+      fleetConfig: { defaults: {}, instances, teams: { pack: team } },
       saveFleetConfig: vi.fn(),
-      lifecycle: { handleDelete: vi.fn(async (a: { name: string }, respond: (r: unknown) => void) => { deleted.push(a.name); respond({}); }) },
+      lifecycle: { handleDelete: vi.fn(async (a: { name: string }, respond: (r: unknown, e?: string) => void, granted: () => boolean) => {
+        if (!granted()) { respond(null, "grant ended"); return; }
+        deleted.push(a.name);
+        delete instances[a.name];
+        respond({});
+      }) },
       logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
     } as any;
     return { ctx, deleted };
@@ -266,11 +286,13 @@ describe("H2: teardown_deployment is for General or the agent that deployed it",
     return { result, error };
   }
   const tag = ["deployment:pack"];
+  const nonce = "a".repeat(32);
+  const deployed = { tags: tag, deployed_by: "lead", created_by: "lead", creator_nonce: nonce };
   const notYours = 'teardown_deployment denied: only the agent that deployed "pack", or General, can tear it down. Nothing was deleted.';
   const unknown = 'teardown_deployment denied: AgEnD has no record of who deployed "pack", so only General can tear it down. Nothing was deleted.';
 
   it("lets the creator tear down its own deployment", async () => {
-    const { ctx, deleted } = ctxFor({ lead: {}, a: { tags: tag, deployed_by: "lead" }, b: { tags: tag, deployed_by: "lead" } });
+    const { ctx, deleted } = ctxFor({ lead: { agent_nonce: nonce }, a: { ...deployed }, b: { ...deployed } });
     const out = await teardown(ctx, "lead");
     expect(out.error).toBeUndefined();
     expect(deleted).toEqual(["a", "b"]);
@@ -303,6 +325,73 @@ describe("H2: teardown_deployment is for General or the agent that deployed it",
     expect(deleted).toEqual(["a", "b"]);
   });
 
+  it.each([undefined, "b".repeat(32)])("refuses name reuse with nonce %s and legacy name-only grants", async agentNonce => {
+    const { ctx, deleted } = ctxFor({ lead: { agent_nonce: agentNonce }, a: { ...deployed } });
+    expect((await teardown(ctx, "lead")).error).toBe(notYours);
+    expect(deleted).toEqual([]);
+    expect(ctx.fleetConfig.teams.pack.members).toEqual(["a"]);
+
+    ctx.fleetConfig.instances.lead.agent_nonce = nonce;
+    delete ctx.fleetConfig.instances.a.creator_nonce;
+    expect((await teardown(ctx, "lead")).error).toBe(notYours);
+    expect(deleted).toEqual([]);
+  });
+
+  it("rechecks the deployer nonce in each asynchronous deletion and keeps the team on failure", async () => {
+    const { ctx } = ctxFor({ lead: { agent_nonce: nonce }, a: { ...deployed }, b: { ...deployed } });
+    const deleted: string[] = [];
+    ctx.lifecycle.handleDelete.mockImplementation(async ({ name }: { name: string }, respond: (r: unknown, error?: string) => void, granted: () => boolean) => {
+      await Promise.resolve();
+      if (name === "b") ctx.fleetConfig.instances.lead.agent_nonce = "b".repeat(32);
+      if (!granted()) { respond(null, "grant ended"); return; }
+      deleted.push(name);
+      delete ctx.fleetConfig.instances[name];
+      respond({});
+    });
+    expect((await teardown(ctx, "lead")).result).toMatchObject({ success: false, deleted: ["a"], team_deleted: false });
+    expect(deleted).toEqual(["a"]);
+    expect(ctx.fleetConfig.instances.b).toBeDefined();
+    expect(ctx.fleetConfig.teams.pack).toBeDefined();
+    expect(ctx.saveFleetConfig).not.toHaveBeenCalled();
+  });
+
+  it("General's teardown refuses a same-name member replacement before its turn", async () => {
+    const { ctx, deleted } = ctxFor({ admin: { general_topic: true }, a: { tags: tag }, b: { tags: tag } });
+    const replacement = { agent_nonce: "b".repeat(32) };
+    ctx.lifecycle.handleDelete.mockImplementationOnce(async ({ name }: { name: string }, respond: (r: unknown) => void) => {
+      expect(name).toBe("a");
+      await Promise.resolve();
+      deleted.push(name);
+      delete ctx.fleetConfig.instances[name];
+      ctx.fleetConfig.instances.b = replacement;
+      respond({});
+    });
+
+    const out = await teardown(ctx, "admin");
+    expect(out.error).toBeUndefined();
+    expect(out.result).toMatchObject({
+      success: false, deleted: ["a"], team_deleted: false,
+      errors: [expect.stringMatching(/^b: teardown_deployment denied/)],
+    });
+    expect(ctx.fleetConfig.instances.b).toBe(replacement);
+    expect(ctx.lifecycle.handleDelete).toHaveBeenCalledTimes(1);
+    expect(ctx.fleetConfig.teams.pack).toBeDefined();
+    expect(ctx.saveFleetConfig).not.toHaveBeenCalled();
+  });
+
+  it("keeps a different team created under the same name during teardown", async () => {
+    const { ctx } = ctxFor({ lead: { agent_nonce: nonce }, a: { ...deployed } });
+    const replacement = { members: ["other"] };
+    ctx.lifecycle.handleDelete.mockImplementation(async ({ name }: { name: string }, respond: (r: unknown) => void) => {
+      delete ctx.fleetConfig.instances[name];
+      ctx.fleetConfig.teams.pack = replacement;
+      respond({});
+    });
+    expect((await teardown(ctx, "lead")).result).toMatchObject({ success: true, deleted: ["a"], team_deleted: false });
+    expect(ctx.fleetConfig.teams.pack).toBe(replacement);
+    expect(ctx.saveFleetConfig).not.toHaveBeenCalled();
+  });
+
   it("a name that is no deployment still answers as before", async () => {
     const { ctx } = ctxFor({ lead: {} });
     expect((await teardown(ctx, "lead")).error).toBe('No deployment found with name "pack"');
@@ -315,7 +404,7 @@ describe("H2: deploy_template records the creator; tool args can't", () => {
     const configPath = join(dataDir, "fleet.yaml");
     writeFileSync(configPath, yaml.dump({
       instances: { lead: { working_directory: temp("agend-m4283-lead-"), tool_set: "coordinator" } },
-      templates: { pack: { instances: { dev: {} } } },
+      templates: { pack: { instances: { dev: {} }, team: true } },
     }));
     const fm = new FleetManager(dataDir);
     vi.spyOn(fm as any, "startCliEnvProbeWorker").mockReturnValue({ promise: Promise.resolve(null), stopped: Promise.resolve(), terminate() {} });
@@ -338,8 +427,12 @@ describe("H2: deploy_template records the creator; tool args can't", () => {
     expect(out.error).toBeUndefined();
     const made = Object.entries(saved()).filter(([, c]) => (c.tags as string[] | undefined)?.includes("deployment:pack"));
     expect(made).toHaveLength(1);
-    expect(made[0]![1].deployed_by).toBe("lead");
+    expect(made[0]![1]).toMatchObject({ deployed_by: "lead", created_by: "lead", creator_nonce: saved().lead!.agent_nonce });
+    expect(saved().lead!.agent_nonce).toMatch(/^[a-f0-9]{32}$/);
     expect(saved().lead!.deployed_by).toBeUndefined();
+    const removed = await call("teardown_deployment", { name: "pack" }, "lead");
+    expect(removed.result).toMatchObject({ success: true, deleted: [made[0]![0]], team_deleted: true });
+    expect(saved()[made[0]![0]]).toBeUndefined();
   });
 
   it("create_instance and update_instance_config never write it from their arguments", async () => {
