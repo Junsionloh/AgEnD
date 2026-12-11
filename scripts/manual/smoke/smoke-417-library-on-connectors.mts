@@ -80,10 +80,8 @@ for (const c of matrix()) {
     if (await card.count()) { await card.first().scrollIntoViewIfNeeded(); await x.page.waitForTimeout(300); }
     r[`${tag}-agent-skills`] = { found: await card.count(), switches: await x.page.locator("[data-library-switch]").count(), connectorsRow: await x.page.getByText("AgEnD connectors").count(), errs: x.errs };
     await x.page.screenshot({ path: shotPath("417", c, await card.count() ? "agent-skills" : "agent-skills-miss") });
-    const exp = x.page.locator("[data-template-export]");
-    if (!(await exp.count())) {
-      await x.page.goto(`${fx.base}/ui/fleet/agent/${encodeURIComponent(names[0])}?cat=basic`); await x.page.waitForTimeout(1500);
-    }
+    await x.page.goto(`${fx.base}/ui/fleet/agent/${encodeURIComponent(names[0])}?cat=basic`); await x.page.waitForTimeout(1500);
+    const exp = x.page.locator("[data-template-export]:visible");
     if (await exp.count()) {
       await exp.first().click(); await x.page.waitForSelector("[data-export-library]", { timeout: 10000 }).catch(() => {}); await x.page.waitForTimeout(800);
       r[`${tag}-export`] = { box: await x.page.locator("[data-export-library]").count(), preview: (await x.page.locator("[data-export-preview]").inputValue().catch(() => "")).includes("mcp: []"), label: L("Export", "導出") };

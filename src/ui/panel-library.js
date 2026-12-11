@@ -28,7 +28,7 @@ import { ImportDialog, SkillDialog } from "./library-skill.js";   // AGEND-257: 
 
 register("library", {
   en: {
-    title: "Library", sub: "An overview of what this AgEnD has: skills, tools and MCP servers, and which agents use them. Built-in items come with AgEnD and are read only; team items are the ones you add here. This page changes no agent except through the “+” tag, which does what ticking the skill in the agent’s Settings does.",
+    title: "Library", sub: "An overview of what this AgEnD has: skills, tools and MCP servers, and which agents use them. Built-in items come with AgEnD and are read only; Library items are the ones you add here. This page changes no agent except through the “+” tag, which does what enabling the skill in the agent’s Settings does.",
     skills: "Skills", tools: "Tools", mcp: "MCP servers", groupResources: "Resources",
     lead_skills: "Skills agents can load. Built-in ones are given by an agent’s role; Library skills are given to the agents you pick.",
     lead_tools: "A tool set is the list of AgEnD tools an agent may use; an agent’s `tool_set` setting picks one.",
@@ -87,7 +87,7 @@ register("library", {
     e_changed: "It was changed after you opened it. Close this and open it again.",
   },
   "zh-TW": {
-    title: "資源庫", sub: "這一頁是總覽：這個 AgEnD 有哪些 Skill、工具和 MCP server，以及哪些 Agent 正在使用。內建項目隨 AgEnD 附帶，唯讀；團隊項目是你在這裡新增的。除了「＋」標籤（效果等同在該 Agent 的設定裡勾選這個 Skill），這一頁不會改變任何 Agent。",
+    title: "資源庫", sub: "這一頁是總覽：這個 AgEnD 有哪些 Skill、工具和 MCP server，以及哪些 Agent 正在使用。內建項目隨 AgEnD 附帶，唯讀；資源庫項目是你在這裡新增的。除了「＋」標籤（效果等同在該 Agent 的設定裡啟用這個 Skill），這一頁不會改變任何 Agent。",
     skills: "Skills", tools: "工具", mcp: "MCP server", groupResources: "資源",
     lead_skills: "Agent 可以載入的 Skill。內建的依 Agent 的角色自動帶入；資源庫的 Skill 交給你挑的 Agent。",
     lead_tools: "工具組是 Agent 可以使用的 AgEnD 工具清單，由 Agent 的 `tool_set` 設定選擇。",
