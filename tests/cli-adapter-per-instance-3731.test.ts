@@ -1,6 +1,7 @@
 /**
  * #3731, two follow-ups from the adapter seam's review, needed before any adapter other than `tmux` can be configured:
- *  1. A `cli_adapter` this build does not have refuses only the instance it applies to. The fleet loads, every other instance starts,
+ *  1. A `cli_adapter` this build does not have refuses only the instance it applies to (`next` here: a name no build has, standing for a
+ *     value written by a newer AgEnD before a rollback). The fleet loads, every other instance starts,
  *     and that one stays stopped with an error naming the field and the value. The validator still reports it.
  *  2. Request-context code that loops over every instance skips a runner another adapter built instead of throwing on it; only a call
  *     aimed at that one instance gets the refusal.
@@ -82,7 +83,7 @@ const YAML = [
   "  newer:",
   "    working_directory: /tmp/newer",
   "    backend: grok",
-  "    cli_adapter: acp",
+  "    cli_adapter: next",
   "",
 ].join("\n");
 
@@ -90,29 +91,29 @@ describe("an unsupported cli_adapter refuses that instance, not the fleet", () =
   it("the fleet loads: the instance keeps the value as written, and the others are untouched", () => {
     const config = loadFleetConfigSource(YAML);
     expect(Object.keys(config.instances).sort()).toEqual(["newer", "worker"]);
-    expect(config.instances.newer.cli_adapter).toBe("acp");
+    expect(config.instances.newer.cli_adapter).toBe("next");
     expect(config.instances.worker.cli_adapter).toBeUndefined();
     // Under defaults too: it loads, and each instance that inherits it is the one refused (below).
     expect(loadFleetConfigSource("defaults:\n  cli_adapter: nonsense\ninstances:\n  a:\n    working_directory: /tmp/a\n").instances.a.cli_adapter).toBe("nonsense");
   });
 
   it("the validator still reports it, with the field", () => {
-    const result = validateFleetConfig({ instances: { worker: { working_directory: "/tmp/worker" }, newer: { working_directory: "/tmp/newer", backend: "grok", cli_adapter: "acp" } } });
-    expect(result.errors).toEqual([expect.objectContaining({ path: "instances.newer.cli_adapter", message: expect.stringContaining('"acp" is not supported yet') })]);
+    const result = validateFleetConfig({ instances: { worker: { working_directory: "/tmp/worker" }, newer: { working_directory: "/tmp/newer", backend: "grok", cli_adapter: "next" } } });
+    expect(result.errors).toEqual([expect.objectContaining({ path: "instances.newer.cli_adapter", message: expect.stringContaining('"next" is not supported yet') })]);
   });
 
   it("the refusal names the field and the value, and is an UnsupportedCliError (so an unattended start is not retried)", () => {
-    const refusal = adapterRefusal("newer", "grok", { cli_adapter: "acp" });
+    const refusal = adapterRefusal("newer", "grok", { cli_adapter: "next" });
     expect(refusal).toBeInstanceOf(UnsupportedAdapterError);
     expect(refusal).toBeInstanceOf(UnsupportedCliError);
-    expect(refusal!.message).toBe('instances.newer.cli_adapter: "acp" is not supported yet (use "tmux", or leave it unset for the default)');
+    expect(refusal!.message).toMatch(/^instances\.newer\.cli_adapter: "next" is not supported yet \(use "tmux"/);
     expect([adapterRefusal("worker", "claude-code", {}), adapterRefusal("worker", "claude-code", { cli_adapter: "tmux" })]).toEqual([null, null]);
   });
 
   it("a start of that instance is refused before anything is built for it; another instance starts", async () => {
-    const { fm, configs } = fleet({ worker: {}, newer: { backend: "grok", cli_adapter: "acp" } });
+    const { fm, configs } = fleet({ worker: {}, newer: { backend: "grok", cli_adapter: "next" } });
     await expect(fm.startInstance("newer", configs.newer as any, false)).rejects.toThrow(UnsupportedAdapterError);
-    await expect(fm.startInstance("newer", configs.newer as any, false)).rejects.toThrow(/instances\.newer\.cli_adapter: "acp" is not supported yet/);
+    await expect(fm.startInstance("newer", configs.newer as any, false)).rejects.toThrow(/instances\.newer\.cli_adapter: "next" is not supported yet/);
     expect(fake.created).toHaveLength(0);
     await fm.startInstance("worker", configs.worker as any, false);
     expect(fake.created.map(d => d.name)).toEqual(["worker"]);
@@ -121,7 +122,7 @@ describe("an unsupported cli_adapter refuses that instance, not the fleet", () =
   });
 
   it("at fleet start: the others start, that one stays stopped, is not retried, and the reason is logged and posted", async () => {
-    const { fm, configs } = fleet({ worker: {}, helper: {}, newer: { backend: "grok", cli_adapter: "acp" } });
+    const { fm, configs } = fleet({ worker: {}, helper: {}, newer: { backend: "grok", cli_adapter: "next" } });
     const retry = vi.spyOn(fm, "scheduleStartupRetry");
     const notice = vi.spyOn(fm as any, "queueUnsupportedCliNotice");
     const logged = vi.spyOn((fm as any).logger, "error");
@@ -129,7 +130,7 @@ describe("an unsupported cli_adapter refuses that instance, not the fleet", () =
     expect(fake.created.map(d => d.name).sort()).toEqual(["helper", "worker"]);
     expect(fm.lifecycle.daemons.has("newer")).toBe(false);
     expect(retry).not.toHaveBeenCalled();
-    expect(notice).toHaveBeenCalledWith("newer", 'instances.newer.cli_adapter: "acp" is not supported yet (use "tmux", or leave it unset for the default)');
+    expect(notice).toHaveBeenCalledWith("newer", expect.stringMatching(/^instances\.newer\.cli_adapter: "next" is not supported yet \(use "tmux"/));
     expect(logged).toHaveBeenCalledWith(expect.objectContaining({ name: "newer" }), "Not starting instance: its cli_adapter is not available in this build");
   });
 
@@ -141,8 +142,8 @@ describe("an unsupported cli_adapter refuses that instance, not the fleet", () =
 
   it("a start that reaches the adapter selection without asking first is refused there the same way (the backstop)", async () => {
     const { fm, configs } = fleet({ worker: {} });
-    await expect(fm.lifecycle.start("worker", { ...configs.worker, cli_adapter: "acp" } as any, false)).rejects.toThrow(UnsupportedAdapterError);
-    expect(() => selectAdapter("claude-code", { cli_adapter: "acp" }, { tmux: () => { throw new Error("not built"); } })).toThrow(UnsupportedAdapterError);
+    await expect(fm.lifecycle.start("worker", { ...configs.worker, cli_adapter: "next" } as any, false)).rejects.toThrow(UnsupportedAdapterError);
+    expect(() => selectAdapter("claude-code", { cli_adapter: "next" }, { tmux: () => { throw new Error("not built"); } })).toThrow(UnsupportedAdapterError);
     expect(fake.created).toHaveLength(0);
   });
 
