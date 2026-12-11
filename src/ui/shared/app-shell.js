@@ -81,6 +81,15 @@ export const searchShortcut = () => (isMacLike() ? "⌘K" : "Ctrl K");
  * too, unless the fleet keeps it off there (web.search.public_link: false — the page says data-search-link="0", the
  * server refuses it), so then no entry, no shortcut, and Ctrl+F stays the browser's.
  */
+/**
+ * AGEND-417: the Library is not on the public link in this version (its /ui/library/* routes are not on the link's list), so its entry is
+ * not offered there. The same test as fleet-task-common.js `onPublicLink()` (an /assets module does not import /ui/js ones).
+ */
+export function libraryOffered() {
+  const body = typeof document !== "undefined" ? document.body : null;
+  return !(body && body.dataset.publicLink === "1");
+}
+
 export function searchOffered(admin) {
   const body = typeof document !== "undefined" ? document.body : null;
   const offLink = !!body && body.dataset.publicLink === "1" && body.dataset.searchLink === "0";
@@ -477,7 +486,8 @@ function Sidebar({ route, onNewInstance, viewOnly }) {
       ${navLink("needs", NEEDS_PATH, "inbox", t("app.needsNav"), needsTotal)}
       ${/* #2910 D2: a web-only fleet (no chat connection) has Notices — what General would have said. AGEND-122: a chat fleet too, while one is unread (a confirmation from another device that nothing else could carry). */
         (app.connections === 0 || (app.notices && app.notices.unread > 0)) && app.notices && app.notices.enabled ? navLink("notices", NOTICES_PATH, "bell", t("app.noticesNav"), app.notices.unread | 0, "app.noticesCount") : null}
-      ${/* AGEND-243: the Skill library, for a session that can change the fleet (the page and its routes are admin only). */ canCreate ? navLink("library", LIBRARY_PATH, "book", t("app.libraryNav")) : null}
+      ${/* AGEND-243: the Skill library, for a session that can change the fleet (the page and its routes are admin only). AGEND-417: not over the
+         public link — its routes are not on the link's list in this version, so the entry is not offered there (libraryOffered). */ canCreate && libraryOffered() ? navLink("library", LIBRARY_PATH, "book", t("app.libraryNav")) : null}
       ${searchOffered(canCreate) ? searchRow() : null}
       ${canCreate && onNewInstance ? html`<button type="button" class="side-row side-new" onClick=${onNewInstance}><${Icon} name="plus" /><span class="grow">${t("app.newAgent")}</span></button>` : null}
     </nav>

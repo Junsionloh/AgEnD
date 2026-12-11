@@ -24,6 +24,7 @@ import { dateTimeText } from "/assets/clock-text.js";   // the one clock helper 
 import { LIBRARY_SECTIONS, detailsPath, librarySectionPath, settingsPath } from "/assets/app-route.js";
 import { DEFAULT_SCHEMA, agentPatchRequest, libraryMountPatch, requestImpact } from "./settings-model.js";
 import { operationActive, startOperation } from "./settings-apply.js";
+import { onPublicLink } from "./fleet-task-common.js";   // AGEND-417: the Library is not on the public link in this version
 import { ImportDialog, SkillDialog } from "./library-skill.js";   // AGEND-257: Preview / Edit, and Import — their own module and words
 
 register("library", {
@@ -54,6 +55,7 @@ register("library", {
     connectorsGroup: "AgEnD connectors · read only", connectorsLead: "MCP servers the Fleet runs for its agents. Add and change them in Settings → AgEnD connectors; their keys stay there and are never shown here.",
     noConnectors: "No AgEnD connectors yet.", connectorTag: "AgEnD connector", fleetDefaultTag: "Fleet default", openConnectors: "Open in Settings",
     openConnectorsLabel: "Open {0} in Settings → AgEnD connectors", tagOpenConnector: "Open {0} — AgEnD connectors", connectorRuns: "Runs", connectorAddress: "Address",
+    offLink: "The Library is not available over the public link. Open the dashboard on its own address to use it.",
     legacyMcpNote: "Library MCP servers from an earlier version are not used any more (nothing was changed or deleted). Add them again in Settings → AgEnD connectors.",
     overviewFailed: "Could not read the built-in skills and tools.", overviewRetry: "Try again",
     addSkill: "Add skill", add: "Add", view: "View", delete: "Delete", close: "Close", cancel: "Cancel", save: "Save", saving: "Saving…",
@@ -113,6 +115,7 @@ register("library", {
     connectorsGroup: "AgEnD 連接器・唯讀", connectorsLead: "由 Fleet 替 Agent 執行的 MCP server。請在「設定 → AgEnD connectors」新增與修改；密鑰都留在那裡，這裡不會顯示。",
     noConnectors: "還沒有 AgEnD 連接器。", connectorTag: "AgEnD 連接器", fleetDefaultTag: "Fleet 預設", openConnectors: "到設定開啟",
     openConnectorsLabel: "在「設定 → AgEnD connectors」開啟 {0}", tagOpenConnector: "開啟 {0}：AgEnD connectors", connectorRuns: "執行", connectorAddress: "網址",
+    offLink: "公開連結上沒有提供資源庫。請從儀表板本身的網址開啟。",
     legacyMcpNote: "舊版資源庫的 MCP server 已不再使用（沒有修改或刪除任何東西）。請到「設定 → AgEnD connectors」重新加入。",
     overviewFailed: "無法讀取內建的 Skill 和工具。", overviewRetry: "重試",
     addSkill: "新增 Skill", add: "新增", view: "檢視", delete: "刪除", close: "關閉", cancel: "取消", save: "儲存", saving: "儲存中…",
@@ -393,7 +396,21 @@ function AddToAgentsDialog({ item, agents, usedNames, onClose, onStarted }) {
 const SECTION_ICON = { skills: "book", tools: "sliders", mcp: "plug" };
 const matches = (q, ...texts) => !q || texts.some((x) => typeof x === "string" && x.toLowerCase().includes(q));
 
-export function LibraryPanel({ route, navKey }) {
+/**
+ * AGEND-417: over the public link the Library is not offered (its routes are not on the link's list in this version, and the sidebar has no
+ * entry there): an address typed in says so instead of a page whose every read fails.
+ */
+export function LibraryPanel(props) {
+  return onPublicLink() ? html`<${LibraryOffLink} navKey=${props.navKey} />` : html`<${LibraryPage} ...${props} />`;
+}
+function LibraryOffLink({ navKey }) {
+  useLease(navKey);
+  useEffect(() => { setTitle(tn("title")); }, [navKey]);
+  return html`<div data-effect-panel="library" class="panel p-library"><${PanelHeader} title=${tn("title")} />
+    <div data-trust="panel-content" class="panel-body"><${Empty} icon="book" title=${tn("offLink")} /></div></div>`;
+}
+
+function LibraryPage({ route, navKey }) {
   useLease(navKey);
   const section = route && LIBRARY_SECTIONS.includes(route.section) ? route.section : "skills";
   const [state, setState] = useState({ loading: true });

@@ -8,11 +8,14 @@ import { Icon } from "/assets/ui-icons.js";
 import { toast } from "/assets/ui-toast.js";
 import "./agent-export-strings.js";
 import { xt } from "./agent-export-strings.js";
+import { onPublicLink } from "./fleet-task-common.js";   // AGEND-417: the Library is not on the public link in this version
 import { ApplyFailures, LibraryExportPick, LibraryImportSection, LibraryOmittedNotes, applyMounts, blocked, choicesOf, chosenCount, libraryWords, startSelection } from "./agent-export-library.js";
 
 /** The settings groups (checkboxes of the first fieldset) and the Library's (AGEND-245: their own fieldset, agent-export-library.js). */
 const MAIN_GROUPS = ["identity", "systemPrompt", "operations", "runtime", "behavior"];
 const GROUPS = [...MAIN_GROUPS, "librarySkills"];
+/** AGEND-417: over the public link the Library is not offered (its routes are not on the link's list): no Library box, no Library group sent. */
+const groupsHere = () => (onPublicLink() ? MAIN_GROUPS : GROUPS);
 // M-3522: "Owner and routine operations" names people and systems: carried only when ticked.
 const DEFAULT_GROUPS = ["identity", "systemPrompt", "runtime", "behavior", "librarySkills"];
 /** The largest file the loader reads (agent-export.ts AGENT_EXPORT_MAX_CHARS). */
@@ -58,7 +61,7 @@ const shortValue = (v) => {
 
 /** Export: what to include (left), the file as it would be written (below), secrets stopping the download. */
 export function ExportDialog({ name, pending, onClose, idPrefix = "" }) {
-  const [groups, setGroups] = useState(() => new Set(DEFAULT_GROUPS));
+  const [groups, setGroups] = useState(() => new Set(DEFAULT_GROUPS.filter((g) => groupsHere().includes(g))));
   const [result, setResult] = useState(null);
   const [failed, setFailed] = useState(false);
   // AGEND-245: bundle the Library skills in the file (off: the file only names them); how many the agent has (from the server).
@@ -71,7 +74,7 @@ export function ExportDialog({ name, pending, onClose, idPrefix = "" }) {
     const mine = ++seq.current;
     setFailed(false);
     setResult(null);          // the old preview is gone the moment the choice changes: nothing stale can be copied
-    post("/ui/agent-export/build", { instance: name, include: GROUPS.filter((g) => groups.has(g)), embed })
+    post("/ui/agent-export/build", { instance: name, include: groupsHere().filter((g) => groups.has(g)), embed })
       .then((r) => { if (alive.current && mine === seq.current) { setResult(r); if (r && r.libraryAssigned) setAssigned(r.libraryAssigned); } })
       .catch(() => { if (alive.current && mine === seq.current) { setResult(null); setFailed(true); } });
   }, [[...groups].sort().join(","), embed]);
@@ -98,7 +101,7 @@ export function ExportDialog({ name, pending, onClose, idPrefix = "" }) {
       ${pending ? html`<p class="feedback warning" role="status">${xt("pending")}</p>` : null}
       <fieldset class="field"><legend>${xt("pick")}</legend>
         ${MAIN_GROUPS.map((g) => html`<label class="check" key=${g}><input type="checkbox" checked=${groups.has(g)} data-export-group=${g} onChange=${() => toggle(g)} /><span>${xt(`g_${g}`)}</span></label>`)}</fieldset>
-      <${LibraryExportPick} groups=${groups} toggle=${toggle} embed=${embed} setEmbed=${setEmbed} assigned=${assigned} />
+      ${onPublicLink() ? null : html`<${LibraryExportPick} groups=${groups} toggle=${toggle} embed=${embed} setEmbed=${setEmbed} assigned=${assigned} />`}
       ${findings.length ? html`<div class="feedback error" role="alert" data-export-secret><strong>${xt("secretTitle")}</strong>
         <p>${xt("secretBody", fields.join(", "))}</p>
         <ul>${findings.map((f, i) => html`<li key=${i}>${xt("secretAt", f.field, f.line)} — ${xt(`kind_${f.kind}`)}</li>`)}</ul></div>` : null}
@@ -149,7 +152,8 @@ export function LoadDialog({ current, name, onFill, onClose, idPrefix = "" }) {
     try {
       const r = await post("/ui/agent-export/parse", { text });
       if (alive.current && mine === seq.current) setRes(r.ok ? r : { error: r.error });
-      if (r.ok && r.library && r.library.skills.length > 0) await compare(mine);
+      // AGEND-417: over the public link the comparison route is not there: the file's Library skills are not loaded (the dialog says so).
+      if (r.ok && r.library && r.library.skills.length > 0 && !onPublicLink()) await compare(mine);
     } catch { if (alive.current && mine === seq.current) setRes({ error: "failed" }); }
     finally { if (alive.current && mine === seq.current) setBusy(false); }
   };
@@ -197,6 +201,7 @@ export function LoadDialog({ current, name, onFill, onClose, idPrefix = "" }) {
         ${res.skipped.length ? html`<ul>${res.skipped.map((s, i) => html`<li key=${i} data-skip=${s.path}><code>${s.path}</code> — ${xt(`r_${s.reason}`)}</li>`)}</ul>` : html`<p class="note">${xt("skipNone")}</p>`}
         ${res.role ? html`<p class="note">${xt("roleHint", res.role)}</p>` : null}
         ${/* AGEND-417: an earlier fork build's library MCP servers in the file: not loaded (they are AgEnD connectors now). */ res.libraryUsed ? html`<p class="note" data-load-library-mcp>${xt("libraryNote")}</p>` : null}
+        ${ok && res.library && res.library.skills.length > 0 && onPublicLink() ? html`<p class="note" data-load-library-off-link>${libraryWords("offLink")}</p>` : null}
         ${lib && lib.loading ? html`<p class="note" role="status" data-load-library>${libraryWords("checking")}</p>` : null}
         ${lib && lib.error ? html`<p class="feedback warning" role="status" data-load-library>${libraryWords("failed")}</p>` : null}
         ${view ? html`<div data-load-library><${LibraryImportSection} view=${view} sel=${sel} setSel=${setSel} /></div>` : null}

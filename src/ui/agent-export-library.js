@@ -41,6 +41,7 @@ register("agentLibrary", {
     rAdded: "added", rUsed: "used", rRenamed: "saved as {0}", rFailed: "not added",
     applyFailed: "Could not add the Library items. Nothing was filled in.", applySome: "Library: {0} ready, {1} could not be added.",
     filledLibrary: "Library: {0} skills added to the form.",
+    offLink: "The file lists Library skills. The Library is not available over the public link, so they are not loaded here — open the dashboard on its own address to load them.",
   },
   "zh-TW": {
     pick: "資源庫的項目", skillsBox: "資源庫的 Skill", embedBox: "把定義一併打包進檔案",
@@ -68,6 +69,7 @@ register("agentLibrary", {
     rAdded: "已加入", rUsed: "已使用", rRenamed: "另存為 {0}", rFailed: "未加入",
     applyFailed: "無法加入資源庫項目，什麼都沒有填入。", applySome: "資源庫：{0} 項就緒，{1} 項無法加入。",
     filledLibrary: "資源庫：已把 {0} 個 Skill 填進表單。",
+    offLink: "檔案列了資源庫的 Skill。公開連結上沒有提供資源庫，所以這裡不載入它們——請從儀表板本身的網址開啟再載入。",
   },
 });
 const lt = (key, ...values) => t(`agentLibrary.${key}`, ...values);
