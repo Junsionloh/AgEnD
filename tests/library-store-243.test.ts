@@ -190,6 +190,7 @@ describe("nothing else uses the library yet", () => {
     };
     walk(join(__dirname, "..", "src"));
     // AGEND-244: the mount (fleet-manager.ts) and the shape check of an agent's `library` setting (config-validator.ts).
-    expect(importers.sort()).toEqual(["config-validator.ts", "fleet-manager.ts", "web-api.ts"]);
+    // AGEND-245: the agent export file's `library` block (agent-export.ts: the pure format of src/library/export-format.ts, and a type) — only the web route uses that file.
+    expect(importers.sort()).toEqual(["agent-export.ts", "config-validator.ts", "fleet-manager.ts", "web-api.ts"]);
   });
 });
