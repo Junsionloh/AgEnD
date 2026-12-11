@@ -620,6 +620,7 @@ import { isCanvasWorkerTool, CANVAS_WORKER_EXPERIMENTAL_MESSAGE } from "./web-ex
 import { bundledSkillContents, parseBundledSkillRoles } from "./bundled-skills.js";
 import { NATIVE_SKILLS_DIR_SEGMENTS } from "./native-skills-dir.js";
 import { LIBRARY_SKILLS_MANIFEST, LibraryStore, normalizeMount, syncLibrarySkills } from "./library/index.js";
+import { LEGACY_MCP_MESSAGE, legacyMcpFiles } from "./library/legacy-mcp.js";
 import { fleetLevelDifferences, fleetLevelSignature, appendedConnections } from "./fleet-level-config.js";
 import { checkSelfRestartAllowance, recordSelfRestartAttempt } from "./self-restart-limit.js";
 import { SecretStore } from "./secret-store.js";
@@ -22541,6 +22542,12 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     let warnings: Array<{ path: string; message: string }> = [];
     try { warnings = validateFleetConfig(this.rawFleetConfig, { rooms: readClassicRoomNames(this.dataDir) }).warnings; } catch (err) { this.logger.debug({ err }, "fleet.yaml validation failed (startup warnings)"); }
     for (const w of warnings) this.logger.warn({ path: w.path }, `fleet.yaml: ${w.path ? `${w.path}: ` : ""}${w.message}`);
+    // AGEND-417: an earlier fork build's Library MCP files (library/mcp/*.yaml, mcp-confirmed.json): left as they are and never used; said once
+    // here (the fleet.yaml keys are said by the validator above).
+    try {
+      const left = legacyMcpFiles(this.dataDir);
+      if (left.files || left.confirmations) this.logger.warn({ files: left.files, confirmations: left.confirmations }, LEGACY_MCP_MESSAGE);
+    } catch { /* only a note */ }
     for (const { backend, name } of straySharedProfileFolders(this.dataDir)) {
       this.logger.warn({ backend, profile: name }, `Ignoring leftover credential-profiles/${backend}/${name}: "default" selects the shared login. The folder was left in place.`);
     }

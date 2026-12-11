@@ -80,6 +80,17 @@ The library keeps no MCP servers. An MCP server is an **AgEnD connector**: added
 (`mcp_servers` in `fleet.yaml`) and run by the Fleet's gateway, with its keys kept out of every agent — see
 [the connector design](design/agend-connector.md).
 
+The Library's **MCP servers** category is read only. It lists AgEnD's own `agend` server and every AgEnD connector: its id, display name,
+what it runs (the command's file name, or the address's host — never its arguments, settings, headers or keys) and the agents that use it
+(an agent's own `mcp_servers`, else `defaults.mcp_servers`). Each row links to **Settings → AgEnD connectors**, where connectors are added,
+changed and given to agents. The page reads no secret and writes nothing.
+
+**From an earlier fork build.** Library MCP servers that an earlier build of this fork kept — `instances.<name>.library.mcp` /
+`library.paused.mcp` in `fleet.yaml`, `library/mcp/*.yaml` and `library/mcp-confirmed.json` in the data folder — are not an error, are not
+deleted and are not used: no agent gets them. The start-up log says so once (the validator for the `fleet.yaml` keys, the Fleet for the
+files), and the Library's MCP servers page shows one line. Add them again in Settings → AgEnD connectors; once they are there you can
+remove the old keys and files yourself.
+
 ## Mounting skills on an agent
 
 In the agent's settings the card is named **Skills**, like the Library's category. It has two sections. **Assigned to this agent** lists the Library's skills given to it — a bordered list with a divider between rows, each row an icon, the name in bold with one line of what it is (cut when long) and, under it, its state (paused, gone from the Library…), and at the right an **ON / OFF switch** and a **trash**; the trash asks first and removes the skill from the agent, the switch **pauses** it without removing it. The section's header carries the line *Turn a switch off to pause an item without removing it. Applies after this agent restarts.* and, at the right, **+ Add**: a picker with the Library's skills that are not assigned yet and a filter. Clicking one reads it first with the Library's own Preview (frontmatter, SKILL.md drawn as Markdown, files), and **Enable** assigns it. Several can be assigned one after the other; closing the picker returns to the card. An empty section is a dashed frame with one line (*No Library skills assigned yet.*). **Built in (given by role)** is collapsed by default: the built-in skills of the agent's role, in the same list style with a *Built in* mark and no controls. Switching, removing and adding only change the form: Save is the Settings page's own. (MCP servers are not on this card: they are AgEnD connectors, chosen in the same Workspace page's *AgEnD connectors* row.)

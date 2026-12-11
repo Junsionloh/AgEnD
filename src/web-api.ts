@@ -612,7 +612,9 @@ export interface WebApiContext extends ClaudeCredentialApi {
     channel?: { group_id?: number | string; mode?: string };
     health_port?: number;
     web?: { echo_to_channel?: boolean; usage_panel?: boolean; usage_report_on_public_link?: boolean; office_levels?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { enabled?: boolean; public_link?: boolean } };
-    defaults?: { backend?: string; effort?: string; task_board?: { archive_after_days?: number } };
+    defaults?: { backend?: string; effort?: string; task_board?: { archive_after_days?: number }; mcp_servers?: string[] };
+    /** AGEND-417: the AgEnD connectors, read (never written) by the Library's overview. */
+    mcp_servers?: Record<string, import("./connector-registry.js").ConnectorServerConfig>;
     instances: Record<string, { topic_id?: number | string; working_directory: string; description?: string; display_name?: string; backend?: string; model?:string; backend_options?:Record<string,Record<string,unknown>>; runtime?: "wsl" | "windows"; machine_id?: string; native_agent_id?: string; native_sandbox?: "read-only" | "workspace-write" }>;
     teams?: Record<string, { members: string[]; description?: string }>;
   } | null;
@@ -3270,7 +3272,8 @@ export function handleWebRequest(
   // AGEND-243: the Skill library's storage routes (src/library/web.ts). Admin only; nothing here reaches an agent.
   if (path.startsWith("/ui/library/") && handleLibraryRequest({ method, path, url, req, res, home: ctx.dataDir, json, readJson: parseBody,
     admission: () => adminAdmissionOf(req, url, ctx), stillOpen: () => permitWebContinuation(req, res, ctx),
-    fleet: () => ({ instances: ctx.fleetConfig?.instances as never, defaultBackend: ctx.fleetConfig?.defaults?.backend }) })) return true;
+    fleet: () => ({ instances: ctx.fleetConfig?.instances as never, defaultBackend: ctx.fleetConfig?.defaults?.backend,
+      mcpServers: ctx.fleetConfig?.mcp_servers, defaultMcpServers: ctx.fleetConfig?.defaults?.mcp_servers }) })) return true;
 
   if (method === "GET" && path === "/ui/models") {
     const backend = url.searchParams.get("backend") ?? "";

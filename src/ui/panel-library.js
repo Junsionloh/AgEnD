@@ -6,6 +6,9 @@
 // and /delete (src/library/web.ts, which hold all the rules). "Used by" is read from the existing settings; an agent tag opens that agent's
 // settings, and the "+" on a library skill writes the same `library` value, through the same PATCH and the same Apply, as the agent's own
 // Settings page does (settings-model.js agentPatchRequest / libraryMountPatch). Admin only: a session without that is told so.
+// AGEND-417: the MCP servers category is read only — AgEnD's own `agend` server and the fleet's AgEnD connectors (`mcp_servers`, upstream's
+// MCP gateway), each with the agents that use it and a link to Settings → AgEnD connectors, where they are added and changed. The Library
+// keeps no MCP server; what an earlier build left of its Library MCP is said in one line (overview.legacyMcp), never used.
 import { html, useCallback, useEffect, useRef, useState } from "/assets/app-html.js";
 import { t, register } from "/assets/app-i18n.js";
 import { useLease } from "/assets/app-ctx.js";
@@ -17,7 +20,7 @@ import { toast } from "/assets/ui-toast.js";
 import { Icon } from "/assets/ui-icons.js";
 import { PageHead } from "/assets/page-head.js";
 import { appStore } from "/assets/app-store.js";
-import { LIBRARY_SECTIONS, detailsPath, librarySectionPath } from "/assets/app-route.js";
+import { LIBRARY_SECTIONS, detailsPath, librarySectionPath, settingsPath } from "/assets/app-route.js";
 import { DEFAULT_SCHEMA, agentPatchRequest, libraryMountPatch, requestImpact } from "./settings-model.js";
 import { operationActive, startOperation } from "./settings-apply.js";
 import { ImportDialog, SkillDialog } from "./library-skill.js";   // AGEND-257: Preview / Edit, and Import — their own module and words
@@ -47,6 +50,10 @@ register("library", {
     addToNone: "Every agent already has it.", addToNoFolder: "no skills folder", addToConfirm: "Add", addingLabel: "Add “{0}” to {1}", addBusy: "Another change is being saved. Try again in a moment.",
     addStarted: "Adding “{0}”. It takes effect when the agent next starts.", addLoadFailed: "Could not read the agents’ settings.",
     nextStart: "Takes effect at the agent’s next start",
+    connectorsGroup: "AgEnD connectors · read only", connectorsLead: "MCP servers the Fleet runs for its agents. Add and change them in Settings → AgEnD connectors; their keys stay there and are never shown here.",
+    noConnectors: "No AgEnD connectors yet.", connectorTag: "AgEnD connector", fleetDefaultTag: "Fleet default", openConnectors: "Open in Settings",
+    openConnectorsLabel: "Open {0} in Settings → AgEnD connectors", tagOpenConnector: "Open {0} — AgEnD connectors", connectorRuns: "Runs", connectorAddress: "Address",
+    legacyMcpNote: "Library MCP servers from an earlier version are not used any more (nothing was changed or deleted). Add them again in Settings → AgEnD connectors.",
     overviewFailed: "Could not read the built-in skills and tools.", overviewRetry: "Try again",
     addSkill: "Add skill", add: "Add", view: "View", delete: "Delete", close: "Close", cancel: "Cancel", save: "Save", saving: "Saving…",
     emptyHint: "Add a skill (a SKILL.md with a name and a description). Passwords and keys never go in.",
@@ -102,6 +109,10 @@ register("library", {
     addToNone: "每個 Agent 都已經有了。", addToNoFolder: "沒有 skill 資料夾", addToConfirm: "加入", addingLabel: "把「{0}」加給 {1}", addBusy: "還有另一項變更在儲存，請稍後再試。",
     addStarted: "正在加入「{0}」，Agent 下次啟動時生效。", addLoadFailed: "無法讀取 Agent 的設定。",
     nextStart: "下次啟動時生效",
+    connectorsGroup: "AgEnD 連接器・唯讀", connectorsLead: "由 Fleet 替 Agent 執行的 MCP server。請在「設定 → AgEnD connectors」新增與修改；密鑰都留在那裡，這裡不會顯示。",
+    noConnectors: "還沒有 AgEnD 連接器。", connectorTag: "AgEnD 連接器", fleetDefaultTag: "Fleet 預設", openConnectors: "到設定開啟",
+    openConnectorsLabel: "在「設定 → AgEnD connectors」開啟 {0}", tagOpenConnector: "開啟 {0}：AgEnD connectors", connectorRuns: "執行", connectorAddress: "網址",
+    legacyMcpNote: "舊版資源庫的 MCP server 已不再使用（沒有修改或刪除任何東西）。請到「設定 → AgEnD connectors」重新加入。",
     overviewFailed: "無法讀取內建的 Skill 和工具。", overviewRetry: "重試",
     addSkill: "新增 Skill", add: "新增", view: "檢視", delete: "刪除", close: "關閉", cancel: "取消", save: "儲存", saving: "儲存中…",
     emptyHint: "新增一個 Skill（含名稱與說明的 SKILL.md）。密碼和金鑰不會存進來。",
@@ -229,7 +240,7 @@ function ViewDialog({ item, onClose, onDelete }) {
 }
 
 /** An agent's tag: a link to that agent's settings. Library skills go straight to the Skills card (`?cat=work#library-skills`). */
-const agentHref = (name, to) => (to === "skill" ? `${detailsPath(name)}?cat=work#library-skills` : to === "tools" ? `${detailsPath(name)}?cat=work` : detailsPath(name));
+const agentHref = (name, to) => (to === "skill" ? `${detailsPath(name)}?cat=work#library-skills` : to === "tools" || to === "connector" ? `${detailsPath(name)}?cat=work` : detailsPath(name));
 
 /** How many agent tags a row shows before "+N": fewer on a phone, where the line is short. The rest is "+N", which opens the item (its Details lists every one): a row never grows taller for it. */
 function useTagLimit() {
@@ -255,7 +266,7 @@ function UsedBy({ names, to, agents, limit, onMore, onAdd }) {
     ${shown.map((n) => {
       const bad = to === "skill" ? noFolder(n) : null;
       return html`<a key=${n} class=${`pill lib-tag${bad ? " warn" : ""}`} href=${agentHref(n, to)} data-library-tag=${n}
-        title=${bad ? tn("tagNoFolder", n, bad.backend) : to === "skill" ? tn("tagOpenSkill", n) : tn("tagOpen", n)}>${bad ? html`<${Icon} name="alert" size=${12} />` : null}${n}</a>`;
+        title=${bad ? tn("tagNoFolder", n, bad.backend) : to === "skill" ? tn("tagOpenSkill", n) : to === "connector" ? tn("tagOpenConnector", n) : tn("tagOpen", n)}>${bad ? html`<${Icon} name="alert" size=${12} />` : null}${n}</a>`;
     })}
     ${names.length > limit ? html`<button type="button" class="pill lib-tag lib-more" onClick=${onMore} data-library-more title=${tn("moreAgents", names.length - limit, names.slice(limit).join(", "))}
       aria-label=${tn("seeAll")}>+${names.length - limit}</button>` : null}
@@ -306,6 +317,16 @@ function BuiltinRow({ kind, name, icon, description, agents, to, onDetails, extr
   const more = html`${extra ? html`<span class="note lib-size">${extra}</span>` : null}<span class="pill lib-kind">${tn("builtin")}</span>`;
   return html`<${ItemRow} icon=${icon} name=${name} description=${description} tags=${tags} extra=${more} rowAttrs=${{ "data-library-builtin": `${kind}:${name}` }}>
     ${exportable ? exportLink({ id: name }, true) : null}
+    <button type="button" class="btn btn-sm" onClick=${onDetails} data-library-details>${tn("details")}</button>
+  </${ItemRow}>`;
+}
+
+/** AGEND-417: one AgEnD connector, read only: its id, display name or what it runs, who uses it, and a link to where it is managed. */
+function ConnectorRow({ c, agents, limit, onDetails }) {
+  const tags = html`<${UsedBy} names=${c.agents} to="connector" agents=${agents} limit=${limit} onMore=${onDetails} onAdd=${null} />`;
+  const more = html`${c.where ? html`<span class="note lib-size">${c.where}</span>` : null}${c.fleetDefault ? html`<span class="pill lib-kind">${tn("fleetDefaultTag")}</span>` : null}<span class="pill lib-kind">${tn("connectorTag")}</span>`;
+  return html`<${ItemRow} icon="link" name=${c.id} description=${c.displayName || ""} tags=${tags} extra=${more} rowAttrs=${{ "data-library-connector": c.id }}>
+    <a class="icon-btn lib-act-extra" href=${settingsPath("connectors")} aria-label=${tn("openConnectorsLabel", c.id)} title=${tn("openConnectorsLabel", c.id)} data-library-connector-open=${c.id}><${Icon} name="link" size=${16} /></a>
     <button type="button" class="btn btn-sm" onClick=${onDetails} data-library-details>${tn("details")}</button>
   </${ItemRow}>`;
 }
@@ -454,11 +475,19 @@ export function LibraryPanel({ route, navKey }) {
       }) : none(b)));
     }
     const m = data ? data.mcp.filter((x) => matches(q, x.name, tn("agendMcpHint"))) : [];
-    return html`${group("builtin-mcp", tn("builtinGroup"), tn("builtinMcpLead"), builtin(() => m.length ? m.map((x) => html`<${BuiltinRow} key=${x.name} kind="mcp" name=${x.name} icon="plug" description=${tn("agendMcpHint")} agents=${names(x.agents)} to="mcp" limit=${limit}
+    const cs = data && Array.isArray(data.connectors) ? data.connectors.filter((c) => matches(q, c.id, c.displayName, c.where)) : [];
+    const legacy = data && data.legacyMcp && (data.legacyMcp.agents.length || data.legacyMcp.files || data.legacyMcp.confirmations);
+    const connectorRows = () => (cs.length ? cs.map((c) => html`<${ConnectorRow} key=${c.id} c=${c} agents=${agents} limit=${limit}
+        onDetails=${() => detailsOf(c.id, c.displayName || "", [[tn(c.type === "http" ? "connectorAddress" : "connectorRuns"), c.where || "—"], [tn("usedBy"), c.agents.length ? c.agents.join(", ") : tn("noUse")]])} />`)
+      : data && data.connectors && data.connectors.length ? none([])
+      : html`<${Empty} icon="link" title=${tn("noConnectors")} hint=${tn("connectorsLead")} />`);
+    return html`${legacy ? html`<p class="feedback warning" role="note" data-library-legacy-mcp>${tn("legacyMcpNote")}</p>` : null}
+      ${group("connectors", tn("connectorsGroup"), html`${tn("connectorsLead")} <a href=${settingsPath("connectors")} data-library-connectors-link>${tn("openConnectors")}</a>`, builtin(connectorRows))}
+      ${group("builtin-mcp", tn("builtinGroup"), tn("builtinMcpLead"), builtin(() => m.length ? m.map((x) => html`<${BuiltinRow} key=${x.name} kind="mcp" name=${x.name} icon="plug" description=${tn("agendMcpHint")} agents=${names(x.agents)} to="mcp" limit=${limit}
         onDetails=${() => detailsOf(x.name, tn("agendMcpHint"), [[tn("usedBy"), x.agents.length ? x.agents.join(", ") : tn("noUse")]])} />`) : none(m)))}`;
   };
 
-  const countOf = (name) => (!data ? null : name === "skills" ? tn("counts", data.builtinSkills.length, skills.length) : name === "tools" ? String(data.toolSets.length) : String(data.mcp.length));
+  const countOf = (name) => (!data ? null : name === "skills" ? tn("counts", data.builtinSkills.length, skills.length) : name === "tools" ? String(data.toolSets.length) : String(data.mcp.length + (Array.isArray(data.connectors) ? data.connectors.length : 0)));
   const addKind = section === "skills" ? "skill" : null;
   // Settings' own rule (panel-settings.js): on a phone /ui/library is the list of categories, a category opens on its own with "‹ Library".
   const atList = typeof location !== "undefined" && location.pathname === "/ui/library";

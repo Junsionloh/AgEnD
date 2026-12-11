@@ -8,6 +8,9 @@
  *    folder, gets none published);
  *  - tool profiles (`tool_set`): each profile and its tools, and the agents that run under it (resolveToolSet, the one rule the daemon uses);
  *  - the `agend` MCP server every agent is given (its tools are the profile's);
+ *  - AGEND-417: the fleet's AgEnD connectors (`mcp_servers`, upstream's MCP gateway), read only: id, display name, what it runs (the command
+ *    name, or the address's host — never its arguments, environment, headers or any secret) and the agents that use it (an agent's own
+ *    `mcp_servers`, else `defaults.mcp_servers`). They are added and changed in Settings → AgEnD connectors, never here;
  *  - team skills' usage: `librarySkillUsage` (AGEND-244) — and, per agent, whether its CLI has a skills folder at all (a skill mounted on
  *    a backend without one cannot take effect).
  */
@@ -16,10 +19,11 @@ import { hasNativeSkillsDir } from "../native-skills-dir.js";
 import { TOOL_PROFILES, resolveToolSet } from "../tool-permissions.js";
 import { generalByName } from "../general-instance.js";
 import { librarySkillUsage } from "./mount.js";
+import type { ConnectorServerConfig } from "../connector-registry.js";
 
 /** The fleet's `instances`, as far as the overview reads them. */
 export type OverviewInstances = Record<string, {
-  backend?: string; runtime?: string; general_topic?: boolean; tool_set?: string; library?: { skills?: unknown };
+  backend?: string; runtime?: string; general_topic?: boolean; tool_set?: string; library?: { skills?: unknown }; mcp_servers?: unknown;
 } | null | undefined>;
 
 export interface OverviewAgent {
@@ -38,6 +42,8 @@ export interface Overview {
   builtinSkills: Array<{ name: string; description: string; roles: BundledSkillRole[]; agents: string[] }>;
   toolSets: Array<{ name: string; tools: string[]; agents: string[] }>;
   mcp: Array<{ name: string; agents: string[] }>;
+  /** AGEND-417: the AgEnD connectors (read only). `where`: the command name (stdio) or the host (http) — nothing else of its definition. */
+  connectors: Array<{ id: string; displayName?: string; type: "stdio" | "http"; where: string; fleetDefault: boolean; agents: string[] }>;
   /** `{ librarySkillId: [agent names] }`, only for ids mounted somewhere (librarySkillUsage). */
   teamUsage: Record<string, string[]>;
 }
@@ -48,6 +54,17 @@ export interface OverviewInput {
   defaultBackend?: string;
   /** Where the bundled skills are (tests point it at a fixture). */
   bundledDir?: string;
+  /** AGEND-417: the fleet's `mcp_servers` (AgEnD connectors) and `defaults.mcp_servers`. */
+  mcpServers?: Record<string, ConnectorServerConfig> | null;
+  defaultMcpServers?: unknown;
+}
+
+/** What a connector runs, as little as says which one it is: a stdio server's command name (no path, no arguments), an http server's host. */
+export function connectorWhere(def: ConnectorServerConfig): string {
+  if (def.type === "http") { try { return new URL(def.url).hostname; } catch { return ""; } }
+  // `command` is one executable (its arguments are `args`): its file name only, not the folder it is in.
+  const command = typeof def.command === "string" ? def.command.trim() : "";
+  return command.split(/[\\/]/).pop() ?? "";
 }
 
 export function buildOverview(input: OverviewInput): Overview {
@@ -74,9 +91,24 @@ export function buildOverview(input: OverviewInput): Overview {
   const toolSets = (Object.keys(TOOL_PROFILES) as Array<keyof typeof TOOL_PROFILES>).map(name => ({
     name, tools: [...TOOL_PROFILES[name]], agents: agents.filter(a => a.toolSet === name).map(a => a.name),
   }));
+  const servers = input.mcpServers ?? {};
+  const fleetDefault = Array.isArray(input.defaultMcpServers) ? input.defaultMcpServers.filter((id): id is string => typeof id === "string") : [];
+  // An agent's own list, else the fleet default's (the loaded config has it merged in already; a raw one does not): only ids that exist.
+  const uses = (name: string): string[] => {
+    const own = instances[name]?.mcp_servers;
+    return Array.isArray(own) ? own.filter((id): id is string => typeof id === "string") : fleetDefault;
+  };
+  const connectors = Object.keys(servers).sort().map((id) => {
+    const def = servers[id]!;
+    return {
+      id, ...(def.display_name ? { displayName: def.display_name } : {}), type: def.type, where: connectorWhere(def),
+      fleetDefault: fleetDefault.includes(id), agents: agents.filter(a => uses(a.name).includes(id)).map(a => a.name),
+    };
+  });
   return {
     agents, builtinSkills, toolSets,
     mcp: [{ name: "agend", agents: agents.map(a => a.name) }],
+    connectors,
     teamUsage: { ...librarySkillUsage(instances as never) },
   };
 }

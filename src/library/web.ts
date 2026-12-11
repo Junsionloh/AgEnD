@@ -4,7 +4,8 @@
  *
  *   GET  /ui/library/list                          every item and its status (see LibraryStatus)
  *   GET  /ui/library/item?kind=skill&id=<id>   one item, whole
- *   GET  /ui/library/overview                  AGEND-248: bundled skills, tool profiles, the agend MCP server and which agents use what (read only)
+ *   GET  /ui/library/overview                  AGEND-248: bundled skills, tool profiles, the agend MCP server and which agents use what (read only);
+ *                                              AGEND-417: the AgEnD connectors (`mcp_servers`, read only) and what an earlier build left of its Library MCP
  *   POST /ui/library/save   {kind, id, files, overwrite?, expect?}   a skill's files (`expect`: the hash the editor read — 409 `changed` if the skill is not that any more;
  *                                              `overwrite: true` without it is 400 `expect_required`; a built-in skill's name is 409 `exists`)
  *   POST /ui/library/delete {kind, id}
@@ -26,6 +27,8 @@ import { allTeamSkillsArchive, applyImport, builtinSkillFiles, builtinSkillNames
 import { ZIP_LIMITS } from "./zip.js";
 import { NATIVE_SKILLS_DIR_SEGMENTS } from "../native-skills-dir.js";
 import { buildOverview, type OverviewInstances } from "./overview.js";
+import { findLegacyLibraryMcp } from "./legacy-mcp.js";
+import type { ConnectorServerConfig } from "../connector-registry.js";
 import { LIBRARY_LIMITS, isLibraryId, type LibraryError, type LibraryKind } from "./schema.js";
 
 export interface LibraryWebHost {
@@ -40,8 +43,8 @@ export interface LibraryWebHost {
   readJson(req: IncomingMessage): Promise<Record<string, unknown>>;
   /** The admin's admission, or null when the request is not an administrator's. */
   admission(): string | null;
-  /** AGEND-248: the fleet's `instances` and default backend, for the overview (read only). */
-  fleet?(): { instances?: OverviewInstances | null; defaultBackend?: string } | null | undefined;
+  /** AGEND-248: the fleet's `instances` and default backend, for the overview (read only); AGEND-417: its AgEnD connectors too. */
+  fleet?(): { instances?: OverviewInstances | null; defaultBackend?: string; mcpServers?: Record<string, ConnectorServerConfig> | null; defaultMcpServers?: unknown } | null | undefined;
   /** False (and the answer already sent) when the connection was closed or the session changed while the body was read. */
   stillOpen(): boolean;
 }
@@ -90,7 +93,8 @@ export function handleLibraryRequest(h: LibraryWebHost): boolean {
       if (path === "/ui/library/list") { h.json(res, 200, { items: store.list(), limits: LIBRARY_LIMITS, skillsFolderBackends: Object.keys(NATIVE_SKILLS_DIR_SEGMENTS) }); return true; }
       if (path === "/ui/library/overview") {
         const fleet = h.fleet?.();
-        h.json(res, 200, buildOverview({ instances: fleet?.instances, defaultBackend: fleet?.defaultBackend }));
+        h.json(res, 200, { ...buildOverview({ instances: fleet?.instances, defaultBackend: fleet?.defaultBackend, mcpServers: fleet?.mcpServers, defaultMcpServers: fleet?.defaultMcpServers }),
+          legacyMcp: findLegacyLibraryMcp(h.home, fleet?.instances) });
         return true;
       }
       if (path === "/ui/library/export" || path === "/ui/library/export-all") {

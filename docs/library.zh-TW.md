@@ -48,6 +48,15 @@
 資源庫不存放 MCP server。MCP server 是 **AgEnD 連接器**：在 **Settings → AgEnD connectors** 加一次（寫在 `fleet.yaml` 的
 `mcp_servers`），由 Fleet 的閘道代跑，密鑰不會進到任何 Agent——見[連接器設計](design/agend-connector.md)。
 
+資源庫的 **MCP server** 分類是唯讀的。它列出 AgEnD 自己的 `agend` server 和每個 AgEnD 連接器：id、顯示名稱、它執行什麼（指令的檔名，或網址的主機
+名稱——不顯示參數、設定、標頭或密鑰），以及哪些 Agent 在用（Agent 自己的 `mcp_servers`，沒設就跟 `defaults.mcp_servers`）。每一列都連到
+**設定 → AgEnD connectors**，連接器的新增、修改和指派都在那裡。這一頁不讀任何密鑰，也不寫任何東西。
+
+**舊版 fork 留下的設定。**本 fork 早期版本存放的資源庫 MCP server——`fleet.yaml` 裡的 `instances.<name>.library.mcp`／`library.paused.mcp`，
+以及資料夾裡的 `library/mcp/*.yaml`、`library/mcp-confirmed.json`——不會報錯、不會被刪除，也不會生效：不會交給任何 Agent。啟動時 log 會記一次
+（`fleet.yaml` 的鍵由設定檢查記，檔案由 Fleet 記），資源庫的 MCP server 頁也會顯示一行提示。請到「設定 → AgEnD connectors」重新加入；加好之後，
+舊的鍵和檔案可以自己移除。
+
 ## 把 Skill 掛載到 Agent
 
 Agent 設定頁的卡叫 **Skills**，和資源庫的分類同名，分兩區。**已指派給此 Agent** 列出資源庫裡指派給它的 Skill——有外框的清單、列與列之間有分隔線，每列依序是圖示、粗體名稱加一行說明（過長截斷）、下方是狀態（已暫停、已不在資源庫…），右側是 **啟用開關**和**刪除（垃圾桶）**；刪除會先確認，並把 Skill 從這個 Agent 移除，開關則是**暫停但不移除**。這一區標題列有「關閉開關可暫停使用而不移除；重新啟動此 Agent 後生效」，右側是 **＋ 新增**：挑選對話框列出還沒指派的資源庫 Skill，有篩選框；點一項先用資源庫自己的預覽（frontmatter、渲染後的 SKILL.md、檔案）看過，再按「啟用」才指派。可以連續指派多個，關掉對話框回到卡片。這一區是空的時候顯示虛線外框和一行說明（「還沒有指派資源庫的 Skill」）。**內建（依角色自動帶入）**預設收合：該角色的內建 Skill，展開後樣式和上一區一致，標「內建」、沒有控制項。切換、移除、新增都只改表單，存檔仍是設定頁自己的 Save。（MCP server 不在這張卡上：它們是 AgEnD 連接器，在同一頁工作目錄的「AgEnD connectors」列選擇。）
