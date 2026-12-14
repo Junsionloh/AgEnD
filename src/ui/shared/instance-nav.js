@@ -21,8 +21,24 @@ import { onPrefsChanged, prefInForce, prefsWritable, savePref } from "./app-pref
 import "./view-strings.js";
 import { themesShown, themesStore } from "./app-themes.js";
 import { machineName } from "./machine-name.js";
+import { contextWindowLines, nearAutocompact } from "./context-window.js";
+import { effortDefault } from "./effort-shown.js";
 import { identityClasses, identityOf, paintIdentity, useIdentityColors } from "./identity-color.js";
 import { dateTimeText } from "./clock-text.js";
+import { reportingTree } from "./reporting-tree.js";
+
+register("reporting", {
+  en: { reportsTo: "Reports to {0}" },
+  "zh-TW": { reportsTo: "直屬於 {0}" },
+});
+
+// M-4350 PR 2: a sub-topic's row, nested under its parent with a branch mark — its words for a screen reader (D8).
+register("subTopicNav", {
+  en: { of: "Sub-topic of {0}" },
+  "zh-TW": { of: "{0} 的子主題" },
+});
+/** M-4350 PR 2: a status row that is a sub-topic (it names its parent and carries its record). */
+const subTopicParent = (it) => (it && typeof it.parent === "string" && it.parent && it.sub_topic && typeof it.sub_topic === "object" ? it.parent : null);
 
 // Keep new copy beside its caller: a retained view-strings.js still links and renders the menu.
 register("agentRow", {
@@ -163,7 +179,10 @@ export function instanceTooltip(it) {
   lines.push(line("tooltipModel", (modelText(it) || tn("tooltipUnavailable")) + src(it.model_source)));
   lines.push(line("tooltipStatus", status));
   lines.push(line("tooltipContext", context));
+  // M-4428: the window and tokens in use, and where it last compacted on its own (or that its CLI decides).
+  lines.push(...contextWindowLines(it, backendLabel(it.backend)));
   if (it.effort) lines.push(line("tooltipEffort", it.effort + src(it.effort_source)));
+  else if (it.effort_observed) lines.push(line("tooltipEffort", effortDefault(it.effort_observed)));   // M-4466: none set
   if (typeof it.cost === "number" && it.cost > 0) lines.push(line("tooltipCost", `$${it.cost.toFixed(2)}`));
   if (typeof it.description === "string" && it.description.trim()) lines.push("", it.description.trim());
   return lines.join("\n");
@@ -218,7 +237,10 @@ function readFavorites() {
 /** Display order: this browser's saved order first, then new groups/instances by tag and name. */
 export function computeOrder(roster, order) {
   const groups = new Map();
-  for (const it of roster) { const g = groupOf(it); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(it); }
+  // M-4350 PR 2: a sub-topic sits in its parent's group (nested under it there), whatever its own tags say.
+  const rosterBy = new Map(roster.map((it) => [nameOf(it), it]));
+  const groupFor = (it) => { const p = rosterBy.get(subTopicParent(it)); return groupOf(p && !subTopicParent(p) ? p : it); };
+  for (const it of roster) { const g = groupFor(it); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(it); }
   const gidx = (g) => (order.groups.has(g) ? order.groups.get(g) : Infinity);
   const groupNames = [...groups.keys()].sort((a, b) => {
     const ia = gidx(a), ib = gidx(b);
@@ -496,6 +518,10 @@ export function replyAge(it, now = Date.now()) {
   return Number.isFinite(at) ? Math.max(0, (now - at) / 60000) : null;
 }
 /** "just now", "2 min ago", "3 h ago", "yesterday", "4 d ago" — in the page's language. */
+/** M-4428: a compact (or phone) row's context share after its time (「11 小時前 99%」); none for a Windows agent or no share. */
+const ctxText = (it) => (it && it.runtime !== "windows" && Number.isFinite(it.context_pct) ? `${Math.round(Math.min(100, Math.max(0, it.context_pct)))}%` : "");
+/** M-4428: the time without its "ago" word, for a narrow row (the % is never the one cut). */
+const shortWhen = (text) => String(text || "").replace(/\s*ago$/, "").replace(/前$/, "");
 export function replyText(mins) {
   if (mins < 1) return tn("replyJustNow");
   if (mins < 60) return tn("replyMinutes", { n: Math.floor(mins) });
@@ -619,7 +645,13 @@ function SortMenu({ sort, phone = false }) {
  * `exec` / `awaiting`: live state by name (empty for the anonymous reader). `onPick`: a row was clicked (the drawer
  * closes).
  */
+/** M-4428 (Prism on #5167): an id part with no separator inside it — the text's UTF-8 bytes in hex (never "-"). */
+const idHex = (v) => [...new TextEncoder().encode(String(v ?? ""))].map((b) => b.toString(16).padStart(2, "0")).join("");
+let navListSeq = 0;
 export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting = {}, viewOnly = false, onPick, onNew = null }) {
+  // This list's own prefix for its rows' description ids (two lists on one page never share one).
+  const listId = useRef(0);
+  if (!listId.current) listId.current = ++navListSeq;
   const nav = useStore(navStore);
   const app = useStore(appStore), workspace = app.chatWorkspace;
   const [context, setContext] = useState(null);
@@ -696,7 +728,8 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
   const own = (map, name) => Object.prototype.hasOwnProperty.call(map, name);
   const byName = new Map(items.map((it) => [nameOf(it), it]));
   const facetOf = (name) => statusFacet(byName.get(name), own(exec, name) ? exec[name] : null, own(awaiting, name) ? awaiting[name] : null);
-  const { groupNames, instByGroup } = computeOrder(items, nav.order);
+  // M-4350 PR 2: an archived sub-topic leaves the list (its parent's chat lists it), unless it is the one open now.
+  const { groupNames, instByGroup } = computeOrder(items.filter((it) => !(subTopicParent(it) && it.sub_topic.state === "archived" && nameOf(it) !== active)), nav.order);
   // #1664: the favorites that are instances now, as a group of their own on top; the other groups keep the rest, in
   // their order. Changing them: a signed-in page that may write preferences (not the public link, not the anonymous
   // reader — they still see the list).
@@ -800,8 +833,12 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
         <input type="checkbox" checked=${sel.includes(value)} onChange=${() => flip(key, value)} /><span>${text(value)}</span></label>`)}</div>` : null}
     </div>`;
   };
-  const row = (name, g, i, count) => {
+  const row = (name, g, i, count, depth = 0) => {
     const it = byName.get(name);
+    const manager = !guest && !viewOnly ? byName.get(it.reports_to) : null;
+    const subOf = subTopicParent(it);
+    const reporting = subOf ? t("subTopicNav.of", byName.has(subOf) ? namesOf(byName.get(subOf)).primary : subOf)
+      : manager ? t("reporting.reportsTo", namesOf(manager).primary) : "";
     // #1722: both names, the preferred one first; one line when there is no other.
     const preferred = namesOf(it, compact && compactName ? compactName : names.primary);
     const label = compact && compactName ? preferred.primary : it.runtime === "windows" ? it.display_name || preferred.primary : preferred.primary;
@@ -819,7 +856,15 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
     // M-3674/M-3707: the time is the newer of that reply and the last turn another agent started (a busy agent no longer
     // reads "33 天前"); the highlight and "Recent" stay the reply's.
     const amins = viewOnly ? null : agentTurnAge(byName.get(name), now), act = activityText(byName.get(name) || {}, mins, amins);
-    const two = !!secondary || !!act;
+    // M-4428: the share follows the time where the user asked for it — compact rows and the phone's detailed list; the
+    // desk's detailed rows keep their % column on the first line (and their second line as it was).
+    const metaRow = compact || drawerLayout(), share = metaRow ? ctxText(it) : "";
+    const two = !!secondary || !!act || !!share;
+    // Prism on #5167: a compact row's link is named by its names alone (aria-label); its time and share are its
+    // description — one time, and the share in the tooltip's own words (「上下文：99%」).
+    const desc = compact ? [act?.text, share ? tn("tooltipContext", { value: share }) : null].filter(Boolean).join(" · ") : "";
+    // Each part encoded so no two rows can meet (group "a-b" with agent "c" is never group "a" with agent "b-c").
+    const descId = desc ? `inst-desc-${listId.current}--${idHex(g)}--${idHex(name)}` : undefined;
     const menuItems = [
       canStar ? { key: "favorite", label: t(`agentRow.${starred ? "remove" : "add"}`), icon: "star", disabled: full,
         iconClass: starred ? "menu-starred" : undefined,
@@ -842,21 +887,28 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
     const favorite = menuItems.find(item => item.key === "favorite");
     const contextFavorite = favorite ? { ...favorite, label: t(`agentRow.${starred ? "contextRemove" : "contextAdd"}`),
       onSelect: () => { setContext(null); favorite.onSelect(); } } : null;
-    return html`<li key=${name} data-agent-row=${name} class=${`v-li${!compact && two ? " two-line" : ""}`} ...${contextEvents(name)}><a class=${`inst v-inst${on ? " active" : ""}${starred ? " inst-favorite" : ""}${fade > 0 ? " replied" : ""}${mins != null && mins < 1 ? " just" : ""} ${identityClasses(id)}`}
-        ref=${(el) => { paintIdentity(el, id); paintReply(el, fade); }} href=${rowPath(name)} title=${instanceTooltip(it)}
-        aria-label=${compact ? [...new Set([label, name, labelOf(it)])].join(" · ") : undefined}
+    return html`<li key=${name} data-agent-row=${name} data-reporting-depth=${depth ? Math.min(depth, 4) : undefined} class=${`v-li${!compact && two ? " two-line" : ""}`} ...${contextEvents(name)}><a class=${`inst v-inst${on ? " active" : ""}${starred ? " inst-favorite" : ""}${fade > 0 ? " replied" : ""}${mins != null && mins < 1 ? " just" : ""} ${identityClasses(id)}`}
+        ref=${(el) => { paintIdentity(el, id); paintReply(el, fade); }} href=${rowPath(name)} title=${[instanceTooltip(it), reporting].filter(Boolean).join("\n")}
+        aria-label=${compact ? [...new Set([label, name, labelOf(it), reporting].filter(Boolean))].join(" · ") : undefined} aria-describedby=${descId}
         aria-current=${on ? "page" : undefined} onClick=${onPick} ...${dragProps({ type: "instance", name, group: g }, !fav)}>
       ${compact ? html`<${InstanceStatusDot} state=${dotState(it, own(exec, name) ? exec[name] : null, waiting)} />`
         : html`<${InstanceAvatar} it=${it} state=${dotState(it, own(exec, name) ? exec[name] : null, waiting)} cli=${true} />`}
-      <span class="inst-text"><span class="inst-line"><span class="inst-name" title=${label}>${label}</span>
+      <span class="inst-text"><span class="inst-line">${subOf ? html`<span class="inst-branch" aria-hidden="true">↳</span>` : null}<span class="inst-name" title=${label}>${label}</span>
           ${it.cli_adapter === "acp" ? (Array.isArray(it.acp_unverified) && it.acp_unverified.length
             ? html`<span class="mode-badge unverified" title=${tn("modeAcpUnverifiedTitle", { version: it.acp_cli_version || "?", what: it.acp_unverified.join(", ") })}>${tn("modeAcpUnverified")}</span>`
             : html`<span class="mode-badge" title=${tn("modeAcpTitle")}>${tn("modeAcp")}</span>`) : null}
           ${!compact ? html`<span class="v-meta">${it.runtime === "windows" ? "Windows" : it.context_pct != null ? `${Math.round(it.context_pct)}%` : ""}</span>` : null}</span>
         ${two ? html`<span class="inst-line inst-line2">${!compact ? html`<span class="inst-alt" title=${secondary || undefined}>${secondary || ""}</span>` : null}
-          ${act ? html`<span class=${`inst-when${fade > 0 && act.person ? " fresh" : ""}`} title=${act.title}>${act.text}</span>` : null}</span>` : null}
+          ${metaRow && (act || share) ? html`<span class="inst-meta">
+            ${act ? html`<span class=${`inst-when${fade > 0 && act.person ? " fresh" : ""}`} title=${act.title}>${act.text}</span>` : null}
+            ${act && compact ? html`<span class=${`inst-when inst-when-short${fade > 0 && act.person ? " fresh" : ""}`} title=${act.title}>${shortWhen(act.text)}</span>` : null}
+            ${share ? html`<span class=${`inst-ctx${nearAutocompact(it) ? " near" : ""}`}>${share}</span>` : null}</span>`
+            : act ? html`<span class=${`inst-when${fade > 0 && act.person ? " fresh" : ""}`} title=${act.title}>${act.text}</span>` : null}</span>` : null}
         ${!compact && it.machine_id ? html`<span class=${`inst-machine${it.machine_status !== "online" ? " offline" : ""}`} title=${tn("tooltipMachine",{value:machineName(it.machine_id,it.machine_name)})}><span class="inst-machine-name">${machineName(it.machine_id,it.machine_name)}</span>${it.machine_status !== "online" ? html`<span class="inst-machine-status">${tn(it.machine_status === "revoked" ? "machineRevoked" : "machineOffline")}</span>` : null}</span>` : null}
         ${!compact && facet === "needs" ? html`<span class="inst-sub"><span class="badge-await" title=${waiting || t("app.approxNote")}>${t("app.needsYou")}</span></span>` : null}
+        ${reporting && !depth && !recent && !compact ? html`<span class="inst-manager" title=${reporting}>${reporting}</span>` : null}
+        ${reporting && depth ? html`<span class="sr-only">${reporting}</span>` : null}
+        ${descId ? html`<span class="sr-only" id=${descId}>${desc}</span>` : null}
         <span class="sr-only">${tn("tooltipBackend", { value: backendLabel(it.backend) })}</span></span>
     </a>${menuItems.length ? html`<${Menu} cls=${`inst-workspace inst-row-menu agent-menu${starred ? " is-favorite" : ""}`} fit=${true} topLayer=${true}
       ownerKey=${name} label=${t("agentRow.actions", label)} items=${menuItems}
@@ -893,11 +945,13 @@ export function InstanceNav({ route, items, loaded = true, exec = {}, awaiting =
         <div class="v-group-head fav-head"><${Icon} name="star" size=${14} cls="fav-mark" /><span class="grow">${tn("favorites")}</span><span class="count">${names.length}</span></div>
         <ul class="inst-list">${names.map((name, i) => row(name, g, i, names.length))}</ul></div>`;
       const folded = nav.collapsed.has(g);
+      const tree = folded ? [] : reportingTree(names, (name) => name,
+        (name) => subTopicParent(byName.get(name)) ?? (!guest && !viewOnly ? byName.get(name)?.reports_to : undefined)).ordered;
       return html`<div key=${g} class="v-group">
         <button type="button" class="v-group-head" aria-expanded=${folded ? "false" : "true"} onClick=${() => toggle(g)}
           title=${tn(folded ? "expandGroup" : "collapseGroup", { group: groupLabel(g) })} ...${dragProps({ type: "group", name: g })}>
           <${Icon} name="chevron" size=${14} cls=${folded ? "caret folded" : "caret"} /><${GroupMark} group=${g} /><span class="grow">${groupLabel(g)}</span><span class="count">${names.length}</span></button>
-        ${folded ? null : html`<ul class="inst-list">${names.map((name, i) => row(name, g, i, names.length))}</ul>`}
+        ${folded ? null : html`<ul class="inst-list">${tree.map(({ item, depth }, i) => row(item, g, i, tree.length, depth))}</ul>`}
       </div>`;
     })}
     ${loaded && shown.active && !shown.groups.length ? html`<p class="side-empty">${tn("filterNone")}</p>` : null}

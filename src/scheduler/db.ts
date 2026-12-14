@@ -12,12 +12,15 @@ import { TaskFileStore } from "./task-files.js";
  */
 export const TEAM_ROW_ROOT = "\u0000team";
 
+export type AdvancedTipUnlockResult = "unlocked" | "already-unlocked";
+
 export class SchedulerDb {
   private db: Database.Database;
   /** The task board on the `tasks` table: its rules, comments and history (task-board.ts). */
   readonly board: TaskBoard;
   /** #3647: the dispatcher-liveness episodes (whose assignee stopped, who was told). */
   readonly liveness: LivenessLedger;
+  readonly requestLiveness: LivenessLedger;
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
@@ -80,6 +83,10 @@ export class SchedulerDb {
         fleet_scope TEXT PRIMARY KEY,
         unlocked_at TEXT NOT NULL,
         unlocked_by TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS tips_advanced_unlock_receipts (
+        execution_key TEXT PRIMARY KEY,
+        result TEXT NOT NULL CHECK(result IN ('unlocked', 'already-unlocked'))
       );
       CREATE TABLE IF NOT EXISTS tips_feedback (
         tip_id       TEXT NOT NULL,
@@ -162,6 +169,7 @@ export class SchedulerDb {
     `);
     this.board = new TaskBoard(this.db);
     this.liveness = new LivenessLedger(this.db);
+    this.requestLiveness = new LivenessLedger(this.db, "request");
     this.board.migrate();
     // files on cards live beside the database (`task-files/`); a database with no place on disk takes none.
     if (dbPath && dbPath !== ":memory:") this.board.setFiles(new TaskFileStore(join(dirname(dbPath), "task-files")));
@@ -323,7 +331,7 @@ export class SchedulerDb {
     this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
   }
 
-  deleteByInstanceOrThread(instanceName: string, threadId: string): number {
+  deleteByInstanceOrThread(instanceName: string, threadId: string | null): number {
     const result = this.db.prepare("DELETE FROM schedules WHERE target = ? OR reply_thread_id = ?").run(instanceName, threadId);
     return result.changes;
   }
@@ -491,12 +499,28 @@ export class SchedulerDb {
     ).get() !== undefined;
   }
 
-  unlockAdvancedTips(userId: string): void {
-    this.db.prepare(`
-      INSERT INTO tips_advanced_unlocked (fleet_scope, unlocked_at, unlocked_by)
-      VALUES ('fleet', ?, ?)
-      ON CONFLICT(fleet_scope) DO NOTHING
-    `).run(new Date().toISOString(), userId);
+  unlockAdvancedTips(userId: string, executionKey?: string): AdvancedTipUnlockResult {
+    return this.db.transaction((): AdvancedTipUnlockResult => {
+      const recorded = executionKey ? this.advancedTipUnlockResult(executionKey) : null;
+      if (recorded) return recorded;
+
+      const applied = this.db.prepare(`
+        INSERT INTO tips_advanced_unlocked (fleet_scope, unlocked_at, unlocked_by)
+        VALUES ('fleet', ?, ?)
+        ON CONFLICT(fleet_scope) DO NOTHING
+      `).run(new Date().toISOString(), userId).changes === 1;
+      const result = applied ? "unlocked" : "already-unlocked";
+      if (executionKey) this.db.prepare("INSERT INTO tips_advanced_unlock_receipts (execution_key, result) VALUES (?, ?)")
+        .run(executionKey, result);
+      return result;
+    }).immediate();
+  }
+
+  /** A receipt covers a no-op as well as an unlock, in the same transaction as the effect. */
+  advancedTipUnlockResult(executionKey: string): AdvancedTipUnlockResult | null {
+    const receipt = this.db.prepare("SELECT result FROM tips_advanced_unlock_receipts WHERE execution_key = ?")
+      .get(executionKey) as { result: AdvancedTipUnlockResult } | undefined;
+    return receipt?.result ?? null;
   }
 
   recordTipFeedback(userId: string, tipId: string, feedbackType: "confused"): void {

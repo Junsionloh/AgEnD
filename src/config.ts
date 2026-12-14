@@ -4,8 +4,8 @@ import { DEFAULT_REPLY_TRIGGERS } from "./reply-triggers.js";
 import { ensureAgendHome } from "./agend-home.js";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import yaml from "js-yaml";
 import { unshareParsed } from "./yaml-shared-nodes.js";
+import { loadYamlKeepingIds } from "./yaml-id-safe.js";
 import { getAgendHome, getTmuxSessionName, ensureWorkspaceGit } from "./paths.js";
 import { normalizeOfficeStorage, dashboardSwitches } from "./dashboard-permissions.js";
 import { windowsAdapterProblem } from "./adapters/config.js";
@@ -156,6 +156,8 @@ export function getEffectiveInstanceDefaults(
   const {
     // Already stripped in the original code:
     tips: _tips,
+    // Hand-authored YAML can contain keys outside the FleetDefaults type.
+    reports_to: _reportsTo,
     // Evaluated per account by the fleet; an agent keeps only its explicit override.
     quota_notice: _quotaNotice,
     max_cross_instance_message_bytes: _maxCrossInstanceMessageBytes,
@@ -177,8 +179,20 @@ export function getEffectiveInstanceDefaults(
     webhooks: _webhooks,
     // Fleet-level only (#2804: its daily summary is gone; an old summary_at is accepted and ignored).
     task_board: _taskBoard,
+    // M-4349: an operation's own marker, written only on the agent its create made; never a default for every agent.
+    door_operation: _doorOperation,
+    // M-4372: deploy_template's caller, written only on the agents it deployed (teardown's authority); never a default.
+    deployed_by: _deployedBy,
+    // M-4372: which agent created which, written only on the agents themselves; never a default.
+    agent_nonce: _agentNonce,
+    created_by: _createdBy,
+    creator_nonce: _creatorNonce,
+    // M-4350: a sub-topic's parent and record are its own; never a default. Phase 2's switch is per agent, off by default.
+    parent: _parent,
+    sub_topic: _subTopic,
+    card_sub_chats: _cardSubChats,
     ...instanceDefaults
-  } = fleetDefaults;
+  } = fleetDefaults as FleetDefaults & { reports_to?: unknown; door_operation?: unknown; deployed_by?: unknown; agent_nonce?: unknown; created_by?: unknown; creator_nonce?: unknown; parent?: unknown; sub_topic?: unknown; card_sub_chats?: unknown };
   return deepMergeGeneric(
     DEFAULT_INSTANCE_CONFIG as Partial<InstanceConfig>,
     instanceDefaults,
@@ -212,12 +226,10 @@ export function loadFleetConfig(configPath: string): FleetConfig {
 
 /** Parse an already selected source without rewriting the on-disk file. */
 export function loadFleetConfigSource(raw: string): FleetConfig {
-  // Quote bare 16+ digit integers before parsing to prevent precision loss.
-  // Discord snowflakes and Telegram group IDs are 64-bit and exceed JS MAX_SAFE_INTEGER.
-  const safeRaw = raw.replace(/(?<=:\s+|[-]\s+)(\d{16,})(?=\s*$)/gm, (_, d) => `"${d}"`);
-
+  // Discord snowflakes and Telegram group IDs are 64-bit and exceed JS MAX_SAFE_INTEGER: a bare 16+ digit integer is read
+  // as its text, in any list form (M-4386).
   // #2208: an anchor and its aliases become separate copies, so editing one place never changes another.
-  const parsed = unshareParsed(yaml.load(safeRaw), "fleet.yaml") as {
+  const parsed = unshareParsed(loadYamlKeepingIds(raw), "fleet.yaml") as {
     channel?: FleetConfig["channel"];
     channels?: FleetConfig["channels"];
     project_roots?: string[];
@@ -419,9 +431,8 @@ export function loadRawFleetConfig(configPath: string): RawFleetConfig {
 }
 
 export function loadRawFleetConfigSource(raw: string): RawFleetConfig {
-  // Match loadFleetConfig(): preserve platform IDs that exceed MAX_SAFE_INTEGER.
-  const safeRaw = raw.replace(/(?<=:\s+|[-]\s+)(\d{16,})(?=\s*$)/gm, (_, d) => `"${d}"`);
-  const parsed = unshareParsed(yaml.load(safeRaw), "fleet.yaml");          // #2208, as loadFleetConfig
+  // Match loadFleetConfig(): preserve platform IDs that exceed MAX_SAFE_INTEGER (M-4386).
+  const parsed = unshareParsed(loadYamlKeepingIds(raw), "fleet.yaml");          // #2208, as loadFleetConfig
   return parsed && typeof parsed === "object" && !Array.isArray(parsed)
     ? parsed as RawFleetConfig
     : {};

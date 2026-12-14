@@ -44,6 +44,12 @@ One agent is one instance: a daemon driving one CLI in its own tmux pane, with
 its own transcript, topic or room, and tool set. `instance` is the config and
 runtime word (`fleet.yaml` `instances`); `agent` is the everyday word.
 
+An instance can have one dashboard reporting parent via `instances.<name>.reports_to`. General is a root. A
+reporting line describes the organization in Org chart, the Custom sidebar and Office. Team membership, message
+routing, and tool authority have their own settings. An agent created with `create_instance` or `deploy_template`
+reports to the agent that created it (except one General created) unless the call passes another `reports_to` or
+`null`.
+
 - Can: chat and call MCP tools within its tool set; message peers with
   `send_to_instance`, `delegate_task`, `report_result`.
 - Can't: exceed its tool set, or touch another instance's state except through
@@ -515,10 +521,11 @@ used percentages and relative resets, vendor-reported binding windows, stale/cac
 hints, and Codex reset tickets/credits. Missing binding evidence is not a guess.
 Use `detail: true` (CLI `--detail`) for the complete JSON including capacity and
 localization metadata; do not request it routinely. A shared capacity footnote
-appears once. `get_usage_report` keeps the API-equivalent basis once at the top
-and omits speed stats by default; `detail: true` restores its full legacy shape.
-Amounts are API-equivalents, never money spent. Both report modes preserve the
-caller scope and estimated/not-priced marks. Web usage and `/usage` are unchanged.
+appears once. `get_usage_report` returns `key`, `total`, `cacheRead`, `output`,
+`requests` and `amount` in each row and the totals. Amounts are API-equivalents.
+Use `detail: true` for instance, model, profile and backend lists, speed and flags.
+Check those flags before describing estimates or pricing coverage. Both modes
+preserve caller scope. Web usage and `/usage` are unchanged.
 
 The admin `/status` table lists instance, backend, credential profile, model,
 context, effort and execution state, without a cost column. Usage reports retain

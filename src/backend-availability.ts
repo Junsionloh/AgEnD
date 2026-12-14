@@ -25,6 +25,7 @@
  * - Each pass still asks whether each binary is there (`which`, and one `sh` test of the install directories, both
  *   bounded children) — never a CLI.
  */
+import { claudeUserSettings, hasClaudeEnvToken } from "./claude-env-login.js";
 import { parseVersion, parseRelease, staticBackendVersion, STATIC_VERSION_FILES } from "./backend-version-static.js";
 export { parseVersion, parseRelease, staticBackendVersion, STATIC_VERSION_FILES } from "./backend-version-static.js";
 import { homedir } from "node:os";
@@ -35,6 +36,7 @@ import { binaryProbe, spawnProbeCommand, PROBE_DEADLINE_MS, type ProbeChild } fr
 import { BACKEND_INSTALLATION_INFO } from "./instance-lifecycle.js";
 import { KIRO_SUPPORTED_MIN } from "./backend/kiro.js";
 import { hostFacts } from "./cli-registry.js";
+import { codexHostSelection } from "./codex-host-selection.js";
 
 export type AvailabilityState = "usable" | "not_installed" | "not_signed_in" | "too_old" | "unknown";
 /** A login's state: `not_required` — the CLI talks to a provider of its own (codex's custom provider), no login of ours. */
@@ -175,13 +177,13 @@ export class BackendAvailabilityStore {
    * AGEND-144 (Prism on #3539, P2-3): ONE fresh, successful version reading of the executable that resolves NOW — for the one decision that must not rest on a retained value: an
    * update's admission. It is not the published row: `probeOne` keeps the version it knew for the same path when a probe fails (right for the pickers, which fail open), so a
    * binary replaced in place whose version cannot be read would still show the old number. Here a missing executable, no answer or an unreadable version is null — never a retained
-   * value. Nothing is published or cached; it takes its place in the same one-probe-at-a-time queue.
+   * value. A native switch supplies the npm executable it already identified in the login shell. Nothing is published or cached; the read takes its place in the same probe queue.
    */
-  freshVersion(backend: string): Promise<{ path: string; version: string } | null> {
+  freshVersion(backend: string, selectedPath?: string): Promise<{ path: string; version: string } | null> {
     if (!this.rows.has(backend)) return Promise.resolve(null);
     const run = this.queue.then(async () => {
       let path: string | null | undefined;
-      try { path = await this.probes.resolve(backend); } catch { path = undefined; }
+      try { path = selectedPath ?? await this.probes.resolve(backend); } catch { path = undefined; }
       if (!path) return null;
       const version = await this.probes.version(backend, path).catch(() => null);
       return version ? { path, version } : null;
@@ -262,6 +264,8 @@ export async function findExecutableIn(binary: string, dirs: readonly string[]):
 
 /** Found the way the launch finds it (resolveBinary): on PATH, else in a known install directory. */
 export async function resolveBackendBinary(backend: string): Promise<string | null | undefined> {
+  const selected = backend === "codex" ? codexHostSelection() : null;
+  if (selected) return findExecutableIn("codex", [dirname(selected.binary)]);
   const binary = BACKEND_INSTALLATION_INFO[backend]?.binary;
   if (!binary) return null;
   const onPath = await binaryProbe.probe(binary);
@@ -371,6 +375,7 @@ export async function probeOfflineAuth(backend: string, env: NodeJS.ProcessEnv =
   const login = OFFLINE_LOGINS[backend];
   if (!login) return "unknown";
   if (login.keys?.some(k => (env[k] ?? "").trim())) return "valid";
+  if (backend === "claude-code" && hasClaudeEnvToken(env, home)) return "valid";
   for (const file of login.files(env, home)) {
     try { if ((await stat(file)).size > 0) return "valid"; } catch { /* next */ }
   }
@@ -380,7 +385,8 @@ export async function probeOfflineAuth(backend: string, env: NodeJS.ProcessEnv =
 /** mtime and size of the binary and the login files: the probe runs a CLI again only when this changes. */
 export async function availabilitySignature(backend: string, path: string, env: NodeJS.ProcessEnv = process.env, home = homedir()): Promise<string | null> {
   const parts: string[] = [];
-  for (const file of [path, ...(OFFLINE_LOGINS[backend]?.files(env, home) ?? [])]) {
+  const settings = backend === "claude-code" ? [claudeUserSettings(env, home)] : [];
+  for (const file of [path, ...settings, ...(OFFLINE_LOGINS[backend]?.files(env, home) ?? [])]) {
     try { const st = await stat(file); parts.push(`${file}:${st.mtimeMs}:${st.size}`); } catch { parts.push(`${file}:-`); }
   }
   for (const k of OFFLINE_LOGINS[backend]?.keys ?? []) parts.push(`${k}:${env[k] ? 1 : 0}`);

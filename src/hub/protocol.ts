@@ -1,4 +1,9 @@
+import { secretPacket, secretResult } from "./secret-transfer.js";
+import { secretSnapshot } from "./secret-authority.js";
+export const HUB_SECRET_CAPABILITY = "sender-secrets-v1";
+import { questionWithdrawSchema } from "./question-withdraw-model.js";
 import {roomHistorySchema,roomHistoryResultSchema} from "./room-history-model.js";
+import { roomFileCountSchema } from "./room-file-count-model.js";
 import { validPeopleQuery } from "./people-query.js";
 import { questionCloseSchema, questionCloseResultSchema } from "./question-close-model.js";
 import {roomAskerIdentitySchema} from './room-asker-identity-model.js';
@@ -6,7 +11,7 @@ import {roomMemberOptions,boundedRoomMembersSchema} from "./room-members-model.j
 import {roomBriefSchema} from "./room-brief-model.js";
 import {agentIntroSchema,agentIntroResultSchema} from "./agent-intro-model.js";
 import { agentPicturesSchema, agentPicturesResultSchema, agentPictureChunkSchema, agentPictureResultSchema } from "./agent-pictures-model.js";
-import { agentCatalogSchema, agentCatalogRefreshSchema, exposureRequestSchema, exposureRequestResultSchema, exposureRequestAckSchema, exposureUndoSchema, exposureUndoResultSchema } from "./agent-catalog-model.js";
+import { agentCatalogSchema, agentCatalogRefreshSchema } from "./agent-catalog-model.js";
 /** Strict P1 frame schemas; importing this file creates no state, sockets or timers. */
 import { z } from "zod";
 import {sharingWaitSchema} from "./sharing-wait-model.js";
@@ -128,10 +133,16 @@ export const answerButtonsSchema = z.strictObject({ id: z.string().regex(/^[a-f0
 export const answerSchema = z.strictObject({ messageId: uuid, answerId: uuid, text: plain(HUB_LIMITS.answer), contentDigest: hash, releaseLease: leaseSchema,
   attachments: attachmentList.optional(), buttons: answerButtonsSchema.optional() });
 export const roomContextSchema = z.strictObject({ author: plain(256), text: plain(HUB_LIMITS.question), at: epoch, repliedTo: z.literal(true).optional() });
+const roomContextRows = z.array(roomContextSchema).max(31);
+const boundedContextRows = (rows: readonly { repliedTo?: true }[]) => rows.length <= 30 || rows.filter(r => r.repliedTo).length === 1;
 export const roomAskBaseSchema = z.strictObject({ messageId: uuid, roomId: uuid, roomName: plain(120), exposureId: uuid,
-  asker: z.strictObject({ name: plain(256) }), text: plain(HUB_LIMITS.question), contextState: roomContextStateSchema.optional(), brief:roomBriefSchema.optional(), context: z.array(roomContextSchema).max(31)
-    .refine(rows => rows.length <= 30 || rows.filter(r => r.repliedTo).length === 1), attachments: attachmentList.optional() });
-export const roomAskSchema=roomAskBaseSchema.extend({askerIdentity:roomAskerIdentitySchema.optional()});
+  asker: z.strictObject({ name: plain(256) }), text: plain(HUB_LIMITS.question), contextState: roomContextStateSchema.optional(), brief:roomBriefSchema.optional(),
+  context: roomContextRows.refine(boundedContextRows), attachments: attachmentList.optional() });
+export const roomAskSchema=roomAskBaseSchema.extend({
+  // File counts are live-link presentation data. The portable asker proof binds the stable base ask.
+  context: z.array(roomContextSchema.extend({ fileCount: roomFileCountSchema })).max(31).refine(boundedContextRows),
+  askerIdentity:roomAskerIdentitySchema.optional(),
+});
 export const roomAnswerSchema = z.strictObject({ notAnswered:z.literal("finished-without-answer").optional(),messageId: uuid, roomId: uuid, exposureId: uuid, answerId: uuid, text: plain(HUB_LIMITS.answer),
   buttons: answerButtonsSchema.optional(), attachments: attachmentList.optional(),mentionFeedback:z.literal(true).optional() }).refine(v=>!v.notAnswered||v.text===""&&!v.buttons&&!v.attachments);
 export const roomAnswerAckSchema = z.strictObject({ messageId: uuid, answerId: uuid,mentionRefusals:roomMentionFeedbackSchema.optional() });
@@ -211,11 +222,12 @@ const reconcile = z.strictObject({ afterReceiptSequence: epoch, messages: z.arra
 /** The authenticated link is the target. No caller-supplied Fleet ID, owner or credential. */
 export const memberLeavePayloadSchema = z.strictObject({});
 export const memberFrameSchema = z.union([
+  frame("secret.ready", z.strictObject({ generation: z.uuid(), now: z.number().int().positive() })), frame("secret.result", secretResult),
   frame("question.close", questionCloseSchema),
   frame("agent.intro",agentIntroSchema),
   // agent-pictures-v1 (M-3533 R2b): a Fleet's shared agents' pictures, then the chunks the Hub asked for.
   frame("agent.pictures", agentPicturesSchema), frame("agent.picture", agentPictureChunkSchema),
-  frame("agent.catalog", agentCatalogSchema), frame("exposure.request-result", exposureRequestResultSchema), frame("exposure.undo", exposureUndoSchema),
+  frame("agent.catalog", agentCatalogSchema),
   frame("room.history",roomHistorySchema), frame("room.list", roomListSchema), frame("room.post", roomPostSchema), frame("room.members", roomMembersSchema), frame("people.search", peopleSearchSchema), frame("room.post-answer-ack", roomPostAnswerAckSchema),
   frame("room.context-state", roomContextRequestSchema), frame("room.context-input", roomContextInputSchema),
   frame("sharing-policy.wait", sharingWaitSchema), frame("room.answer", roomAnswerSchema), frame("agent.state", agentStateSchema), frame("room.react", roomReactSchema),
@@ -234,17 +246,19 @@ export const memberFrameSchema = z.union([
   frame("owner.request", ownerRequestSchema),
 ]);
 export const serverFrameSchema = z.union([
+  frame("secret.request", secretPacket), frame("secret.sync", secretSnapshot),
   frame("question.close-result", questionCloseResultSchema),
+  frame("question.withdraw", questionWithdrawSchema),
   frame("agent.intro-result",agentIntroResultSchema),
   frame("agent.pictures-result", agentPicturesResultSchema), frame("agent.picture-result", agentPictureResultSchema),
-  frame("agent.catalog-refresh", agentCatalogRefreshSchema), frame("exposure.request", exposureRequestSchema), frame("exposure.request-ack", exposureRequestAckSchema), frame("exposure.undo-result", exposureUndoResultSchema),
+  frame("agent.catalog-refresh", agentCatalogRefreshSchema),
   frame("room.history-result",roomHistoryResultSchema), frame("room.list-result", roomListResultSchema), frame("room.post-result", roomPostResultSchema), frame("room.members-result", roomMembersResultSchema), frame("people.search-result", peopleSearchResultSchema), frame("room.post-answer", roomPostAnswerSchema),
   frame("room.context-state-result", roomContextResultSchema), frame("room.context-input-result", roomContextInputResultSchema),
   frame("room.ask", roomAskSchema), frame("room.answer-ack", roomAnswerAckSchema), frame("room.react-result", roomReactResultSchema),
   frame("welcome", welcome), frame("fleet.update", fleetUpdateRequestSchema), frame("fleet.update-cancel", fleetUpdateCancelSchema), frame("fleet.update-status-ack", fleetUpdateStatusAckSchema), frame("fleet.recommendation", recommendationSchema), frame("question", questionSchema), frame("receipt", receiptSchema),
   frame("reconcile", z.strictObject({ receipts: z.array(receiptSchema).max(128), nextReceiptSequence: epoch, more: z.boolean() })),
   frame("authorize.result", z.union([z.strictObject({ ok: z.literal(true), lease: leaseSchema }), z.strictObject({ ok: z.literal(false), reasonCode: reason })])),
-  frame("revoke", revocationSchema), frame("error", errorSchema),
+  frame("error", errorSchema),
   frame("attachment.chunk", attachmentChunk), frame("attachment.ack", z.strictObject({ id: uuid, offset: epoch })),
   frame("pairing.notice", pairingNoticeSchema),
   frame("pairing.notice-v2", pairingNoticeV2Schema),

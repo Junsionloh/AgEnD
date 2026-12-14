@@ -20,6 +20,7 @@ import { sectionPath } from "/assets/app-route.js";
 import { backendLabel } from "/assets/instance-nav.js";
 import {AgentRuntimeSettings} from "./agent-runtime-settings.js";
 import { AgentConnectorsRow } from "./agent-connectors-row.js";
+import { isGeneralForm, reportsToChoices, rt } from "./reports-to-field.js";   // M-4329: a new module (never a stale named import)
 import { AgentSecrets, sx } from "./agent-secrets.js";
 import "./settings-strings.js";
 import "./settings-default-model-strings.js";   // its words, wherever a picker of this file is used (#2072: Fleet's create dialog too)
@@ -34,7 +35,7 @@ import {
   ACCESS_MODES, AGENT_MODES, CH_TYPES, DASHBOARD_CHOICES, DASHBOARD_FEATURES, HANG_TIMEOUT_DEFAULT_MINUTES, LOG_LEVELS, TOOL_PROGRESS, TOOL_SETS,
   VISIBILITY_MODES, accessConfirmations, agentForm, agentPatch, backendOptions, changedFields, channelId, channelsOf,
   chLabel, dashboardDefault, hasOwn, impactOf, newConnectionImpact, nonNegative, nonNegativeInteger, positive, replyGuardSupported, sameValue, visibilityDefault,
-  classicWebEchoEffective, toolSetDefault, worstImpact,
+  classicWebEchoEffective, shortName, toolSetDefault, worstImpact,
 } from "./settings-model.js";
 import { ModelRefresh, useRefreshableModels, mw } from "./model-picker.js";
 import { ExecutionModeFields, adaptersOf, effectiveMode } from "./adapter-mode.js";
@@ -157,7 +158,8 @@ export function EffortField({ m, id = "ag-effort" }) {
     setBusy(false); setRev((x) => x + 1);
     if (ctx.reloadLive) await ctx.reloadLive();
   };
-  const options = [{ value: "", label: ew("modelDefault"), disabled: !!effort }, ...levels.map((l) => ({ value: l, label: l })),
+  // M-4466: none set, and the running CLI reports its level: "Default (high)" (the account's saved setting, not the model's).
+  const options = [{ value: "", label: !effort && !unsavedModel && typeof state.observed === "string" && state.observed ? ew("modelDefaultNow", state.observed) : ew("modelDefault"), disabled: !!effort }, ...levels.map((l) => ({ value: l, label: l })),
     ...(effort && !levels.includes(effort) ? [{ value: effort, label: ew("notOffered", effort), disabled: true }] : [])];
   return html`<div class="field"><${Label} text=${ew("label")} schema=${EFFORT_SCHEMA} field="instance.effort" htmlFor=${id} tip=${ew("tip")} />
     <select key=${`${effort || ""}:${rev}`} id=${id} value=${effort || ""} disabled=${busy || unsavedModel} aria-busy=${busy ? "true" : undefined} onChange=${pick}>
@@ -549,6 +551,7 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
       <div class="field">${L(pt("lbl_boardCards"), "instance.board_cards_at_once", "ag-cards", pt("tip_boardCards"))}
         <input id=${fieldId("ag-cards")} type="number" min="1" step="1" class=${errors.cards ? "invalid" : ""} value=${f.board_cards_at_once} onInput=${(e) => set("board_cards_at_once")(e.target.value)} />
         ${errors.cards ? html`<p class="feedback error" role="alert">${pt(errors.cards)}</p>` : null}</div></${Card}>
+    ${windows ? null : html`<${ReportsToCard} m=${m} id=${fieldId("ag-reports-to")} label=${L} />`}
     <${Card} title=${pt("cardDashboard")} span=${true}>
       <fieldset class="field dash-perms"><legend>${L(tn("dashboardAccess"), "instance.dashboard")}</legend>
         <p class="note">${tn("dashboardAccessHint")}</p>
@@ -565,6 +568,26 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
   </div>`;
 }
 AgentFields.paneIds = true;
+
+/**
+ * M-4329: the org chart's "Reports to" (`reports_to`, #5058): any other agent of this fleet that is not already under
+ * this one, or nobody. General is always a root, so its picker is off with a note; ticking the General box clears the
+ * parent in the same save (agentPatch). A saved parent this fleet no longer has stays shown, so saving changes nothing.
+ */
+export function ReportsToCard({ m, id, label: L }) {
+  const { f, set, ctx, name, inst } = m;
+  const instances = (ctx.fleet && ctx.fleet.instances) || {};
+  const general = isGeneralForm(name, f.general_topic, inst);
+  const value = general ? "" : f.reports_to || "";
+  const choices = reportsToChoices(instances, name);
+  const options = [{ value: "", label: rt("none") },
+    ...(value && !choices.includes(value) ? [{ value, label: rt("unknown", value) }] : []),
+    ...choices.map((n) => ({ value: n, label: shortName(n, instances[n] || {}) }))];
+  return html`<${Card} title=${rt("card")}>
+    <div class="field">${L(rt("label"), "instance.reports_to", "ag-reports-to", rt("tip"))}
+      <${Select} id=${id} value=${value} disabled=${general} onChange=${set("reports_to")} options=${options} />
+      ${general ? html`<p class="note">${rt("generalNote")}</p>` : null}</div></${Card}>`;
+}
 
 export function AgentDialog({ name, inst, ctx, onClose }) {
   const m = useAgentForm({ name, inst, ctx });

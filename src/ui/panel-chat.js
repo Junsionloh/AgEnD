@@ -1,6 +1,7 @@
 import { focusComposerStrip } from "/assets/composer-focus.js";
 import { previewReplyFile, replyPreviewLabel } from "./reply-file-preview.js";
 import { NativePaneRecovery } from "./native-pane-recovery.js";
+import { discards, discardWarning, inUseText, refusedForChanges, refusedInUse, refusedRunning, refusedText, runningText, worktreeChangesOf } from "./worktree-delete.js";
 import { applyColumns, ClearColumns, ColumnMenu, columnsActive, columnsLabel, loadColumns, NO_COLUMNS, saveColumns } from "./report-columns.js";
 import { GeneralLocation } from "./general-location.js";
 // #1408 step 1: the chat panel. Behind the session gate (/ui/js/), loaded by the app with a dynamic import in "full"
@@ -21,8 +22,10 @@ import { useLease } from "/assets/app-ctx.js";
 import * as paneContext from "/assets/app-ctx.js";
 import { backendLabel, dotLabel, dotState, modelText, namesOf, namesStore, navStore as instanceNavStore, supportsInstanceFeature } from "/assets/instance-nav.js";
 import { machineName } from "/assets/machine-name.js";
+import { contextWindowLines } from "/assets/context-window.js";
+import { effortShown } from "/assets/effort-shown.js";
 import { PanelHeader, onPanelKey, setTitle, statusClass, statusLabel, openDrawer, requestNewInstance, needsCount, openSearch } from "/assets/app-shell.js";
-import { chatPath, detailsPath, textLinkSegments, sectionPath, NEEDS_PATH, fleetEntryPath, settingsPath, viewPath, logPath } from "/assets/app-route.js";
+import { chatPath, detailsPath, sectionPath, NEEDS_PATH, fleetEntryPath, settingsPath, viewPath, logPath } from "/assets/app-route.js";
 import { InstanceSwitch } from "/assets/instance-switch.js";
 import { HeaderTools, setTextSize, textSizeStore, usageOffered, TEXT_SIZES } from "/assets/header-tools.js";
 import { UsageDialog } from "/assets/usage-dialog.js";
@@ -40,13 +43,13 @@ register("nativecli", {
   "zh-TW": { unverified:"尚未驗證", unverifiedHint:"{0} {1}：AgEnD 還沒在 Windows 面板中測試過這個版本。它仍然可以執行；遇到 AgEnD 認不得的畫面時，會停下來在「需要你」等你處理。" },
 });
 /**
- * The effort chip's text: the effort set, else "auto" (the CLI's own default) for a backend that takes an effort
- * setting (`effort_supported`, sent by the daemon since the always-shown chip), else none. An older daemon sends no
- * `effort_supported`: the chip then shows only for a set effort, as it always did. Kept here, not in the shared
- * instance-nav.js: a tab opened before an upgrade gets this panel with its old shell.
+ * The effort chip's text: the effort set; else the level the CLI reports in use, marked as the default (M-4466,
+ * 「high（預設）」); else "auto" (the CLI's own default) for a backend that takes an effort setting (`effort_supported`,
+ * sent by the daemon since the always-shown chip); else none. An older daemon sends neither: the chip then shows only
+ * for a set effort, as it always did. `word` dresses a level ("high" → "High").
  */
-export function effortChip(inst) {
-  return inst.effort || (inst.effort_supported === true ? "auto" : "");
+export function effortChip(inst, word) {
+  return effortShown(inst, word);
 }
 function nativeCliTag(inst) {
   if (inst.native_cli_verification !== "unverified") return null;
@@ -55,6 +58,8 @@ function nativeCliTag(inst) {
 }
 import { confirmDialog } from "/assets/ui-confirm.js";
 import { isPinned, pinOffered, PinCopyDialog, PinsButton, PinsDialog, setPin, usePins } from "./chat-pins.js";
+import { ArchivedSubTopicsDialog, archivedMenuItems, composerOpen, hasProposal, loadProposals, mayStartSubTopic, openSubTopicStart, proposalsStore,
+  SubTopicChildLine, SubTopicChip, subTopicCardHtml, SubTopicNotice, SubTopicStartHost, subTopicThreadAction } from "./sub-topics.js";
 import { modelLabel, modelPickerStyles, mw } from "./model-picker.js";
 /** An effort level as a word: low → Low, xhigh → XHigh (the CLIs' own names). Local: a tab on an older model-picker.js still has it. */
 const effortWord = (level) => ({ xhigh: "XHigh" }[level] || String(level).charAt(0).toUpperCase() + String(level).slice(1));
@@ -76,17 +81,19 @@ register("composerMenu", {
 register("secretAsk", {
   en: {
     group: "Ask for a secret", value: "Secret value for {0}", save: "Save", forWho: "Only {0} can answer.",
-    waitDiscord: "Waiting for {0} to answer in Discord.", waitTelegram: "Waiting for {0} to answer in Telegram.", saved: "{0} saved \"{1}\".", ended: "This ask ended.",
-    done: "Saved. The agent was told where it is.", e_not_for_you: "This ask is for someone else.", e_gone: "This ask has ended.",
+    saved: "{0} saved \"{1}\".", ended: "This ask ended.",
+    done: "Saved. The agent was told how to use it.", e_not_for_you: "This ask is for someone else.", e_gone: "This ask has ended.",
     e_invalid_value: "The value must be 1 to 4,000 characters.", e_not_verified: "Only a verified administrator can answer.",
     e_failed: "Couldn't save the secret. Try again.",
+    e_updating: "AgEnD is finishing an update. Try again in a moment.",
   },
   "zh-TW": {
     group: "索取機密", value: "{0} 的機密內容", save: "儲存", forWho: "只有 {0} 可以回覆。",
-    waitDiscord: "等待 {0} 在 Discord 回覆。", waitTelegram: "等待 {0} 在 Telegram 回覆。", saved: "{0} 已儲存「{1}」。", ended: "這次索取已結束。",
-    done: "已儲存，並已告訴 Agent 檔案位置。", e_not_for_you: "這次索取的對象是其他人。", e_gone: "這次索取已結束。",
+    saved: "{0} 已儲存「{1}」。", ended: "這次索取已結束。",
+    done: "已儲存，並已告訴 Agent 如何使用。", e_not_for_you: "這次索取的對象是其他人。", e_gone: "這次索取已結束。",
     e_invalid_value: "內容須為 1 到 4,000 個字元。", e_not_verified: "只有已驗證的管理員可以回覆。",
     e_failed: "無法儲存機密，請再試一次。",
+    e_updating: "AgEnD 正在完成更新，請稍後再試。",
   },
 });
 // #1629 r4 §1: the identity card under the chat's header — hidden by default; shown or not is this device's choice.
@@ -230,9 +237,10 @@ function ChatMoreMenu({ items, name, inst = null, card = null, navKey, lease = n
   return html`<${Menu} items=${all} label=${t("app.more")} />`;
 }
 import "/assets/chat-strings.js";
-import { confirmedWrite, selfConfirmed } from "./settings-confirm.js";
+import { confirmedWrite } from "./settings-confirm.js";
 import { createChatStore } from "./chat-store.js";
 import { ModeBadge } from "./adapter-mode.js";
+import { registerDraftSource } from "/assets/page-reload.js";
 import { createThread, msgKey } from "/assets/chat-thread.js";
 import { ComposerInput, WorkBarView, touchScreen } from "/assets/chat-composer.js";
 import { SecretDialog, sx } from "./agent-secrets.js";
@@ -276,7 +284,7 @@ linkWorkBarCss();
 import { activityDrawCtx, activityInfo, activityInfoStore, activityOffered, activityPrefs, composeActivity, mountActivity, observeActivity, setActivityOn, setActivityThinking } from "./chat-activity.js";
 import { splitQueued } from "./chat-activity-groups.js";
 import { timeText } from "/assets/clock-text.js";
-import { usageCreditsActions, usageCreditsTitle, usageCreditsDetail, kindClass, showRawLabel } from "./usage-credits-card.js";
+import { PromptCard } from "./prompt-card.js";
 /** The composer's textarea (#2342: text put back into it is a step Ctrl+Z goes back from). */
 const composers = new Map(); // agent → current mounted refs, never a retained thread's stale closure
 const composerField = (name) => composers.get(name)?.input.current || null;
@@ -459,6 +467,8 @@ export function boot({ stream, boot: bootData, deps = {} }) {
   // M-4159: a guest's @ menu is its granted agents only — the page never asks for people (and the server refuses it).
   peopleIndex = guestPage() ? null : createPeopleIndex((url, opts) => (deps.fetch || fetch)(url, opts));
   store.attach(stream);
+  // M-4381 PR2: a reload keeps each chat's unsent text, and a quiet one waits while there is any.
+  registerDraftSource(store.draftSource());
   // #1306: what the server said about previews for this load. The page-wide message and storage listeners this adds
   // belong to the app, once (they are never per mount).
   // #1554: its words in the page's language (chat.pv*); a key the dictionary does not have keeps preview.js's English.
@@ -495,12 +505,20 @@ export function boot({ stream, boot: bootData, deps = {} }) {
 
 // ── Code wrap: this browser's choice (agend_code_wrap). On a phone, code wraps whatever it is (app.css).
 const stored = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
-let codeWrap = stored("agend_code_wrap") === "1";
-const wrapListeners = new Set();
-function toggleWrap() {
-  codeWrap = !codeWrap;
+// M-4394 (#5146 review): one choice for the Fleet chat and the Hub. Read from storage each time (a chat drawn, Wrap
+// pressed), and a change goes to the page's one set of listeners (Symbol.for("agend.codeWrap"), the Hub's too, with no
+// import either way): whichever side changed it, the other follows at once.
+const codeWrapListeners = () => (globalThis[Symbol.for("agend.codeWrap")] ??= new Set());
+// The choice as it is now lives on the page too (#5146 review): storage is what a reload starts from, and a browser that
+// refuses to store it still turns it over on each press.
+const WRAP_ON = Symbol.for("agend.codeWrap.on");
+const codeWrapNow = () => (typeof globalThis[WRAP_ON] === "boolean" ? globalThis[WRAP_ON] : stored("agend_code_wrap") === "1");
+/** Wrap on a code block: this browser's choice turned over. Exported for the Hub ↔ Fleet test (#5146). */
+export function toggleWrap() {
+  const codeWrap = !codeWrapNow();
+  globalThis[WRAP_ON] = codeWrap;
   try { localStorage.setItem("agend_code_wrap", codeWrap ? "1" : "0"); } catch { /* this page only */ }
-  for (const fn of wrapListeners) fn(codeWrap);
+  for (const fn of [...codeWrapListeners()]) { try { fn(codeWrap); } catch { /* one listener's error stops no other */ } }
 }
 
 async function copyText(text) {
@@ -547,11 +565,14 @@ const headerName = ({ primary, secondary }) => (secondary ? html`<span title=${s
 const composerLabel = (inst, name) => (inst && typeof inst.display_name === "string" && inst.display_name.trim()) || name;
 /** #2478: a touch screen (a coarse pointer) — Return is a new line there and only the Send button sends. Asked each time. */
 
+const deletingChats = createStore([]);
+
 export function ChatPanel({ route, navKey }) {
   const pane = paneContext.usePane?.();
   const shown = useRef(null);
   const lease = useLease(navKey);
   const name = route.instance;
+  const deleting = useStore(deletingChats, (requests) => requests.some((request) => request.name === name));
   // S-356 (S-344 F3): only what this panel shows — a status frame that moves another agent doesn't draw it again.
   const app = useStore(appStore, (s) => ({ ready: s.ready, none: !s.instances.length, inst: name ? s.instances.find(i => i.name === name) ?? null : null,
     exec: name ? s.exec[name] : undefined, awaiting: name && Object.prototype.hasOwnProperty.call(s.awaiting, name) ? s.awaiting[name] : null }));
@@ -579,7 +600,7 @@ export function ChatPanel({ route, navKey }) {
         : html`<${Empty} icon="chat" title=${t("chat.pick")}
           action=${html`<button type="button" class="btn only-narrow" onClick=${openDrawer}>${t("chat.backToList")}</button>`} />`}</div></div>`;
   }
-  if (!app.ready) return html`<div class="panel p-chat"><${PanelHeader} title=${name} /><div class="panel-body"><${Skeleton} lines=${5} /></div></div>`;
+  if (!app.ready || (!inst && deleting)) return html`<div class="panel p-chat"><${PanelHeader} title=${name} /><div class="panel-body"><${Skeleton} lines=${5} /></div></div>`;
   if (!inst) return html`<${NotFound} name=${name} />`;
   return html`<${ChatView} key=${name} name=${name} inst=${inst} lease=${lease} navKey=${navKey} exec=${app.exec}
     awaiting=${app.awaiting} />`;
@@ -658,7 +679,7 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
     } catch(error) { if (lease.current()) toast(error.message || t("chat.disconnected"),false); }
     finally { if (lease.current()) setRecovering(false); }
   };
-  const [wrap, setWrap] = useState(codeWrap);
+  const [wrap, setWrap] = useState(codeWrapNow);
   const wide = useStore(chatWide).on;
   useStore(activityPrefs); useStore(activityInfoStore);          // AGEND-181: the ⋯ menu's Show activity / Show thinking
   const view = useRef(null), split = useRef(null), thread = useRef(null), bg = useRef(null), effectSurface = useRef(null);
@@ -672,7 +693,11 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
     const img = bg.current;
     if (img && img.style && theme && theme.background) img.style.setProperty("--th-bg-opacity", String(theme.background.opacity));
   }, [themeKey]);
-  useEffect(() => { wrapListeners.add(setWrap); return () => wrapListeners.delete(setWrap); }, []);
+  useEffect(() => {
+    setWrap(codeWrapNow());                              // shown again: the choice as it is now
+    const set = codeWrapListeners(); set.add(setWrap);
+    return () => set.delete(setWrap);
+  }, []);
   // First visit to this instance's chat on this page: its history (a navigation — it counts as use). Back again: nothing.
   // #2188: left before it answered (passing through on the way to another chat) — the read is aborted.
   useEffect(() => {
@@ -705,8 +730,10 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
     e.preventDefault();
     store.cancelReply(name);
   })), [lease]);
-  const items = chatAgentMenuItems({ name, inst, wide, pinCount, onPins: openPins, onDelete: () => setDialog("delete"),
-    onDetails: () => (paneNow.current?.navigate || navigate)(detailsPath(name)), onSplit: () => appStore.get().chatWorkspace.pick() });
+  const items = [...chatAgentMenuItems({ name, inst, wide, pinCount, onPins: openPins, onDelete: () => setDialog("delete"),
+    onDetails: () => (paneNow.current?.navigate || navigate)(detailsPath(name)), onSplit: () => appStore.get().chatWorkspace.pick() }),
+    // M-4350 PR 2: its archived sub-topics (only when there are some).
+    ...archivedMenuItems(name, inst, appStore.get().instances, () => setDialog("archivedSubTopics"))];
   const cls = statusClass(inst, exec, awaiting);
   // #1920 phase 3: a guest has this chat only — no Details, View or Log to switch to, no lifecycle, colour, theme,
   // effect management or delete (a guest's status frame carries no model or effort either, so those chips do not show).
@@ -715,6 +742,7 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
   const pick = (command) => store.runCommand(name, command, "", { alive: () => lease.current() });
   modelPickerStyles();
   const sub = html`<span class="status"><span class=${`dot ${cls}`} aria-hidden="true"></span>${statusLabel(inst, exec, awaiting)}</span>
+    <${SubTopicChildLine} name=${name} inst=${inst} /><${SubTopicChip} name=${name} inst=${inst} />
     <${ModeBadge} inst=${inst} className="hd-mode" />
     ${inst.runtime === "windows" ? html`<span class="tag">Windows</span>` : null}
     ${nativeCliTag(inst)}${inst.machine_id ? html`<span class="tag runtime-machine-tag" title=${t("chat.machineName",machineName(inst.machine_id,inst.machine_name))}>${machineName(inst.machine_id,inst.machine_name)}</span>${inst.machine_status !== "online" ? html`<span class="tag runtime-machine-offline">${t(inst.machine_status === "revoked" ? "chat.machineRevoked" : "chat.machineOffline")}</span>` : null}` : null}
@@ -740,7 +768,8 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
         <${NativePaneRecovery} name=${name} inst=${inst} lease=${lease} />
         ${inst.native_blocked ? html`<div class="windows-agent-blocked" role="alert"><p>${t("chat.nativeBlocked")}</p><button type="button" class="btn" disabled=${recovering} onClick=${recoverNative}>${t("chat.nativeRecover")}</button></div>` : null}
         <${Thread} name=${name} bindings=${bindings} label=${inst.runtime === "windows" ? inst.display_name || name : name} th=${thread} />
-        <${Dock} name=${name} inst=${inst} bindings=${bindings} ids=${ids} focused=${pane?.focused !== false} lease=${lease} exec=${exec} awaiting=${awaiting} workingLabel=${theme ? theme.workingLabel : undefined} />
+        <${SubTopicNotice} name=${name} inst=${inst} />
+        ${composerOpen(inst) ? html`<${Dock} name=${name} inst=${inst} bindings=${bindings} ids=${ids} focused=${pane?.focused !== false} lease=${lease} exec=${exec} awaiting=${awaiting} workingLabel=${theme ? theme.workingLabel : undefined} />` : null}
         <${ChatAmbient} name=${name} surface=${effectSurface} part="front" />
       </div>
       <${PreviewPanel} name=${name} split=${split} msgs=${() => store.state.msgs[name] || []} subscribe=${(fn) => store.subscribe(fn)}
@@ -749,6 +778,8 @@ function ChatView({ name, inst, lease, navKey, exec, awaiting }) {
     <${LightboxHost} owner=${view} />
     ${attachmentsSupported ? html`<div data-trust="drop" class="drop-overlay" aria-hidden="true"><div class="drop-card"><${Icon} name="attach" size=${32} /><span>${t("chat.dropHere")}</span></div></div>` : null}
     ${dialog === "delete" ? html`<${DeleteDialog} name=${name} inst=${inst} onClose=${() => setDialog(null)} />` : null}
+    ${dialog === "archivedSubTopics" ? html`<${ArchivedSubTopicsDialog} name=${name} onClose=${() => setDialog(null)} />` : null}
+    <${SubTopicStartHost} name=${name} />
   </div>`;
 }
 
@@ -828,6 +859,65 @@ function trimKept(current) {
 }
 const mountedThreads = new Map();
 const keptThreads = new Map();                 // name → { thread, list, sink, lang }
+
+// ── M-4432 (#5162): focus mode — only the messages meant for the person, per chat and per tab, nothing deleted. ──
+register("chatFocus", {
+  en: { onlyForYou: "Only messages for you", switchLabel: "Focus", lead: "Show only messages for you", hidden: "{0} hidden", showAll: "Show all" },
+  "zh-TW": { onlyForYou: "只看給你的訊息", switchLabel: "專注", lead: "只顯示給你的訊息", hidden: "已隱藏 {0} 則", showAll: "顯示全部" },
+});
+const FOCUS_KEY = "agend_chat_focus";
+export const focusStore = createStore({ on: null });
+/** M-4440: one focus state for every chat, kept in this browser (localStorage: another chat, a reload and a new tab keep it). */
+const readFocus = () => { try { return localStorage.getItem(FOCUS_KEY) === "1"; } catch { return false; } };
+export function focusOf() {
+  const { on } = focusStore.get(); return on !== null ? on : readFocus();
+}
+function applyFocus(on) {
+  focusStore.set({ on });
+  // The same rows through the other filter: the reader stays put, and rows that come back are not new (refilter). Every chat
+  // on screen (split view shows two); a kept one off screen is drawn through the filter when it is shown again.
+  for (const name of mountedThreads.keys()) keptThreads.get(name)?.thread.render(rowsOf(name), { refilter: true });
+}
+export function setFocus(on) {
+  try { if (on) localStorage.setItem(FOCUS_KEY, "1"); else localStorage.removeItem(FOCUS_KEY); } catch { /* storage blocked: this page only */ }
+  applyFocus(!!on);
+}
+/** Another tab's (or window's) switch: this page follows, through the same update, without writing it back. */
+const focusSynced = new WeakSet();
+function followFocus(win) {
+  if (!win || focusSynced.has(win) || typeof win.addEventListener !== "function") return;
+  focusSynced.add(win);
+  win.addEventListener("storage", (e) => {
+    if (e && e.key !== FOCUS_KEY && e.key !== null) return;
+    // Against what this page holds (never toggled here: nothing held yet, so the change is applied).
+    const held = focusStore.get().on, on = readFocus(); if (held === null || on !== held) applyFocus(on);
+  });
+}
+/**
+ * For the person: their own messages (sent, sending or failed), the agent's replies to them, and AgEnD's own lines to
+ * them. Not: tool and activity steps, and one agent's messages to another — marked by the server (`crossInstance`); a
+ * row from before that mark is known by what it always was: a status line with an instance link and an arrow label.
+ */
+export const forMe = (x) => {
+  if (!x || x.role === "activity") return false;
+  if (x.role !== "status") return true;
+  if (x.crossInstance === true) return false;
+  return !(Array.isArray(x.links) && x.links.length && / → /.test(String(x.text || "").split("\n")[0]));
+};
+/** On: the strip above the thread says so, how many rows are hidden (counted by the thread as it draws), and Show all. */
+function FocusStrip({ name, hidden }) {
+  useStore(focusStore);
+  if (!focusOf()) return null;
+  return html`<div class="focus-strip" role="status"><span>${t("chatFocus.lead")} · ${t("chatFocus.hidden", hidden)}</span>
+    <button type="button" class="btn btn-sm" onClick=${() => setFocus(false)}>${t("chatFocus.showAll")}</button></div>`;
+}
+/** The switch under the box (a phone's status line): the same state as the button and the strip. */
+function FocusSwitch({ name }) {
+  useStore(focusStore);
+  const on = focusOf();
+  return html`<button type="button" role="switch" class=${`focus-switch${on ? " on" : ""}`} aria-checked=${on ? "true" : "false"} title=${t("chatFocus.lead")}
+    onClick=${() => setFocus(!on)}><span>${t("chatFocus.switchLabel")}</span><span class="focus-track" aria-hidden="true"><span class="focus-knob"></span></span></button>`;
+}
 /** Tests only: let every kept thread go. */
 export function forgetKeptThreads() { for (const e of keptThreads.values()) letGo(e, true); keptThreads.clear(); }
 function letGo(e, own) { e.thread.dispose(own); e.list.remove(); }
@@ -840,14 +930,25 @@ function threadEntry(name, doc) {
   list.setAttribute("aria-live", "off");
   list.setAttribute("aria-label", t("chat.conversationWith", name));
   const e = { list, sink: null, lang: lang(), thread: null };
+  // M-4432: the button that turns focus on shows while nothing on screen is for the person (and focus is off) — looked
+  // at once per frame, after the thread's own scroll and draw reports.
+  let offerFrame = 0;
+  const askOffer = () => {
+    if (offerFrame) return;
+    offerFrame = (globalThis.requestAnimationFrame || ((f) => setTimeout(f, 16)))(() => {
+      offerFrame = 0;
+      const th = e.thread; if (!th || !e.sink?.setOffer) return;
+      e.sink.setOffer(!focusOf() && th.hiddenCount > 0 && !th.inView((x) => forMe(x)));
+    });
+  };
   const thread = createThread(list, doc.createElement("div"), {
-    t, tf: t, isUser: (x) => store.isUser(x, name), onJump: (j) => e.sink?.setJump(j),
+    t, tf: t, isUser: (x) => store.isUser(x, name), onJump: (j) => { e.sink?.setJump(j); store.setReadingUp(name, !!j.show); e.sink?.setHidden?.(e.thread?.hiddenCount ?? 0); askOffer(); },   // M-4381: what the chat holds
     // #2848: which empty — "hidden" (a guest's chat whose every message is hidden from it) differs from a plain empty
     // chat, so the explanation shows when the history answer comes after the first (empty) draw.
     onEmpty: (v) => e.sink?.setEmpty(v && store.allHidden(name) ? "hidden" : v),
     setPreviewOptIn, copyText, download: downloadHtml, toggleWrap,
     clickReplyButton: (id, index) => store.clickReplyButton(name, id, index),      // #1266
-    answerSecretRequest: guestPage() ? undefined : (id, value) => store.answerSecretRequest(name, id, value),   // M-4302 P2
+    openSecretRequest: guestPage() ? undefined : request => e.sink?.setAsk({ name, request }),   // M-4302 P2
     contactBadge: (x) => { installBadgeRefresh(); return contactBadgeHtml(x); },   // M-3339: 聯絡申請 #R… / 已准轉交 #R… (kept current)
     canResend: (message) => store.canResend(name, message),
     resendMessage: (key) => store.resendMessage(name, key),
@@ -856,7 +957,7 @@ function threadEntry(name, doc) {
     putBackOutgoing: (clientId) => { recordEdit(composerField(name)); store.putBackOutgoing(name, clientId); },   // undoable, as typing
     // #2272: reply to a message (the bar above the composer), and show the one a reply quotes.
     startReply: (x) => { store.startReply(name, x); composerField(name)?.focus(); },
-    findQuoted: (key) => store.findQuoted(name, key),
+    findQuoted: (key, own) => store.findQuoted(name, key, own), quoteSettled: (own, shown) => store.quoteSettled(name, own, shown),
     // M-3272: scroll-back — older at the very top, the unloaded newest end again at the bottom (chat-store.js loadOlder).
     onTop: () => { if (!guestPage()) void store.loadOlder(name); },   // #4103 review N1: a guest is refused; never asked
     onBottom: () => { void store.loadNewer(name); },
@@ -878,6 +979,11 @@ function threadEntry(name, doc) {
     mentions: (kind, id) => (mentionIndex ? mentionIndex.name(kind, id) : null),   // #1682: mention names
     taskRefs: taskRefIndex ? taskChipInfo : undefined,                          // A person's and an agent's task numbers as chips
     activity: { mount: (node, group) => mountActivity(node, group, activityCtx(name)) },   // AGEND-181: the timeline's blocks
+    // M-4350 PR 2: a sub-topic line's card (started, closed, a proposal with Start / Not now), and its buttons.
+    statusCard: (x) => subTopicCardHtml(x, name),
+    subTopicAction: (arg, el) => subTopicThreadAction(arg, el, name),
+    // M-4432: focus mode — its rule, whether it is on, and a jump to a row it hides (focus goes off, the row is shown).
+    focus: { rule: forMe, on: () => focusOf(), onUnhide: () => setFocus(false) },
   });
   e.thread = thread;
   return e;
@@ -886,8 +992,10 @@ function threadEntry(name, doc) {
 function follow(name, thread) {
   // #1630: the server-emoji list is read once a message shows a tag; when it arrives, those messages are drawn again.
   // #1682: the same for mention names — asked for the ids the messages carry; when names arrive, drawn again.
-  const wantEmojis = (msgs) => { if (emojiIndex && emojiIndex.wants(msgs)) emojiIndex.ensure(); if (mentionIndex) mentionIndex.ensure(msgs); if (taskRefIndex) taskRefIndex.ensure(msgs); };
+  const wantEmojis = (msgs) => { if (emojiIndex && emojiIndex.wants(msgs)) emojiIndex.ensure(); if (mentionIndex) mentionIndex.ensure(msgs); if (taskRefIndex) taskRefIndex.ensure(msgs);
+    if (hasProposal(msgs)) void loadProposals(name); };   // M-4350 PR 2: a proposal card's state (pending, started, not started)
   const offs = [];
+  offs.push(proposalsStore.subscribe(() => thread.render(rowsOf(name))));
   if (emojiIndex) offs.push(emojiIndex.subscribe(() => thread.render(rowsOf(name))));
   if (mentionIndex) offs.push(mentionIndex.subscribe(() => thread.render(rowsOf(name))));
   // The cards the messages name — drawn again when their answer arrives, and read again when the board changed.
@@ -913,7 +1021,7 @@ function follow(name, thread) {
   const sync = () => {
     if (activityShown() && !feed) {
       feed = observeActivity(name, {
-        changed: () => thread.render(rowsOf(name)),
+        changed: (liveSteps) => thread.render(rowsOf(name), { liveSteps }),
         streamOn: appStore.get().streamOn,
         polling: () => globalThis.document?.body?.dataset?.webTransport === "poll" || appStore.get().connection === "polling",
         wantThinking: () => activityPrefs.get().thinking,
@@ -929,7 +1037,11 @@ function follow(name, thread) {
   // the agent starting or stopping work redraws the live line (a turn with nothing to show yet is only a "Working…"
   // line, and the reply row that ends it may come first); a status poll that changes nothing here draws nothing.
   let wasBusy = agentBusy(name);
-  offs.push(store.subscribe((instance, kind) => {
+  // Only live receipts and this tab's send event trigger motion. History and redraws never do.
+  offs.push(store.onAgentReply((reply) => {
+    if (reply.instance === name) thread.enter?.(reply);
+  }));
+  offs.push(store.subscribe((instance, kind, sent) => {
     // A fleet-wide status poll says `null`; an activity event, the instance.
     if ((instance === null || instance === name) && wasBusy !== agentBusy(name)) {
       wasBusy = !wasBusy;
@@ -942,7 +1054,10 @@ function follow(name, thread) {
     else if (kind === "page") { thread.render(rowsOf(name), { keep: true }); wantEmojis(store.state.msgs[name]); }
     else if (kind === "progress") thread.progress();                       // an upload moved: its bar, in place
     // Sent while scrolled back past an unloaded newest end: the live chat again, then its end (M-3272).
-    else if (kind === "sent") { if (store.pagingState(name).detached) void store.backToLatest(name).then(() => thread.jumpLatest()); else thread.jumpLatest(); }
+    else if (kind === "sent") {
+      if (store.pagingState(name).detached) void store.backToLatest(name).then(() => thread.jumpLatest());
+      else { thread.jumpLatest(); if (sent) thread.enter?.(sent); }
+    }
   }));
   offs.push(P() ? P().onChange(() => thread.refreshCards()) : () => {});
   offs.push(panelStore.subscribe(() => thread.refreshCards()));   // a card shows whether the panel has its block
@@ -955,8 +1070,12 @@ function Thread({ name, label = name, th, bindings }) {
   const pane = paneContext.usePane?.(), paneNow = useRef(pane); paneNow.current = pane;
   const scroller = useRef(null), host = useRef(null);
   const [jump, setJump] = useState({ show: false, unseen: 0 });
+  const [offer, setOffer] = useState(false);                                   // M-4432: nothing on screen is for the person
+  const [hidden, setHidden] = useState(0);                                     // M-4432: rows the focus rule hides (the thread counts)
+  const focusOn = useStore(focusStore).on ?? focusOf();
   const [empty, setEmpty] = useState(false);
   // M-3492/M-3493: 最新 fades out JUMP_IDLE_MS after the last scroll (shared with the Hub's threads: jump-idle.js).
+  const [ask, setAsk] = useState(null);
   const jumpIdle = useJumpIdle(scroller, jump.show, name);
   useLayoutEffect(() => { keptThreads.get(name)?.list.setAttribute("aria-label",t("chat.conversationWith",label)); },[name,label]);
   useLayoutEffect(() => {
@@ -965,6 +1084,7 @@ function Thread({ name, label = name, th, bindings }) {
     // Kept only while it can be shown as it is: the same language, and this page's own document.
     if (e && (e.lang !== lang() || e.list.ownerDocument !== doc)) { letGo(e, true); keptThreads.delete(name); e = undefined; }
     const owner = {}; mountedThreads.set(name, owner);
+    followFocus(doc.defaultView ?? globalThis.window);                        // M-4440: focus is one state in this browser
     const kept = !!e;
     if (e) keptThreads.delete(name);
     else e = threadEntry(name, doc);
@@ -974,7 +1094,7 @@ function Thread({ name, label = name, th, bindings }) {
     const shownAt = now();
     const thread = e.thread, sc = scroller.current, ls = e.list;
     ls.setAttribute("aria-label",t("chat.conversationWith",label));
-    e.sink = { setJump, setEmpty };
+    e.sink = { setJump, setEmpty, setAsk, setOffer, setHidden };
     host.current.append(ls);
     thread.attach(sc);
     th.current = thread;
@@ -994,6 +1114,10 @@ function Thread({ name, label = name, th, bindings }) {
       pin: (x) => { const key = msgKey(x); void setPin(name, key, !isPinned(name, key)); },
       pinned: (x) => isPinned(name, msgKey(x)),
       canPin: (x) => !guestPage() && pinOffered(name) && (x.role === "agent" || x.role === "user") && /^[0-9a-f]{1,32}-\d{1,15}$/.test(msgKey(x)),
+      // M-4350 PR 2: Branch into a sub-topic — from a stored agent or person message of an agent that may have one.
+      subTopic: (x) => openSubTopicStart(name, msgKey(x)), subTopicLabel: t("subTopic.branchHere"),
+      canSubTopic: (x) => mayStartSubTopic(appStore.get().instances.find((i) => i.name === name)) && (x.role === "agent" || x.role === "user")
+        && /^[0-9a-f]{1,32}-\d{1,15}$/.test(msgKey(x)),
     });
     // M-3326: a table's cells selected as a spreadsheet's (a desk: drag down a column or across a block; Ctrl/Cmd+C as TSV).
     const offCells = installTableSelection(ls, { phone: () => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches });
@@ -1060,7 +1184,10 @@ function Thread({ name, label = name, th, bindings }) {
     const linked = /^#m=([0-9a-f]{1,32}-\d{1,15})$/.exec(pane.hash || "");
     if (linked) void th.current?.jumpTo(linked[1]);
   }, [name, pane?.hash]);
-  return html`<${Fragment}><div class="scroller" ref=${scroller}>
+  return html`<${Fragment}>
+    ${ask?.name === name && html`<${SecretDialog} key=${ask.request.id} instance=${name} label=${label} request=${ask.request} onClose=${() => setAsk(null)} />`}
+    <${FocusStrip} name=${name} hidden=${hidden} />
+    <div class="scroller" ref=${scroller}>
     <div class="thread-host" ref=${host}></div>
     ${empty === "hidden" ? html`<${Empty} icon="chat" title=${t("chat.guestAllHidden")} hint=${t("chat.guestAllHiddenHint")} />`
       : empty ? html`<${Empty} icon="chat" title=${t("chat.noMessages")} />` : null}
@@ -1068,7 +1195,9 @@ function Thread({ name, label = name, th, bindings }) {
         onFocus=${jumpIdle.onFocus} onBlur=${jumpIdle.onBlur}
         aria-label=${jump.unseen > 0 ? t("chat.newBelow", jump.unseen) : t("chat.jumpLatest")}>
       <${Icon} name="down" size=${16} /><span class="jump-text">${jump.unseen > 0 ? t("chat.newBelow", jump.unseen) : t("chat.jumpLatest")}</span>${
-        /* The user (before 2.4.0-beta.3): no unread counts for now — a phone's round button has no badge. */ ""}</button>` : null}</div>
+        /* The user (before 2.4.0-beta.3): no unread counts for now — a phone's round button has no badge. */ ""}</button>` : null}${
+      /* M-4432: nothing on screen is for the person (and focus is off): the way into focus mode, above 最新. */
+      offer && !focusOn ? html`<button data-trust="thread-control" type="button" class="focus-offer" onClick=${() => setFocus(true)}>${t("chatFocus.onlyForYou")}</button>` : null}</div>
   </${Fragment}>`;
 }
 
@@ -1110,7 +1239,7 @@ function Dock({ name, inst, lease, exec, awaiting, workingLabel, bindings, ids, 
     <${QuickActions} name=${name} inst=${inst} lease=${lease} />
     ${s.waking[name] ? html`<p class="send-waking" role="status">${t("chat.waking", name)}</p>` : null}
     <${Composer} name=${name} inst=${inst} bindings=${bindings} ids=${ids} focused=${focused} label=${composerLabel(inst, name)} lease=${lease} busy=${R().isBusy(exec)} />
-    ${metaLine ? null : html`<div class="composer-row" data-composer-focus>${guestPage() ? html`<span class="guest-note" data-composer-focus title=${t("chat.guestNote")}>${t("chat.guestNote")}</span>` : html`<${ComposerAuth} />`}<span
+    ${metaLine ? null : html`<div class="composer-row" data-composer-focus><${FocusSwitch} name=${name} />${guestPage() ? html`<span class="guest-note" data-composer-focus title=${t("chat.guestNote")}>${t("chat.guestNote")}</span>` : html`<${ComposerAuth} />`}<span
       class="hint" data-composer-focus title=${t(guestPage() || !supportsInstanceFeature(inst,"commands") ? "chat.guestMore" : "chat.composerMore")}>${composerHint(inst, R().isBusy(exec))}</span></div>`}
   </div></div></div>`;
 }
@@ -1365,34 +1494,9 @@ function QuickActions({ name, inst, lease }) {
 function Prompts({ name }) {
   const list = store.promptsFor(name);
   if (!list.length) return null;
-  return html`<div data-trust="permission" class="prompts" aria-live="polite">${list.map(p => p.view && p.view.kind === "usage-credits" && !p.resolved ? html`<${UsageCreditsPrompt} key=${p.nonce} p=${p} />` : html`<div key=${p.nonce} class=${`prompt${p.resolved ? " done" : ""}`} role="group" aria-label=${p.text}>
-    <div class="txt">${p.resolved ? (p.outcome || t("chat.promptGone")) : textLinkSegments(p.text, p.links).map(sg => sg.href ? html`<a data-trust="link" class="st-link" href=${sg.href}>${sg.text}</a>` : sg.text)}</div>
-    ${p.resolved ? null : html`<div class="acts">${p.actions.filter(a => !a.input).map(a => html`<button key=${a.id} type="button" class="btn" disabled=${!!p.busy} onClick=${() => store.answerPrompt(p, a.id)}>${a.label}${a.hint ? html`<span class="btn-hint">${a.hint}</span>` : null}</button>`)}
-      ${p.busy && !p.confirming ? html`<span class="wait">${t("chat.promptAnswering")}</span>` : null}</div>`}
-    ${p.resolved ? null : p.actions.filter(a => a.input).map(a => html`<${PromptText} key=${a.id} p=${p} action=${a} />`)}</div>`)}</div>`;
-}
-
-/** M-3757: Claude's usage-credits prompt, as in Needs you: the question naming the agent, one sentence on the bill, Claude's own words folded, its choices. */
-function UsageCreditsPrompt({ p }) {
-  const title = usageCreditsTitle(p.view);
-  return html`<div class="prompt prompt-usage-credits" role="group" aria-label=${title}>
-    <div class="txt"><strong>${title}</strong></div>
-    <div class="txt prompt-detail">${usageCreditsDetail(p.view)}</div>
-    <details class="n-raw"><summary>${showRawLabel()}</summary><pre class="n-raw-text">${p.view.raw || p.text}</pre></details>
-    <div class="acts">${usageCreditsActions(p.view, p.actions).filter(a => !a.input).map(a => html`<button key=${a.id} type="button" class=${`btn btn-sm${kindClass(a.kind)}`} disabled=${!!p.busy} onClick=${() => store.answerPrompt(p, a.id)}>${a.label}</button>`)}
-      ${p.busy && !p.confirming ? html`<span class="wait">${t("chat.promptAnswering")}</span>` : null}</div>
-  </div>`;
-}
-
-/** #2675: a prompt's typed answer (a kiro question card's "answer in words"): a box and its send button. */
-function PromptText({ p, action }) {
-  const [text, setText] = useState("");
-  const send = (e) => { e.preventDefault(); if (text.trim() && !p.busy) store.answerPrompt(p, action.id, text); };
-  return html`<form class="prompt-text" onSubmit=${send}>
-    <input type="text" maxlength="4000" aria-label=${action.label} placeholder=${t("chat.promptTextPlaceholder")} value=${text} disabled=${!!p.busy}
-      onInput=${(e) => setText(e.currentTarget.value)} />
-    <button type="submit" class="btn" disabled=${!!p.busy || !text.trim()}>${t("chat.promptTextSend")}</button>
-  </form>`;
+  return html`<div data-trust="permission" class="prompts" aria-live="polite">${list.map(p => html`
+    <${PromptCard} key=${p.nonce} prompt=${p} busy=${p.busy} confirming=${p.confirming}
+      answer=${(action, text) => store.answerPrompt(p, action, text)} />`)}</div>`;
 }
 
 /**
@@ -1430,7 +1534,7 @@ function ChatMetaLine({ name, inst, lease, exec, awaiting, ids = {} }) {
       : commands ? html`<button type="button" class="chat-meta-left chat-meta-model" title=${t("chat.chipModel", label)} aria-label=${t("chat.chipModel", label)}
           onClick=${() => (inst?.runtime === "windows" ? navigate(sectionPath("agents")) : run("model"))}><span>${label}${tail}</span><span class="chev" aria-hidden="true">⌄</span></button>`
       : html`<span class="chat-meta-left" data-composer-focus><span data-composer-focus>${label}${tail}</span></span>`}
-    <span class="chat-meta-right" data-composer-focus>${busy ? html`<button type="button" id=${ids.stopBtn || "stopBtn"} class="chat-meta-stop btn-stop" disabled=${!!s.cancelling[name]} title=${t("chat.stopReplyTitle")}
+    <span class="chat-meta-right" data-composer-focus><${FocusSwitch} name=${name} />${busy ? html`<button type="button" id=${ids.stopBtn || "stopBtn"} class="chat-meta-stop btn-stop" disabled=${!!s.cancelling[name]} title=${t("chat.stopReplyTitle")}
       onClick=${() => store.cancelReply(name)}>${t("chat.stopReply")}</button>` : null}<${ComposerAuth} /></span>
   </div>`;
 }
@@ -1752,13 +1856,13 @@ function Composer({ name, inst, label = name, lease, busy, bindings, ids = {}, f
 function ComposerTools({ name, inst, lease, short = false }) {
   const run = (command) => store.runCommand(name, command, "", { alive: () => lease.current() });
   const pct = inst?.context_pct == null ? null : Math.round(inst.context_pct);
-  const effort = supportsInstanceFeature(inst, "effort") && effortChip(inst) ? effortWord(effortChip(inst)) : null;
+  const effort = supportsInstanceFeature(inst, "effort") && effortChip(inst) ? effortChip(inst, effortWord) : null;
   const full = modelLabel(inst?.model || modelText(inst || {}));
   const model = short ? shortModelName(full) : full;
   const pickLabel = effort ? `${full} · ${effort}` : full;   // the whole name is its title and accessible name
   return html`<span class="composer-tools">
     ${pct != null && pct >= 50 ? html`<button type="button" class=${`ctx-ring${pct >= 70 ? " warn" : ""}`} ref=${(el) => el?.style?.setProperty("--pct", String(pct))}
-      title=${t("chat.chipContext", pct)} aria-label=${t("chat.chipContext", pct)} onClick=${() => run("ctx")}><span class="ctx-dial" aria-hidden="true"><span class="ctx-pct">${pct}</span></span></button>` : null}
+      title=${[t("chat.chipContext", pct), ...contextWindowLines(inst, backendLabel(inst.backend))].join("\n")} aria-label=${t("chat.chipContext", pct)} onClick=${() => run("ctx")}><span class="ctx-dial" aria-hidden="true"><span class="ctx-pct">${pct}</span></span></button>` : null}
     ${supportsInstanceFeature(inst, "commands") ? html`<button type="button" class="composer-pick" title=${t("chat.chipModel", pickLabel)} aria-label=${t("chat.chipModel", pickLabel)}
       onClick=${(e) => { if (inst?.runtime === "windows") navigate(sectionPath("agents")); else { noteModelMenuAnchor(e.currentTarget); run("model"); } }}><b>${model}</b><span class="chev" aria-hidden="true">⌄</span></button>` : null}
   </span>`;
@@ -1782,39 +1886,106 @@ function FileChip({ f, i, name, bindings }) {
 
 // ── Dialogs ──
 
-function DeleteDialog({ name, inst, onClose, onDeleted = () => navigate("/ui") }) {
-  // The dialog's own lease: it ends when the dialog goes (closed, or the chat left for another page). The delete
-  // may still finish on the server, and says so, but a dialog that is gone never closes or navigates the page the
-  // person is on now (#1425 review).
+register("chatDelete", {
+  en: {
+    topicDeleted: "{0}'s topic was deleted too.",
+    topicGeneral: "The General topic was kept.",
+    topicShared: "The topic was kept because another agent uses it.",
+    topicUnavailable: "The topic was kept because its bot connection was unavailable.",
+    topicPermission: "The topic was kept because its bot doesn't have permission to delete it.",
+    topicKept: "The topic was kept.",
+  },
+  "zh-TW": {
+    topicDeleted: "{0} 的主題也已一併刪除。",
+    topicGeneral: "General 主題已保留。",
+    topicShared: "這個主題仍有其他 Agent 使用，因此已保留。",
+    topicUnavailable: "這個主題的機器人連線無法使用，因此已保留。",
+    topicPermission: "這個主題的機器人沒有刪除權限，因此已保留。",
+    topicKept: "主題已保留。",
+  },
+});
+
+function deleteTopicNote(name, result) {
+  if (result?.topic_deleted === true) return t("chatDelete.topicDeleted", name);
+  if (result?.topic_deleted !== false) return "";
+  // The current API returns English reasons. Use them only to choose localized copy.
+  const reason = typeof result.topic_reason === "string" ? result.topic_reason : "";
+  if (reason.startsWith("the agent has no topic") || reason === "topic not found") return "";
+  if (reason === "the General topic is never deleted") return t("chatDelete.topicGeneral");
+  if (reason.startsWith("the topic is also used by ")) return t("chatDelete.topicShared");
+  if (/^the agent's bot (?:is not connected|changed)|^the Telegram bot is not connected to its group$/.test(reason)) return t("chatDelete.topicUnavailable");
+  if (/^the (?:Telegram|Discord) bot lacks the |^this (?:telegram|discord) bot cannot delete topics$/.test(reason)) return t("chatDelete.topicPermission");
+  return t("chatDelete.topicKept");
+}
+
+function leaveDeletedChat(name) {
+  const route = navStore.get().route;
+  if (route?.panel !== "chat" || route.instance !== name) return;
+  try { if (localStorage.getItem("agend_last_instance") === name) localStorage.removeItem("agend_last_instance"); } catch { /* storage blocked */ }
+  navigate("/ui", { replace: true });
+}
+
+export function DeleteDialog({ name, inst, onClose, onDeleted = () => leaveDeletedChat(name) }) {
+  // The dialog lease owns its form. The route stamp owns navigation after the card takes over.
   const lease = useLease(`delete:${name}`);
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
+  // M-4350: what the delete would discard from the agent's own worktree, asked when the dialog opens.
+  const [worktree, setWorktree] = useState(null);
+  // Each answer is kept only while it is the newest thing known: a delete started (or a later read) retires an
+  // earlier read, so a slow first answer never replaces the count a refusal brought.
+  const asked = useRef(0);
+  useEffect(() => {
+    if (inst?.runtime === "windows") return;
+    const mine = ++asked.current;
+    let live = true; void worktreeChangesOf(name).then((w) => { if (live && asked.current === mine) setWorktree(w); });
+    return () => { live = false; };
+  }, [name]);
   const want = `delete ${name}`;
   async function go() {
     if (typed !== want || busy) return;
     setBusy(true);
-    let r, handedOver = false;
-    // Deleting an instance may need a fleet admin's confirmation (#1423): then the dialog goes at once and the shell
-    // follows the request. From then on the dialog is done: the decision is said in a toast, and it never closes or
-    // navigates anything (the person may be anywhere by then).
+    asked.current++;                                   // what was asked before now is no longer news
+    const requestedFrom = navStore.get();
+    const request = { name };
+    deletingChats.set((requests) => [...requests, request]);
+    try { await remove(requestedFrom); }
+    finally { deletingChats.set((requests) => requests.filter((pending) => pending !== request)); }
+  }
+  async function remove(requestedFrom) {
+    let res, error, handedOver = false;
+    const outcome = (result) => [t("chat.instanceDeleted", name), deleteTopicNote(name, result)].filter(Boolean).join(" · ");
     try {
-      const res = await confirmedWrite(inst?.runtime === "windows" ? `/ui/instances/${encodeURIComponent(name)}` : `/ui/instances/${encodeURIComponent(name)}/delete`, { method: inst?.runtime === "windows" ? "DELETE" : "POST", body: inst?.runtime === "windows" ? {} : { confirm: typed }, label: t("chat.deleteTitle", name),
-        onPending: (_id, view) => { handedOver = true; toast(t(selfConfirmed(view) ? "app.pendingSelfSent" : "app.pendingSent")); if (lease.current()) { setBusy(false); onClose(); } } });
-      r = res.ok ? res.body || {} : { error: (res.body && res.body.error) || `HTTP ${res.status}` };
-    } catch (err) { r = { error: err && err.message ? err.message : t("chat.disconnected") }; }
-    if (r && r.error) { toast(r.error, false); if (!handedOver && lease.current()) setBusy(false); return; }
-    toast(t("chat.instanceDeleted", name));
-    // The agent's own topic went too, or stayed with the reason (the server's own words: no new string here).
-    if (r.topic_note) toast(r.topic_note, r.topic_deleted !== false);
-    if (handedOver || !lease.current()) return;
-    setBusy(false);
-    onClose();
-    onDeleted();
+      // #5149: a Windows agent takes the same typed POST route (the public gateway routes no bare DELETE); 2.5's
+      // discard-changes choice is for a worktree, which a Windows agent never had.
+      res = await confirmedWrite(`/ui/instances/${encodeURIComponent(name)}/delete`, { method: "POST", body: { confirm: typed, ...(inst?.runtime !== "windows" && discards(worktree) ? { discard_changes: true, worktree_preview: worktree.preview } : {}) }, label: t("chat.deleteTitle", name),
+        displayOutcome: outcome,
+        onPending: () => { handedOver = true; if (lease.current()) { setBusy(false); onClose(); } } });
+      if (!res.ok) error = refusedForChanges(res.body) ? refusedText() : refusedInUse(res.body) ? inUseText()
+        : refusedRunning(res.body) ? runningText()
+        : res.body?.error === "windows_delete_fixed_link_required" ? t("chat.deleteWindowsFixedLink")   // #5149
+        : res.body?.error || `HTTP ${res.status}`;
+      // A refusal for changes made while the dialog was open gives us the new count. Keep Delete held until the re-read.
+      if (refusedForChanges(res.body) && lease.current()) {
+        setWorktree({ changes: typeof res.body.changes === "number" ? res.body.changes : null });
+        const mine = ++asked.current, now = await worktreeChangesOf(name);
+        if (now && lease.current() && asked.current === mine) setWorktree(now);
+      }
+    } catch (err) { error = err?.message || t("chat.disconnected"); }
+    const dialogCurrent = !handedOver && lease.current();
+    if (!handedOver) {
+      toast(error || outcome(res?.body), !error);
+      if (dialogCurrent) { setBusy(false); if (!error) onClose(); }
+    }
+    if (error || !res?.ok || navStore.get().seq !== requestedFrom.seq) return;
+    const originalChat = requestedFrom.route?.panel === "chat" && requestedFrom.route.instance === name;
+    if (dialogCurrent || originalChat) onDeleted();
   }
   return html`<${Dialog} title=${t("chat.deleteTitle", name)} onClose=${onClose} busy=${busy}
     actions=${html`<button type="button" class="btn" onClick=${onClose} disabled=${busy}>${t("chat.cancel")}</button>
       <button type="button" class="btn btn-danger" disabled=${typed !== want || busy} onClick=${go}>${t("chat.deleteGo")}</button>`}>
     <p>${t("chat.deleteHelp", name)}</p>
+    ${discardWarning(worktree) ? html`<p class="feedback warning" role="status" data-worktree-changes=${worktree.changes ?? "unknown"}>${discardWarning(worktree)}</p>` : null}
     <label class="field"><span class="sr-only">${t("chat.deleteHelp", name)}</span>
       <input type="text" value=${typed} autocomplete="off" spellcheck=${false} placeholder=${want} onInput=${(e) => setTyped(e.target.value)}
         onKeyDown=${(e) => { if (e.key === "Enter") go(); }} /></label>
@@ -1851,8 +2022,7 @@ export function SidebarChatMenu({ inst, context, onClose, favorite = null }) {
     ? html`<${AgentSheet} name=${name} inst=${inst} current="chat" items=${items} extra=${[favorite, items.find(item => item?.key === "splitChat")].filter(Boolean)} chat=${chat} targetLabel=${inst.display_name || name}
         verifiedUntil=${auth.st?.state === "verified" ? auth.st.until : null} onUsage=${() => setPhase("usage")} onClose=${dismiss} />`
     : html`<${Menu} cls="agent-menu" fit=${true} topLayer=${true} ownerKey=${name} context=${{...context, onClose: dismiss}} items=${[favorite, ...items]} label=${t("agentRow.actions", inst.display_name || name)} />` : null}
-    ${phase === "delete" ? html`<${DeleteDialog} name=${name} inst=${inst} onClose=${dismiss}
-      onDeleted=${() => { if (navStore.get().route?.instance === name) navigate("/ui"); }} />` : null}
+    ${phase === "delete" ? html`<${DeleteDialog} name=${name} inst=${inst} onClose=${dismiss} />` : null}
     ${phase === "pins" ? html`<${PinsDialog} name=${name} onClose=${dismiss} onJump=${pin => { dismiss(); navigate(`${chatPath(name)}#m=${encodeURIComponent(pin.key)}`); }} />` : null}
     ${phase === "usage" ? html`<${UsageDialog} owner=${`chat:${name}`} onClose=${dismiss} />` : null}
     ${phase === "card" && card ? html`<${Dialog} title=${t("card.label", inst.display_name || name)} onClose=${dismiss}><${IdentityCard} name=${name} card=${card} compact=${true} /></${Dialog}>` : null}

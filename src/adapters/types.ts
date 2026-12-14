@@ -117,10 +117,13 @@ type RunnerMembers = Pick<Daemon,
  * answer matters for it (`requestContextCallsRequired`, `adoptFleetDeliveryEpoch`, `launchedModel`, `currentRemoteCardIdentity`).
  */
 type OptionalRunnerMembers = Partial<Pick<Daemon,
+  | "stopWithdrawnHubTurn" | "hasQueuedPaste"
   | "registerHumanReceiptPreparation" | "hostFootprintRoot" | "setHostFootprintEnabled" | "requestContextCallsRequired"
   | "registerHubReplyInput" | "captureHubReplyCompletion" | "adoptFleetDeliveryEpoch" | "launchedModel" | "dismissMcpMissing"
   | "claudeSessionIssue" | "currentRemoteCardIdentity" | "staleAuthIssue" | "codexModelIssue" | "mcpMissing"
   | "claudeSignInLostIssue" | "holdForEndedSignIn" | "claudeCredentialReady" | "holdPausedClaudeCredential"
+  // M-4350: the agent's own process group, ended before its worktree is removed (none: nothing to wait for).
+  | "processGroup"
 >>;
 
 /** What the fleet holds per running instance. Events are the existing daemon events (`on`/`once`/`off`). */

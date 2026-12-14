@@ -43,6 +43,7 @@ register("hubRoom", {
     // M-3340: personal pins (the Fleet chat's words for the rest: chat.pin…)
     pinsOnlyYou: "Only you see your pins.", pinsFull: "You already have {0} pinned messages in this room — unpin one first.",
     // M-3127 B: an agent's buttons (its asker's) and polls (everyone's)
+    secretSent: "{0} sent a secret to {1}",
     onlyAsker: "Only {0} can answer", sysPollClosed: "{0}'s poll closed", buttonFailed: "That didn't go through. Try again.",
     buttonNotAsker: "Only the person who asked can answer these buttons.", buttonExpired: "These buttons are no longer open.",
     // M-3127 C: Ctrl K
@@ -84,7 +85,7 @@ register("hubRoom", {
     membersHead: "Members · {0} (online {1})", roleYou: "You", roleManager: "Manager",
     agentsHead: "Agents · {0} (online {1})", moreN: "… {0} more",
     whoSees: "Who can see this",
-    whoSeesRoom: "Everyone in the room sees every message and answer. An @agent reads the recent conversation.",
+    whoSeesRoom: "Everyone in the room sees every message and answer. An @agent reads only the text of messages posted since it joined: up to 30 recent ones, plus the message being replied to. Files reach it only when attached to the message that @mentions it.",
     stOnline: "Online", stOffline: "Offline", stIdle: "Idle", stWorking: "Working", stPaused: "Paused",
     pauseQuota: "Out of quota", pauseSignIn: "Waiting to sign in", pauseApproval: "Waiting for approval",
     needsUpdate: "Needs an AgEnD update", stLater: "Answers when online",
@@ -221,6 +222,7 @@ register("hubRoom", {
     reactAdd: "加上表情", reactPick: "表情回應", reactedWith: "{0} 回應了 {1}", reactMore: "{0} 和其他 {1} 人",
     reactYou: "你", listSep: "、", reactFailed: "表情沒加上，請再試一次。",
     pinsOnlyYou: "只有你看得到你的釘選。", pinsFull: "你在這個房間已有 {0} 則釘選訊息——請先取消一則。",
+    secretSent: "{0} 傳送了一筆機密給 {1}",
     onlyAsker: "只有 {0} 能回答", sysPollClosed: "{0} 的投票已結束", buttonFailed: "沒有送出，請再試一次。",
     buttonNotAsker: "只有提問的人能按這些按鈕。", buttonExpired: "這些按鈕已經關閉。",
     searchLabel: "搜尋", searchPlaceholder: "搜尋房間、聊天與訊息…", searchClose: "關閉",
@@ -231,7 +233,7 @@ register("hubRoom", {
     searchOlder: "搜尋更早的訊息", searchKeys: "↑↓ 移動 · Enter 開啟 · Esc 關閉", jumpMissing: "這則訊息已不在這個房間裡。",
     filterPh: "篩選：名稱或擁有者", filterClear: "清除篩選",
     ownerDecisionWaiting: "已送交擁有者決定。", ownerDecisionExpired: "等候擁有者決定的時間已到期。",
-    policyWaiting: "正在等候擁有者設定分享政策。", policyExpired: "擁有者尚未設定分享政策，請稍後再問一次。",
+    policyWaiting: "正在等候擁有者設定分享原則。", policyExpired: "擁有者尚未設定分享原則，請稍後再問一次。",
     laterAnswer: "{0}（{1}）· 上線後回答", noAnswer: "沒有回答", noAnswerReshare: "這個 Agent 暫時無法回答，擁有者需要重新分享。", directDelivered:"{0} 忙完目前的工作就會看到這則", noAnswerUnanswered:"{0} 處理完了，但沒有回覆這則。可以再問一次。", noAnswerDeclined: "擁有者決定不處理這題。", noAnswerStopped: "沒有回答：{0} 已停止分享這個 Agent。",
     workingOne: "{0} 正在處理", workingMany: "{0} 個 Agent 正在處理",
     waitBehindOne: "等待中：{0} 正在先回答另一個問題", waitBehindMany: "等待中：{0} 前面還有 {1} 個問題",
@@ -258,7 +260,7 @@ register("hubRoom", {
     membersHead: "成員 · {0}（線上 {1}）", roleYou: "你", roleManager: "管理",
     agentsHead: "Agent · {0}（線上 {1}）", moreN: "… 其餘 {0} 個",
     whoSees: "誰看得到",
-    whoSeesRoom: "房間裡的每個人都看得到所有訊息與回答。Agent 被 @ 時會讀到最近的對話。",
+    whoSeesRoom: "房間裡的每個人都看得到所有訊息與回答。Agent 被 @ 時，只讀得到它加入後的訊息文字：最近 30 則，以及被回覆的那則。檔案要附在 @ 它的那則訊息，才會交給它。",
     stOnline: "線上", stOffline: "離線", stIdle: "待命", stWorking: "處理中", stPaused: "暫停",
     pauseQuota: "額度用完", pauseSignIn: "等待登入", pauseApproval: "等待核准",
     needsUpdate: "需要更新 AgEnD", stLater: "上線時回答",

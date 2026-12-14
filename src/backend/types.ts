@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { codexHostSelection } from "../codex-host-selection.js";
 
 /** Observable execution state derived from the active CLI pane. */
 export type InstanceState = "idle" | "working" | "stuck";
@@ -252,6 +253,19 @@ export interface InputBox {
    * A reader backend's queue evidence is this, never a marker matched anywhere on the pane.
    */
   queued?: boolean;
+  /**
+   * M-4323: how many entries that queue holds, when the reader can count them (muse). Lets a second hand-off into a
+   * queue that is already there show as new; absent, the queue counts as one.
+   */
+  queuedEntries?: number;
+  /**
+   * #5068: whether the reader could tell how many entries the queue holds (muse). false: queue-shaped rows run off the
+   * screen or do not parse — a queue may be there that cannot be counted, so no count on this screen proves anything.
+   * Absent: the reader does not count entries.
+   */
+  queueKnown?: boolean;
+  /** #5068: the text of the queue's last entry, its rows joined by spaces (muse), when the queue reads. */
+  lastQueuedEntry?: string;
 }
 
 /** The composer's state (CliBackend.readSteerComposer, #1405): an empty composer's interrupt mode, or typed text in it. */
@@ -497,6 +511,13 @@ export interface RuntimeDialog {
    */
   answerLog?: { event: "claude_account_copied"; detail: () => Record<string, unknown> };
   /**
+   * M-4417: positive evidence that the logged answer took effect. Called once when the answer is logged, it binds what it
+   * proves to that answer (null: nothing to prove). The daemon counts `count` in the scrollback at once (the baseline),
+   * then watches for a short while: proof is one MORE such row than the baseline, and `newest` holding on the screen —
+   * the key's acceptance, or an old row back in view, is not proof. Only then `dialog_answer_confirmed`. Never runs a key.
+   */
+  answerConfirmed?: () => { count(pane: string): number; newest(pane: string): boolean } | null;
+  /**
    * WHICH request the dialog is showing — the text that identifies it (what is being asked, about which path or
    * command), verbatim, excluding anything that merely ticks (a spinner, a timer, a status line). Two screens with
    * equal identity are the same request; different identities are different requests. Return null when the dialog is
@@ -570,7 +591,15 @@ export interface RuntimeDialog {
    * Send the notice only after {@link verifyAfterKeys} observes this dialog
    * gone.  The text is code-owned and must never include command arguments.
    */
-  postDismissNotice?: { text: string; label: string; retryAfterDismissal?: boolean };
+  postDismissNotice?: { text: string; label: string; retryAfterDismissal?: boolean;
+    /** M-4433: the notice built from the screen that was answered (code-owned, never command arguments); `text` if it throws. */
+    build?: (pane: string) => string;
+    /**
+     * Prism #5165 P2: the request on this screen ONLY when its card is complete and positively identified (a partial
+     * repaint gives null), never logged or sent. When the screen right after the key shows a complete request different
+     * from the answered one, the answered prompt is proven gone and its notice is confirmed; otherwise nothing is.
+     */
+    completeRequest?: (pane: string) => string | null };
   /**
    * A key used only for the daemon's generation fence.  Implementations must
    * return a stable, non-secret value; never include pane contents or tokens.
@@ -656,7 +685,9 @@ export interface CliBackend {
 
   /**
    * Whether the CLI accepts Enter-submitted input while it is busy and queues
-   * that input for a later turn. When true, the daemon may hand a complete
+   * that input for a later turn, or for the running turn's next step (Claude Code
+   * at a tool boundary, Codex after the next tool call, muse at the next model
+   * step). When true, the daemon may hand a complete
    * paste+Enter transaction to the CLI without first waiting for an idle pane.
    * Absent means false.
    */
@@ -777,6 +808,23 @@ export interface CliBackend {
    * `…`), the envelope's trailing message_id never reaches the screen; the lead marker does. Only with a readable box.
    */
   readTakenMarkers?(pane: string): string[];
+  /**
+   * #5068: a busy hand-off (supportsQueuedInput) only into a positively empty box: whatever is typed there would go into
+   * the queue with the paste on the one Enter (muse). Checked when the hand-off is chosen and on the last capture
+   * before the write; a box with anything in it waits for idle, where the foreign-draft guard applies.
+   */
+  busyHandOffNeedsEmptyBox?(): boolean;
+  /**
+   * #5068: whether `shown` — the box's text or one queue entry, as the reader returns them — is exactly `pasted` as this
+   * CLI draws it (muse: the same text with its line breaks and wrapping as spaces; never a collapsed label, which is
+   * only a length). Attribution of a queue entry to this paste.
+   */
+  pasteShownAs?(pasted: string, shown: string): boolean;
+  /**
+   * #5068: whether this CLI shows `text` whole once pasted (muse collapses a long paste to a label that carries only
+   * its length). false: never handed into a busy queue, where nothing could attribute the entry to this paste.
+   */
+  busyHandOffShowsWhole?(text: string): boolean;
 
   /**
    * Marker the CLI paints when it has accepted input into its own pending
@@ -1257,6 +1305,8 @@ export function noteResolvedBinary(name: string, path: string | null): void {
 }
 
 export function resolveBinary(name: string, fallbackDirs?: readonly string[]): string {
+  const selected = name === "codex" ? codexHostSelection() : null;
+  if (selected) return selected.binary;
   const hint = fallbackDirs ? undefined : resolvedHints.get(name);
   if (hint) return hint;
   return measureSyncWork("backend.resolveBinary", () => resolveBinarySync(name, fallbackDirs));

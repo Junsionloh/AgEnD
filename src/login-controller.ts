@@ -1,3 +1,7 @@
+import {
+  LOGIN_CONFIRM_CALLBACK_PREFIX,
+  LOGIN_TOKEN_RESEND_PREFIX,
+} from "./prompts/registry.js";
 import type { TunnelReservation } from "./tunnel/purpose-lane.js";
 /**
  * Remote `/login` in the web terminal (v2.1.5, design docs/design/login-relay-v2).
@@ -53,6 +57,7 @@ import type { TunnelReservation } from "./tunnel/purpose-lane.js";
 import { homedir } from "node:os";
 import type { ChannelAdapter } from "./channel/types.js";
 import type { FleetConfig } from "./types.js";
+import { codexHostSelection } from "./codex-host-selection.js";
 import { LOGIN_BACKEND_ALIASES, LOGIN_FLOWS, checkAuthStatus, type AuthCheck, type AuthCheckResult, type LoginFlow } from "./login-flows.js";
 import {
   CHAT_PROFILE_LOGIN_BACKENDS, credentialHomeSpec, credentialProfileEnv, credentialProfileHome, credentialProfileLoginCommand,
@@ -74,7 +79,6 @@ import { CloudflaredProvider } from "./tunnel/cloudflared.js";
 import { ensureCloudflared, type EnsureCloudflaredResult } from "./tunnel/cloudflared-install.js";
 import type { TunnelHandle, TunnelStartContext, TunnelStopResult } from "./tunnel/types.js";
 
-export const LOGIN_TOKEN_RESEND_PREFIX = "login-token:";
 export const DEFAULT_WEB_TERMINAL_TTL_MINUTES = 10;
 /** Design §3.1: a requester may create at most this many sessions per window. */
 export const START_RATE_LIMIT = 3;
@@ -521,7 +525,7 @@ export class LoginController {
         + (publicLink ? t("login.tunnel_confirm_extra") : "");
       try {
         await this.deps.postButtons({
-          prefix: "login-confirm:",
+          prefix: LOGIN_CONFIRM_CALLBACK_PREFIX,
           instanceName: backend,
           chat,
           message: logoutFirst
@@ -1102,7 +1106,9 @@ export class LoginController {
     const runPre = pre && (pre.when === "always" || (pre.when === "token-present" && tokenPresent));
     // A profile's variable on every command of the line — the exact form credentialProfileLoginCommand gives (#1699).
     const withEnv = (cmd: string) => env ? `${Object.entries(env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} ${cmd}` : cmd;
-    return runPre ? `${withEnv(pre.command)}; ${withEnv(flow.command)}` : withEnv(flow.command);
+    const codex = flow.backend === "codex" ? codexHostSelection() : null;
+    const command = codex ? flow.command.replace(/^codex(?= )/, () => shellQuote(codex.binary)) : flow.command;
+    return runPre ? `${withEnv(pre.command)}; ${withEnv(command)}` : withEnv(command);
   }
 
   private ttlMs(cfg: FleetConfig | null): number {
@@ -1262,3 +1268,5 @@ function escapeHtml(s: string): string {
 function hostOf(url: string): string {
   try { return new URL(url).host; } catch { return "?"; }
 }
+
+export { LOGIN_TOKEN_RESEND_PREFIX } from "./prompts/registry.js";

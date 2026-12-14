@@ -304,13 +304,14 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
     let json = null;
     try { json = await r.json(); } catch { json = null; }
     if (method === "GET" && signal?.aborted) return unreachable();
-    if (r.status === 401 && mine === generation) { retireReads(); csrf = null; codeNotices = false; roomsLive = false; teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; for (const fn of ended) { try { fn(); } catch { /* a listener's own failure */ } } }
+    if (r.status === 401 && mine === generation) { retireReads(); csrf = null; previewSharesLive = false; codeNotices = false; roomsLive = false; teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; for (const fn of ended) { try { fn(); } catch { /* a listener's own failure */ } } }
     if (!r.ok) return { ok: false, status: r.status, code: (json && typeof json.code === "string" && json.code) || "failed", retryAfter: Number(r.headers.get("Retry-After")) || 0,
       ...(method === "POST" && path === "/hub/v1/admin/enrolment-codes" && r.status === 429 && json?.code === "backpressure"
         && ["live-code-limit", "hourly-code-limit"].includes(json.reason) ? { reason: json.reason } : {}), ...roomRefusal(json), ...hubUpdateRefusal(method, path, json), ...addressRefusal(json) };
     return { ok: true, ...(json && typeof json === "object" ? json : {}) };
   }
   const id = (v) => encodeURIComponent(String(v));
+  let previewSharesLive = false;
   const ownerRequestCall = async (scope, method, path, body) => {
     if (!scope || scope !== csrf) return retired();
     const mine = generation, result = await call(method, path, body);
@@ -403,9 +404,18 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
     stub: false, web: true,
     /** Hear the session end (a 401 anywhere). @returns {() => void} */
     onSignedOut(fn) { ended.add(fn); return () => ended.delete(fn); },
-    async session() { const r = await call("GET", "/hub/v1/session"); if (r.ok) { csrf = r.signedIn ? r.csrf || null : null; codeNotices = r.signedIn === true && r.features?.includes("enrolment-code-v1") === true; roomsLive = r.signedIn === true && r.features?.includes(ROOMS_FEATURE) === true; teamsLive = r.signedIn === true && r.features?.includes(TEAMS_FEATURE) === true; hubAdmin = r.signedIn === true && r.admin === true; ownerRequestsLive = r.signedIn === true && r.features?.includes("room-owner-requests-v1") === true; roomDiscoveryLive = r.signedIn === true && r.features?.includes("room-agent-discovery-v1") === true; } return r; },
-    async signIn(login, password) { retireReads(); teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; const r = await call("POST", "/hub/v1/session", { login, password }); if (r.ok) { csrf = r.csrf || null; codeNotices = r.features?.includes("enrolment-code-v1") === true; roomsLive = r.features?.includes(ROOMS_FEATURE) === true; teamsLive = r.features?.includes(TEAMS_FEATURE) === true; hubAdmin = r.admin === true; ownerRequestsLive = r.features?.includes("room-owner-requests-v1") === true; roomDiscoveryLive = r.features?.includes("room-agent-discovery-v1") === true; } return r; },
-    async signOut() { retireReads(); const r = await call("DELETE", "/hub/v1/session"); csrf = null; codeNotices = false; roomsLive = false; teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; return r; },
+    async session() { const r = await call("GET", "/hub/v1/session"); if (r.ok) { csrf = r.signedIn ? r.csrf || null : null; codeNotices = r.signedIn === true && r.features?.includes("enrolment-code-v1") === true; previewSharesLive = r.signedIn === true && r.features?.includes("preview-shares-v1") === true; roomsLive = r.signedIn === true && r.features?.includes(ROOMS_FEATURE) === true; teamsLive = r.signedIn === true && r.features?.includes(TEAMS_FEATURE) === true; hubAdmin = r.signedIn === true && r.admin === true; ownerRequestsLive = r.signedIn === true && r.features?.includes("room-owner-requests-v1") === true; roomDiscoveryLive = r.signedIn === true && r.features?.includes("room-agent-discovery-v1") === true; } return r; },
+    async signIn(login, password) { retireReads(); teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; const r = await call("POST", "/hub/v1/session", { login, password }); if (r.ok) { csrf = r.csrf || null; codeNotices = r.features?.includes("enrolment-code-v1") === true; previewSharesLive = r.features?.includes("preview-shares-v1") === true; roomsLive = r.features?.includes(ROOMS_FEATURE) === true; teamsLive = r.features?.includes(TEAMS_FEATURE) === true; hubAdmin = r.admin === true; ownerRequestsLive = r.features?.includes("room-owner-requests-v1") === true; roomDiscoveryLive = r.features?.includes("room-agent-discovery-v1") === true; } return r; },
+    async signOut() { retireReads(); const r = await call("DELETE", "/hub/v1/session"); csrf = null; previewSharesLive = false; codeNotices = false; roomsLive = false; teamsLive = false; hubAdmin = false; ownerRequestsLive = false; roomDiscoveryLive = false; return r; },
+    previewSharesOffered() { return previewSharesLive; },
+    previewShareScope() { return csrf; },
+    previewShares(scope, admin = false) { return ownerRequestCall(scope, "GET", admin ? "/hub/v1/admin/preview-shares" : "/hub/v1/preview-shares"); },
+    createPreviewShare(scope, input) { return ownerRequestCall(scope, "POST", "/hub/v1/preview-shares", input); },
+    stopPreviewShare(scope, share, admin = false) { return ownerRequestCall(scope, "DELETE", `/hub/v1/${admin ? "admin/" : ""}preview-shares/${id(share)}`); },
+    previewShareSettings(scope) { return ownerRequestCall(scope, "GET", "/hub/v1/admin/preview-shares/settings"); },
+    savePreviewShareSettings(scope, input) { return ownerRequestCall(scope, "PUT", "/hub/v1/admin/preview-shares/settings", input); },
+    searchPreviewShareSubjects(scope, kind, q) { return ownerRequestCall(scope, "POST", "/hub/v1/admin/preview-shares/search", { kind, q }); },
+    resolvePreviewSharePeople(scope, entries) { return ownerRequestCall(scope, "POST", "/hub/v1/admin/preview-shares/resolve", { entries }); },
     aiAppsScope() { return csrf; },
     roomAgentRequestScope() { return csrf; },
     requestRoomAgent(scope, roomId, input) { return ownerRequestCall(scope, "POST", "/hub/v1/rooms/" + id(roomId) + "/agent-requests", input); },
@@ -474,13 +484,31 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
     },
     /** #3226 D: one file for a later question in this room, sent as is (the server types it by its name, images by
      * their bytes). → { ok: true, file: { id, name, size, mime, url } } or { ok: false, status, code }. */
-    async upload(roomId, file) {
+    async upload(roomId, file, { onProgress = null, xhr: makeXhr = null } = {}) {
       const mine = generation;
       const headers = { Accept: "application/json", "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(String(file && file.name || "")) };
       if (csrf) headers["X-AgEnD-Hub-CSRF"] = csrf;
+      const url = `/hub/v1/rooms/${id(roomId)}/files`;
       let r;
-      try { r = await fetchImpl(`/hub/v1/rooms/${id(roomId)}/files`, { method: "POST", headers, credentials: "same-origin", cache: "no-store", body: file }); }
-      catch { return { ok: false, status: 0, code: "unreachable" }; }
+      // M-4396: a sending bubble's bar moves with the upload — fetch reports no upload progress, so with `onProgress` the
+      // same request goes by XMLHttpRequest (same headers, same answers). Without it, fetch as before.
+      const Xhr = makeXhr || (typeof onProgress === "function" ? globalThis.XMLHttpRequest : null);
+      if (typeof Xhr === "function") {
+        try {
+          r = await new Promise((resolve, reject) => {
+            const x = new Xhr();
+            x.open("POST", url, true);
+            for (const [k, v] of Object.entries(headers)) x.setRequestHeader(k, v);
+            if (x.upload && typeof onProgress === "function") x.upload.onprogress = (e) => { try { onProgress(e.loaded || 0, e.lengthComputable ? e.total : (file?.size || 0)); } catch { /* the page's own */ } };
+            x.onload = () => { let body = null; try { body = JSON.parse(x.responseText || "null"); } catch { body = null; } resolve({ status: x.status, ok: x.status >= 200 && x.status < 300, json: async () => body }); };
+            x.onerror = () => reject(new Error("network")); x.onabort = () => reject(new Error("aborted"));
+            x.send(file);
+          });
+        } catch { return { ok: false, status: 0, code: "unreachable" }; }
+      } else {
+        try { r = await fetchImpl(url, { method: "POST", headers, credentials: "same-origin", cache: "no-store", body: file }); }
+        catch { return { ok: false, status: 0, code: "unreachable" }; }
+      }
       let json = null;
       try { json = await r.json(); } catch { json = null; }
       if (r.status === 401 && mine === generation) { retireReads(); csrf = null; for (const fn of ended) { try { fn(); } catch { /* a listener's own failure */ } } }
@@ -554,6 +582,8 @@ export function createHubWebClient({ fetchImpl = (...a) => fetch(...a), readTime
     ownedMessage(messageId) { return call("GET", `/hub/v1/agent-messages/${id(messageId)}`); },
     deleteOwnedMessage(messageId) { return call("DELETE", `/hub/v1/agent-messages/${id(messageId)}`); },
     deleteRoomMessage(roomId, messageId) { return call("DELETE", `/hub/v1/rooms/${id(roomId)}/messages/${id(messageId)}`); },
+    /** M-4399: take back my own open question (it stays; its open answers end as withdrawn). */
+    withdrawRoomQuestion(roomId, messageId) { return call("POST", `/hub/v1/rooms/${id(roomId)}/messages/${id(messageId)}/withdraw`, {}); },
     pinRoomMessage(roomId, messageId, on) { return call(on ? "PUT" : "DELETE", `/hub/v1/rooms/${id(roomId)}/pins/${id(messageId)}`); },
     /** Read through `upTo` (an open room's newest message); without it (M-4116: Mark as read), the whole room. */
     markRoomRead(roomId, upTo) { return call("POST", `/hub/v1/rooms/${id(roomId)}/read`, upTo === undefined ? {} : { upTo }); },

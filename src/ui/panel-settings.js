@@ -13,7 +13,8 @@ import { SettingsBuildVersion } from "./settings-build-version.js";
 // - Not the Apply: confirming hands the staged changes to the app's runner (settings-apply.js) before the first write.
 //   This panel renders that operation from the store, and finds it again when it mounts.
 import { html, useEffect, useMemo, useRef, useState } from "/assets/app-html.js";
-import { t, lang } from "/assets/app-i18n.js";
+import { effortDefault } from "/assets/effort-shown.js";
+import { t, lang, register } from "/assets/app-i18n.js";
 import { hostText } from "/assets/setup-host-text.js";
 import { appStore, useStore } from "/assets/app-store.js";
 import { useLease } from "/assets/app-ctx.js";
@@ -92,7 +93,13 @@ import { ShortcutsHelpRow } from "./settings-shortcuts.js";
 import { GeneralLocation } from "./general-location.js";
 import { SettingsConnector } from "./settings-connector.js";
 import { ca } from "./contact-auth-strings.js";
+import { discardQuery, discardWarning, worktreeChangesOf } from "./worktree-delete.js";
 
+// M-4386: the editor's refusal of a value it cannot read as fleet.yaml's loader does (its own words: an open tab may hold older string files).
+register("settingsYamlEditor", {
+  en: { unsupported: "The editor can't read {0} reliably. Put it in quotes, or change it directly in fleet.yaml." },
+  "zh-TW": { unsupported: "編輯器無法準確讀取 {0}。請加上引號，或直接在 fleet.yaml 裡修改。" },
+});
 const tn = (k, ...v) => k === "sec_notifications" ? quotaNoticeText().title : t(`settings.${k}`, ...v);
 /**
  * M-2733: tool_progress in the words its segment says (settings.seg_*; the value saved is the word). Local, not
@@ -105,9 +112,13 @@ const choiceOptions = (field, values) => values.map((v) => {
 });
 /** What a refused change says to a person: the server's code in words (the code itself only for one not listed). */
 const APPLY_ERRORS = new Set(["unsupported_sensitive_effect", "confirmation_diff_too_large", "session_required", "admin_required", "settings_changed",
-  "request_no_longer_current", "too_many_pending_changes", "fleet_unavailable", "invalid_settings_effect", "settings_confirmation_unavailable", "failed"]);
+  "request_no_longer_current", "too_many_pending_changes", "fleet_unavailable", "invalid_settings_effect", "settings_confirmation_unavailable", "failed",
+  "uncommitted_changes", "worktree_in_use", "agent_process_running"]);   // M-4350: worded in worktree-delete.js, which registers them beside its other delete lines
 // #2726: a code or words of the setup host (the wizard's commit) in the page's language; anything else as it came.
-export const applyErrorText = (code) => (APPLY_ERRORS.has(code) ? tn(`applyError_${code}`) : tn("applyErrorOther", hostText(String(code), lang())));
+// M-4386: a long ID the server cannot keep is said in the server's own sentence, which names the ID and the fix.
+export const applyErrorText = (code, message) => (code === "unsupported_sensitive_identity" && typeof message === "string" && message ? message
+  : code === "windows_delete_fixed_link_required" ? t("chat.deleteWindowsFixedLink")
+  : APPLY_ERRORS.has(code) ? tn(`applyError_${code}`) : tn("applyErrorOther", hostText(String(code), lang())));
 const ICONS = { preferences: "user", look: "palette", agents: "bot", notifications: "sliders", runtimes: "view", accounts: "idcard", connectors: "link", "agent-defaults": "sliders", chat: "chat", "web-dashboard": "globe", access: "key", hub: "plug", advanced: "code" };
 
 /** GET under the panel's lease → { ok, status, body }. */
@@ -153,7 +164,7 @@ async function loadLive(lease) {
   if (!lease.current()) return null;
   const live = {}, classicLive = {};
   if (f.ok && f.body && Array.isArray(f.body.instances)) for (const i of f.body.instances) {
-    live[i.name] = { display_name: i.display_name || i.classicName, status: i.status, state: i.state, backend: i.backend, model: i.model, model_display: modelText(i, i.model_display), effort: i.effort, effort_supported: i.effort_supported, runtime:i.runtime, capabilities:i.capabilities, machine_id:i.machine_id, machine_name:i.machine_name, machine_status:i.machine_status, connectors_only:i.connectors_only || null };
+    live[i.name] = { display_name: i.display_name || i.classicName, status: i.status, state: i.state, backend: i.backend, model: i.model, model_display: modelText(i, i.model_display), effort: i.effort, effort_supported: i.effort_supported, effort_observed: i.effort_observed, runtime:i.runtime, capabilities:i.capabilities, machine_id:i.machine_id, machine_name:i.machine_name, machine_status:i.machine_status, connectors_only:i.connectors_only || null };
     if (i.classic) classicLive[i.name] = { status: i.status, state: i.state };
   }
   // /api/fleet carries live state for ClassicBot rooms; the profiles are the fallback for one not listed there yet.
@@ -831,12 +842,18 @@ export function makeCtx(data, setData, stage, unstage, reload, reloadLive, alive
       });
     },
     async deleteAgent(name) {
-      if (!(await ask(tn("deleteAgent", name), { confirmLabel: tn("deleteAgentMenu"), danger: true }))) return;
-      if (!alive()) return;                          // the panel went while it asked: nothing staged, nothing said
       const native = fleet.instances?.[name]?.runtime === "windows";
+      // M-4350: the agent's own worktree is asked first; the question says what the delete would discard.
+      const worktree = native ? null : await worktreeChangesOf(name);
+      const warning = discardWarning(worktree);
+      if (!alive()) return;
+      if (!(await ask(warning ? `${tn("deleteAgent", name)} ${warning}` : tn("deleteAgent", name), { confirmLabel: tn("deleteAgentMenu"), danger: true }))) return;
+      if (!alive()) return;                          // the panel went while it asked: nothing staged, nothing said
       edit((d) => { delete d.fleet.instances[name]; });
       stage(`agent:${name}`, { label: tn("deleteAgentLabel", name), impact: native ? "now" : impactOf(schema, "instance.delete"),
-        request: { method: "DELETE", url: native ? `/ui/instances/${encodeURIComponent(name)}` : `/api/settings/fleet/instances/${encodeURIComponent(name)}` } });
+        // #5149: a Windows agent through the same settings route (the public gateway routes no bare DELETE); the
+        // discard-changes choice is for a worktree, which a Windows agent never had.
+        request: { method: "DELETE", url: `/api/settings/fleet/instances/${encodeURIComponent(name)}${discardQuery(worktree)}` } });
     },
     stageChannels(key, nextChannels, meta) {
       edit((d) => { d.fleet.channels = nextChannels; delete d.fleet.channel; });
@@ -924,9 +941,9 @@ function Agents({ ctx, search, clearSearch, openDialog }) {
         const runtimeTarget = agentRuntime(inst, ctx.live[name], machines);
         return html`<div key=${name} class="s-row s-agent-row">
           <div class="s-agent-identity"><span class="s-name" title=${name}>${shortName(name, inst)}</span>
-            <div class="s-agent-context">${inst.runtime !== "windows" || ctx.live[name]?.capabilities?.effort === true ? html`<span class="tag">${tn("effortTag", sum.effort)}</span>` : null}
+            <div class="s-agent-context">${inst.runtime !== "windows" || ctx.live[name]?.capabilities?.effort === true ? html`<span class="tag">${tn("effortTag", sum.observedEffort ? effortDefault(sum.observedEffort) : sum.effort)}</span>` : null}
               <${ModeBadge} inst=${inst} />
-               ${ch ? html`<span class=${`tag${ch.includes("persona") ? " persona" : ""}`}>${ch}</span>` : null}</div>
+              ${ch ? html`<span class=${`tag${ch.includes("persona") ? " persona" : ""}`}>${ch}</span>` : null}</div>
           </div>
           <div class="s-agent-runtime"><span class=${`tag${runtimeTarget.gone ? " warn" : ""}`} title=${runtimeTarget.title || runtimeTarget.label}>${runtimeTarget.label}</span></div>
           <div class="s-agent-cli"><${CliProductMark} id=${sum.backend} size=${20} /><span><strong>${cliLabel(sum.backend)}</strong><span class="s-meta" title=${sum.model}>${sum.model}</span></span></div>
@@ -1081,7 +1098,7 @@ function Classic({ ctx, search, clearSearch, openDialog }) {
     const adapter = c.adapterId || "discord";
     return html`<div key=${c.key} class="s-row s-classic-row">
       <div class="s-classic-identity"><span class="s-name" title=${c.instanceName || ""}>${shortName(c.name || c.instanceName || "?", { display_name: c.display_name })}</span>
-        <div class="s-agent-context"><span class="tag">${tn("effortTag", sum.effort)}</span><span class=${`tag${adapter !== "discord" ? " persona" : ""}`}>${adapter}</span>${c.collab ? html`<span class="tag">collab</span>` : null}</div>
+        <div class="s-agent-context"><span class="tag">${tn("effortTag", sum.observedEffort ? effortDefault(sum.observedEffort) : sum.effort)}</span><span class=${`tag${adapter !== "discord" ? " persona" : ""}`}>${adapter}</span>${c.collab ? html`<span class="tag">collab</span>` : null}</div>
       </div>
       <div class="s-classic-cli"><${CliProductMark} id=${sum.backend} size=${20} /><span><strong>${cliLabel(sum.backend)}</strong><span class="s-meta" title=${sum.model}>${sum.model}</span></span></div>
       <span class="s-classic-status"><span class=${dotClass(rt.execution)} aria-hidden="true"></span><span>${tn(`exec_${rt.execution}`)}</span></span>
@@ -1623,7 +1640,7 @@ function WebSection({ ctx, staged, part = "all" }) {
         ${!overPublicLink ? html`<${GuestsCard} ctx=${ctx} staged=${staged} />` : html`<p class="note">${tn("webPublicRefused")}</p>`}
       </${SettingsTabPanel}>
       <${SettingsTabPanel} group="access" id="muse" active=${accessTab === "muse"}>
-        ${!overPublicLink ? html`<${MuseDoorCard} />` : html`<p class="note">${tn("webPublicRefused")}</p>`}
+        ${!overPublicLink ? html`<${MuseDoorCard} hostname=${(web.public_link && web.public_link.hostname) || ""} active=${accessTab === "muse"} />` : html`<p class="note">${tn("webPublicRefused")}</p>`}
       </${SettingsTabPanel}>
       <${SettingsTabPanel} group="access" id="sharing" active=${accessTab === "sharing"}>
         <div class="s-access-stack">
@@ -1712,7 +1729,9 @@ function Developer({ ctx }) {
   };
   const save = () => {
     let parsed;
-    try { parsed = fmt === "yaml" ? fromYaml(draft) : JSON.parse(draft || "{}"); } catch (e) { setMsg({ error: e.message }); return; }
+    try { parsed = fmt === "yaml" ? fromYaml(draft) : JSON.parse(draft || "{}"); }
+    // By name, not by import: an open tab may hold the release settings-model.js, which has no UnsupportedYaml (#4688 skew).
+    catch (e) { setMsg({ error: e && e.name === "UnsupportedYaml" ? t("settingsYamlEditor.unsupported", e.value) : e.message }); return; }
     if (!parsed || typeof parsed !== "object") { setMsg({ error: tn("expectedMapping") }); return; }
     if (formsStaged(ctx.staged)) { setMsg({ error: tn("devFormsUnsaved") }); return; }
     const requests = fullModelRequests(parsed, ctx.fleet);
@@ -1791,7 +1810,7 @@ export function OperationCard({ op, schema, fleet, classic, live }) {
   const webOnly = useStore(appStore).connections === 0;
   const title = op.phase === "failed" ? tn("applyPartial") : fleetRestarting ? tn("restartFleetTitle") : busy ? tn("applying")
     : failedRows ? tn("applyPartial") : needsRestart ? tn("applyRestartNeeded") : tn("applyDone");
-  const note = op.phase === "failed" ? (op.error === "busy" ? tn("applyBusy") : op.error ? tn("applyStepFailed", applyErrorText(op.error)) : "")
+  const note = op.phase === "failed" ? (op.error === "busy" ? tn("applyBusy") : op.error ? tn("applyStepFailed", applyErrorText(op.error, op.message)) : "")
     : fleetRestarting ? tn("restartFleetWaiting") : op.lostJob ? tn("applyLostJob")
     : job && job.overdue ? tn("applyStillWorking", Math.round((job.elapsed_ms || 0) / 1000))
     : mismatch && needsRestart ? tn("signatureMismatch", mismatch.join(", ")) : needsRestart ? tn(webOnly ? "applyRestartHintWebOnly" : "applyRestartHint") : "";
@@ -1818,7 +1837,7 @@ export function OperationCard({ op, schema, fleet, classic, live }) {
     ${op.steps.length ? html`<ul class="s-op-steps">${op.steps.map((s, i) => html`<li key=${i} class=${`s-step ${s.status}`}>
       <span class="s-step-icon" aria-hidden="true">${icon(s.status) ? html`<${Icon} name=${icon(s.status)} size=${14} />` : "·"}</span>
       <span class="grow">${s.label}</span>
-      <span class="note">${s.status === "waiting" ? tn("stepWaiting") : s.status === "skipped" ? tn("stepSkipped") : s.status === "failed" ? (s.error ? applyErrorText(s.error) : tn("applyFailed")) : s.note || (s.notes?.length ? s.notes.join(" · ") : s.sharedDefaults ? tn(s.sharedDefaults === "restart" ? "defaultIdentityRestart" : "defaultIdentityNext") : impactText(s.impact))}</span></li>`)}</ul>` : null}
+      <span class="note">${s.status === "waiting" ? tn("stepWaiting") : s.status === "skipped" ? tn("stepSkipped") : s.status === "failed" ? (s.error ? applyErrorText(s.error, s.message) : tn("applyFailed")) : s.note || (s.notes?.length ? s.notes.join(" · ") : s.sharedDefaults ? tn(s.sharedDefaults === "restart" ? "defaultIdentityRestart" : "defaultIdentityNext") : impactText(s.impact))}</span></li>`)}</ul>` : null}
     ${rows.length ? html`<ul class="s-op-steps">${rows.map((r) => html`<li key=${r.target} class=${`s-step ${r.status}`}>
       <span class="s-step-icon" aria-hidden="true">${r.status === "done" ? html`<${Icon} name="check" size=${14} />` : r.status === "failed" ? html`<${Icon} name="alert" size=${14} />` : r.status === "restart-required" ? html`<${Icon} name="restart" size=${14} />` : "·"}</span>
       <span class="grow"><span class="s-op-name">${r.target === "fleet" ? "AgEnD" : labelOf(defaultIdentityRecord(r.target, fleet, classic, live))}</span>

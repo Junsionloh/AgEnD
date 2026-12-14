@@ -9,7 +9,7 @@
 import "./chat-render.js";
 import "./preview.js";
 import { HTML_PREVIEW_MAX, loadHtmlAttachment, sizeLabel } from "./html-attachment.js";
-import { chatTime, chatTimeFull, onDayChange } from "./chat-time.js";
+import { chatTime, chatTimeFull, dayKey, onDayChange } from "./chat-time.js";
 import { textLinkSegments } from "/assets/app-route.js";
 
 const R = () => globalThis.AgendChatRender;
@@ -148,6 +148,31 @@ export function clearRenderedMarkdown() { mdCache.clear(); }
  */
 export function createThread(list, scroller, opts) {
   const nodes = new Map();          // key → { html, node }
+  // The store emits one sent event per local id and one live receipt per boot/id.
+  // Keep only in-flight animations. A fast ack can replace the pending bubble
+  // before its first paint: move the effect, never restart its clock.
+  const entering = new Map();
+  function entryTarget(node, sent) {
+    if (sent) return node.querySelector(".body");
+    const md = node.querySelector(".body .md");
+    // An attachment-only answer has no Markdown block to fade.
+    return md?.firstElementChild || (md?.textContent ? md : node.querySelector(".body"));
+  }
+  function enter(message) {
+    const row = nodes.get(msgKey(message));
+    if (!row || parked || globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const sent = !!row.x.outgoing || opts.isUser(row.x);
+    const target = entryTarget(row.node, sent);
+    if (!target?.animate) return;
+    const key = sent && row.x.clientId ? "out:" + row.x.clientId : msgKey(message);
+    const frames = sent
+      ? [{ transform: "translateY(6px)", opacity: 0 }, { transform: "translateY(0)", opacity: 1 }]
+      : [{ opacity: 0 }, { opacity: 1 }];
+    const anim = target.animate(frames, { duration: 150, easing: "ease-out" });
+    entering.set(key, anim);
+    anim.onfinish = anim.oncancel = () => entering.delete(key);
+  }
+
   // A server emoji's picture that does not load reads `:name:` (its alt) instead of an empty box (error does not bubble:
   // caught on the way down).
   list.addEventListener("error", (e) => {
@@ -198,10 +223,14 @@ export function createThread(list, scroller, opts) {
     const v = chatTime(el.dataset.ts, { yesterday: (hm) => trf("chat.yesterdayAt", hm) });
     if (el.textContent !== v) el.textContent = v;
   }
-  // #1770: "today" ends at the fleet's midnight; the labels are rewritten then (and on every render), while there are any.
-  let offDay = null;
+  // #1770: "today" ends at the fleet's midnight; the labels are rewritten then, while there are any. M-4381: no longer on
+  // every render — a chat left open holds up to 500 messages, and relabelling each (a lookup and three date formats) on
+  // every message, tick or steps read was most of what a keystroke waited behind after a long stay.
+  let offDay = null, labelled = null;   // labelled: the fleet's day the kept nodes' labels were written for
+  /** Every kept node's label again — at the fleet's midnight, or at a draw that finds the day moved (a late timer). */
+  function relabel(day = dayKey()) { labelled = day; for (const v of nodes.values()) if (v.html !== "activity") timeLabel(v.node); }
   function armDay() {
-    if (nodes.size && !offDay) offDay = onDayChange(() => { for (const v of nodes.values()) timeLabel(v.node); });
+    if (nodes.size && !offDay) offDay = onDayChange(() => relabel());
     else if (!nodes.size && offDay) { offDay(); offDay = null; }
   }
 
@@ -369,6 +398,9 @@ export function createThread(list, scroller, opts) {
    * start with "agend". A long one is folded until it is opened.
    */
   function statusHtml(x, time) {
+    // M-4350 PR 2: a sub-topic line is the Fleet chat's card (opts.statusCard: its HTML, every value escaped); a Hub passes none.
+    const card = typeof opts.statusCard === "function" ? String(opts.statusCard(x) || "") : "";
+    if (card) return `<div class="msg status-line sub-topic-line" data-sub-topic="${escAttr(x.subTopic?.kind || "")}"><div class="meta">${time}</div>${card}</div>`;
     const text = String(x.text == null ? "" : x.text);
     // Rows split on any line break (a CRLF is one break, never a row and a stray CR); the text itself is not changed.
     const lines = R().lineCount(text.replace(/\r\n?/g, "\n"));
@@ -413,21 +445,15 @@ export function createThread(list, scroller, opts) {
     const note = b.state === "chosen" ? trf("chat.rbChosen", b.by || "") : b.state === "expired" ? tr("chat.rbExpired") : typeof b.note === "string" ? b.note : "";
     return `<div data-trust="reply" class="rb-row" role="group" aria-label="${escAttr(tr("chat.rbGroup"))}">${items}${note ? `<span class="rb-note">${escAttr(note)}</span>` : ""}</div>`;
   }
-  /**
-   * M-4302 P2: an agent's ask for a secret. Open and asked here (the web chat): a masked field and Save, for whoever
-   * this page is — the server answers only the person asked. Asked in Discord or Telegram: who it waits for. Ended: how.
-   */
+  // Chat only opens the web dialog. The paste never enters a message node.
   function secretAskHtml(r) {
     if (!r || typeof r.id !== "string" || !/^[0-9a-f]{32}$/.test(r.id) || typeof r.name !== "string") return "";
     const who = typeof r.for === "string" ? r.for : "";
     let inner;
-    if (r.state === "saved") inner = `<span class="rb-note">${escAttr(sa("saved", who, r.name))}</span>`;
+    if (r.state === "saved") inner = `<span class="rb-note">${escAttr(sa("saved", who, r.name) + (r.level === "top_secret" || r.level === "secret" ? " · " + trf("agentSecrets." + r.level) : ""))}</span>`;
     else if (r.state === "expired") inner = `<span class="rb-note">${escAttr(sa("ended"))}</span>`;
-    else if (r.where === "discord") inner = `<span class="rb-note">${escAttr(sa("waitDiscord", who))}</span>`;
-    else if (r.where === "telegram") inner = `<span class="rb-note">${escAttr(sa("waitTelegram", who))}</span>`;
-    else if (!opts.answerSecretRequest) inner = `<span class="rb-note">${escAttr(sa("forWho", who))}</span>`;
-    else inner = `<input type="password" class="sr-value" autocomplete="off" data-1p-ignore="true" data-lpignore="true" maxlength="4000" aria-label="${escAttr(sa("value", r.name))}" />`
-      + `<button type="button" class="btn btn-sm" data-act="secretAnswer" data-arg="${escAttr(r.id)}">${escAttr(sa("save"))}</button>`
+    else if (!opts.openSecretRequest) inner = `<span class="rb-note">${escAttr(sa("forWho", who))}</span>`;
+    else inner = `<button type="button" class="btn btn-sm" data-act="secretAnswer" data-arg="${escAttr(r.id)}">${escAttr(trf("agentSecrets.send"))}</button>`
       + `<span class="rb-note sr-status" role="status">${escAttr(sa("forWho", who))}</span>`;
     return `<div data-trust="reply" class="rb-row secret-ask" role="group" aria-label="${escAttr(sa("group"))}">${inner}</div>`;
   }
@@ -557,8 +583,10 @@ export function createThread(list, scroller, opts) {
     const head = el("div", "tc-head"); head.setAttribute("data-trust", "thread-control");
     const label = el("span", "tc-label", att.name);
     const show = el("button", "btn btn-sm tc-show", tr("chat.tcShow")); show.type = "button";
+    // M-4385: the whole file's raw text (not the 200 lines shown, nor a JSON file as re-indented for reading).
+    const copy = el("button", "btn btn-sm tc-copy", tr("chat.copy")); copy.type = "button";
     const dl = el("a", "btn btn-sm tc-dl", tr("chat.tcDownload")); dl.href = R().attachmentUrl(att); dl.setAttribute("download", att.name);
-    head.append(label, show);
+    head.append(label, show, copy);
     // M-2448: a Markdown file opens in the side panel too (the panel reads it, or takes what Show already read).
     const panel = opts.panel || null;
     if (type === "md" && panel && typeof panel.openMarkdown === "function" && x) {
@@ -571,7 +599,8 @@ export function createThread(list, scroller, opts) {
     const note = el("div", "pv-note"); note.setAttribute("data-trust", "thread-control");
     const body = el("div", "tc-body"); body.hidden = true;
     ph.append(head, note, body);
-    let text = null, reading = 0, reads = 0, all = false;
+    // epoch: advanced when the chat leaves; an action begun before it ends silently (no feedback, no state).
+    let text = null, raw = null, reading = 0, reads = 0, all = false, pending = null, epoch = 0, showing = false;
     const draw = () => {
       body.textContent = "";
       const lines = text.split(/\r?\n/);
@@ -608,21 +637,65 @@ export function createThread(list, scroller, opts) {
       }
     };
     // #2053: as an HTML card's read (cardDrop), one still waiting when the chat left is dropped, the card not left Loading.
-    cardDrop.set(ph, () => { if (reading) { reading = 0; note.textContent = ""; } });
-    show.onclick = async () => {
-      if (reading) return;
-      if (text !== null) { body.hidden = !body.hidden; show.textContent = tr(body.hidden ? "chat.tcShow" : "chat.tcHide"); return; }
+    // Prism #5140: the dropped read is forgotten too, so a click after coming back reads again (a hung fetch never blocks it).
+    cardDrop.set(ph, () => { epoch++; showing = false; if (reading) { reading = 0; pending = null; note.textContent = ""; } });
+    // One read for Show and Copy: the file's raw text, or null (the note says why). Only the newest read may settle the card
+    // (its text, its note, the shared promise); an older one, dropped or overtaken, resolves null and changes nothing.
+    const read = () => {
+      if (raw !== null) return Promise.resolve(raw);
+      if (pending) return pending;
       const mine = reading = ++reads; note.textContent = tr("chat.pvLoading");
-      const r = await loadHtmlAttachment({ id: att.id, name: att.name, size: att.size, url: att.url }, undefined, { ask: TEXT_CARD_MAX, max: TEXT_CARD_MAX });
-      if (reading !== mine) return;                      // dropped (its chat left meanwhile): a new click reads again
-      reading = 0;
-      if (!ph.isConnected) return;                       // the card left the page while it was read: nothing to draw
-      if (!r.ok) { note.textContent = r.reason === "over" ? tr("chat.tcOver") : attReason(r.reason); return; }
-      note.textContent = "";
-      text = r.code;
-      if (type === "json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as written */ } }
-      draw();
-      body.hidden = false; show.textContent = tr("chat.tcHide");
+      const current = () => reading === mine;
+      const p = loadHtmlAttachment({ id: att.id, name: att.name, size: att.size, url: att.url }, undefined, { ask: TEXT_CARD_MAX, max: TEXT_CARD_MAX }).then((r) => {
+        if (!current()) return null;                     // dropped (its chat left meanwhile): a new click reads again
+        reading = 0; pending = null;
+        if (!r.ok) { note.textContent = r.reason === "over" ? tr("chat.tcOver") : attReason(r.reason); return null; }
+        note.textContent = "";
+        raw = r.code;
+        return raw;
+      }, () => {
+        if (!current()) return null;
+        reading = 0; pending = null; note.textContent = attReason("failed");
+        return null;
+      });
+      pending = p;
+      return p;
+    };
+    show.onclick = async () => {
+      if (text !== null) { body.hidden = !body.hidden; show.textContent = tr(body.hidden ? "chat.tcShow" : "chat.tcHide"); return; }
+      if (showing) return;                               // Show's own action is single-flight; it joins a read Copy started
+      const mine = epoch;
+      showing = true;
+      try {
+        const got = await read();
+        if (mine !== epoch) return;                      // dropped with the chat: a newer Show owns the card now
+        if (got === null || !ph.isConnected || text !== null) return;   // not read, the card left the page, or drawn meanwhile
+        text = got;
+        if (type === "json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as written */ } }
+        draw();
+        body.hidden = false; show.textContent = tr("chat.tcHide");
+      } finally { if (mine === epoch) showing = false; }
+    };
+    // The card's own copy: the clipboard write, then its feedback only if the chat has not left since (Prism #5140).
+    const copyNow = async (t, mine) => { const ok = await opts.copyText(t); if (mine === epoch) flashCopy(copy, ok); };
+    copy.onclick = async () => {
+      if (raw !== null) { await copyNow(raw, epoch); return; }
+      // Not read yet: the clipboard is handed the read itself (a ClipboardItem of a promise), so the write still belongs to
+      // this click when the read takes a moment (Safari refuses a write made after an await). Elsewhere: read, then copy.
+      const C = globalThis.ClipboardItem, clip = globalThis.navigator?.clipboard;
+      const mine = epoch, got = read();
+      if (typeof C === "function" && clip && typeof clip.write === "function" && globalThis.isSecureContext) {
+        const blob = got.then((t) => { if (t === null) throw new Error("unread"); return new Blob([t], { type: "text/plain" }); });
+        blob.catch(() => { /* observed: the clipboard gets the rejection; a write refused before reading it leaves it unhandled otherwise */ });
+        let ok = false;
+        try { await clip.write([new C({ "text/plain": blob })]); ok = true; }
+        catch { const t = await got; ok = t !== null && mine === epoch && await opts.copyText(t); }   // a write refused for another reason: the usual way, now the text is here
+        if (mine === epoch) flashCopy(copy, ok);         // a Copy dropped with the chat says nothing over a newer one
+        return;
+      }
+      const t = await got;
+      if (mine !== epoch) return;
+      if (t !== null) await copyNow(t, mine); else flashCopy(copy, false);
     };
   }
   /** How many elements an HTML string would build: its opening tags (escaped text has none). */
@@ -797,7 +870,26 @@ export function createThread(list, scroller, opts) {
   // newest bubble clipped behind it, and the next growth past 48 px put the pill over it.
   const atBottom = () => R().isNearBottom(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight, 1);
   // M-3272: scrolled back past an unloaded newest end, the pill stays (the live chat is not below what is drawn).
+  let drawnRows = [], wouldHide = 0;   // M-4432: the rows as last drawn (list order), and how many the focus rule hides
   function reportJump() { opts.onJump({ show: !nearBottom() || opts.detached?.() === true, unseen }); }
+  /**
+   * M-4432: whether a row on screen now satisfies `pred` — the rows are in order, so the first one reaching the view is
+   * found by halving (a few measurements, whatever the chat holds), then only the rows on screen are read.
+   */
+  function inView(pred) {
+    // The rows as drawn (in the list's order, kept with the draw): halved to the first one reaching the view.
+    const rows = drawnRows;
+    if (!rows.length) return false;
+    const box = scroller.getBoundingClientRect?.(); if (!box) return false;
+    const rect = (x) => nodes.get(msgKey(x))?.node?.getBoundingClientRect?.();
+    let lo = 0, hi = rows.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; const r = rect(rows[mid]); if (r && r.bottom > box.top) hi = mid; else lo = mid + 1; }
+    for (let i = lo; i < rows.length; i++) {
+      const r = rect(rows[i]); if (!r || r.top >= box.bottom) break;
+      if (pred(rows[i])) return true;
+    }
+    return false;
+  }
   function toBottom() { snap(); scroller.scrollTop = scroller.scrollHeight; pinned = true; mark(); }
   /**
    * #2184: a thread's height is rarely a whole number of pixels, and a pinned view's offset is: so each time older messages
@@ -907,6 +999,7 @@ export function createThread(list, scroller, opts) {
     if (pinned) toBottom();
     else { scroller.scrollTop = scroller.scrollHeight - fromBottom; mark(); }
     scheduleGrow();
+    askOlder();                           // M-4432: drawn down to the oldest held, still nothing to scroll (focus on)
   }
   /** After the next frame has painted (the click's own frame stays light), draw a chunk more. */
   function scheduleGrow() {
@@ -939,21 +1032,25 @@ export function createThread(list, scroller, opts) {
     // M-3272: `keep` — a page of scroll-back: never pulled to the bottom (a page appended below the reader is read, not
     // skipped), the reader kept where they were.
     const stick = !renderOpts.keep && (pinned || nearBottom());
-    const anchor = renderOpts.keep ? screenAnchor() : null;
+    // M-4432: `refilter` — the same rows through another filter (focus on or off): the reader stays where they were, and
+    // what comes back is not new (never counted as unseen).
+    const anchor = renderOpts.keep || (renderOpts.refilter && !stick) ? screenAnchor() : null;
     msgs = next || [];
     if (!msgs.length) {
       for (const v of nodes.values()) { stopIn(v.node); v.handle?.unmount(); }
       nodes.clear();
+      drawnRows = []; wouldHide = 0;      // M-4432: nothing drawn, nothing hidden — said to the page below (reportJump)
       firstKey = null;
       armDay();
       list.textContent = "";
       opts.onEmpty(true);
+      reportJump();
       return;
     }
     opts.onEmpty(false);
     // A position to return to that is not the bottom needs the messages above it: all of them, at once (as before).
     if ("restore" in renderOpts && renderOpts.restore != null) firstKey = msgKey(msgs[0]);
-    const added = draw({});
+    const added = draw({ liveSteps: renderOpts.liveSteps });
     if (firstKey === null || startIndex() > 0) { firstKey = msgKey(msgs[startIndex()]); scheduleGrow(); }
     if ("restore" in renderOpts) {
       unseen = 0;
@@ -963,15 +1060,37 @@ export function createThread(list, scroller, opts) {
     else if (anchor) {
       if (anchor.node.isConnected !== false) { const d = (anchor.node.getBoundingClientRect?.().top ?? anchor.at) - anchor.at; if (d) scroller.scrollTop += d; }
       pinned = false; mark();
-    } else unseen += added;
+    } else if (!renderOpts.refilter) unseen += added;
+    askOlder();
     reportJump();
+  }
+  function focusOn() { return !!opts.focus?.on?.(); }
+  /**
+   * M-4432: focus on, every held row drawn, and nothing left to scroll — the older page is asked for here (no scroll can
+   * ask), until the thread overflows or there is no more. On a later tick: a page that just came is drawn from inside the
+   * store's own load (still busy then), and the next ask must come after it.
+   */
+  let olderAsk = null;
+  function askOlder() {
+    if (olderAsk !== null || !focusOn() || !opts.onTop) return;
+    olderAsk = setTimeout(() => {
+      olderAsk = null;
+      if (disposed || parked || !focusOn() || startIndex() > 0) return;
+      if (scroller.scrollHeight <= scroller.clientHeight + 1) opts.onTop();
+    }, 0);
   }
   /** Put the messages from startIndex() on in the list (nodes reused when unchanged). Returns how many are new. */
   function draw(drawOpts) {
     // AGEND-181: activity rows (a turn's thinking and tool steps above its reply) are drawn only when the page gave a
     // way to (opts.activity) — never part of a message: not copied, replied to, counted as unread or reached by ↑/↓.
-    const shown = msgs.slice(startIndex()).filter((x) => x.role !== "activity" || opts.activity);
+    // M-4432: a focus mode (opts.focus: its rule, and whether it is on) keeps only what is for the person — filtered here,
+    // once per pass, so the kept nodes (and their html) are reused as they are and a hidden row costs nothing to bring
+    // back. How many it would hide is counted here too, for the page (never on a scroll).
+    const focusOn = !!opts.focus?.on?.(), forPerson = opts.focus?.rule;
+    if (forPerson) { let n = 0; for (const x of msgs) if ((x.role !== "activity" || opts.activity) && !forPerson(x)) n++; wouldHide = n; }
+    const shown = msgs.slice(startIndex()).filter((x) => (x.role !== "activity" || opts.activity) && (!focusOn || forPerson(x)));
     const keep = new Set(shown.map(msgKey));
+    drawnRows = shown;
     for (const [k, v] of nodes) if (!keep.has(k)) { stopIn(v.node); v.handle?.unmount(); v.node.remove(); nodes.delete(k); }
     let prev = null, added = 0;
     for (const x of shown) {
@@ -985,7 +1104,7 @@ export function createThread(list, scroller, opts) {
           node.className = "activity-row";
           have = { html: "activity", node, x, handle: opts.activity.mount(node, x.group) };
           nodes.set(key, have);
-        } else if (have.x !== x) { have.x = x; have.handle.update(x.group); }
+        } else if (have.x !== x) { have.x = x; have.handle.update(x.group, drawOpts.liveSteps); }
         const want = prev ? prev.nextSibling : list.firstChild;
         if (have.node !== want) list.insertBefore(have.node, want);
         prev = have.node;
@@ -994,17 +1113,23 @@ export function createThread(list, scroller, opts) {
       // Filling in older messages: a node drawn from this very message object is current — not drawn again.
       if (drawOpts.older && have && have.x === x) { prev = have.node; continue; }
       const html = msgHtml(x);
-      if (!have || have.html !== html) {
+      if (!have || have.html !== html || (x.clientId && have.x.clientId !== x.clientId && entering.has("out:" + x.clientId))) {
         const stopped = have ? stopIn(have.node) : [];
         const node = msgNode(html, x, stopped);
+        if (entering.size) {
+          const sent = x.role === "user" && x.clientId;
+          const anim = entering.get(sent ? "out:" + x.clientId : key);
+          if (anim?.effect) anim.effect.target = entryTarget(node, sent || opts.isUser(x));
+        }
         if (have) have.node.replaceWith(node); else added++;
         have = { html, node, x }; nodes.set(key, have);
-      } else { have.x = x; timeLabel(have.node); }
+      } else have.x = x;   // M-4381: its label is written when the node is made, and again when the day moves (below)
       const want = prev ? prev.nextSibling : list.firstChild;
       // A node already in the list is being moved: its preview stops first. A new node (still in its template) has none.
       if (have.node !== want) { if (have.node.parentNode === list) stopIn(have.node); list.insertBefore(have.node, want); }
       prev = have.node;
     }
+    { const day = dayKey(); if (day !== labelled) relabel(day); }
     armDay();
     armPolls();
     rove();
@@ -1061,8 +1186,9 @@ export function createThread(list, scroller, opts) {
     return true;
   }
 
-  async function copyFrom(button, text) {
-    const ok = await opts.copyText(text);
+  async function copyFrom(button, text) { flashCopy(button, await opts.copyText(text)); }
+  /** A copy button says how it went for a moment: Copied / Copy failed (an icon button in its title). */
+  function flashCopy(button, ok) {
     if (button.classList.contains("icon-only")) {
       button.classList.add(ok ? "done" : "fail");
       button.title = ok ? tr("chat.copied") : tr("chat.copyFailed"); button.setAttribute("aria-label", button.title);
@@ -1102,6 +1228,7 @@ export function createThread(list, scroller, opts) {
     if (act === "copyMsg") { const x = msgs.find(y => msgKey(y) === el.dataset.arg); if (x) copyFrom(el, x.text); }
     else if (act === "copyCode") { const pre = el.closest(".codeblock")?.querySelector("pre"); if (pre) copyFrom(el, pre.textContent); }
     else if (act === "statusAction") opts.statusAction?.(el.dataset.arg);
+    else if (act === "subTopic") void opts.subTopicAction?.(el.dataset.arg, el);   // M-4350 PR 2: a sub-topic card's button
     else if (act === "toggleFold") {
       const box = el.closest(".codeblock, .msg.status-line"); if (!box) return;
       const folded = box.classList.toggle("folded");
@@ -1118,18 +1245,8 @@ export function createThread(list, scroller, opts) {
       const m = /^([0-9a-f]{32}):(\d{1,2})$/.exec(el.dataset.arg || "");
       if (m && opts.clickReplyButton) opts.clickReplyButton(m[1], Number(m[2]));
     } else if (act === "secretAnswer") {
-      // M-4302 P2: the value is read here, sent, and the field emptied — it is never kept on this page.
-      const row = el.closest(".secret-ask"), field = row && row.querySelector(".sr-value"), status = row && row.querySelector(".sr-status");
-      if (!field || !opts.answerSecretRequest || !/^[0-9a-f]{32}$/.test(el.dataset.arg || "")) return;
-      const value = field.value;
-      if (!value) { field.focus(); return; }
-      el.disabled = true;
-      void Promise.resolve(opts.answerSecretRequest(el.dataset.arg, value)).then((r) => {
-        const ok = !!r && r.ok === true;
-        if (ok) field.value = "";
-        const code = r && typeof r.error === "string" ? r.error.replace(/^secret_request_|^secret_/, "") : "failed";
-        if (status) status.textContent = ok ? sa("done") : sa(["not_for_you", "gone", "invalid_value", "not_verified"].includes(code) ? `e_${code}` : "e_failed");
-      }).catch(() => { if (status) status.textContent = sa("e_failed"); }).finally(() => { el.disabled = false; });
+      const request = msgs.find(x => x.role === "agent" && x.secretRequest?.id === el.dataset.arg)?.secretRequest;
+      if (request?.state === "open") opts.openSecretRequest?.(request);
     } else if (act === "showButtons") { const x = msgs.find(y => y.buttons && y.buttons.id === el.dataset.arg); if (x) reveal(msgKey(x)); }
     else if (act === "reply") { const x = msgs.find(y => msgKey(y) === el.dataset.arg); if (x) opts.startReply?.(x); }
     else if (act === "sendNow") opts.sendNow?.(el.dataset.arg);                       // AGEND-279: a waiting message, interjected now
@@ -1148,12 +1265,23 @@ export function createThread(list, scroller, opts) {
    */
   async function jumpTo(key, { onGone } = {}) {
     if (typeof key !== "string" || !key) return false;
-    if (reveal(key)) return true;
-    const found = opts.findQuoted ? await opts.findQuoted(key) : false;
-    if (found && reveal(key)) return true;
+    if (reveal(key) || unhide(key)) return true;
+    // #5135 review: this jump's own token — the lookup holds what it read until the quote is shown or given up, here.
+    const own = {};
+    const found = opts.findQuoted ? await opts.findQuoted(key, own) : false;
+    if (found && (reveal(key) || unhide(key))) { opts.quoteSettled?.(own, true); return true; }
+    if (found) opts.quoteSettled?.(own, false);
     // M-3271: a pin's jump shows the copy it kept instead of the notice (onGone).
     if (typeof onGone === "function") onGone(); else opts.notice?.(tr("chat.replyGone"));
     return false;
+  }
+  /** M-4432: a held row the focus mode hides: the page turns focus off (onUnhide) and it is shown. */
+  function unhide(key) {
+    if (!focusOn() || !opts.focus?.rule || !opts.focus.onUnhide) return false;
+    const x = msgs.find((y) => msgKey(y) === key);
+    if (!x || opts.focus.rule(x)) return false;
+    opts.focus.onUnhide();
+    return reveal(key);
   }
   /** #2272: a drawn message's row (for the message menu and gestures), or undefined. */
   function messageOf(key) { return msgs.find(y => msgKey(y) === key); }
@@ -1166,6 +1294,8 @@ export function createThread(list, scroller, opts) {
    */
   function park() {
     parked = true;
+    for (const anim of entering.values()) anim.cancel();
+    entering.clear();
     watchReader(scroller, false);
     if (P()) P().stopAll("leave");
     for (const node of list.querySelectorAll(".html-card[data-att], .text-card[data-att]")) { const f = cardDrop.get(node); if (f) f(); }
@@ -1191,6 +1321,7 @@ export function createThread(list, scroller, opts) {
   function dispose(own = false) {
     closePicker();
     disposed = true;
+    if (olderAsk !== null) { clearTimeout(olderAsk); olderAsk = null; }   // M-4432
     if (!parked) watchReader(scroller, false);
     if (ro) ro.disconnect();
     unwatchStale(); stale.clear();
@@ -1207,5 +1338,5 @@ export function createThread(list, scroller, opts) {
     if (!button) return false;
     openPicker(button); return true;
   }
-  return { render, progress, onScroll, onClick, jumpLatest, reveal, jumpTo, messageOf, rove, refreshCards, park, attach, dispose, nodes, pickReaction, get unseen() { return unseen; } };
+  return { render, enter, progress, onScroll, onClick, jumpLatest, reveal, jumpTo, messageOf, rove, refreshCards, park, attach, dispose, nodes, pickReaction, inView, get unseen() { return unseen; }, get hiddenCount() { return wouldHide; } };
 }

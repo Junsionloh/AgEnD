@@ -1,4 +1,6 @@
+import { settleDelivery } from "./delivery-state.js";
 import { sharingWaitReason, expiredSharingWait } from "../sharing-wait-model.js";
+import { HUB_QUESTION_WITHDRAW_CAPABILITY, withinNotice } from "../question-withdraw-model.js";
 import { HUB_ROOM_REACT_ACK_CAPABILITY } from "../room-react-ack-model.js";
 import {roomDeliveryAsker} from "./asker-identity.js";
 import {HUB_ROOM_ASKER_IDENTITY_CAPABILITY,ROOM_ASKER_FRESH_MS,ROOM_ASKER_RETENTION_MS} from "../room-asker-identity-model.js";
@@ -12,11 +14,12 @@ import type Database from "better-sqlite3";
 import { exposureOf, readExposure } from "../catalog.js";
 import { personFromString, type HubCore } from "../http/core.js";
 import { personKeyString } from "../identity.js";
-import { HUB_LIMITS, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_BUTTONS_CAPABILITY, roomAskSchema, roomFilesNegotiated, roomAnswerSchema, agentStateSchema } from "../protocol.js";
+import { HUB_LIMITS, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_BUTTONS_CAPABILITY, roomAskBaseSchema, roomAskSchema, roomFilesNegotiated, roomAnswerSchema, agentStateSchema } from "../protocol.js";
 import type { HubLinkContext } from "../server.js";
 import type { HubAgentState, HubAnswerButtons, HubAttachmentChunk, HubAttachmentRef, HubRoomAsk, HubRoomAnswer, HubRoomAnswerAck, HubTx } from "../types.js";
 import { HubProtocolError, validated } from "../validation.js";
 import { boundedRoomText as trim, roomContext } from "./context.js";
+import { HUB_ROOM_FILE_COUNT_CAPABILITY } from "../room-file-count-model.js";
 import { RoomAutomation } from "./automation.js";
 import { RoomContextCursor } from "./context-cursor.js";
 import { HUB_ROOM_CONTEXT_CAPABILITY, roomContextRequestSchema, roomContextInputSchema,
@@ -49,9 +52,11 @@ const reactionAnswered = (d: Delivery) => d.state === "answered" && d.reason_cod
  * A delivery's state as members see it (a message's progress, the room office's "answering"): one that finished without an
  * answer is expired; a personal agent's queued one its job is working on is sent.
  */
-const SEEN_PERSONAL = "CASE WHEN d.state='sent' AND d.reason_code IN ('sharing-policy-wait','sharing-owner-decision') THEN 'queued' WHEN d.reason_code='finished-without-answer' AND d.state IN ('queued','sent') THEN 'expired' WHEN d.state='queued' AND j.state='working' THEN 'sent' ELSE d.state END";
+// M-4399: a withdraw also retires a delivery whose agent finished without replying (so its late answer is discarded);
+// it keeps its reason and still reads as that miss (failed), never as blocked.
+const SEEN_PERSONAL = "CASE WHEN d.state='sent' AND d.reason_code IN ('sharing-policy-wait','sharing-owner-decision') THEN 'queued' WHEN d.reason_code='finished-without-answer' AND d.state IN ('queued','sent','retired') THEN 'expired' WHEN d.state='queued' AND j.state='working' THEN 'sent' ELSE d.state END";
 const FROM_PERSONAL = "hub_room_deliveries d LEFT JOIN hub_personal_jobs j ON j.room_delivery_id=d.id";
-const SEEN_FLEET = "CASE WHEN state='sent' AND reason_code IN ('sharing-policy-wait','sharing-owner-decision') THEN 'queued' WHEN reason_code='finished-without-answer' AND state IN ('queued','sent') THEN 'expired' ELSE state END";
+const SEEN_FLEET = "CASE WHEN state='sent' AND reason_code IN ('sharing-policy-wait','sharing-owner-decision') THEN 'queued' WHEN reason_code='finished-without-answer' AND state IN ('queued','sent','retired') THEN 'expired' ELSE state END";
 export class HubRoomAgents {
   private links = new Map<string, HubLinkContext>();
   private states = new Map<string, { link: HubLinkContext; value: HubAgentState }>();
@@ -68,6 +73,21 @@ export class HubRoomAgents {
     private readonly committed: (postId: string) => void = () => {}) {}
   private live(): boolean { return !this.stopped && this.core.live(); }
   private supports(link: HubLinkContext): boolean { return link.current() && link.features.has("welcome-caps-v1") && link.features.has(HUB_ROOM_ASK_CAPABILITY); }
+  /**
+   * M-4399 PR2: after a withdraw commits, tell each Fleet that was already sent one of these deliveries, on its current
+   * link and only if it took question-withdraw-v1, so its agent can stop answering. A notice: nothing waits on it, and a
+   * failure leaves the withdraw as it is (the late answer is discarded either way).
+   */
+  withdrawn(sent: readonly { id: string; fleetId: string; roomId: string }[]): Promise<void> {
+    const transport = this.core.deps.transport();
+    if (!transport || !this.live()) return Promise.resolve();
+    // Prism #5158: in parallel, each bounded; the caller never waits on it (the withdraw is already committed).
+    return Promise.allSettled(sent.map(d => {
+      const link = this.links.get(d.fleetId);
+      if (!link?.current() || !link.features.has(HUB_QUESTION_WITHDRAW_CAPABILITY)) return Promise.resolve();
+      return withinNotice(transport.send(d.fleetId, { v: 1, type: "question.withdraw", requestId: randomUUID(), linkEpoch: link.linkEpoch, payload: { roomId: d.roomId, messageId: d.id } }));
+    })).then(() => undefined);
+  }
   noteLink(link: HubLinkContext): void {
     if (this.links.get(link.fleetId) === link) return;
     this.links.set(link.fleetId, link);
@@ -171,13 +191,16 @@ export class HubRoomAgents {
       : db.prepare(`SELECT ${SEEN_FLEET} state,COUNT(*) AS n FROM hub_room_deliveries WHERE parent_id=? GROUP BY 1`).all(parentId)) as { state: Delivery["state"]; n: number }[];
     if (!rows.length) return undefined;
     const n = (state: Delivery["state"]) => rows.find(r => r.state === state)?.n ?? 0;
-    const total = rows.reduce((v, r) => v + r.n, 0), failed = n("expired"), blocked = n("retired");
+    // M-4399: retired because the asker withdrew the question: its own count, not "blocked".
+    const withdrawn = (db.prepare("SELECT COUNT(*) n FROM hub_room_deliveries WHERE parent_id=? AND state='retired' AND reason_code='asker-withdrawn'").get(parentId) as { n: number }).n;
+    const total = rows.reduce((v, r) => v + r.n, 0), failed = n("expired"), blocked = n("retired") - withdrawn;
     const missing=total===1&&failed===1&&db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND reason_code='finished-without-answer'").get(parentId);
     const stopped = total === 1 && blocked === 1 && db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND reason_code='owner-stopped-sharing'").get(parentId);
     const lapsed = total === 1 && blocked === 1 && db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND reason_code='share-needs-reshare'").get(parentId);
     return { total, answered: n("answered"), working: n("sent"), later: n("queued"),
-      ...(failed ? { failed } : {}), ...(blocked ? { blocked } : {}),
-      ...(total === 1 && failed === 1 ? { reason: missing?"finished-without-answer" as const:"expired" as const } : total === 1 && blocked === 1 ? { reason: lapsed ? "share-needs-reshare" as const : stopped ? "owner-stopped-sharing" as const : "retired" as const } : {}) };
+      ...(failed ? { failed } : {}), ...(blocked ? { blocked } : {}), ...(withdrawn ? { withdrawn } : {}),
+      ...(total === 1 && failed === 1 ? { reason: missing?"finished-without-answer" as const:"expired" as const } : total === 1 && blocked === 1 ? { reason: lapsed ? "share-needs-reshare" as const : stopped ? "owner-stopped-sharing" as const : "retired" as const }
+        : total === 1 && withdrawn === 1 ? { reason: "withdrawn" as const } : {}) };
   }
   /** Called inside the person's message transaction, once per idempotency key. */
   /**
@@ -219,7 +242,7 @@ export class HubRoomAgents {
       const id = randomUUID(), replyId = randomUUID(), now = this.core.now();
       // M-3125: a person's post carries its files; a Hub-made post on someone's behalf (`as`) has none.
       const files = as ? [] : this.postFiles(db, parent.id);
-      const payload: HubRoomAsk = validated(roomAskSchema, { ...(files.length ? { attachments: files } : {}), messageId: id, roomId: parent.room_id, roomName: trim(room.name, 120), exposureId: e.id,
+      const payload: HubRoomAsk = validated(roomAskBaseSchema, { ...(files.length ? { attachments: files } : {}), messageId: id, roomId: parent.room_id, roomName: trim(room.name, 120), exposureId: e.id,
         asker: { name: trim(as ? as.name : source && !operation?.receipt_id ? `${parent.author_name} · ${this.project(parent).author.owner?.name ?? ""}'s agent` : parent.author_name, 256) }, text: trim(as ? as.text : this.core.deps.content.get(parent.content_ref)?.question ?? "", HUB_LIMITS.question), context, ...(contextState ? {contextState} : {}),...(brief?{brief}:{}) });
       const bytes = JSON.stringify(payload);
       if (Buffer.byteLength(bytes) + 512 > HUB_LIMITS.frame) throw new HubProtocolError("backpressure");
@@ -251,6 +274,17 @@ export class HubRoomAgents {
     return !!room && !room.archived && !!e && e.owner === d.owner && e.fleet_id === d.fleet_id && e.revision === d.exposure_revision
       && this.sourceValid(db, d)
       && !!db.prepare("SELECT 1 FROM hub_room_members WHERE id=? AND room_id=? AND kind='agent' AND subject=? AND owner_at_join=?").get(d.agent_member, d.room_id, d.exposure_id, d.owner);
+  }
+  private contextFileCounts(db: DB, d: Delivery, ask: HubRoomAsk): HubRoomAsk["context"] {
+    const parent = db.prepare("SELECT id,room_id,sequence,reply_to FROM hub_room_posts WHERE id=? AND room_id=? AND deleted_at IS NULL")
+      .get(d.parent_id, d.room_id) as Pick<RoomPostRow, "id" | "room_id" | "sequence" | "reply_to"> | undefined;
+    const members = db.prepare("SELECT joined_sequence FROM hub_room_members WHERE room_id=? AND id IN (?,?)")
+      .all(d.room_id, d.asker_member, d.agent_member) as { joined_sequence: number }[];
+    if (!parent || members.length !== 2) return ask.context;
+    const visible = roomContext(this.core, db, parent, Math.max(...members.map(m => m.joined_sequence)), ask.contextState?.after, true);
+    // The saved text window can outlive a change to retained posts. Only enrich a window that still matches.
+    const legacy = visible.map(({ fileCount, ...row }) => row);
+    return JSON.stringify(legacy) === JSON.stringify(ask.context) ? visible : ask.context;
   }
   private sourceValid(db: DB, d: Delivery): boolean {
     if (!d.source_exposure_id) return !!db.prepare("SELECT 1 FROM hub_room_members WHERE id=? AND room_id=? AND kind='person' AND subject=?").get(d.asker_member, d.room_id, d.asker);
@@ -314,9 +348,10 @@ export class HubRoomAgents {
         .get(body.messageId, body.exposureId, link.fleetId, link.linkEpoch) as Delivery | undefined;
       if (!d || this.core.now() >= d.expires_at) return;
       const reason = sharingWaitReason(body);
-      if (body.waiting ? d.reason_code !== null && !(d.reason_code === "sharing-policy-wait" && reason === "sharing-owner-decision")
+      // M-4353: a released policy wait says so until the answer comes ("sharing-policy-released"); it may still go to the owner.
+      if (body.waiting ? d.reason_code !== null && d.reason_code !== "sharing-policy-released" && !(d.reason_code === "sharing-policy-wait" && reason === "sharing-owner-decision")
           : d.reason_code !== reason) return;
-      db.prepare("UPDATE hub_room_deliveries SET reason_code=? WHERE id=?").run(body.waiting ? reason : null, d.id);
+      db.prepare("UPDATE hub_room_deliveries SET reason_code=? WHERE id=?").run(body.waiting ? reason : reason === "sharing-policy-wait" ? "sharing-policy-released" : null, d.id);
       return d;
     });
     if (delivery) this.update(delivery);
@@ -343,8 +378,8 @@ export class HubRoomAgents {
         const exposure = readExposure(db, d.exposure_id);
         const publicationChanged = !expired && exposure && exposure.revision > d.exposure_revision
           && this.valid(db, { ...d, exposure_revision: exposure.revision });
-        db.prepare("UPDATE hub_room_deliveries SET state=?,reason_code=? WHERE id=?").run(expired ? "expired" : "retired", expired && expiredSharingWait(d.reason_code) ? expiredSharingWait(d.reason_code) : publicationChanged ? "publication-changed" : null, d.id);
-        db.prepare("UPDATE hub_room_posts SET stage='not-answered' WHERE id=?").run(d.reply_id); return true;
+        return settleDelivery(db, d.id, { kind: expired ? "expired" : "retired",
+          reason: expired ? expiredSharingWait(d.reason_code) ?? null : publicationChanged ? "publication-changed" : null });
       });
     });
     for (const d of changed) this.update(d);
@@ -396,7 +431,7 @@ export class HubRoomAgents {
           const state = this.states.get(d.exposure_id); if (state?.link === link && state.value.state === "paused") return null;
           const bytes = this.core.deps.content.get(current.payload_ref)?.question;
           if (bytes === undefined || digest(bytes) !== current.payload_digest) throw new HubProtocolError("uncertain");
-          const ask = validated(roomAskSchema, JSON.parse(bytes));
+          const ask: HubRoomAsk = validated(roomAskBaseSchema, JSON.parse(bytes));
           if (ask.contextState && (!link.features.has(HUB_ROOM_CONTEXT_CAPABILITY)
             || new RoomContextCursor(db).generation(d.exposure_id,JSON.stringify([d.fleet_id,d.owner]),link.linkEpoch)!==ask.contextState.generation)) return null;
           if(ask.brief&&!link.features.has(HUB_ROOM_BRIEF_CAPABILITY))delete ask.brief;
@@ -412,22 +447,23 @@ export class HubRoomAgents {
               destinationFleetId:fleetId,messageId:ask.messageId,roomId:ask.roomId,exposureId:ask.exposureId,exposureRevision:d.exposure_revision,linkEpoch:link.linkEpoch,
               subject,contentDigest:roomAskIdentityDigest(ask),issuedAt:now,expiresAt:Math.min(now+ROOM_ASKER_FRESH_MS,retainedUntil),retainedUntil,nonce:randomUUID().replaceAll("-","")+randomUUID().replaceAll("-","")});}
           }
+          if (link.features.has(HUB_ROOM_FILE_COUNT_CAPABILITY) && ask.context.length && this.core.deps.attachments) {
+            ask.context = this.contextFileCounts(db, current, ask);
+          }
           return ask;
         }, permit);
         if (!payload || !link.current()) continue;
         // Persist dispatch intent before the socket write: a fast member answer may arrive before send() settles.
         this.core.atomic(db => {
           if (!this.valid(db, d) || !this.sourcePublished(db, d) || this.core.now() >= d.expires_at) throw new HubProtocolError("stale");
-          db.prepare("UPDATE hub_room_deliveries SET state='sent',sent_epoch=?,last_sent_at=? WHERE id=? AND state IN ('queued','sent')").run(link.linkEpoch, this.core.now(), d.id);
-          db.prepare("UPDATE hub_room_posts SET stage='working' WHERE id=? AND stage='queued'").run(d.reply_id);
+          if (!settleDelivery(db, d.id, { kind: "dispatch", epoch: link.linkEpoch, at: this.core.now() })) throw new HubProtocolError("stale");
         }, permit);
         try {
           permit.assertCurrent();
           await transport.send(fleetId, { v: 1, type: "room.ask", requestId: d.id, linkEpoch: link.linkEpoch, payload });
         } catch {
           if (this.live()) this.core.atomic(db => {
-            db.prepare("UPDATE hub_room_deliveries SET state='queued',sent_epoch=0,last_sent_at=0 WHERE id=? AND state='sent' AND sent_epoch=? AND answer_id IS NULL").run(d.id, link.linkEpoch);
-            db.prepare("UPDATE hub_room_posts SET stage='queued' WHERE id=? AND stage='working' AND EXISTS(SELECT 1 FROM hub_room_deliveries WHERE id=? AND state='queued')").run(d.reply_id, d.id);
+            settleDelivery(db, d.id, { kind: "retry", epoch: link.linkEpoch });
           });
         }
         if (!this.live()) return false;
@@ -452,9 +488,7 @@ export class HubRoomAgents {
       if (!e || exposureOf(e).state !== "published" || !this.sourcePublished(db, now)) throw new HubProtocolError("revoked");
       const value = apply(db);
       if (!already) {
-        db.prepare("UPDATE hub_room_deliveries SET state='answered',reason_code='acknowledged-by-reaction',answered_at=COALESCE(answered_at,?) WHERE id=?").run(this.core.now(), now.id);
-        // Settle the retained placeholder like a text answer; projection marks its reaction-only completion.
-        db.prepare("UPDATE hub_room_posts SET stage='answered' WHERE id=?").run(now.reply_id);
+        settleDelivery(db, now.id, { kind: "reaction", at: this.core.now() });
         this.core.audit(tx, { requestId: now.id, actor: { kind: "person", person: link.owner }, action: "room.react-ack", result: "completed", roomId: now.room_id, messageId: now.parent_id, exposureId: now.exposure_id, fleetId: link.fleetId });
       }
       return value;
@@ -483,8 +517,7 @@ export class HubRoomAgents {
         const now=db.prepare("SELECT * FROM hub_room_deliveries WHERE id=?").get(d.id) as Delivery;
         if(!link.current())throw new HubProtocolError("stale");
         if(now.answer_id||!pending(now)||!this.valid(db,now)||this.core.now()>=now.expires_at||now.reason_code==="finished-without-answer")return;
-        db.prepare("UPDATE hub_room_deliveries SET reason_code='finished-without-answer' WHERE id=?").run(d.id);
-        db.prepare("UPDATE hub_room_posts SET stage='not-answered' WHERE id=?").run(d.reply_id);
+        settleDelivery(db, d.id, { kind: "missing" });
         this.core.audit(tx,{requestId:body.answerId,actor:{kind:"person",person:link.owner},action:"room.answer-missing",result:"completed",roomId:d.room_id,messageId:d.reply_id,exposureId:d.exposure_id,fleetId:link.fleetId,reasonCode:"finished-without-answer"});
       },permit);this.update(d);return ack();
     }
@@ -499,8 +532,7 @@ export class HubRoomAgents {
         if (!link.current()) throw new HubProtocolError("stale");
         const current = db.prepare("SELECT * FROM hub_room_deliveries WHERE id=?").get(d.id) as Delivery;
         if (current.answer_id && (current.answer_id !== body.answerId || current.answer_digest !== hash)) throw new HubProtocolError("conflict");
-        db.prepare("UPDATE hub_room_deliveries SET state='retired',answer_id=?,answer_digest=? WHERE id=?").run(body.answerId, hash, d.id);
-        db.prepare("UPDATE hub_room_posts SET stage='not-answered' WHERE id=?").run(d.reply_id);
+        settleDelivery(db, d.id, { kind: "discard", answerId: body.answerId, digest: hash });
       });
       this.update(d); return ack();
     }
@@ -514,18 +546,17 @@ export class HubRoomAgents {
       if ((pending(current) || reactionAnswered(current)) && this.valid(db, current) && e && (exposureOf(e).state !== "published" || !this.sourcePublished(db, current))) throw new HubProtocolError("unavailable");
       const disclose = (pending(current) || reactionAnswered(current)) && this.valid(db, current) && this.core.now() < current.expires_at && !!e && exposureOf(e).state === "published";
       if (reactionAnswered(current) && !disclose) throw new HubProtocolError("not-found");
-      db.prepare("UPDATE hub_room_deliveries SET reason_code=CASE WHEN ? THEN NULL ELSE reason_code END,state=?,answer_id=?,answer_digest=?,answered_at=CASE WHEN ? THEN COALESCE(answered_at,?) ELSE answered_at END WHERE id=?").run(disclose?1:0,disclose ? "answered" : "retired", body.answerId, hash, disclose ? 1 : 0, this.core.now(), d.id);
       if (disclose) {
-        const seq = (db.prepare("SELECT MAX(sequence) AS n FROM hub_room_posts WHERE room_id=?").get(d.room_id) as { n: number }).n + 1;
         const answerRef = this.core.deps.content.put(tx, { question: body.text });
-        db.prepare("UPDATE hub_room_posts SET content_ref=?,stage='answered',sequence=?,created_at=? WHERE id=?").run(answerRef, seq, this.core.now(), d.reply_id);
+        settleDelivery(db, d.id, { kind: "answer", answerId: body.answerId, digest: hash,
+          answer: { ref: answerRef, at: this.core.now() } });
         // M-3125: the answer's staged files bind to its post in this same audited transaction (a refusal undoes the answer).
         if (body.attachments) { const store = this.core.deps.attachments; if (!store) throw new HubProtocolError("incompatible");
           store.bindAnswer(db, body.attachments, d.reply_id, d.room_id, link.fleetId); }
         this.core.audit(tx, { requestId: d.id, actor: { kind: "person", person: link.owner }, action: "room.answer", result: "completed", roomId: d.room_id, messageId: d.reply_id, exposureId: d.exposure_id, fleetId: link.fleetId, contentRef: answerRef });
         if (body.buttons) this.onAnswerButtons?.(db, tx, current, body.buttons);
         this.onAgentMessage(db, tx, db.prepare("SELECT * FROM hub_room_posts WHERE id=?").get(d.reply_id) as RoomPostRow);
-      } else db.prepare("UPDATE hub_room_posts SET stage='not-answered' WHERE id=?").run(d.reply_id);
+      } else settleDelivery(db, d.id, { kind: "discard", answerId: body.answerId, digest: hash });
     }, permit);
     this.update(d); this.committed(d.reply_id); this.wake(); return ack();
   }
@@ -558,14 +589,11 @@ export class HubRoomAgents {
         if(!pending(d)){if("text" in outcome)throw new HubProtocolError("revoked");return;}
         const success="text" in outcome,now=this.core.now();
         if(success&&(!this.valid(db,d)||!this.sourcePublished(db,d)||now>=d.expires_at))throw new HubProtocolError("revoked");
-        db.prepare("UPDATE hub_room_deliveries SET state=?,answer_id=?,answered_at=CASE WHEN ? THEN COALESCE(answered_at,?) ELSE answered_at END WHERE id=?")
-          .run(success?"answered":"expired",success?job.id:null,success?1:0,now,d.id);
-        let ref:string|undefined;
-        if(success){
-          ref=this.core.deps.content.put(tx,{question:outcome.text});
-          const seq=(db.prepare("SELECT COALESCE(MAX(sequence),0)+1 n FROM hub_room_posts WHERE room_id=?").get(d.room_id) as {n:number}).n;
-          db.prepare("UPDATE hub_room_posts SET content_ref=?,stage='answered',sequence=?,created_at=? WHERE id=?").run(ref,seq,now,d.reply_id);
-        }else db.prepare("UPDATE hub_room_posts SET stage='not-answered' WHERE id=?").run(d.reply_id);
+        let ref: string | undefined;
+        if (success) {
+          ref = this.core.deps.content.put(tx, { question: outcome.text });
+          settleDelivery(db, d.id, { kind: "answer", answerId: job.id, digest: null, answer: { ref, at: now } });
+        } else settleDelivery(db, d.id, { kind: "expired", reason: d.reason_code ?? null });
         this.core.audit(tx,{requestId:job.id,actor:{kind:"person",person:personFromString(job.owner)},action:"personal.room-answer",result:success?"completed":"held",
           roomId:d.room_id,messageId:d.reply_id,exposureId:d.exposure_id,...(ref?{contentRef:ref}:{}),...(success?{}:{reasonCode:outcome.reason})});
         // Personal answers deliberately never enter onAgentMessage: they cannot start another agent ask.

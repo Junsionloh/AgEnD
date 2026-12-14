@@ -58,13 +58,23 @@ export const ReplyArgs = z.object({
     .describe("Up to 3 sticker ids from list_stickers; never write them in the text"),
   buttons: ReplyButtonsArg,
   poll: ReplyPollArg,
-  secret_request: z.object({ name: z.string().describe("File name"), for: z.string().describe("Their header: name@dc#ID, name@tg#ID or name@web#ID") }).optional()
-    .describe("Ask them for a secret in a private form; it is saved to .agend-secrets/<name> and you get the path. Not with buttons or a poll."),
+  secret_request: z.object({ name: z.string(), for: z.string().describe("name@dc#ID, name@tg#ID or name@web#ID"),
+    purpose: z.string().min(1).max(300).optional(), expects: z.array(z.string().min(1).max(64)).max(12).optional(),
+    level: z.literal("secret").optional(),
+    reason: z.string().min(1).max(300).optional() }).optional()
+    .describe("Web form. level suggests read access and needs reason. No buttons or poll."),
 });
 
 // #1823: early close of one of the caller's polls.
 export const ClosePollArgs = z.object({
   poll_id: z.string().regex(/^[0-9a-f]{32}$/).describe("The poll_id the reply that opened the poll returned."),
+});
+
+// M-4350 PR 2: an agent proposes a sub-topic; only a person's Start click opens it (sub-topic-chats.md §4).
+export const ProposeSubTopicArgs = z.object({
+  title: z.string().min(1).max(100).describe("The sub-topic's title."),
+  brief: z.string().max(4000).optional().describe("What it is for."),
+  summary: z.string().min(1).max(16384).describe("Your summary of what the child needs to know: it starts from this, not from your chat."),
 });
 
 export const ReactArgs = z.object({
@@ -514,7 +524,7 @@ export const GetCacheReportArgs = z.object({
 
 /** #2122: tokens, requests, delivered messages and their API-equivalent at list price, read-only. */
 export const GetUsageReportArgs = z.object({
-  detail: z.boolean().optional().describe("Include speed stats and the full per-row basis metadata. Default: basis once, no speed stats."),
+  detail: z.boolean().optional().describe("Default rows and totals include key, total, cacheRead, output, requests and amount. Use detail:true for lists, flags, pricing coverage, token breakdowns, messages, speed and per-row basis."),
   range: z.enum(["today", "7d", "month", "all", "custom"]).optional().describe("The days to sum, in the fleet's timezone. Default: 7d. custom needs from and to."),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("custom: the first day, YYYY-MM-DD."),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("custom: the last day, YYYY-MM-DD."),
@@ -581,6 +591,8 @@ export const DeleteInstanceArgs = z.strictObject({
       + "On Discord the topic is a text channel: deleting it deletes its message history. The General topic and a "
       + "topic another agent uses are never deleted. The result's topic_deleted is true only when the platform "
       + "confirmed it; otherwise topic_reason says why the topic stayed (the agent is deleted either way)."),
+  discard_changes: z.boolean().optional()
+    .describe("Discard uncommitted worktree changes (branch and commits stay). Without it, such a delete is refused."),
 });
 
 export const ReplaceInstanceArgs = z.object({
@@ -627,6 +639,7 @@ export const CreateInstanceArgs = z.object({
   workflow: z.string().optional().describe(
     "Workflow template. 'builtin' (default), 'false' to disable, or custom text.",
   ),
+  reports_to: z.string().min(1).nullable().optional().describe("Org-chart parent instance; not for runtime windows. Default: you (General: none); null: none."),
 }).passthrough();
 
 /**
@@ -820,6 +833,7 @@ export const DeployTemplateArgs = z.object({
   branch: z.string().optional().describe(
     "Git branch — each instance gets its own worktree branched from this.",
   ),
+  reports_to: z.string().min(1).nullable().optional().describe("Org-chart parent of each agent. Default: you (General: none); null: none."),
 });
 
 export const TeardownDeploymentArgs = z.object({

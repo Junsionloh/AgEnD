@@ -24,6 +24,8 @@ AgEnD 只偵測並顯示切換；絕不會因此去改模型或政策。在重�
 
 一個 agent 就是一個 instance：一個 daemon 駕駛一個 CLI、跑在各自的 tmux 窗格裡，有各自的對話紀錄、topic 或房間、工具組。`instance` 是設定與執行時期的用詞（`fleet.yaml` 的 `instances`）；`agent` 是日常用詞。
 
+每個 instance 可用 `instances.<name>.reports_to` 設定一位直屬上級。General 保持在根節點。組織圖、自訂排序的側欄和 Office 會顯示這項關係。Team 成員、訊息路由與工具權限各有自己的設定。用 `create_instance` 或 `deploy_template` 建立的 Agent，預設以建立它的 Agent 為上級（General 建立的除外），除非呼叫時指定另一個 `reports_to` 或 `null`。
+
 - 能做什麼：在工具組範圍內聊天、呼叫 MCP 工具；用 `send_to_instance`、`delegate_task`、`report_result` 與其他 instance 傳訊。
 - 不能做什麼：不能超出自己的工具組；除了透過 fleet 工具，不能碰其他 instance 的狀態（同一 OS 使用者下的行程彼此並不隔離——見 `docs/design/coordinator-tool-perms.zh-TW.md`）。
 - 程式碼：`src/daemon.ts`、`src/instance-lifecycle.ts`。
@@ -131,7 +133,7 @@ AgEnD 電腦上的那個人。在純網頁艦隊裡，就是在這台電腦上�
 - `general`：General 的管理員 profile——beta.8 起是 worker 加全部 orchestration 動詞（fleet decision 9e3bea6c）；beta.8 之前只有 `create/start/restart/wake_instance`——以及使用者的網頁設定。
 - `worker`：預設值。負責做事，走得完「委派→做事→回報」。
 - `standard`：讀取範圍廣，也有自己的排程與主題，但沒有 `delegate_task`、`request_information`——走不完「委派→做事→回報」。它有 `report_result`，所以能回答 Hub 提問（M-4114）。
-- `minimal`：窄小的發送者——回覆、轉交、查送達、讀決議、下載附件、看 emoji／貼圖列表，以及回答 Hub 提問（`report_result`）。它沒有 Hub 政策工具：分享出去的 `minimal` agent 第一個 Hub 提問在等分享政策時，由擁有者在「需要你」裡選。
+- `minimal`：窄小的發送者——回覆、轉交、查送達、讀決議、下載附件、看 emoji／貼圖列表，以及回答 Hub 提問（`report_result`）。它沒有 Hub 政策工具：分享出去的 `minimal` agent 第一個 Hub 提問在等分享原則時，由擁有者在「需要你」裡選。
 - 每種工具組都能回答 Hub 提問：`src/tool-permissions.ts` 的 `HUB_ANSWER_TOOLS` 在每一種裡面。
 - 程式碼：`src/tool-permissions.ts:30-155`。
 - 相關決議與議題：#804。
@@ -219,7 +221,7 @@ AgEnD 也會在 Claude Code 或 Codex 的 Agent 交給 shell 工具的指令執�
 
 ## 用量工具
 
-`get_usage`（或 `agend-agent usage`）預設是精簡的帳號列：方案、用量百分比與相對重置時間、廠商回報的綁定區間、快取／過期提示，以及 Codex 的重置票券／點數。沒有綁定證據就不猜。用 `detail: true`（CLI `--detail`）拿包含容量與在地化 metadata 的完整 JSON；平常不要拿。共用容量的註腳只寫一次。`get_usage_report` 開頭保留一次 API-equivalent 基準，預設不附速度數字；`detail: true` 回到完整舊格式。金額一律是 API-equivalent，不是真的花掉的錢。兩種模式都保留呼叫者範圍與 estimated／not-priced 標記。網頁用量與 `/usage` 不變。
+`get_usage`（或 `agend-agent usage`）預設是精簡的帳號列：方案、用量百分比與相對重置時間、廠商回報的綁定區間、快取／過期提示，以及 Codex 的重置票券／點數。沒有綁定證據就不猜。用 `detail: true`（CLI `--detail`）拿包含容量與在地化資訊 的完整 JSON，平常不要拿。共用容量的註腳只寫一次。`get_usage_report` 的每列和總計預設只含 `key`、`total`、`cacheRead`、`output`、`requests` 和 `amount`。金額是 API 等值。用 `detail: true` 查看實例、模型、帳號和後端清單、速度及標記。說明估算或計價範圍前請先確認標記。兩種模式的讀取權限相同。網頁用量與 `/usage` 不變。
 
 管理員的 `/status` 表列出 instance、backend、帳號設定檔、模型、上下文、effort 與執行狀態，沒有費用欄。用量報告保留它的金額。
 
