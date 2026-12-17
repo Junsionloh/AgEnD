@@ -297,11 +297,11 @@ describe("the adapter against the fake agent", () => {
   it("starts under a release outside a verified range, with one warning in the log and no refusal; one inside every range logs none", async () => {
     const warned: string[] = [];
     const log = { info() {}, error() {}, warn: (_o: object, m?: string) => { warned.push(m ?? ""); } };
-    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.30" }), logger: log });
+    const newer = adapterFor(fakeProfile(), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.33" }), logger: log });
     await newer.adapter.start();
-    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.30", false, "running"]);
-    expect(newer.adapter.unverifiedBehaviours()).toEqual(["ownTool", "interject", "cancelAfterLoad"]);
-    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.30 is an unverified version for ownTool .*interject .*cancelAfterLoad .*: starting anyway/)]);
+    expect([newer.adapter.agentVersion, newer.adapter.versionVerified, newer.adapter.health().process]).toEqual(["1.5.33", false, "running"]);
+    expect(newer.adapter.unverifiedBehaviours()).toEqual(["ownTool", "interject", "cancelAfterLoad", "asksPermission"]);
+    expect(warned.filter((m) => /unverified version/.test(m))).toEqual([expect.stringMatching(/agy 1\.5\.33 is an unverified version for ownTool .*interject .*cancelAfterLoad .*asksPermission .*: starting anyway/)]);
     warned.length = 0;
     // A profile whose every range holds this release: verified, nothing logged.
     const checked = adapterFor(fakeProfile({ verified: { interject: { from: "1.5.9", through: "1.5.9", fixtures: [] } } }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: "1.5.9" }), logger: log });
@@ -309,17 +309,6 @@ describe("the adapter against the fake agent", () => {
     expect([checked.adapter.versionVerified, checked.adapter.unverifiedBehaviours(), warned.filter((m) => /unverified version/.test(m))]).toEqual([true, [], []]);
   });
 
-  it("adds to a running turn only on a release verified for it: any other (newer, older) neither interjects nor is asked to", async () => {
-    for (const [version, expected] of [["1.5.24", true], ["1.5.30", false], ["1.5.9", false]] as const) {
-      const a = adapterFor(fakeProfile({ minVersion: "1.0.0" }), { env: fakeEnv(tmp(), { FAKE_ACP_VERSION: version, FAKE_ACP_CONCURRENT: "fold" }) });
-      await a.adapter.start();
-      const turn = a.adapter.prompt("work #slow");
-      await new Promise((r) => setTimeout(r, 300));
-      expect([version, a.adapter.canInterject, await a.adapter.interject("more") !== false]).toEqual([version, expected, expected]);
-      await a.adapter.cancel();
-      await turn.catch(() => undefined);
-    }
-  });
 
   it("puts the instructions in front of the first prompt of a new session only", async () => {
     const state = tmp();

@@ -1,7 +1,7 @@
 import { UnsupportedCliError, type CliBackend } from "../backend/types.js";
 import { bindAdapter } from "./registry.js";
 import { TmuxAdapter, tmuxCapabilities } from "./tmux-adapter.js";
-import { cliAdapterProblem } from "./config.js";
+import { acpAccountProblem, cliAdapterProblem } from "./config.js";
 import { acpProfileFor } from "./acp/profiles.js";
 import type { AcpAdapter } from "./acp/acp-adapter.js";
 import type { AdapterCapabilities, TmuxRunner } from "./types.js";
@@ -26,8 +26,8 @@ export class UnsupportedAdapterError extends UnsupportedCliError {
 }
 
 /** The refusal for an instance whose configured `cli_adapter` is not supported for its backend, or null when it can start. */
-export function adapterRefusal(name: string, backendName: string, config: { cli_adapter?: unknown }): UnsupportedAdapterError | null {
-  const problem = cliAdapterProblem(config.cli_adapter, backendName);
+export function adapterRefusal(name: string, backendName: string, config: { cli_adapter?: unknown; backend_options?: unknown }): UnsupportedAdapterError | null {
+  const problem = cliAdapterProblem(config.cli_adapter, backendName) ?? acpAccountProblem(config, backendName);
   return problem ? new UnsupportedAdapterError(`instances.${name}.cli_adapter: ${problem}`) : null;
 }
 

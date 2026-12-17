@@ -29,6 +29,9 @@ import { hroom, styleName } from "./hub-room-strings.js";
 import { hc } from "./hub-chat-strings.js";
 import {ha} from "./hub-ai-apps-strings.js";
 import { RoomComposer } from "./hub-room-composer.js";
+// M-4523: a namespace, so the page still links against an older composer a tab kept (Prism #4676: named imports are
+// only RoomComposer); a new export is called only where it is there.
+import * as roomComposer from "./hub-room-composer.js";
 import { hpo } from "./hub-popout.js";
 import { holdFiles } from "/assets/page-reload.js";
 // M-4396: the room outboxes' holds, through the namespace — a tab that kept an older page-reload.js still links.
@@ -45,6 +48,8 @@ import { directStatus, workingLine } from "./hub-room-working.js";
 import { roomSource, mountSourceAuthor } from "./hub-room-source.js";
 import { countsLine } from "./hub-room-list.js";
 import { DropOverlay, MAX_FILES, PendingFiles, hf, hubFileAttachment, pageCarriesFiles, putBackText, roomTakesFiles, uploadChosen, useFileDrop } from "./hub-attachments.js";
+// M-4524: abortUpload through the namespace — a tab that kept an older hub-attachments.js still links.
+import * as hubAttachments from "./hub-attachments.js";
 import { LightboxHost, openLightbox } from "/assets/image-lightbox.js";
 import { ROOM_PINS_MAX, RoomPinsButton, RoomPinsDialog } from "./hub-room-pins.js";
 import { RoomOffice } from "./hub-room-office.js";
@@ -59,11 +64,16 @@ register("hubPolicyReleased", { en: { line: "The owner set a sharing policy. Wai
 register("hubWithdraw", {
   en: { line: "Withdrawn by the person who asked", prog: "Withdrawn {0}", reason: "The person who asked withdrew this question",
     lineMine: "You withdrew this question", reasonMine: "Withdrawn",
-    refused: "This question can't be withdrawn anymore.", failed: "Couldn't withdraw the question. Try again." },
+    refused: "This question can't be withdrawn anymore.", failed: "Couldn't withdraw the question. Try again.",
+    menu: "Withdraw this question" },
   "zh-TW": { line: "提問的人已撤回", prog: "已撤回 {0}", reason: "提問的人撤回了這個問題",
     lineMine: "你已撤回這個問題", reasonMine: "已撤回",
-    refused: "這個問題已經無法撤回。", failed: "無法撤回這個問題，請再試一次。" },
+    refused: "這個問題已經無法撤回。", failed: "無法撤回這個問題，請再試一次。",
+    menu: "撤回這個問題" },
 });
+// M-4523 (M-4431 item 7): a failed bubble's Delete, said with its Undo for UNDO_MS.
+register("hubBubbleDelete", { en: { deleted: "Deleted", undo: "Undo" }, "zh-TW": { deleted: "已刪除", undo: "復原" } });
+const UNDO_MS = 8000;
 register("hubRoomAnnotate", { en: { quote: "Quote in this room" }, "zh-TW": { quote: "引用到這個房間" } });
 
 register("hubDirectPosts",{en:{mute:"Mute this agent’s own messages",muted:"{0}’s own messages are off.",mutedNotice:"{0}’s own messages are off; your questions still get answers.",unmuted:"This agent can send you messages again.",failed:"Could not change this preference. Please try again."},"zh-TW":{mute:"關閉這個 Agent 主動發來的訊息",muted:"已關閉 {0} 主動發來的訊息。",mutedNotice:"已關閉 {0} 主動發來的訊息；你問的問題仍會回答。",unmuted:"這個 Agent 現在可以再次主動發來訊息。",failed:"無法變更這項設定，請再試一次。"}});
@@ -211,10 +221,28 @@ function nextAfterMine(m, messages, meId) {
   const active = (p) => (p.receiptStage === "delivered" || p.receiptStage === "consumed") && p.stage !== "not-answered";
   return messages.some((p, i) => i < at && p && !p.answerTo && p.author?.kind === "person" && !p.author.via && p.author.id === meId && active(p) && rowOf(p)?.stage === "working");
 }
-/** When the server has not yet named failed/blocked, a stored `not-answered` child is failed. */
+/** M-4522: an answer that ended because its asker withdrew the question (an agent's or the assistant's; no text). */
+function withdrawnAnswer(m) {
+  return !!m && !!m.answerTo && m.author?.kind !== "person" && !m.text && m.stage === "not-answered" && m.reasonCode === "asker-withdrawn";
+}
+/**
+ * When the server has not yet named failed/blocked, a stored `not-answered` child is failed.
+ * M-4522 (Prism #5297): answers this page already holds as withdrawn (a withdraw here, before the Hub's next event for the
+ * question) count as withdrawn: taken from the open ones (working, then later), never from settled ones; worked out on
+ * every draw, so a page read that brings the question's older counts is reconciled the same way.
+ */
 function askOf(m, messages) {
-  const ask = m && m.ask;
+  let ask = m && m.ask;
   if (!ask) return ask;
+  const ended = messages.filter((x) => x && x.answerTo === m.id && withdrawnAnswer(x)).length;
+  if (ended > count(ask.withdrawn)) {
+    let extra = ended - count(ask.withdrawn);
+    const fromWorking = Math.min(extra, count(ask.working)); extra -= fromWorking;
+    const fromLater = Math.min(extra, count(ask.later));
+    const withdrawn = count(ask.withdrawn) + fromWorking + fromLater;
+    ask = { ...ask, working: count(ask.working) - fromWorking, later: count(ask.later) - fromLater, withdrawn,
+      ...(ask.total === 1 && withdrawn === 1 ? { reason: "withdrawn" } : {}) };
+  }
   if (Number.isSafeInteger(ask.failed) || Number.isSafeInteger(ask.blocked) || Number.isSafeInteger(ask.withdrawn)) return ask;
   const notAns = messages.filter((x) => x.answerTo === m.id && x.stage === "not-answered").length;
   return notAns ? { ...ask, failed: notAns } : ask;
@@ -265,7 +293,7 @@ export function toThreadMessages(messages, { meId, ids, direct = false, expanded
   const out = [], byId = new Map(messages.map((m) => [m.id, m]));
   // Each question's answers that have text, in arrival order: past ANSWERS_SHOWN they wait behind one 「展開其餘 N 則」.
   const answersOf = new Map();
-  const drawn = (m) => !!m.text || (Array.isArray(m.files) && m.files.length > 0) || m.stage === "not-answered";   // its text or files (M-3125), or that none came (Ridge)
+  const drawn = (m) => !withdrawnAnswer(m) && (!!m.text || (Array.isArray(m.files) && m.files.length > 0) || m.stage === "not-answered");   // its text or files (M-3125), or that none came (Ridge); M-4522: never a withdrawn one (not drawn)
   for (const m of messages) if (m && m.answerTo && drawn(m)) answersOf.set(m.answerTo, [...(answersOf.get(m.answerTo) || []), m.id]);
   const num = (id) => { if (!ids.has(id)) ids.set(id, ids.size * 2 + 2); return ids.get(id); };
   for (const m of ordered) {
@@ -279,6 +307,10 @@ export function toThreadMessages(messages, { meId, ids, direct = false, expanded
     }
     // An answer still to come (queued, or being worked on: the working bar says who) is never an empty bubble.
     if (m.answerTo && !m.text && (m.stage === "queued" || m.stage === "working")) continue;
+    // M-4522 (Lumen #6): an answer that ended because its question was withdrawn is not a message of the agent's — the
+    // question says it, once (its ⊘ and the one line under it, below), never an agent-style card quoting it again. Before
+    // the fold (Prism #5297): it is not among the answers counted, shown or folded either.
+    if (withdrawnAnswer(m)) continue;
     // A question with FOLD_FROM answers or more shows its first ANSWERS_SHOWN; the rest wait behind one link right under the
     // last one shown (until it is opened). Fewer than FOLD_FROM: every answer shows.
     let foldAfter = null, lastShown = false;
@@ -351,7 +383,15 @@ export function toThreadMessages(messages, { meId, ids, direct = false, expanded
     // Spec §10: once an @所有 Agent has answers, under the last one shown, 「請房間助理整理」 (it sends 「@房間助理 整理上面的回答」).
     if (summarise && lastShown && byId.get(m.answerTo)?.mentions?.includes("all"))
       out.push({ boot: BOOT, id: num(`summarise:${m.answerTo}`), role: "status", sender: "", text: "", bare: true, action: { label: hroom("askSummarise"), arg: `summarise:${m.answerTo}` } });
-    const line = policyLine || deliveredLine || state?.line, why = !line && mine && !(neutralNoReply&&messages.some(x=>x.answerTo===m.id&&x.reasonCode==="finished-without-answer")) ? askReason(state?.reason, true) : "";
+    // M-4522 (Lumen #6): a question withdrawn (its only answer ended so) says it in one line — the asker's 「你已撤回這個問題」,
+    // everyone else's 「提問的人已撤回」 — unless a 1:1's own withdrawn line (above) already said it.
+    // Its answers' own end counts too: right after a withdraw here, before the Hub's next read brings the question's `ask`.
+    const answersWithdrawn = kind === "person" && messages.some((x) => x && x.answerTo === m.id && withdrawnAnswer(x));
+    const withdrawnLine = (state?.reason === "withdrawn" || (answersWithdrawn && !state?.line))
+      && !(kind === "person" && m.stage === "not-answered" && m.reasonCode === "asker-withdrawn")
+      ? t(mine ? "hubWithdraw.lineMine" : "hubWithdraw.line") : "";
+    const line = policyLine || deliveredLine || state?.line, why = !line && withdrawnLine ? withdrawnLine
+      : !line && mine && !(neutralNoReply&&messages.some(x=>x.answerTo===m.id&&x.reasonCode==="finished-without-answer")) ? askReason(state?.reason, true) : "";
     // Its status, not an event: under it, without a time of its own.
     if (line) out.push({ boot: BOOT, id: id + 1, role: "status", sender: "", text: line, progressOf: m.id, bare: true });
     else if (why) out.push({ boot: BOOT, id: id + 1, role: "status", sender: "", text: why, progressOf: m.id, bare: true, wrap: state?.reason === "share-needs-reshare" });
@@ -767,9 +807,10 @@ export function createRoomStore(roomId, { client, meId = "", pinsOn = false, out
      * M-4399: my newest question that still has an open answer (queued or being worked on), as the composer's Withdraw
      * offers it; null when none. Mine: a person's own words (not an app's on my behalf), not one still being sent.
      */
-    myOpenQuestion() {
-      if (closedNow()) return null;
-      const me = st.detail?.me?.id || meId, direct = agentDirect();
+    /** M-4522: every question of mine that can still be withdrawn, newest first (myOpenQuestion is the first). */
+    openQuestions() {
+      if (closedNow()) return [];
+      const me = st.detail?.me?.id || meId, direct = agentDirect(), out = [];
       const pending = new Set(this.pendingAnswers().map((x) => x.answerTo));
       // One pass, newest first, over both ways a question of mine shows it is open: an answer row still queued or being
       // worked on; or (a 1:1 with an agent) the question itself still working with no answer row yet — one that came in
@@ -777,13 +818,13 @@ export function createRoomStore(roomId, { client, meId = "", pinsOn = false, out
       for (let i = st.messages.length - 1; i >= 0; i--) {
         const q = st.messages[i];
         if (!q || q.answerTo || q.removed || q.id.startsWith("local:") || q.author?.kind !== "person" || q.author.via || q.author.id !== me) continue;
-        if (pending.has(q.id)) return q.id;
-        if (direct && q.receiptStage === "uncertain" && q.stage === "not-answered"
-          && !st.messages.some((x) => x.id === `${q.id}:answer` && !x.removed)) return q.id;
-        if (direct && q.stage === "working" && !st.messages.some((x) => x.id === `${q.id}:answer`)) return q.id;
+        if (pending.has(q.id)
+          || (direct && q.receiptStage === "uncertain" && q.stage === "not-answered" && !st.messages.some((x) => x.id === `${q.id}:answer` && !x.removed))
+          || (direct && q.stage === "working" && !st.messages.some((x) => x.id === `${q.id}:answer`))) out.push(q.id);
       }
-      return null;
+      return out;
     },
+    myOpenQuestion() { return this.openQuestions()[0] ?? null; },
     /** M-4399: withdraw my open question; its open answers end as withdrawn here at once (the stream brings the same). */
     async withdraw(messageId) {
       if (typeof client.withdrawRoomQuestion !== "function") return { ok: false, code: "closed" };
@@ -902,7 +943,11 @@ let outboxEpoch = 0;
 const freeOutFiles = (e) => { for (const f of e?.files || []) if (f.preview) { try { globalThis.URL?.revokeObjectURL?.(f.preview); } catch { /* gone */ } } };
 export function forgetHubOutbox() {
   outboxEpoch++;
-  for (const o of outboxes.values()) o.drop();
+  for (const o of outboxes.values()) {
+    for (const f of o.fileDraft.current) abortFileUploads(f.key);
+    for (const e of o.list()) for (const f of e.files || []) abortFileUploads(f.key);
+    o.drop();
+  }
 }
 /**
  * M-4396 (the leader on #5159, after #5160): what an outbox holds keeps the page from reloading quietly, and makes Reload
@@ -918,13 +963,15 @@ function outboxHolds(holds, list) {
       .map((e) => ({ id: e.clientId, files: (e.files || []).map((f) => `out:${e.clientId}:${f.key}`) })));
   } catch { /* the page's reload check is never a reason a send fails */ }
 }
-function makeOutbox() {
-  // Keep a collapsed pane's unsent files in memory under the same room and
-  // session key as its outbox. Late upload patches follow the draft across mounts.
+function makeOutbox(key = "") {
+  // Keep a room's unsent files in memory under the same room and session key as its outbox, for the page's life — with
+  // its draft's words (M-4523, M-4431 item 5: before, leaving the room dropped them). Late upload patches follow the
+  // draft across mounts. The draft store hears how many there are (the list's 「草稿」, and a reload's note).
   const fileDraft = { current: [], listener: null };
   const setFiles = (next) => {
     fileDraft.current = next;
     holdFiles(fileDraft, next);
+    roomComposer.noteHubDraftFiles?.(key, next.length);
     fileDraft.listener?.(next);
   };
   const subs = new Set(), holds = { send: {}, files: {}, words: {} };
@@ -940,13 +987,20 @@ function makeOutbox() {
     /** Admitted into the session's generation now: false only when it could not be (the caller keeps the words). */
     add(e) { if (gen !== outboxEpoch) { for (const x of list) freeOutFiles(x); list = []; turn = Promise.resolve(); gen = outboxEpoch; } list = [...list, { ...e, gen }]; notify(e); return true; },
     patch(clientId, fn) { let hit = false; list = list.map((e) => (e.clientId === clientId ? (hit = true, fn(e)) : e)); if (hit) notify(); return hit; },
-    /** Out of the outbox (sent, stored, deleted, put back): its local previews go with it. */
-    retire(clientId, { quiet = false } = {}) {
+    /** Out of the outbox (sent, stored, deleted, put back): its local previews go with it (`keep`: the caller frees them). */
+    retire(clientId, { quiet = false, keep = false } = {}) {
       const e = list.find((x) => x.clientId === clientId);
       if (!e) return null;
-      freeOutFiles(e); list = list.filter((x) => x !== e);
+      if (!keep) freeOutFiles(e);
+      list = list.filter((x) => x !== e);
       if (!quiet) notify(); else outboxHolds(holds, list);
       return e;
+    },
+    /** M-4523: a deleted bubble back at `at` (Undo) — only in the session generation it was deleted in. */
+    restore(e, at) {
+      if (!e || e.gen !== gen || gen !== outboxEpoch || list.some((x) => x.clientId === e.clientId)) return false;
+      const i = Math.max(0, Math.min(at, list.length));
+      list = [...list.slice(0, i), e, ...list.slice(i)]; notify(); return true;
     },
     drop() { setFiles([]); for (const e of list) freeOutFiles(e); list = []; turn = Promise.resolve(); gen = outboxEpoch; notify(); },
     subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
@@ -970,7 +1024,9 @@ function makeOutbox() {
 export const hubOutboxTiming = { postMs: 60_000, stallMs: 90_000 };
 /** Tests only: the outboxes kept now, by their room key. */
 export function hubOutboxesForTests() { return outboxes; }
-function hubOutbox(key) { let o = outboxes.get(key); if (!o) { o = makeOutbox(); outboxes.set(key, o); } return o; }
+/** Carbon on #5287: a chat removed from the list (panel-hub.js removeChat) — its unsent files go (never a held reload). */
+export function forgetHubRoomFiles(key) { outboxes.get(key)?.setFiles([]); }
+function hubOutbox(key) { let o = outboxes.get(key); if (!o) { o = makeOutbox(key); outboxes.set(key, o); } return o; }
 const outImage = (f) => (/^image\//.test(String(f.mime || f.file?.type || "")) ? (f.preview || f.url) : undefined);
 /**
  * One file of a bubble moved on — only by the upload attempt that owns it now (Prism on #5159): an attempt the bubble
@@ -984,14 +1040,36 @@ function outPatchFileIn(box, key, fields, attempt) {
   box.patch(e.clientId, (x) => ({ ...x, files: x.files.map((f) => (f.key === key && (f.attempt || 0) === attempt ? (() => { const y = { ...f, ...next }; return { ...y, url: outImage(y) }; })() : f)) }));
   return true;
 }
+const reuploadControllers = new Map();
+function abortFileUploads(key) {
+  hubAttachments.abortUpload?.(key);
+  const set = reuploadControllers.get(key);
+  if (!set) return;
+  reuploadControllers.delete(key);
+  for (const ac of set) { try { ac.abort(); } catch { /* already aborted */ } }
+}
 async function reuploadOut(box, client, roomId, f) {
   const was = f.attempt || 0, n = was + 1;
+  abortFileUploads(f.key);
   if (!f.file) { outPatchFileIn(box, f.key, { state: "failed", error: hf("failed", f.name, ""), attempt: n }, was); return; }
   if (!outPatchFileIn(box, f.key, { state: "uploading", loaded: 0, id: null, attempt: n }, was)) return;
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  if (ac) {
+    let set = reuploadControllers.get(f.key);
+    if (!set) { set = new Set(); reuploadControllers.set(f.key, set); }
+    set.add(ac);
+  }
   let r, last = 0;
   try {
-    r = await client.upload(roomId, f.file, { onProgress: (loaded, total) => { const at = Date.now(); if (at - last < 80 && loaded < total) return; last = at; outPatchFileIn(box, f.key, { loaded, total }, n); } });
-  } catch { r = { ok: false, status: 0, code: "unreachable" }; }
+    r = await client.upload(roomId, f.file, { onProgress: (loaded, total) => { const at = Date.now(); if (at - last < 80 && loaded < total) return; last = at; outPatchFileIn(box, f.key, { loaded, total }, n); }, ...(ac ? { signal: ac.signal } : {}) });
+  } catch { r = { ok: false, status: 0, code: ac?.signal.aborted ? "aborted" : "unreachable" }; }
+  finally {
+    if (ac) {
+      const set = reuploadControllers.get(f.key);
+      if (set) { set.delete(ac); if (!set.size) reuploadControllers.delete(f.key); }
+    }
+  }
+  if (ac?.signal.aborted) return;
   if (r && r.ok && r.file) outPatchFileIn(box, f.key, { state: "ready", id: r.file.id, name: r.file.name, size: r.file.size, mime: r.file.mime, url: r.file.url, loaded: r.file.size || f.size, total: r.file.size || f.size }, n);
   else outPatchFileIn(box, f.key, { state: "failed", error: hf("failed", f.name, "") }, n);
 }
@@ -1016,13 +1094,18 @@ async function deliverOut(box, client, roomId, clientId, ticket) {
       const now = e.files.map((f) => `${f.key}:${f.state}:${f.loaded || 0}`).join("|");
       if (now !== seen) { seen = now; movedAt = Date.now(); }
       else if (Date.now() - movedAt > hubOutboxTiming.stallMs) {
-        // An upload with no progress: its file fails (cut off), so the bubble does, and the room's queue goes on.
+        // An upload with no progress: abort its in-flight request(s) before marking failed so superseded attempts stop.
+        for (const f of e.files) if (f.state !== "done") abortFileUploads(f.key);
         const why = t("chat.uploadNoConnection");                // the Fleet chat's own words for a cut-off upload
         box.patch(clientId, (x) => ({ ...x, files: x.files.map((f) => (f.state === "done" ? f : { ...f, state: "failed", error: hf("failed", f.name, why), attempt: (f.attempt || 0) + 1 })) }));
         continue;
       }
       const bad = e.files.find((f) => f.state === "failed");
-      if (bad) { box.patch(clientId, (x) => ({ ...x, outgoing: { state: "failed", error: bad.error || hf("failed", bad.name, "") } })); return; }
+      if (bad) {
+        for (const f of e.files) if (f.state !== "done") abortFileUploads(f.key);
+        box.patch(clientId, (x) => ({ ...x, files: x.files.map((f) => (f.state === "uploading" ? { ...f, state: "waiting", loaded: 0 } : f)), outgoing: { state: "failed", error: bad.error || hf("failed", bad.name, "") } }));
+        return;
+      }
       if (!e.files.some((f) => f.state !== "done")) break;
       await new Promise((res) => setTimeout(res, 150));
     }
@@ -1111,7 +1194,7 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
       alive.current = false;
       if (filesRef.listener !== setFilesState) return;
       filesRef.listener = null;
-      if (collapse?.current !== roomId) setFiles([]);
+      // M-4523 (M-4431 item 5): the files stay with the room's draft when it is left (a session boundary drops them).
     };
   }, [filesRef, collapse, roomId]);
   const wide = useRailWide() && !pane?.split;
@@ -1142,16 +1225,22 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
   // M-4399: Withdraw my open question (the composer's Send turns into it; Esc too). One at a time; a refusal or a failure
   // says which (refused: answered meanwhile, or not mine; failed: the Hub did not answer — try again).
   const [withdrawing, setWithdrawing] = useState(false);
-  const withdrawQuestion = async () => {
-    const id = store.myOpenQuestion?.();
-    if (!id || withdrawing) return;
-    setWithdrawing(true);
+  // M-4522: `which` — the question the press was about (the status line's, a message's menu); none: my newest open one.
+  // Neon Review #5297: the message menu keeps the handler it was installed with (first render), so the in-flight guard is a
+  // ref (a second press, from any control, while one withdraw is out does nothing) and the menu calls the latest handler.
+  const withdrawInFlight = useRef(false), withdrawRef = useRef(null);
+  const withdrawQuestion = async (which) => {
+    const id = which || store.myOpenQuestion?.();
+    if (!id || withdrawInFlight.current) return;
+    withdrawInFlight.current = true; setWithdrawing(true);
     const r = await store.withdraw(id).catch(() => null);
+    withdrawInFlight.current = false;
     if (alive.current) setWithdrawing(false);
     if (r?.ok || r?.code === "closed") return;
     const refused = [403, 404, 409].includes(Number(r?.status)) || ["not-open", "denied", "not-found"].includes(r?.code);
     toast(t(refused ? "hubWithdraw.refused" : "hubWithdraw.failed"), false);
   };
+  withdrawRef.current = withdrawQuestion;
   // dev-claude2's room settings (hub-room-settings.js), opened from the header or the members panel.
   const [settings, setSettings] = useState(null);
   const [ownAgents, setOwnAgents] = useState(null);
@@ -1167,7 +1256,8 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
     const id = store.detail()?.me?.id || meId;
     if (!id) return;                      // M-4169: not before this visit's own read names me (the menu holds it disabled)
     const r = await m.leaveRoom(client, roomId, id);
-    if (r.ok) onLeft(); else setLeaveError(r.text);
+    // Carbon on #5287: left — the room's draft and its files go with it (nothing can send them now).
+    if (r.ok) { setFiles([]); roomComposer.clearHubDraft?.(draftKey); onLeft(); } else setLeaveError(r.text);
   };
   // M-4169: this visit's read, and nothing else; until it answers the list's row names the room and the page holds its
   // frame (`waiting`). Removed from the room, or refused it: none of the read is shown and the box is closed.
@@ -1178,6 +1268,8 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
   const waiting = !read && !gone && !store.closed();
   const readFailed = waiting && !!store.readError();
   const closed = gone || store.closed();
+  // Carbon on #5287: a room closed to me (archived, removed) can't send its files, and its box hides their chips: they go.
+  useEffect(() => { if (closed && filesRef.current.length) setFiles([]); }, [closed]);
   const room = detail?.room || listed || {}, group = room.kind === "group";
   // The purpose card: this visit's read; while it is out, the list's row as it is now (its purpose and my own role there).
   const card = detail ? { purpose: detail.room?.purpose, role: detail.me?.role } : waiting && listed?.kind === "group" ? { purpose: listed.purpose, role: listed.role } : null;
@@ -1237,7 +1329,16 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
   };
   const deliver = (clientId) => void deliverOut(outbox, client, roomId, clientId, outbox.queue());
   const retryOut = (clientId) => { const e = outTake(clientId); if (e?.outgoing.state === "failed") deliver(clientId); };
-  const deleteOut = (clientId) => { const e = outTake(clientId); if (e?.outgoing.state !== "failed") return; outbox.retire(clientId); };
+  // M-4523 (M-4431 item 7): Delete is said — 「已刪除」 with 「復原」, which puts the bubble back where it was (its files and
+  // key with it) while the toast stands; its local picture previews are freed only after that.
+  const deleteOut = (clientId) => {
+    const e = outTake(clientId); if (e?.outgoing.state !== "failed") return;
+    const at = outbox.list().indexOf(e);
+    outbox.retire(clientId, { keep: true });
+    let back = false;
+    setTimeout(() => { if (!back) freeOutFiles(e); }, UNDO_MS + 1000);
+    toast(t("hubBubbleDelete.deleted"), true, { duration: UNDO_MS, action: { label: t("hubBubbleDelete.undo"), onClick: () => { back = outbox.restore(e, at); if (!back) freeOutFiles(e); } } });
+  };
   /** A failed send back in the box: its words before what is typed there now, its mentions, its reply (if none is started), its files. */
   const putBackOut = (clientId) => {
     const e = outTake(clientId);
@@ -1256,9 +1357,17 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
     if (again.length) void uploadChosen(client, room.id || roomId, again, { current: () => filesRef.current, set: setFiles, ...follow });
     setTimeout(() => input.current?.focus(), 0);
   };
+  /** M-4524: cancel an uploading bubble — abort its in-flight upload(s) and drop the bubble before posting. */
+  const cancelOut = (clientId) => {
+    const e = outTake(clientId);
+    if (!e || e.bound || (e.outgoing.state !== "queued" && e.outgoing.state !== "sending")) return;
+    if (!e.files.some((f) => f.state !== "done")) return;
+    for (const f of e.files) abortFileUploads(f.key);
+    outbox.retire(clientId);
+  };
   // The thread keeps its options from its first render: its buttons reach this render's handlers through here.
   const retryRef = useRef(null);
-  retryRef.current = { retry: retryOut, putBack: putBackOut, remove: deleteOut };
+  retryRef.current = { retry: retryOut, putBack: putBackOut, remove: deleteOut, cancel: cancelOut };
   // M-3311: `left` (what still fits) and `notice` serve a paste and a drop as the Fleet chat's (hub-attachments.js pasteToAttach).
   const attach = takesFiles ? { title: hf("attach"), left: () => MAX_FILES - filesRef.current.length, notice: (text) => { if (alive.current) toast(text); },
     onFiles: async (list) => {
@@ -1273,7 +1382,7 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
   // M-3311 (3): a long paste's chip — 「改為文字」 puts its text back into the box (the Fleet chat's), and the chip goes.
   const asText = (key) => { const f = filesRef.current.find((x) => x.key === key); if (!f) return; setFiles(filesRef.current.filter((x) => x.key !== key)); putBackText(input.current, f.text); input.current?.focus(); };
   const fileNotice = [fileMsg, ...files.map(f => f.error)].filter(Boolean).join(" ");
-  const pending = files.length || fileNotice ? html`<${PendingFiles} files=${files} onAsText=${asText} onRemove=${(key) => setFiles(filesRef.current.filter((f) => f.key !== key))}
+  const pending = files.length || fileNotice ? html`<${PendingFiles} files=${files} onAsText=${asText} onRemove=${(key) => { hubAttachments.abortUpload?.(key); setFiles(filesRef.current.filter((f) => f.key !== key)); }}
     formatSize=${(n) => (globalThis.AgendChatRender?.formatSize ? globalThis.AgendChatRender.formatSize(n) : `${n} B`)} />${fileNotice ? html`<p class="note" role="alert">${fileNotice}</p>` : null}` : null;
   // The composer sends through the store; this one adds the ready files, waits for uploads, and clears only what was sent.
   const annotateRef = useRef(null);
@@ -1375,8 +1484,12 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
     startReply: (x) => { if (x?.pending) return; setReply(x); setTimeout(() => input.current?.focus(), 0); },
     // M-4396: a failed send's own buttons (the shared bubble's Retry, Put back and Delete).
     retryOutgoing: (clientId) => retryRef.current.retry(clientId), putBackOutgoing: (clientId) => retryRef.current.putBack(clientId),
-    deleteOutgoing: (clientId) => retryRef.current.remove(clientId),
+    deleteOutgoing: (clientId) => retryRef.current.remove(clientId), cancelOutgoing: (clientId) => retryRef.current.cancel(clientId),
     findQuoted: (key) => store.findQuoted(key),
+    // M-4522: 「撤回這個問題」 in a waiting question's own menu — that question, not the newest (read when the menu opens).
+    withdraw: (x) => { void withdrawRef.current?.(x.roomMessage); },
+    canWithdraw: (x) => !!x?.mine && !!x.roomMessage && !x.pending && (store.openQuestions?.() || []).includes(x.roomMessage),
+    withdrawLabel: () => t("hubWithdraw.menu"),   // in the language of the moment the menu opens
     // M-3127: people's reactions — a group room's messages (not a room line), while the room is open to me. Read when the
     // thread draws: these options are kept from the first render, before the room's kind is known.
     react: (x, emoji, on) => { void store.react(x.roomMessage, emoji, on).then((r) => { if (!r?.ok && r?.code !== "closed") toast(hroom("reactFailed"), false); }); },
@@ -1441,7 +1554,9 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
     group && detail?.me?.role === "member" && detail?.settings?.membersCanAddOwnAgents === true && room.archived !== true && typeof client.roomOwnAgentCandidates === "function" ? { key: "ownAgents", label: roomSettingsText("addOwnAgents"), icon: "plus", onSelect: openOwnAgents } : null,
     group && detail?.me?.role === "manager" ? { key: "settings", label: hroom("roomSettings"), icon: "settings", onSelect: openSettings } : null,
     group && detail?.me ? { key: "leave", label: hroom("leaveRoom"), icon: "close", disabled: !read?.me?.id, onSelect: () => { void leave(); } } : null,
-    pinCount ? { key: "pins", label: `${t("chat.pinsTitle")} · ${pinCount}`, icon: "pin", onSelect: () => setPinsOpen(true) } : null,
+    // M-4523 (M-4431 item 13): always where pins are offered — the header's 📌 shows only with a pin, so with none the list
+    // (and its 「只有你看得到你的釘選。」) is still reached here.
+    store.pinsOffered() ? { key: "pins", label: pinCount ? `${t("chat.pinsTitle")} · ${pinCount}` : t("chat.pinsTitle"), icon: "pin", onSelect: () => setPinsOpen(true) } : null,
     // M-4169: while the room's read is out too, so ⋯ is in the header from the first frame (held until the read).
     !narrow && (detail?.me || waiting) ? { key: "fullWidth", checkbox: true, checked: fullWidth, label: t("chat.fullWidth"), onSelect: () => { setHubChatWide(!fullWidth); setFullWidth(!fullWidth); } } : null,
     // M-4398: this room (or one-to-one chat) in its own window, its draft with it — on a desktop (the window itself is given
@@ -1498,7 +1613,7 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
         onSettings=${() => { setSheet(false); openSettings(); }} onAddAgents=${() => { setSheet(false); openOwnAgents(); }} />` : null;
   return html`<div class=${`hub-chat hub-room-page${showRail ? " with-rail" : ""}`} data-room=${roomId} data-width=${fullWidth ? "full" : undefined} ref=${split}>
     <${LightboxHost} owner=${split} />
-    ${pinsOpen ? html`<${RoomPinsDialog} pins=${store.pins()} onClose=${() => setPinsOpen(false)} onJump=${(p) => void showPin(p)} onUnpin=${(p) => void togglePin(p.messageId)} />` : null}
+    ${pinsOpen ? html`<${RoomPinsDialog} pins=${store.pins()} nameOf=${(a) => (isMine(a, detail?.me?.id || meId) ? String(a?.name || "") : authorLine(a, false, !group))} onClose=${() => setPinsOpen(false)} onJump=${(p) => void showPin(p)} onUnpin=${(p) => void togglePin(p.messageId)} />` : null}
     <section class="hub-chat-main" ref=${mainRef}>
       ${takesFiles && !inOffice ? html`<${DropOverlay} />` : null}
       <header ...${pane?.header || {}} class=${`hub-chat-head${room.agent?.answerOnly?" hub-answer-only-head":""}`} data-trust="panel-content">
@@ -1532,12 +1647,13 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
          M-3533 R1: the office shows none (design §2.1: no message box under it; to ask, back to Chat). It stays mounted, hidden,
          so a draft and the mentions picked into it are still there when Chat comes back. */ ""}
       ${html`<div class="dock hub-dock" data-trust="composer" hidden=${inOffice}><div class="dock-col">
-        ${room.kind === "direct" ? (status ? html`<${DirectStatusBar} statusOf=${statusOf} />` : null)
+        ${room.kind === "direct" ? (status ? html`<${DirectStatusBar} statusOf=${statusOf}
+            withdraw=${(q) => (store.openQuestions?.() || []).includes(q) ? { busy: withdrawing, onClick: () => { void withdrawQuestion(q); } } : null} />` : null)
           : working ? html`<${WorkBarView} kind="working" label=${working.text} elapsed="" elapsedTitle="" />` : null}
         ${room.kind==="direct"&&room.directMessagesMuted?html`<p class="note" role="status">${t("hubDirectPosts.mutedNotice",title)}</p>`:null}
         ${/* The room's read failed while the thread is in (the thread says it itself when it is not): the shared retry. */ ""}
         ${readFailed && store.loaded() ? html`<${ErrorState} onRetry=${() => { void store.refresh(); }} />` : null}
-        <${RoomComposer} pane=${pane} bubbleRef=${bubbleRef} draftKey=${draftKey} store=${sendStore} detail=${detail || (waiting && room.kind ? { room: { id: roomId, kind: room.kind } } : null)} waiting=${waiting} readFailed=${readFailed} reply=${reply} onReply=${setReply} closed=${closed} blockedNote=${sharePaused ? pausedNote : null} inputRef=${input} insertRef=${insert} editRef=${editDraft}
+        <${RoomComposer} hidden=${inOffice} pane=${pane} bubbleRef=${bubbleRef} draftKey=${draftKey} store=${sendStore} detail=${detail || (waiting && room.kind ? { room: { id: roomId, kind: room.kind } } : null)} waiting=${waiting} readFailed=${readFailed} reply=${reply} onReply=${setReply} closed=${closed} blockedNote=${sharePaused ? pausedNote : null} inputRef=${input} insertRef=${insert} editRef=${editDraft}
           attach=${attach} pending=${pending} canSendEmpty=${files.some((f) => f.state === "ready" || f.state === "failed")}
           withdraw=${!files.length && store.myOpenQuestion?.() ? { busy: withdrawing, onClick: () => { void withdrawQuestion(); } } : null} />
       </div></div>`}
@@ -1554,7 +1670,7 @@ export function HubRoomPage({ pane = null, openWindow = null, roomId, draftKey =
 }
 
 /** M-3596: a 1:1 room's status line — the Fleet chat's work bar (working, its elapsed time ticking; or waiting, and why). */
-function DirectStatusBar({ statusOf }) {
+export function DirectStatusBar({ statusOf, withdraw = () => null }) {
   // Worked out again on every tick (its elapsed time; a hand-off the agent never took turns back to waiting after the grace).
   const [, tick] = useState(0);
   const status = statusOf(Date.now());
@@ -1565,8 +1681,11 @@ function DirectStatusBar({ statusOf }) {
     return () => clearInterval(h);
   }, [kind]);
   if (!status) return null;
-  if (status.kind !== "working") return html`<${WorkBarView} kind="awaiting" label=${status.text} note="" noteTitle="" />`;
+  // M-4522: 「撤回」 at the end of the line, in words — it takes back the question this line is about.
+  const w = status.question ? withdraw(status.question) : null;
+  const stop = w ? { label: t("hubWithdrawButton.label"), title: t("hubWithdraw.menu"), disabled: !!w.busy, onClick: w.onClick } : null;
+  if (status.kind !== "working") return html`<${WorkBarView} kind="awaiting" label=${status.text} note="" noteTitle="" stop=${stop} ids=${{ stopBtn: "hubWithdrawBtn" }} />`;
   const R = globalThis.AgendChatRender;
   const elapsed = R && typeof status.since === "number" ? R.formatElapsed(Math.max(0, Date.now() - status.since)) : "";
-  return html`<${WorkBarView} kind="working" label=${status.text} elapsed=${elapsed} elapsedTitle=${hroom("elapsedTitle")} />`;
+  return html`<${WorkBarView} kind="working" label=${status.text} elapsed=${elapsed} elapsedTitle=${hroom("elapsedTitle")} stop=${stop} ids=${{ stopBtn: "hubWithdrawBtn" }} />`;
 }

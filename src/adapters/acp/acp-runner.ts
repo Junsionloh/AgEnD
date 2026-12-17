@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { t } from "../../locale.js";
 import { join } from "node:path";
 import { IpcServer } from "../../channel/ipc-bridge.js";
 import { daemonBudgetMs } from "../../channel/ipc-timeouts.js";
@@ -8,8 +9,6 @@ import { formatHumanInboundMessage, humanBodyHash, humanOwnerObjectId } from "..
 import { formatCrossInstanceInboundMessage } from "../../cross-instance-envelope.js";
 import { AutoPauseController, readLastInboundAt, writeLastInboundAt } from "../../auto-pause.js";
 import { generalByName } from "../../general-instance.js";
-import { clampContextPercent, type TokenContextRatio } from "../../context-percent.js";
-import { redactSecrets } from "../../tool-progress.js";
 import { HangDetector } from "../../hang-detector.js";
 import { clearPausedMarker, readPausedAt, writePausedMarker, type PauseReason } from "../../pause-marker.js";
 import { turnExpectsPersonReply } from "../../turn-reply-guard.js";
@@ -23,9 +22,8 @@ import { AcpStepStore, type PermissionStepInfo } from "./steps.js";
 import { AcpLeftoverError } from "./child-record.js";
 import type { RemoteCardAction, RemoteCardOutcome } from "../../remote-card-answer.js";
 import type { RemoteCardOption, RemoteQuestionCard } from "../../backend/types.js";
-import { ownToolName } from "./profiles.js";
+import { cliList, cliText, ownToolName } from "./profiles.js";
 import { splitAcpModel } from "./model-id.js";
-import type { LiveSteps } from "../../log-service.js";
 import type { AdapterEvent } from "../types.js";
 import type { RequestContextAdmissionPort } from "../../request-context-admission.js";
 import type { RequestContextLaunchIdle, RequestContextLaunchRetirement } from "../../request-context-retirement.js";
@@ -50,8 +48,6 @@ export interface AcpRunnerOptions {
   /** A running turn with no word from the agent this long is reported as hung. */
   readonly hangAfterMs?: number;
   readonly hangCheckEveryMs?: number;
-  /** How often an interruption's cancel is asked again (default 2000 ms; tests shorten it). */
-  readonly cancelRetryEveryMs?: number;
   /** How long after the session opens the instance's own MCP server may take to connect before it is reported missing (default 45 s). */
   readonly mcpGraceMs?: number;
   readonly now?: () => number;
@@ -64,10 +60,6 @@ interface InboundItem {
   readonly turnId: string;
   /** Sent to the agent exactly as given, with no `[user:]` envelope (a silent schedule's text). */
   readonly raw?: boolean;
-  /** An interruption (`/steer`, `steer: true`): who sent it. The turn it found running was cancelled, and the agent is told so before the message. */
-  readonly interrupts?: { readonly by: string };
-  /** Sent a second time (the CLI refused the first copy after taking it): its "delivered" was reported then. */
-  readonly resent?: true;
   /** How it came in (its human receipt's input kind): a `/steer` keeps `steer` whichever way it is delivered. */
   readonly kind: "fleet_inbound" | "steer" | "btw";
 }
@@ -98,35 +90,51 @@ const OWN_TOOLS_ASK: ReadonlySet<string> = new Set(["create_instance", "delete_i
 
 
 const DEFAULT_DELAYS = [1000, 2000, 4000, 8000, 16000, 30000];
+/** The turn running now, kept in the instance directory until it ends: a daemon that dies (kill -9, OOM, a reboot) leaves it behind. */
+export const TURN_RECORD_FILE = "acp-turn.json";
+
+/**
+ * What `acp-turn.json` holds: AgEnD's own data about the message the running turn is for — never anything the CLI wrote. Read by the next
+ * start: a turn that began and never ended had its reply lost, and the person or instance that sent it is told so, once (must-fix 1).
+ */
+export interface TurnRecord {
+  readonly v: 1;
+  readonly turnId: string;
+  readonly startedAt: number;
+  readonly generation: number;
+  /** A person's message: where it was written (web: no chat id), to put the notice next to it. */
+  readonly person?: { readonly messageId: string; readonly chatId: string; readonly threadId?: string; readonly adapterId?: string;
+    /** When the fleet took the message (its own timestamp): a web chat row keeps it across a restart, where it does not keep the message id. */
+    readonly ts?: string };
+  /** Another instance's delivery: who sent it, and its outbox delivery when it was a durable one. */
+  readonly instance?: { readonly from: string; readonly deliveryId?: string };
+}
+
+export function readTurnRecord(dir: string): TurnRecord | null {
+  try {
+    const file = join(dir, TURN_RECORD_FILE);
+    if (!existsSync(file)) return null;
+    const r = JSON.parse(readFileSync(file, "utf8")) as Partial<TurnRecord>;
+    return r && r.v === 1 && typeof r.turnId === "string" && typeof r.startedAt === "number" ? r as TurnRecord : null;
+  } catch { return null; }
+}
+
 /** Both CLIs start the declared MCP server while the session opens, so seconds are enough; a loaded host needs room for a Node cold start. */
 const MCP_GRACE_MS = 45_000;
 const PROXY_TEXT_MAX = 12_000;
 
-/** The line put in front of an interrupting message: the agent must continue the same work, not start over. */
-export function interruptedNote(by: string): string {
-  return `[AgEnD: your previous turn was interrupted by ${by} before it finished. This is the same conversation: keep what you already know, treat the unfinished work as cut short (a tool call that was running may not have completed), and now handle the message below.]`;
-}
-
 /** The identity of a permission card: the request's own step id (JSON-RPC ids restart with every agent process; the step id does not repeat). */
 export const permissionCardIdentity = (p: { stepId: string }): string => `acp-permission:${p.stepId}`;
 
-/** What a permission card asks, from the tool call the agent named: its title and the one argument that says what it would touch (never the whole input). */
-export function permissionQuestion(tool: unknown): string {
-  const t = tool && typeof tool === "object" ? tool as Record<string, unknown> : {};
-  const title = typeof t.title === "string" && t.title.trim() ? t.title.trim() : "a tool";
-  const input = t.rawInput && typeof t.rawInput === "object" ? t.rawInput as Record<string, unknown> : {};
-  const subject = ["command", "cmd", "path", "file_path", "filePath", "url", "query"].map(k => input[k]).find((v): v is string => typeof v === "string" && v.trim() !== "");
-  const clip = (text: string, max: number): string => { const one = text.replace(/\s+/g, " ").trim(); return one.length > max ? `${one.slice(0, max - 1)}…` : one; };
-  // Masked first, cut after: a token cut in half would no longer be recognised as one.
-  const shownTitle = redactSecrets(title), shownSubject = subject ? redactSecrets(subject) : undefined;
-  return `Permission request: ${clip(shownTitle, 160)}${shownSubject && !shownTitle.includes(shownSubject.trim()) ? ` — ${clip(shownSubject, 240)}` : ""}`;
-}
-
-/** A token count as grok's own screen writes it: `850`, `14.9K`, `256K`, `1.2M`. */
-export function tokenLabel(n: number): string {
-  if (n < 1000) return String(Math.round(n));
-  const fmt = (v: number, unit: string): string => `${(Math.round(v * 10) / 10).toString().replace(/\.0$/, "")}${unit}`;
-  return Math.round(n / 100) < 10_000 ? fmt(n / 1000, "K") : fmt(n / 1_000_000, "M");
+/**
+ * What a permission card asks, in one line: the request's title and the one argument that says what it would touch, both as its step
+ * already shows them (`AcpStepStore.permissionText`: masked with the steps' own masking and bounded). The CLI's raw tool data is never read here.
+ */
+export function permissionQuestion(text: { title: string; subject?: string } | null): string {
+  const clip = (value: string, max: number): string => { const one = value.replace(/\s+/g, " ").trim(); return one.length > max ? `${one.slice(0, max - 1)}…` : one; };
+  const title = clip(text?.title ?? "", 160) || "a tool";
+  const subject = text?.subject ? clip(text.subject, 240) : "";
+  return `Permission request: ${title}${subject && !title.includes(subject) ? ` — ${subject}` : ""}`;
 }
 
 /**
@@ -194,19 +202,11 @@ export class AcpRunner extends EventEmitter {
   private readonly autoPause: AutoPauseController;
   private autoPauseRequested = false;
   private workLease: (() => boolean) | null = null;
-  private turn: { item: InboundItem; startedAt: number; text: string; outbound: boolean; consumed: boolean; deliveryId: string | null; attemptNo: number; cancelled: boolean; interjected: { chatId: string; messageId: string; threadId?: string }[];
-    /** A cancel was asked for before the prompt left (the agent was still being started): sent right after it. */ cancelPending: boolean;
-    /** Durable deliveries added to this turn (`interject`) whose verdict waits for the turn's end: a late refusal can still take them back. */
-    pendingDurable: { deliveryId: string; attemptNo: number }[];
-    /** People's messages added to this turn (`interject`): their receipts wait for the turn's end, like `pendingDurable`. */
-    pendingHuman: { content: string; meta: Record<string, string>; kind: InboundItem["kind"] }[];
+  private turn: { item: InboundItem; startedAt: number; text: string; outbound: boolean; consumed: boolean; deliveryId: string | null; attemptNo: number; cancelled: boolean;
     /** How the turn ended (its stop reason, or `error`), once it has. */ ended: string | null } | null = null;
-  /** Messages waiting for their turn, in the order they will run (an interruption goes in front of the others). `queued` counts these and the one running. */
+  /** Messages waiting for their turn, in the order they came in. `queued` counts these and the one running. */
   private readonly inbox: InboundItem[] = [];
   private pumping = false;
-  /** The message `runItem` has taken from the inbox and not yet started a turn for (it may be waking a paused agent). An interruption in that gap cancels the turn as it starts. */
-  private startingItem: InboundItem | null = null;
-  private startInterrupted = false;
   private turnSeq = 0;
   private readonly idleWaiters = new Set<() => void>();
   private lastChatId = ""; private lastThreadId: string | undefined; private lastAdapterId: string | undefined;
@@ -242,12 +242,6 @@ export class AcpRunner extends EventEmitter {
     return general ? 0 : Math.max(0, minutes) * 60_000;
   }
 
-  /** The chat timeline, for the Log's live source: this boot's own cursor space. */
-  get liveSteps(): LiveSteps {
-    // The page's `key` parameter is `<digits>-<digits>` (a transcript's device-inode): this boot's id, as two numbers.
-    const [a, b] = [this.bootId.slice(0, 8), this.bootId.slice(9, 13) + this.bootId.slice(14, 18)].map(h => parseInt(h, 16));
-    return { key: `${a}-${b}`, snapshot: (after, o) => this.steps.snapshot(after, o), subscribe: l => this.steps.onChange(l) };
-  }
 
   private get log(): Logger { return this.opts.logger; }
   get name(): string { return this.opts.name; }
@@ -259,6 +253,7 @@ export class AcpRunner extends EventEmitter {
     admission?.();
     await this.openIpc();
     admission?.();
+    this.reportInterruptedTurn();
     try {
       if (this.pausedAt === null) await this.launch(admission);
       else { this.pauseWake = "paused"; this.log.info({ name: this.name }, "acp: started paused; the agent starts on the next message"); }
@@ -266,6 +261,9 @@ export class AcpRunner extends EventEmitter {
       await this.closeIpc();
       throw err;
     }
+    // As the tmux daemon does, once it has started: the shared fleet process's pid, so `agend ls` without the fleet's API sees the instance as
+    // running (a start that was refused leaves none).
+    try { writeFileSync(join(this.opts.instanceDir, "daemon.pid"), String(process.pid)); } catch { /* metadata only */ }
     this.started = true;
     this.startHangTimer();
   }
@@ -319,8 +317,8 @@ export class AcpRunner extends EventEmitter {
   }
   getInstanceState(): InstanceState | "paused" { return this.isPaused ? "paused" : this.stuck ? "stuck" : this.busy ? "working" : "idle"; }
   getProcessStatus(): "running" | "crashed" | "stopped" { return this.adapter.health().process; }
-  /** `/steer` and `steer: true` work over ACP as an interruption (see `interruptMessage`). */
-  launchSupportsSteer(): boolean | undefined { return true; }
+  /** ACP has no mid-turn input: `/steer` and `steer: true` are queued like any message (see `steerMessage`). */
+  launchSupportsSteer(): boolean | undefined { return false; }
   get isNewSession(): boolean { return this.adapter.isNewSession; }
   logLaunch(): null { return null; }
   logTranscriptPath(): null { return null; }
@@ -338,10 +336,10 @@ export class AcpRunner extends EventEmitter {
     if (this.stopping || this.writesFenced || this.adapter.health().process !== "running") return null;
     return JSON.stringify(["acp", this.bootId, this.spawnGeneration, this.deliveryEpoch, humanOwnerObjectId(this.adapter)]);
   }
-  /** Exactly the text the agent is given for this message (an interruption's note in front of it is not the person's words). */
+  /** Exactly the text the agent is given for this message. */
   humanReceiptWire(content: string, meta: Record<string, string>, _kind: string): string { return this.format(content, receiptWireMeta(meta)); }
   /**
-   * A button of a permission card posted in the chat (AGEND-279): option `n` is what `choices` of that card says (allow once, deny,
+   * A button of a permission card posted in the chat: option `n` is what `choices` of that card says (allow once, deny,
    * cancel the turn), applied exactly as the web's buttons apply it. A request that is no longer waiting is `stale`.
    */
   async answerRemoteCard(identity: string, action: RemoteCardAction): Promise<RemoteCardOutcome> {
@@ -490,6 +488,7 @@ export class AcpRunner extends EventEmitter {
     this.wakeIdleWaiters();
     await this.closeIpc();
     this.steps.interrupt();
+    try { unlinkSync(join(this.opts.instanceDir, "daemon.pid")); } catch { /* metadata only */ }
   }
 
   waitForIdle(quietMs = 5000): Promise<void> {
@@ -809,9 +808,9 @@ export class AcpRunner extends EventEmitter {
       if (current === value) continue;
       const result = await this.adapter.setConfigOption(category, value);
       if (!result.ok) {
-        this.log.warn({ name: this.name, category, value, reason: result.reason, accepted: result.accepted }, "acp: a configured setting was not applied");
+        this.log.warn({ name: this.name, category, value, reason: result.reason, accepted: cliList(result.accepted) }, "acp: a configured setting was not applied");
         if (result.reason === "invalid" || result.reason === "failed") {
-          const message = `${category === "model" ? "model" : "effort"} "${value}" was not applied: ${result.message}${result.accepted.length ? ` (it offers: ${result.accepted.join(", ")})` : ""}. It runs on its own setting.`;
+          const message = `${category === "model" ? "model" : "effort"} "${value}" was not applied: ${cliText(result.message)}${result.accepted.length ? ` (it offers: ${cliList(result.accepted)})` : ""}. It runs on its own setting.`;
           this.emit("backend_launch_warning", { name: this.name, message });
           // The log line and the topic message are not where a person looks first: the chat says it too.
           if (generation === this.spawnGeneration) this.steps.error(`The configured ${message}`, { running: "keep" });
@@ -841,130 +840,8 @@ export class AcpRunner extends EventEmitter {
     this.admit(content, meta, deliveryEpoch, { raw, kind });
   }
 
-  /**
-   * An interruption (`/steer`, or `steer: true` from another instance). Where the CLI has its own way to add a message to the running turn
-   * (grok's `_x.ai/interject`) that is used: the turn is not cancelled, the message joins it at the CLI's next safe point. Otherwise (agy; or the
-   * CLI did not take it) ACP has no mid-turn input, so the running turn is cancelled (`session/cancel`, and any permission request it waits on is
-   * answered "cancelled") and when it has ended with `cancelled` this message runs next, in the same session, with a line in front saying the
-   * previous turn was cut short. That form goes ahead of the messages already queued, which keep their order behind it. An idle agent just
-   * receives it, as any message.
-   *
-   * Cancelling is never done on someone else's behalf (#3731 review, must-fix 3): the cancel form is used only when the sender started the
-   * running turn (`actorKey`), or the fleet stamped the sender an admin (`actor_admin`). Otherwise the message waits in the queue like any
-   * other, and says it could not interject (`held`). On a CLI release whose way of interjecting has not been verified, nothing interjects
-   * or cancels: the message waits (`held_unverified`, must-fix 4).
-   */
-  interruptMessage(content: string, meta: Record<string, string>, deliveryEpoch = this.deliveryEpoch): void {
-    this.admit(content, meta, deliveryEpoch, { kind: "steer", interrupt: { admin: false } });
-  }
-
-  /**
-   * "Send now" (AGEND-279): the message with this id still waits in the queue — it is taken out and sent as an interruption (`interruptMessage`), so
-   * it is not in the queue a second time. Returns how it goes, or null when it is not waiting (it has started, or it is gone): then nothing is sent,
-   * and the message is left to go as the queue sends it. The fleet lets only the message's author or an admin ask (must-fix 3); the interruption
-   * then acts for the author, unless `admin` says an admin asked. `held` / `held_unverified`: it could not interject, and keeps its place.
-   */
-  interruptQueued(messageId: string, admin = false): InterruptPlan | null {
-    const at = this.inbox.findIndex(i => !i.raw && i.meta.message_id === messageId);
-    if (at < 0) return null;
-    const item = this.inbox[at]!;
-    const plan = this.interruptPlan(item.meta, admin);
-    if (plan === "held" || plan === "held_unverified") return plan;
-    this.inbox.splice(at, 1);
-    this.queued--;
-    this.admit(item.content, item.meta, item.epoch, { kind: item.kind, interrupt: { admin } });
-    return plan;
-  }
-
-  /** How an interruption sent now would be delivered (see `InterruptPlan`), by `meta`'s sender, `admin` when the fleet says an admin asks. */
-  interruptMode(meta: Record<string, string> = {}, admin = false): InterruptPlan { return this.interruptPlan(meta, admin); }
-
-  private interruptPlan(meta: Record<string, string>, admin: boolean, native = true): InterruptPlan {
-    if (this.queued === 0) return "idle";
-    const gate = this.adapter.interjectGate;
-    if (gate === "unverified") return "held_unverified";
-    const turn = this.turn;
-    if (native && gate === "verified" && turn && !turn.cancelled && !this.inbox.some(i => i.interrupts) && this.adapter.canInterject) return "add";
-    return this.mayCancelFor(meta, admin) ? "interrupt" : "held";
-  }
-
-  /** Whether an interruption from `meta`'s sender may cut the running turn short: the sender started it, or is an admin (stamped by the fleet). */
-  private mayCancelFor(meta: Record<string, string>, admin: boolean): boolean {
-    if (admin || meta.actor_admin === "1") return true;
-    const running = this.turn?.item ?? this.startingItem;
-    const asker = actorKey(meta);
-    return !!running && !!asker && asker === actorKey(running.meta);
-  }
-
-  /**
-   * The CLI took `content` into the turn that is running: it is a step of that turn, delivered, and confirmed when the turn ends as it should.
-   * When the CLI does not take it (an error, a refusal, the turn ended meanwhile) the message goes the other way: cancel and a new prompt.
-   */
-  private async interjectInto(turn: NonNullable<AcpRunner["turn"]>, content: string, meta: Record<string, string>, deliveryEpoch: number, admin: boolean, kind: InboundItem["kind"]): Promise<void> {
-    const status = statusOf(meta);
-    const receipt = { content, meta, kind };
-    let taken: false | "taken" | "announced" = false;
-    let record: { stepId: string; durable?: { deliveryId: string; attemptNo: number } } | null = null;
-    try {
-      taken = await this.adapter.interject(this.format(content, meta), error => {
-        // The CLI took the message and then refused it: it was not delivered, and what was reported about it is taken back.
-        if (status) { const at = turn.interjected.findIndex(s => s.messageId === status.messageId); if (at >= 0) turn.interjected.splice(at, 1); }
-        if (record) this.steps.refuseUserMessage(record.stepId);
-        { const at = turn.pendingHuman.indexOf(receipt); if (at >= 0) turn.pendingHuman.splice(at, 1); }   // its receipt goes with the copy sent again
-        const durable = record?.durable;
-        if (durable) {
-          const at = turn.pendingDurable.findIndex(d => d.deliveryId === durable.deliveryId);
-          if (at >= 0) turn.pendingDurable.splice(at, 1);
-          // A durable delivery goes back to the outbox, which delivers it again as a new attempt (no pane write happened for this one). If its verdict was
-          // already given (the turn ended first) the message is sent again here instead, without the delivery's identity: the outbox cannot take a second attempt of it.
-          if (this.outbox?.abort(durable.deliveryId, this.bootId, durable.attemptNo, "the CLI refused the added prompt")) {
-            this.log.warn({ name: this.name, deliveryId: durable.deliveryId, error: error.message }, "acp: the interjection was refused after being taken; the delivery goes back to the outbox");
-            return;
-          }
-        }
-        this.log.warn({ name: this.name, error: error.message }, "acp: the interjection was refused after being taken; sending the message again");
-        const { delivery_id: _id, delivery_attempt: _attempt, ...plain } = meta;
-        this.admit(content, durable ? plain : meta, deliveryEpoch, { kind, interrupt: { admin }, native: false, resent: true });
-        if (status) this.emit("message_steered", { ...status, steer: "refused" });     // the bubble says it goes again as the next message
-      });
-    } catch { taken = false; }
-    if (!taken) {
-      this.log.info({ name: this.name }, "acp: the CLI did not take the interjection; interrupting the turn instead (if the sender may), else it waits");
-      this.admit(content, meta, deliveryEpoch, { kind, interrupt: { admin }, native: false });
-      return;
-    }
-    // Taken, but the turn it was meant for has ended or been cancelled in the meantime: it joins no turn, so it is sent again as a message of its own
-    // (next in line, or interrupting what runs by then) rather than left without a state. If the CLI did act on the first copy it may be seen twice.
-    // (A message the CLI announced as taken while its answer was late is counted as in a turn that ended normally: it was in it.)
-    const endedNormally = taken === "announced" && turn.ended === "end_turn" && !turn.cancelled;
-    if (!endedNormally && (this.turn !== turn || turn.cancelled || turn.ended !== null)) {
-      this.log.warn({ name: this.name, ended: turn.ended }, "acp: the turn ended or was cancelled while the interjection was in flight; sending the message again as its own");
-      this.admit(content, meta, deliveryEpoch, { kind, interrupt: { admin }, native: false });
-      return;
-    }
-    record = { stepId: this.steps.addUserMessage(content) };
-    this.noteWorkActivity();
-    if (status) this.emit("message_delivered", status);
-    const attempt = this.durableAttempt(meta);
-    if (attempt && this.outbox && this.outbox.begin(attempt.deliveryId, this.bootId, attempt.attemptNo) === "begun") {
-      this.outbox.markEnterStarted(attempt.deliveryId, this.bootId, attempt.attemptNo);
-      // The verdict waits for the turn's end (a late refusal can still take the delivery back); one that is already over is decided now.
-      if (endedNormally) this.outbox.complete(attempt.deliveryId, this.bootId, attempt.attemptNo, "delivered", "acp:interjected");
-      else { record.durable = { deliveryId: attempt.deliveryId, attemptNo: attempt.attemptNo }; turn.pendingDurable.push(record.durable); }
-    }
-    if (endedNormally) { if (status) this.emit("message_confirmed", status); this.finishHumanReceipt(receipt, true); }
-    else { if (status) turn.interjected.push(status); turn.pendingHuman.push(receipt); }
-    this.log.info({ name: this.name }, "acp: the message was added to the running turn (the CLI's own interjection)");
-  }
-
-  /** The verdicts of the durable deliveries added to turn `t` (`interjectInto` held them back): its end says whether they were read. */
-  private settleInterjected(t: NonNullable<AcpRunner["turn"]>, outcome: "delivered" | "uncertain"): void {
-    for (const d of t.pendingDurable.splice(0)) this.outbox?.complete(d.deliveryId, this.bootId, d.attemptNo, outcome, outcome === "delivered" ? "acp:interjected" : "acp:interjected-turn-not-finished");
-    for (const h of t.pendingHuman.splice(0)) this.finishHumanReceipt(h, outcome === "delivered");
-  }
-
-  private admit(content: string, meta: Record<string, string>, deliveryEpoch: number, o: { raw?: boolean; kind?: InboundItem["kind"]; interrupt?: { admin: boolean }; native?: boolean; resent?: boolean }): void {
-    const raw = o.raw === true, kind = o.kind ?? (o.interrupt ? "steer" : "fleet_inbound");
+  private admit(content: string, meta: Record<string, string>, deliveryEpoch: number, o: { raw?: boolean; kind?: InboundItem["kind"] }): void {
+    const raw = o.raw === true, kind = o.kind ?? "fleet_inbound";
     if (deliveryEpoch !== this.deliveryEpoch) {
       this.log.info({ name: this.name }, "acp: pending delivery dropped by cancel");
       this.deferDurable(meta, "delivery epoch changed before queue admission");
@@ -975,55 +852,12 @@ export class AcpRunner extends EventEmitter {
     if (!this.started && !this.adapter.health().process) { this.failHuman({ content, meta, kind }, "the instance is not started"); return; }
     this.updateLastChat(meta.chat_id, meta.thread_id, meta.adapter_id);
     if (meta.chat_id) this.noteWorkActivity();
-    const plan = o.interrupt && !raw ? this.interruptPlan(meta, o.interrupt.admin, o.native !== false) : "idle";
-    if (plan === "add") { void this.interjectInto(this.turn!, content, meta, deliveryEpoch, o.interrupt!.admin, kind); return; }
-    if (plan === "held" || plan === "held_unverified") {
-      // It could not interject: it waits behind what is queued, like any message, and says so.
-      const status = statusOf(meta);
-      if (status) this.emit("message_steered", { ...status, steer: plan });
-      this.log.info({ name: this.name, reason: plan === "held" ? "someone else's turn" : "unverified CLI release" }, "acp: an interruption could not interject; it waits in the queue");
-    }
-    const interrupts = plan === "interrupt" ? { by: meta.from_instance ? `another agent (${meta.from_display || meta.from_instance})` : "the user" } : undefined;
-    const item: InboundItem = { content, meta, epoch: deliveryEpoch, kind, turnId: `${this.bootId.slice(0, 8)}-${++this.turnSeq}`, ...(raw ? { raw: true } : {}), ...(interrupts ? { interrupts } : {}), ...(o.resent ? { resent: true as const } : {}) };
+    const item: InboundItem = { content, meta, epoch: deliveryEpoch, kind, turnId: `${this.bootId.slice(0, 8)}-${++this.turnSeq}`, ...(raw ? { raw: true } : {}) };
     this.queued++;
-    if (interrupts) {
-      { const status = statusOf(meta); if (status) this.emit("message_steered", { ...status, steer: "interrupted" }); }   // the bubble says the turn was cut short for it
-      // In front of everything waiting, but behind an interruption that is already waiting (they keep their own order).
-      const first = this.inbox.findIndex(i => !i.interrupts);
-      this.inbox.splice(first < 0 ? this.inbox.length : first, 0, item);
-      const turn = this.turn;
-      if (turn && !turn.cancelled) {
-        turn.cancelled = true;
-        // Only a cancel that reaches a running prompt counts: before the prompt has left it is held and sent right after (`cancelPending`), never dropped.
-        if (this.adapter.busy) this.cancelTurn(turn); else turn.cancelPending = true;
-      } else if (!turn && this.startingItem) this.startInterrupted = true;
-    } else {
-      if (this.queued > 1) { const status = statusOf(meta); if (status) this.emit("message_queued", status); }
-      this.inbox.push(item);
-    }
+    // One turn at a time, in the order the messages came in: a message for a busy agent waits for the running turn to end, and says so.
+    if (this.queued > 1) { const status = statusOf(meta); if (status) this.emit("message_queued", status); }
+    this.inbox.push(item);
     this.pump();
-  }
-
-  /**
-   * Cancel the running turn for an interruption, and keep asking every 2 s (up to 8 times) until it has ended: a CLI that has not yet registered the prompt
-   * ignores a cancel that comes too early (measured: agy, in the second after it resumed a session with `session/load`, answered the prompt 84 s later).
-   * A cancel is harmless to repeat; the timer stops with the turn.
-   */
-  private cancelTurn(t: NonNullable<AcpRunner["turn"]>): void {
-    void this.adapter.cancel();
-    let tries = 0;
-    const timer = setInterval(() => {
-      if (this.turn !== t || t.ended !== null || this.stopping) { clearInterval(timer); return; }
-      if (++tries > 8) {
-        clearInterval(timer);
-        // Given up: this turn was cut short for an interruption and the CLI did not stop it. It runs to its end, its message's confirmation is not given, and the interruption waits for it.
-        this.log.warn({ name: this.name, turn: t.item.turnId, interruptedBy: this.inbox.find(i => i.interrupts)?.interrupts?.by ?? null, waitingInterruptions: this.inbox.filter(i => i.interrupts).length },
-          "acp: the CLI did not stop the interrupted turn after 8 cancels (16 s); giving up asking. The turn runs to its end, its confirmation is lost, and the interrupting message waits for it");
-        return;
-      }
-      void this.adapter.cancel();
-    }, this.opts.cancelRetryEveryMs ?? 2000);
-    timer.unref?.();
   }
 
   /** The messages waiting, in the order they will run (a test seam, and what a diagnosis would ask). */
@@ -1037,17 +871,19 @@ export class AcpRunner extends EventEmitter {
       try {
         while (this.inbox.length) {
           const item = this.inbox.shift()!;
-          this.startingItem = item;
           try { await this.runItem(item); }
           catch (err) { this.log.error({ error: (err as Error).message }, "acp: a delivery failed"); this.failHuman(item, "the delivery failed"); }
-          finally { this.queued--; this.startingItem = null; this.startInterrupted = false; }
+          finally { this.queued--; }
         }
       } finally { this.pumping = false; }
     })();
   }
 
-  /** `/steer` and `steer: true`: an interruption (see `interruptMessage`). */
-  steerMessage(content: string, meta: Record<string, string>, deliveryEpoch?: number): void { this.interruptMessage(content, meta, deliveryEpoch); }
+  /**
+   * `/steer` and `steer: true`. ACP has no mid-turn input, and this runner never cancels a turn for another message: it is queued like any
+   * message and runs when the turn before it ends. Its receipt keeps the `steer` kind it came in with.
+   */
+  steerMessage(content: string, meta: Record<string, string>, deliveryEpoch = this.deliveryEpoch): void { this.admit(content, meta, deliveryEpoch, { kind: "steer" }); }
 
   private async runItem(item: InboundItem): Promise<void> {
     const { meta, content } = item;
@@ -1080,11 +916,9 @@ export class AcpRunner extends EventEmitter {
       if (this.outbox.begin(attempt.deliveryId, this.bootId, attempt.attemptNo) !== "begun") return;
     }
     const wire = item.raw ? content : this.format(content, meta);
-    const t: NonNullable<AcpRunner["turn"]> = { item, startedAt: this.now(), text: "", outbound: false, consumed: false, deliveryId: attempt ? attempt.deliveryId : null, attemptNo: attempt ? attempt.attemptNo : 0, cancelled: false, interjected: [], cancelPending: false, pendingDurable: [], pendingHuman: [], ended: null };
+    const t: NonNullable<AcpRunner["turn"]> = { item, startedAt: this.now(), text: "", outbound: false, consumed: false, deliveryId: attempt ? attempt.deliveryId : null, attemptNo: attempt ? attempt.attemptNo : 0, cancelled: false, ended: null };
     this.turn = t;
-    this.startingItem = null;
-    // An interruption arrived while this message was being started (a paused agent waking): this turn is cut short as soon as its prompt has left.
-    if (this.startInterrupted) { this.startInterrupted = false; t.cancelled = true; t.cancelPending = true; }
+    this.recordTurn(t);
     this.noteWorkActivity();
     this.steps.beginTurn(item.turnId, content, undefined, wire);
     this.setBusy(true);
@@ -1092,15 +926,12 @@ export class AcpRunner extends EventEmitter {
     if (attempt) this.outbox?.markEnterStarted(attempt.deliveryId, this.bootId, attempt.attemptNo);
     let stopReason = "error";
     try {
-      const sent = this.adapter.prompt(item.interrupts ? `${interruptedNote(item.interrupts.by)}\n\n${wire}` : wire);
-      if (t.cancelPending) { t.cancelPending = false; this.cancelTurn(t); }     // asked for before the prompt left: nothing was running to cancel then
-      const result = await sent;
+      const result = await this.adapter.prompt(wire);
       stopReason = result.stopReason;
       this.proveConsumed(t, "prompt-response");
     } catch (err) {
-      const message = (err as Error).message;
+      const message = cliText((err as Error).message, 400);
       t.ended = "error";
-      this.settleInterjected(t, "uncertain");
       this.log.warn({ name: this.name, error: message }, "acp: the turn failed");
       if (!t.consumed) { this.finishDurable(t, attempt ? "uncertain" : null, `acp:${message.slice(0, 120)}`); this.finishHumanReceipt(item, false); }
       else this.steps.error(message);
@@ -1109,16 +940,17 @@ export class AcpRunner extends EventEmitter {
       return;
     }
     t.ended = stopReason;
-    this.settleInterjected(t, stopReason === "end_turn" && !t.cancelled ? "delivered" : "uncertain");
     this.steps.apply({ kind: "turn_end", stopReason });
-    if (stopReason !== "cancelled" && !t.cancelled && status) this.emit("message_confirmed", status);
-    if (stopReason !== "cancelled" && !t.cancelled) for (const s of t.interjected) this.emit("message_confirmed", s);
+    // The agent answered the prompt, so it had the message: delivered, however the turn ended — a Stop (cancel) cuts the answer short, not the
+    // delivery. A message never stays "processing" (must-fix 1).
+    if (status) this.emit("message_confirmed", status);
     await this.maybeProxyReply(t, stopReason);
     this.endTurn(t, stopReason);
   }
 
   private endTurn(t: NonNullable<AcpRunner["turn"]>, _stopReason: string): void {
     if (this.turn === t) this.turn = null;
+    this.clearTurnRecord(t.item.turnId);
     // A turn that ends is activity too: a long one must not be followed by an idle pause a few seconds later (`auto_pause_after` counts from here).
     this.noteWorkActivity();
     this.setBusy(false);
@@ -1130,7 +962,7 @@ export class AcpRunner extends EventEmitter {
     if (t.consumed) return;
     t.consumed = true;
     const status = statusOf(t.item.meta);
-    if (status && !t.item.resent) this.emit("message_delivered", status);
+    if (status) this.emit("message_delivered", status);
     this.finishDurable(t, t.deliveryId ? "delivered" : null, `acp:${proof}`);
     this.finishHumanReceipt(t.item, true);
   }
@@ -1157,28 +989,6 @@ export class AcpRunner extends EventEmitter {
     }
   }
 
-  /** The latest context reading the agent reported (tokens in use, and the window when it is known). */
-  private contextReading: { used: number; size: number | null } | null = null;
-  private noteUsage(e: { used?: number; size?: number }): void {
-    const prev = this.contextReading;
-    const used = e.used ?? prev?.used;
-    if (used === undefined) return;
-    this.contextReading = { used, size: e.size ?? prev?.size ?? null };
-  }
-
-  /**
-   * What the dashboard's context figure and `/ctx` show for this agent (an ACP agent has no screen to read it from): tokens in use over the
-   * window, as a percentage (and, for grok, as the used / total pair its screen shows). Null until the agent has reported one, and for a CLI
-   * that reports none; the figure never comes from a guess.
-   */
-  contextReport(): { context: number; tokenRatio: TokenContextRatio | null } | null {
-    const r = this.contextReading;
-    if (!this.adapter.capabilities.contextUsage || !r || !r.size || r.size <= 0) return null;
-    const context = clampContextPercent(r.used / r.size * 100);
-    if (context === null) return null;
-    return { context, tokenRatio: this.opts.backend === "grok" ? { usedLabel: tokenLabel(r.used), totalLabel: tokenLabel(r.size), percentage: context } : null };
-  }
-
   private onAdapterEvent(e: AdapterEvent): void {
     this.lastActivityAt = this.now();
     this.cancelHangEpisode();
@@ -1189,7 +999,7 @@ export class AcpRunner extends EventEmitter {
     }
     if (e.kind === "permission") { this.onPermission(e); return; }
     if (e.kind === "auth_required") { this.lastError = "auth"; this.errorCause = "error_detected"; return; }
-    if (e.kind === "usage") { this.noteUsage(e); return; }
+    if (e.kind === "usage") return;   // the context figure is not shown for ACP agents yet
     if (e.kind === "user" || e.kind === "turn_end") return;
     this.steps.apply(e);
   }
@@ -1230,14 +1040,14 @@ export class AcpRunner extends EventEmitter {
     add("Cancel the turn", "cancel");
     this.permissionCards.set(identity, { stepId: p.stepId, choices });
     this.emit("remote_card", { name: this.name, card: {
-      kind: "question", identity, title: "Permission", question: permissionQuestion(p.tool), page: "options", options, freeText: false,
+      kind: "question", identity, title: "Permission", question: permissionQuestion(this.steps.permissionText(p.stepId)), page: "options", options, freeText: false,
       cursor: null, typed: null, rowWidth: 0, noSkip: true, webOnly: true, acpPermission: true,
     } satisfies RemoteQuestionCard });
   }
 
   private onPermission(e: Extract<AdapterEvent, { kind: "permission" }>): void {
     // Own tools are told apart only on a release whose request shape was verified (must-fix 4); on any other they ask, as every other tool does.
-    const own = this.adapter.gate("ownTool") === "verified" ? ownToolName(e.tool) : null;
+    const own = this.adapter.gate("ownTool") === "verified" ? ownToolName(e.tool, this.adapter.profile) : null;
     const auto = this.config.skipPermissions !== false || (own !== null && !OWN_TOOLS_ASK.has(own));
     const allow = auto ? e.options.find(o => o.kind === "allow_once") : undefined;
     if (allow && this.adapter.answerPermission(e.requestId, { optionId: allow.id })) {
@@ -1247,6 +1057,9 @@ export class AcpRunner extends EventEmitter {
       return;
     }
     this.steps.apply(e, this.spawnGeneration);
+    // Only AgEnD's own step id and the agent process's generation: nothing the CLI wrote goes into this line.
+    const waiting = this.steps.pendingPermissions().at(-1);
+    if (waiting) this.log.info({ name: this.name, stepId: waiting.stepId, generation: waiting.generation }, "acp: a permission request waits for a person (skipPermissions: false)");
     this.emit("steps_changed");
   }
 
@@ -1449,7 +1262,7 @@ export class AcpRunner extends EventEmitter {
 
   /**
    * The verdict of a person's message's receipt, given once. Positive only with the agent's own word that it has the prompt (an update of
-   * the turn, its answer to `session/prompt`, or an interjection taken into a turn that ended as it should), from the same runner, agent
+   * the turn, or its answer to `session/prompt`), from the same runner, agent
    * process and delivery epoch the receipt was bound to, and only for exactly the text that was bound. Anything else closes it `uncertain`.
    */
   private finishHumanReceipt(item: { content: string; meta: Record<string, string>; kind: InboundItem["kind"] }, positive: boolean): void {
@@ -1502,6 +1315,63 @@ export class AcpRunner extends EventEmitter {
     this.cancelledHumansTimer.unref?.();
   }
 
+  // ───────────────────────────────────────────────────────────────── a turn the daemon did not live to finish
+
+  /** Keep the running turn's message in the instance directory (AgEnD's own data only), so the next start can tell its sender if it never ends. */
+  private recordTurn(t: NonNullable<AcpRunner["turn"]>): void {
+    const meta = t.item.meta, status = statusOf(meta);
+    const person = !meta.from_instance && !meta.delivery_id && status
+      ? { messageId: status.messageId, chatId: status.chatId, ...(status.threadId ? { threadId: status.threadId } : {}), ...(meta.adapter_id ? { adapterId: meta.adapter_id } : {}),
+          ...(typeof meta.ts === "string" && /^[\dTZ:.+-]{10,40}$/.test(meta.ts) ? { ts: meta.ts } : {}) } : undefined;
+    const instance = meta.from_instance ? { from: meta.from_instance, ...(meta.delivery_id ? { deliveryId: meta.delivery_id } : {}) } : undefined;
+    if (!person && !instance) return;
+    const record: TurnRecord = { v: 1, turnId: t.item.turnId, startedAt: t.startedAt, generation: this.spawnGeneration, ...(person ? { person } : {}), ...(instance ? { instance } : {}) };
+    try {
+      const file = join(this.opts.instanceDir, TURN_RECORD_FILE);
+      writeFileSync(`${file}.tmp`, JSON.stringify(record), { mode: 0o600 });
+      renameSync(`${file}.tmp`, file);
+    } catch (err) { this.log.warn({ name: this.name, error: (err as Error).message }, "acp: could not record the running turn (a daemon crash could not be reported for it)"); }
+  }
+
+  /** The turn ended, whichever way (its message has its own outcome then): its record goes, but only its own. */
+  private clearTurnRecord(turnId: string): void {
+    if (readTurnRecord(this.opts.instanceDir)?.turnId !== turnId) return;
+    try { rmSync(join(this.opts.instanceDir, TURN_RECORD_FILE), { force: true }); } catch { /* best effort */ }
+  }
+
+  /**
+   * At start: a turn an earlier daemon began and never ended (it was killed, ran out of memory, the host rebooted) lost its reply. Its record is
+   * removed first, so it is reported once however many times the instance starts again; then the person is told in the place the message
+   * was written (`human_turn_interrupted`), or the instance that sent it gets a notice from AgEnD through the outbox (idempotent by turn).
+   * The texts are AgEnD's own; nothing the CLI wrote is in the record.
+   */
+  private reportInterruptedTurn(): void {
+    const record = readTurnRecord(this.opts.instanceDir);
+    try { rmSync(join(this.opts.instanceDir, TURN_RECORD_FILE), { force: true }); } catch { /* best effort */ }
+    if (!record) return;
+    this.log.warn({ name: this.name, turnId: record.turnId, startedAt: record.startedAt, person: !!record.person, messageTs: record.person?.ts ?? null, instance: record.instance?.from ?? null },
+      "acp: a turn an earlier daemon began never ended; telling its sender that the reply may be lost");
+    if (record.person) this.emitWhenHeard("human_turn_interrupted", { ...record.person, startedAt: record.startedAt });
+    if (record.instance) {
+      const text = t("acp.turn_interrupted_instance", this.name, new Date(record.startedAt).toISOString());
+      try { this.outbox?.admitSystemNotice(record.instance.from, `acp-turn-interrupted:${this.name}:${record.turnId}`, text); }
+      catch (err) { this.log.warn({ name: this.name, error: (err as Error).message }, "acp: could not tell the sending instance its message's turn was lost"); }
+    }
+  }
+
+  /**
+   * The lifecycle attaches its handlers only after `start()` has returned, so an event raised during the start would reach nobody: it is sent
+   * as soon as someone listens (checked every 200 ms), and after a minute regardless.
+   */
+  private emitWhenHeard(event: string, data: object): void {
+    let tries = 0;
+    const send = (): void => {
+      if (this.listenerCount(event) > 0 || ++tries > 300) { this.emit(event, data); return; }
+      const timer = setTimeout(send, 200); timer.unref?.();
+    };
+    send();
+  }
+
   /** The agent is gone or going: a turn in flight cannot finish. */
   private async settleOnStop(_why: "stopped" | "crashed"): Promise<void> {
     const t = this.turn;
@@ -1549,18 +1419,6 @@ export class AcpRunner extends EventEmitter {
   }
 }
 
-/**
- * How an interruption goes: `idle` (nothing runs: sent as any message), `add` (into the running turn, the CLI's own way), `interrupt` (the
- * running turn is cancelled and this runs next), `held` (it could not interject: the running turn is someone else's, so it waits in the
- * queue), `held_unverified` (it could not interject: this CLI release's way of interjecting is not verified, so it waits in the queue).
- */
-export type InterruptPlan = "idle" | "add" | "interrupt" | "held" | "held_unverified";
-
-/** Who sent a message, as the fleet stamped it: another instance, or a person on a platform (null when it does not say). */
-export function actorKey(meta: Record<string, string>): string | null {
-  if (meta.from_instance) return `instance:${meta.from_instance}`;
-  return meta.user_id ? `person:${meta.source ?? ""}:${meta.user_id}` : null;
-}
 
 /** The meta a person's message was bound with: what the fleet adds after binding (its owner and the bound text's hash) is not part of it. */
 function receiptWireMeta(meta: Record<string, string>): Record<string, string> {

@@ -119,6 +119,8 @@ export interface CliBackendConfig {
   workingDirectory: string;
   instanceDir: string;
   instanceName: string;
+  /** M-4515: the agent's display name (`instances.<name>.display_name`), when it has one. */
+  displayName?: string;
   mcpServers: Record<string, McpServerEntry>;
   /**
    * S-341: "Only AgEnD connectors" (`instances.<name>.only_agend_connectors`): the CLI loads only `mcpServers`, none
@@ -438,7 +440,7 @@ export interface RemoteQuestionCard {
   /** Legacy CLI-dialog marker (#2910 D4). #3334 also posts it in chat, with owning-adapter fleet-admin authority. */
   webOnly?: true;
   /**
-   * AGEND-279: a permission request of an ACP agent (`skipPermissions: false`). It is not keyed into a terminal: the buttons answer
+   * #3731: a permission request of an ACP agent (`skipPermissions: false`). It is not keyed into a terminal: the buttons answer
    * the agent over the protocol, so the card's closing line and its expiry say that instead of pointing at the pane / View.
    */
   acpPermission?: true;
@@ -808,6 +810,10 @@ export interface CliBackend {
    * `…`), the envelope's trailing message_id never reaches the screen; the lead marker does. Only with a readable box.
    */
   readTakenMarkers?(pane: string): string[];
+
+  /** A readerless CLI can still prove an owned human write from its newest
+   * submitted bubble and empty busy composer. Never authorizes a retry. */
+  confirmsHumanSubmission?(pane: string, wire: string): boolean;
   /**
    * #5068: a busy hand-off (supportsQueuedInput) only into a positively empty box: whatever is typed there would go into
    * the queue with the paste on the one Enter (muse). Checked when the hand-off is chosen and on the last capture
@@ -1088,7 +1094,7 @@ export interface CliBackend {
    */
   checkOnlyAgendConnectors?(config: CliBackendConfig, cwd: string): Promise<import("../agend-connectors-only.js").ConnectorsOnlyStatus>;
   /** Read-only admission, before any launch preparation or configuration writes. Throws to refuse. */
-  assertLaunchSupported?(config: CliBackendConfig): void;
+  assertLaunchSupported?(config: CliBackendConfig): void | Promise<void>;
 
   /**
    * Optional (#906): after a launch that resumed a conversation, the agent it must run as and how to tell from the

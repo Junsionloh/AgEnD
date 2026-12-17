@@ -3,6 +3,11 @@
  * the runtime (the setup host must not be able to reach the daemon).
  */
 
+/** Only enabled locations may reach local workspace selection. */
+export function runtimeProblem(value: unknown): string | null {
+  return value === undefined || value === "wsl" || value === "windows" ? null : "must be wsl or windows";
+}
+
 /** The adapters `cli_adapter` may name. An id is added together with the code that implements it. */
 export type CliAdapterId = "tmux" | "acp";
 
@@ -50,6 +55,18 @@ export function windowsAdapterProblem(inst: { cli_adapter?: unknown }): { key: "
     return { key: "cli_adapter", message: "is not accepted for a Windows runtime agent (it runs through native_adapter: exec or pane, and its behaviour does not change)" };
   }
   return null;
+}
+
+/**
+ * Why an `acp` instance cannot start on its configured account, or null. Only the CLI's own sign-in runs over ACP in this release: a
+ * named account (`backend_options.<backend>.credential_profile`) is refused, never run on the default sign-in instead.
+ */
+export function acpAccountProblem(config: { cli_adapter?: unknown; backend_options?: unknown }, backend: string): string | null {
+  if (config.cli_adapter !== "acp") return null;
+  const options = config.backend_options && typeof config.backend_options === "object" ? (config.backend_options as Record<string, unknown>)[backend] : undefined;
+  const profile = options && typeof options === "object" ? (options as { credential_profile?: unknown }).credential_profile : undefined;
+  return profile === undefined ? null
+    : `"acp" runs ${backend} on its own sign-in only; backend_options.${backend}.credential_profile is not supported over ACP yet (remove it, or use "tmux")`;
 }
 
 /**

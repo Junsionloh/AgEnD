@@ -3,14 +3,14 @@
  * socket the way the fleet and an MCP server drive it, with a fake ACP agent behind it. Covers busy/idle, permission
  * policy, cancel, crash and respawn, hang, delivery verdicts, the chat timeline, and what survives a restart.
  */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { IpcClient } from "../src/channel/ipc-bridge.js";
 import { AcpAdapter } from "../src/adapters/acp/acp-adapter.js";
 import { AcpRunner, type AcpRunnerOptions } from "../src/adapters/acp/acp-runner.js";
-import { AGY_PROFILE } from "../src/adapters/acp/profiles.js";
+import { AGY_PROFILE, GROK_PROFILE, type AcpProfile } from "../src/adapters/acp/profiles.js";
 import { LogService, type LogSource } from "../src/log-service.js";
 import type { InstanceConfig } from "../src/types.js";
 
@@ -46,13 +46,13 @@ class FakeOutbox {
   abort() { return true; }
 }
 
-async function boot(opts: { dir?: string; state?: string; config?: Partial<InstanceConfig>; runner?: Partial<AcpRunnerOptions>; env?: Record<string, string> } = {}): Promise<Harness> {
+async function boot(opts: { dir?: string; state?: string; config?: Partial<InstanceConfig>; runner?: Partial<AcpRunnerOptions>; env?: Record<string, string>; profile?: AcpProfile } = {}): Promise<Harness> {
   const dir = opts.dir ?? tmp();
   const state = opts.state ?? tmp();
   // The harness asks by default (`skipPermissions: false`) so the permission tests keep their meaning; the product's default
   // (skip) is tested with `config: { skipPermissions: undefined }`.
   const config = { working_directory: dir, backend: "antigravity", cli_adapter: "acp", skipPermissions: false, ...opts.config } as InstanceConfig;
-  const profile = { ...AGY_PROFILE, args: () => [FAKE] };
+  const profile = { ...(opts.profile ?? AGY_PROFILE), args: () => [FAKE] };
   const holder: { runner?: AcpRunner } = {};
   const adapter = new AcpAdapter({
     profile, command: process.execPath, cwd: dir, instanceDir: dir, mcpServers: [], logger,
@@ -136,6 +136,27 @@ describe("a turn through the IPC socket", () => {
     expect(steps(h).filter(s => s.kind === "user").map(s => s.body)).toEqual(["one", "two"]);
     expect(h.events.message_queued).toEqual([{ chatId: "chat-1", messageId: "m-2" }]);
   });
+
+  it("while it runs the instance has the fleet's pid in daemon.pid (what `agend ls` reads without the API), and not after a stop", async () => {
+    const h = await boot();
+    expect(readFileSync(join(h.dir, "daemon.pid"), "utf8")).toBe(String(process.pid));
+    await h.runner.stop();
+    expect(existsSync(join(h.dir, "daemon.pid"))).toBe(false);
+  });
+
+  it("a /steer (steer: true) for a busy agent is queued like any message: the running turn is never cancelled for it", async () => {
+    const h = await boot();
+    h.fleet.send(person("one #slow", "m-1"));
+    await until(() => h.runner.getInstanceState() === "working", 6000, "the first turn");
+    h.fleet.send({ ...person("more", "m-2"), type: "steer" });
+    // The fake agent's #slow turn takes 20 s unless something cuts it short: here nothing may.
+    await until(() => steps(h).filter(s => s.kind === "turn_end").length === 2, 28000, "both turns");
+    expect(steps(h).filter(s => s.kind === "user").map(s => s.body)).toEqual(["one #slow", "more"]);
+    expect(h.events.message_queued).toEqual([{ chatId: "chat-1", messageId: "m-2" }]);
+    expect(calls(h.state).filter(c => c.method === "session/cancel")).toEqual([]);
+    expect(steps(h).filter(s => s.kind === "turn_end").map(s => s.note)).toEqual(["end_turn", "end_turn"]);
+    expect(h.runner.launchSupportsSteer()).toBe(false);
+  }, 35000);
 
   it("answers the fleet's state query from the runner", async () => {
     const h = await boot();
@@ -264,8 +285,11 @@ describe("the instance's own agend tools", () => {
     expect(calls(h.state).some(l => l.permissionOutcome)).toBe(false);
   });
 
+  // The fake agent sends grok's own-tool request shape (`_meta["x.ai/tool"]` use_tool): a grok profile, on a release verified for it (the fake
+  // reports its version the way agy does, so agy's reading of it is kept).
+  const grok = { ...GROK_PROFILE, versionOf: AGY_PROFILE.versionOf };
   it("with skipPermissions: false a reply tool request is allowed once without asking; a fleet-changing one still asks", async () => {
-    const h = await boot({ config: { skipPermissions: false } });
+    const h = await boot({ config: { skipPermissions: false }, profile: grok, env: { FAKE_ACP_VERSION: "1.0.92" } });
     h.fleet.send(person("#owntool"));
     await until(() => h.runner.steps.pendingPermissions().length === 1, 5000, "the create_instance request");
     const perms = steps(h).filter(s => s.kind === "permission");
@@ -275,6 +299,14 @@ describe("the instance's own agend tools", () => {
     // the call the runner allowed says so; the one a person still has to decide does not
     expect(steps(h).find(s => s.id === "t-agend_acp__reply")?.auto).toBe(true);
     expect(steps(h).find(s => s.id === "t-agend_acp__create_instance")?.auto).toBeUndefined();
+  });
+
+  it("one CLI's request shape is never read as the other's: grok's own-tool shape sent to an agy instance asks like any tool", async () => {
+    const h = await boot({ config: { skipPermissions: false } });          // agy, on 1.5.9 (its own-tool shape verified there)
+    h.fleet.send(person("#owntool"));
+    await until(() => h.runner.steps.pendingPermissions().length === 1, 5000, "the reply request");
+    expect(steps(h).filter(s => s.kind === "permission").map(s => s.subject)).toEqual(["agend_acp__reply"]);   // not allowed: it waits for a person
+    expect(calls(h.state).filter(l => l.permissionOutcome)).toHaveLength(0);
   });
 
   it("with skipPermissions (the default) the fleet-changing tools are allowed too, as in a terminal, and no card appears", async () => {
@@ -302,7 +334,8 @@ describe("cancel", () => {
     await until(() => h.runner.getInstanceState() === "idle");
     await sleep(100);
     expect(steps(h).filter(s => s.kind === "user")).toHaveLength(1); // "later" never started
-    expect(h.events.message_confirmed ?? []).toEqual([]);
+    // The running message reached the agent (its turn was cut short, not its delivery): delivered, never left "processing" (must-fix 1).
+    expect(h.events.message_confirmed ?? []).toEqual([{ chatId: "chat-1", messageId: "m-1" }]);
     expect(h.events.human_messages_cancelled?.[0]?.messages ?? await (async () => { await sleep(700); return h.events.human_messages_cancelled?.[0]?.messages; })()).toEqual([{ chatId: "chat-1", messageId: "m-2" }]);
   });
 
@@ -516,90 +549,3 @@ describe("a permission answer names AgEnD's step id, bound to this instance and 
   });
 });
 
-describe("the Log's view of an ACP instance", () => {
-  const view = async (h: Harness, q: { admin?: boolean; thinking?: boolean; chat?: boolean }, thinking: boolean, toolProgress: "off" | "standard" | "verbose" = "verbose") => {
-    const live = h.runner.liveSteps;
-    const service = new LogService({
-      enabled: () => true, thinking: () => thinking, toolProgress: () => toolProgress, known: () => true,
-      source: (): LogSource => ({ backend: "antigravity", path: null, format: null, live }),
-      events: () => [], emit: () => undefined,
-    });
-    return service.steps("worker", q) as Promise<any>;
-  };
-
-  it("thinking only when the route asked for it (an admin's request), and only while web.log_thinking is on", async () => {
-    const h = await boot();
-    h.fleet.send(person("hello"));
-    await idle(h);
-    const kinds = (a: any) => a.steps.map((s: any) => s.kind);
-    expect(kinds(await view(h, { admin: true, thinking: true }, true))).toContain("thinking");
-    expect(kinds(await view(h, { admin: true, thinking: true }, false))).not.toContain("thinking");
-    expect(kinds(await view(h, { admin: true }, true))).not.toContain("thinking");   // not asked
-    expect(kinds(await view(h, {}, true))).not.toContain("thinking");
-  });
-
-  it("the chat's read is cut to the agent's tool_progress, like a transcript's, and `off` answers nothing", async () => {
-    const h = await boot();
-    h.fleet.send(person("hello"));
-    await idle(h);
-    const std = await view(h, { chat: true, admin: true, thinking: true }, true, "standard");
-    expect(std.level).toBe("standard");
-    expect(std.thinking).toBe(true);
-    expect(std.steps.find((s: any) => s.kind === "user").body).toBeUndefined();      // the chat shows the prompt itself
-    expect(std.steps.map((s: any) => s.kind)).toContain("thinking");
-    const off = await view(h, { chat: true, admin: true, thinking: true }, true, "off");
-    expect(off.level).toBe("off");
-    expect(off.steps).toEqual([]);
-  });
-
-  it("a user step carries the chat's anchor, so the timeline can sit above the reply it led to", async () => {
-    const h = await boot();
-    h.fleet.send(person("hello", "m-1"));
-    await idle(h);
-    const user = steps(h).find(s => s.kind === "user");
-    expect(user?.anchor).toBeDefined();
-  });
-
-  it("a reader who is not an admin sees a request waiting but not its answer buttons", async () => {
-    const h = await boot();
-    h.fleet.send(person("#tool"));
-    await until(() => h.runner.steps.pendingPermissions().length === 1);
-    const admin = await view(h, { admin: true }, false);
-    const guest = await view(h, { admin: false }, false);
-    expect(admin.steps.find((s: any) => s.kind === "permission").options).toHaveLength(2);
-    const seen = guest.steps.find((s: any) => s.kind === "permission");
-    expect(seen).toMatchObject({ status: "running" });
-    expect(seen.options).toBeUndefined();
-  });
-
-  it("serves only what changed since the page's cursor, and starts again for another run's key", async () => {
-    const h = await boot();
-    h.fleet.send(person("hello"));
-    await idle(h);
-    const first = await view(h, { admin: true, thinking: true }, true);
-    expect(first.key).toMatch(/^\d{1,20}-\d{1,20}$/); // the shape GET /ui/steps accepts for `key`
-    const live = h.runner.liveSteps;
-    const service = new LogService({ enabled: () => true, thinking: () => true, known: () => true, source: (): LogSource => ({ backend: "antigravity", path: null, format: null, live }), events: () => [], emit: () => undefined });
-    expect((await service.steps("worker", { admin: true, thinking: true, after: first.after, key: first.key }) as any).steps).toEqual([]);
-    h.fleet.send(person("again", "m-2"));
-    await until(() => steps(h).filter(s => s.kind === "turn_end").length === 2, 5000);
-    const next = await service.steps("worker", { admin: true, thinking: true, after: first.after, key: first.key }) as any;
-    expect(next.steps.map((s: any) => s.kind)).toEqual(["user", "thinking", "assistant", "turn_end", "tool"]);
-    const other = await service.steps("worker", { admin: true, thinking: true, after: 3, key: "1-2" }) as any;
-    expect(other.reset).toBe(true);
-    expect(other.steps.length).toBeGreaterThan(4);
-  });
-
-  it("with the Log switched off, an admin still gets the request that is waiting for an answer, and nothing else", async () => {
-    const h = await boot();
-    h.fleet.send(person("#tool"));
-    await until(() => h.runner.steps.pendingPermissions().length === 1);
-    const live = h.runner.liveSteps;
-    const service = new LogService({ enabled: () => false, thinking: () => true, known: () => true, source: (): LogSource => ({ backend: "antigravity", path: null, format: null, live }), events: () => [], emit: () => undefined });
-    const admin = await service.steps("worker", { admin: true }) as any;
-    expect(admin.steps.map((s: any) => s.kind)).toEqual(["permission"]);
-    expect(admin.steps[0].options).toHaveLength(2);
-    expect(await service.steps("worker", { admin: false })).toEqual({ enabled: false });
-    expect(await service.steps("worker", {})).toEqual({ enabled: false });
-  });
-});

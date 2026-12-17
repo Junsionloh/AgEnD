@@ -15,7 +15,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IpcClient } from "../src/channel/ipc-bridge.js";
 import { AcpAdapter } from "../src/adapters/acp/acp-adapter.js";
-import { AcpRunner, actorKey } from "../src/adapters/acp/acp-runner.js";
+import { AcpRunner } from "../src/adapters/acp/acp-runner.js";
 import { AGY_PROFILE, GROK_PROFILE, buildChildEnv } from "../src/adapters/acp/profiles.js";
 import { bindAdapter, requestContextTmuxRunner } from "../src/adapters/registry.js";
 import { FleetManager, remoteCardRequiresAdmin } from "../src/fleet-manager.js";
@@ -30,6 +30,8 @@ const clients: IpcClient[] = [];
 const tmp = (): string => { const d = mkdtempSync(join(tmpdir(), "acpv-")); dirs.push(d); return d; };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const until = async (cond: () => boolean, ms = 6000, what = "condition") => { const end = Date.now() + ms; while (!cond()) { if (Date.now() > end) throw new Error(`timed out waiting for ${what}`); await sleep(15); } };
+/** Waits for an outcome, then the test asserts it: a missing outcome fails on its assertion, never on a wait that runs out. */
+const settle = async (cond: () => boolean, ms = 6000) => { const end = Date.now() + ms; while (!cond() && Date.now() < end) await new Promise(r => setTimeout(r, 25)); };
 afterEach(async () => {
   for (const c of clients.splice(0)) await c.close().catch(() => undefined);
   await Promise.all(runners.splice(0).map(r => r.stop().catch(() => undefined)));
@@ -71,112 +73,7 @@ const prompts = (h: H): string[] => Object.values(JSON.parse(readFileSync(join(h
 const NOTE = /was interrupted by .* before it finished/;
 const working = (h: H) => until(() => h.runner.getInstanceState() === "working", 3000, "the turn to start");
 
-describe("must-fix 3: an interruption never cancels a turn on someone else's behalf", () => {
-  it("another person's /steer (or Ctrl+Enter) waits in the queue, says it could not interject, and runs after the turn, which ends as it would have", async () => {
-    const h = await boot({ plain: true });
-    h.fleet.send({ type: "fleet_inbound", content: "A #linger", meta: person("a") });
-    await working(h);
-    expect(h.runner.interruptMode(person("x", "bob"))).toBe("held");
-    h.fleet.send({ type: "steer", content: "B from bob", meta: person("b", "bob") });
-    await until(() => turnEnds(h).length === 2, 8000, "both turns");
-    expect(turnEnds(h)).toEqual(["end_turn", "end_turn"]);                      // A was not cut short
-    expect(cancels(h)).toEqual([]);
-    expect(h.ev.message_steered).toEqual([{ chatId: "chat-1", messageId: "b", steer: "held" }]);
-    expect(prompts(h).some(p => NOTE.test(p))).toBe(false);                     // B ran as a turn of its own, not as an interruption
-    expect(h.ev.message_confirmed).toContainEqual({ chatId: "chat-1", messageId: "a" });
-  });
 
-  it("the person who started the turn still interrupts it", async () => {
-    const h = await boot({ plain: true });
-    h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: person("a") });
-    await working(h);
-    h.fleet.send({ type: "steer", content: "B from alice", meta: person("b") });
-    await until(() => turnEnds(h).length === 2, 8000, "both turns");
-    expect(turnEnds(h)).toEqual(["cancelled", "end_turn"]);
-    expect(prompts(h)[1]).toMatch(/interrupted by the user before it finished/);
-  });
-
-  it("a fleet admin (the fleet stamps `actor_admin`) may interrupt anyone's turn", async () => {
-    const h = await boot({ plain: true });
-    h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: person("a") });
-    await working(h);
-    expect(h.runner.interruptMode(person("x", "bob", { actor_admin: "1" }))).toBe("interrupt");
-    h.fleet.send({ type: "steer", content: "B from an admin", meta: person("b", "bob", { actor_admin: "1" }) });
-    await until(() => turnEnds(h).length === 2, 8000, "both turns");
-    expect(turnEnds(h)).toEqual(["cancelled", "end_turn"]);
-  });
-
-  it("another instance's `steer: true` does not cancel a person's turn; an instance interrupts only the turn it started", async () => {
-    const h = await boot({ plain: true });
-    h.fleet.send({ type: "fleet_inbound", content: "A #linger", meta: person("a") });
-    await working(h);
-    expect(h.runner.interruptMode(agent("x", "planner"))).toBe("held");
-    h.fleet.send({ type: "steer", content: "from the planner", meta: agent("p1", "planner") });
-    await until(() => turnEnds(h).length === 2, 8000, "both turns");
-    expect([turnEnds(h), cancels(h)]).toEqual([["end_turn", "end_turn"], []]);
-    expect([actorKey(agent("x", "planner")), actorKey(person("x")), actorKey({ user: "nobody" })]).toEqual(["instance:planner", "person:web:u-alice", null]);
-  });
-
-  it("adding to the running turn (the CLI's own way) never cancels, so anyone who may steer may add", async () => {
-    const h = await boot({ env: { FAKE_ACP_CONCURRENT: "fold" } });              // agy 1.5.24: the folded second prompt is verified
-    h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: person("a") });
-    await working(h);
-    expect(h.runner.interruptMode(person("x", "bob"))).toBe("add");
-    h.fleet.send({ type: "steer", content: "B from bob", meta: person("b", "bob") });
-    await until(() => turnEnds(h).length === 1, 8000, "A's turn");
-    expect([turnEnds(h), cancels(h)]).toEqual([["end_turn"], []]);
-  }, 15000);
-
-  it("the CLI refuses the interjection: the cancel fallback is the turn starter's alone, anyone else's message waits", async () => {
-    const h = await boot({ grok: true, env: { FAKE_ACP_INTERJECT: "reject" } });
-    h.fleet.send({ type: "fleet_inbound", content: "A #linger", meta: person("a") });
-    await working(h);
-    h.fleet.send({ type: "steer", content: "B from bob", meta: person("b", "bob") });
-    await until(() => turnEnds(h).length === 2, 8000, "both turns");
-    expect([turnEnds(h), cancels(h)]).toEqual([["end_turn", "end_turn"], []]);
-    expect(h.ev.message_steered).toEqual([{ chatId: "chat-1", messageId: "b", steer: "held" }]);
-  });
-
-  it("Send now: the author's own on someone else's turn keeps its place; an admin's interrupts", async () => {
-    const h = await boot({ plain: true });
-    h.fleet.send({ type: "fleet_inbound", content: "A #slow", meta: person("a") });
-    await working(h);
-    h.runner.pushChannelMessage("C from bob", person("c", "bob"));
-    h.runner.pushChannelMessage("D from carol", person("d", "carol"));
-    expect(h.runner.interruptQueued("c")).toBe("held");
-    expect(h.runner.inboxOrder()).toEqual(["C from bob", "D from carol"]);     // left where it was
-    await sleep(200);
-    expect(cancels(h)).toEqual([]);
-    expect(h.runner.interruptQueued("d", true)).toBe("interrupt");             // an admin asked
-    expect(h.runner.inboxOrder()).toEqual(["D from carol", "C from bob"]);
-    await until(() => turnEnds(h).length === 3, 10000, "three turns");
-    expect(turnEnds(h)).toEqual(["cancelled", "end_turn", "end_turn"]);
-  }, 20000);
-});
-
-describe("must-fix 3: who is an admin is the fleet's to say", () => {
-  function fleet() {
-    const sent: any[] = [];
-    const fake: any = { shuttingDown: false, requestContextAdmission: undefined, isFleetAdmin: (u: string, a?: string) => u === "boss" && a === "tg",
-      instanceIpcClients: new Map([["worker", { connected: true, send: (p: unknown) => { sent.push(p); return true; } }]]),
-      humanReceiptPayload: (_n: string, p: unknown) => p, bindHumanReceiptPayload: (_n: string, p: unknown) => p, refuseHubPane: () => false, holdPaneSend: () => false };
-    fake.humanOriginIsAdmin = FleetManager.prototype.humanOriginIsAdmin.bind(fake);
-    const send = (meta: Record<string, string>, origin: unknown, opts?: { admin?: boolean }) => { (FleetManager.prototype as any).sendHumanControl.call(fake, "worker", { type: "steer", content: "x", meta }, origin, "x", opts); return sent.pop().meta; };
-    return send;
-  }
-  const chat = (user: string) => ({ platform: "telegram", adapter_id: "tg", user_id: user, username: user, platform_message_id: "1", ingress: "message" });
-  it("a chat person is stamped an admin only when the platform identity is a fleet admin; whatever the payload says is dropped", () => {
-    const send = fleet();
-    expect(send({ user_id: "boss" }, chat("boss")).actor_admin).toBe("1");
-    expect(send({ user_id: "bob", actor_admin: "1" }, chat("bob")).actor_admin).toBeUndefined();    // a forged mark never survives
-    expect(send({ user_id: "x" }, undefined).actor_admin).toBeUndefined();
-  });
-  it("a web sender is an admin only by the dashboard's own admission (/ui/send passes it), never by its origin", () => {
-    const send = fleet();
-    expect(send({ user_id: "w" }, webHumanOrigin()).actor_admin).toBeUndefined();
-    expect(send({ user_id: "w" }, webHumanOrigin(), { admin: true }).actor_admin).toBe("1");
-  });
-});
 
 describe("must-fix 1: an ACP runner never runs with fewer limits than a tmux one", () => {
   it("is never a request-context launch: no call covered, no turn snapshot or owner, no idle proof for a first activation", async () => {
@@ -271,7 +168,8 @@ describe("must-fix 1: a person's message after admission ends visibly, and its r
     h.fleet.send({ type: "fleet_inbound", content: "waits", meta: m.meta });
     await until(() => h.runner.inboxOrder().length === 1, 2000, "it to wait");
     await h.runner.stop();
-    await until(() => (h.ev.message_failed ?? []).some(s => s.messageId === "m4"), 4000, "the failure");
+    await settle(() => (h.ev.message_failed ?? []).some(s => s.messageId === "m4"), 4000);
+    expect((h.ev.message_failed ?? []).map(s => s.messageId), "the person's message ends failed").toContain("m4");
     expect(r.state(m.id)?.state).toBe("uncertain");
   });
 
@@ -350,10 +248,9 @@ describe("review section 4", () => {
     expect(calls(h.state).some(c => c.permissionOutcome)).toBe(false);
   });
 
-  it("an answer or a Send now sent while the runner is gone is refused, not kept: when it comes back nothing is replayed", async () => {
+  it("an answer sent while the runner is gone is refused, not kept: when it comes back nothing is replayed", async () => {
     const fleet = { lifecycle: { daemons: new Map<string, unknown>() }, daemons: new Map<string, unknown>() };
     expect((FleetManager.prototype as any).answerAcpPermission.call(fleet, "worker", "perm-n0-x-1", "allow")).toMatch(/not running over ACP/);
-    expect((FleetManager.prototype as any).sendQueuedNow.call(fleet, "worker", "web-0001", true)).toBeNull();
     const h = await boot({ config: { skipPermissions: false } });
     fleet.lifecycle.daemons.set("worker", h.runner); fleet.daemons.set("worker", h.runner);
     h.fleet.send({ type: "fleet_inbound", content: "#tool", meta: person("web-0001") });

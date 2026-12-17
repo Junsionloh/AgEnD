@@ -8,7 +8,7 @@ import { unshareParsed } from "./yaml-shared-nodes.js";
 import { loadYamlKeepingIds } from "./yaml-id-safe.js";
 import { getAgendHome, getTmuxSessionName, ensureWorkspaceGit } from "./paths.js";
 import { normalizeOfficeStorage, dashboardSwitches } from "./dashboard-permissions.js";
-import { windowsAdapterProblem } from "./adapters/config.js";
+import { runtimeProblem, windowsAdapterProblem } from "./adapters/config.js";
 import type { CostGuardConfig, HangDetectorConfig, DailySummaryConfig, FleetConfig, FleetDefaults, FleetTemplate, InstanceConfig, RawFleetConfig } from "./types.js";
 import { updatesFromRaw } from "./update-settings.js";
 import { connectorServersFromRaw } from "./connector-registry.js";
@@ -191,8 +191,10 @@ export function getEffectiveInstanceDefaults(
     parent: _parent,
     sub_topic: _subTopic,
     card_sub_chats: _cardSubChats,
+    // M-4553 (Carbon Review #5313): the soul.md reminder is each agent's own switch, off by default; never a default.
+    reread_soul_after_compact: _rereadSoul,
     ...instanceDefaults
-  } = fleetDefaults as FleetDefaults & { reports_to?: unknown; door_operation?: unknown; deployed_by?: unknown; agent_nonce?: unknown; created_by?: unknown; creator_nonce?: unknown; parent?: unknown; sub_topic?: unknown; card_sub_chats?: unknown };
+  } = fleetDefaults as FleetDefaults & { reports_to?: unknown; door_operation?: unknown; deployed_by?: unknown; agent_nonce?: unknown; created_by?: unknown; creator_nonce?: unknown; parent?: unknown; sub_topic?: unknown; card_sub_chats?: unknown; reread_soul_after_compact?: unknown };
   return deepMergeGeneric(
     DEFAULT_INSTANCE_CONFIG as Partial<InstanceConfig>,
     instanceDefaults,
@@ -265,6 +267,8 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
     if (windows) throw new Error(`instances.${n}.${windows.key}: ${windows.message}`);
   }
   const fleetDefaults: FleetDefaults = parsed.defaults ?? {};
+  const defaultRuntimeError = runtimeProblem(fleetDefaults.runtime);
+  if (defaultRuntimeError) throw new Error(`defaults.runtime: ${defaultRuntimeError}`);
   const rawInstances = parsed.instances ?? {};
   const instances: Record<string, InstanceConfig> = {};
 
@@ -279,6 +283,11 @@ export function loadFleetConfigSource(raw: string): FleetConfig {
       getEffectiveInstanceDefaults(fleetDefaults),
       overrides,
     ) as Partial<InstanceConfig>;
+
+    // #5285: until dispatch is enabled, a hand-written paired Linux
+    // assignment must never fall through to a workspace on the Fleet host.
+    const runtimeError = runtimeProblem(merged.runtime);
+    if (runtimeError) throw new Error(`instances.${name}.runtime: ${runtimeError}`);
 
     // A model name belongs to the backend whose defaults declare it. An explicit
     // agent model remains authoritative; a blank/null override follows the default.

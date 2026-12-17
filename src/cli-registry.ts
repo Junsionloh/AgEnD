@@ -18,6 +18,7 @@ import { CODEX_SPEC } from "./cli-spec-codex.js";
 import { GROK_SPEC } from "./cli-spec-grok.js";
 import { KIRO_CLI_SPEC } from "./cli-spec-kiro-cli.js";
 import { MUSE_SPEC } from "./cli-spec-muse.js";
+import { OPENCODE2_SPEC } from "./cli-spec-opencode2.js";
 import { OPENCODE_SPEC } from "./cli-spec-opencode.js";
 
 export { CLI_IDS, isYes } from "./cli-capability.js";
@@ -31,6 +32,7 @@ const TABLE = deepFreeze({
   "grok": GROK_SPEC,
   "muse": MUSE_SPEC,
   "opencode": OPENCODE_SPEC,
+  "opencode2": OPENCODE2_SPEC,
 } satisfies Record<CliId, CliSpec>);
 /**
  * Every CLI AgEnD knows, by id. A new CLI is one more entry here (and its id in `CLI_IDS`); the completeness test says what is missing. The table keeps the exact
@@ -115,3 +117,10 @@ export function runtimeSignInCapabilities(): string[] { return runtimeDefaultLog
  */
 export function runtimeAccountsCapability(id: string): string { return `accounts-${id}`; }
 export function runtimeAccountsCapabilities(): string[] { return runtimeIds("namedAccounts").filter(id => id !== "claude-code").map(runtimeAccountsCapability); }
+
+/** Whether a CLI checkpoints its session id on idle observations, keyed by CLI id or its host binary name. */
+export function hasIdleSessionCheckpoint(idOrBinary: unknown): boolean {
+  if (typeof idOrBinary !== "string") return false;
+  if (hostCap(idOrBinary, "idleSessionCheckpoint")?.support === "yes") return true;
+  return CLI_IDS.some(id => hostFacts(id, "install")?.binary === idOrBinary && hostCap(id, "idleSessionCheckpoint")?.support === "yes");
+}

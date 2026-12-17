@@ -4,7 +4,7 @@
 
 /** #1854: the stuck timeout when none is set — the daemon's DEFAULT_STUCK_TIMEOUT_MS (src/daemon.ts), in minutes. */
 export const HANG_TIMEOUT_DEFAULT_MINUTES = 10;
-export const BACKENDS = ["claude-code", "kiro-cli", "codex", "opencode", "antigravity", "grok", "muse"];
+export const BACKENDS = ["claude-code", "kiro-cli", "codex", "opencode", "opencode2", "antigravity", "grok", "muse"];
 export const CH_TYPES = ["discord", "telegram"];
 export const LOCALES = [["en", "English"], ["zh-TW", "繁體中文 (zh-TW)"]];
 export const VISIBILITY_MODES = ["full", "summary", "hidden"];
@@ -225,6 +225,8 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     mcp_proxy_reply: form.mcp_proxy_reply === undefined ? proxyReplyOf(inst, defaults) : form.mcp_proxy_reply,
     // S-340 (C7): the agent's own, off unless true; written only when changed.
     mcp_servers_in_hub_answers: form.mcp_servers_in_hub_answers === true,
+    // M-4553: off unless true; written only when changed.
+    reread_soul_after_compact: form.reread_soul_after_compact === true,
     only_agend_connectors: form.only_agend_connectors === undefined ? onlyAgendConnectorsOf(inst, defaults) : form.only_agend_connectors === true,
     // M-4329: the org-chart parent; null removes it. Ticking the General box clears it in the same write (General is a root).
     reports_to: form.general_topic === true ? null : form.reports_to === undefined ? reportsToOf(inst) : (form.reports_to || null),
@@ -259,6 +261,7 @@ export function agentPatch(form, inst, defaults, visibilityBaseline, statusEmoji
     resume_interrupted_work: resumeWorkOf(inst, defaults),
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
     mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
+    reread_soul_after_compact: inst.reread_soul_after_compact === true,
     only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
     reports_to: reportsToOf(inst),
   }), codexSpeedPatch(form, inst), executionModePatch(form, inst, defaults));
@@ -320,6 +323,7 @@ export function agentForm(inst, defaults, name = "") {
     resume_interrupted_work: resumeWorkOf(inst, defaults),
     mcp_proxy_reply: proxyReplyOf(inst, defaults),
     mcp_servers_in_hub_answers: inst.mcp_servers_in_hub_answers === true,
+    reread_soul_after_compact: inst.reread_soul_after_compact === true,
     only_agend_connectors: onlyAgendConnectorsOf(inst, defaults),
     reports_to: reportsToOf(inst) || "",
     inherit: {

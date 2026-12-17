@@ -308,7 +308,7 @@ templates:
 | 欄位 | 型別 | 預設 | 說明 |
 |------|------|------|------|
 | `working_directory` | string | 自動 | 專案目錄路徑。省略時自動建立 `~/.agend/workspaces/<name>` |
-| `display_name` | string | — | Agent 顯示名稱（例："Kuro"）。用 `set_display_name` 設定 |
+| `display_name` | string | — | Agent 顯示名稱（例："Kuro"），用 `set_display_name` 設定。在 Claude Code 2.1.76 以上版本（主機啟動）中，AgEnD 也會透過 `--name` 以顯示名稱（未設定時用 Agent 名稱，最多 60 欄）作為對話標題，顯示在訊息框、`/resume` 清單與終端機標題，你用 `/rename` 取的標題會保留 |
 | `status_emojis` | object | — | 此 instance 自己的投遞狀態 emoji，逐鍵覆蓋 channel 的 `options.status_emojis`。鍵：`received`、`queued`、`processing`、`delivered`、`failed`、`progress_prefix`、`photo`、`attachment`（ClassicBot 存下圖片／檔案時的貼圖）。解析順序：instance → channel → 內建。Discord 可用伺服器自訂 emoji（`<:name:id>`、`<a:name:id>`、`name:id`）；Telegram 只接受固定反應集合，無效值只警告一次並退回內建值。Settings 可用選擇器編輯（Discord 會列出伺服器自訂 emoji），預覽與 bot 實際 react 的結果一致。連線層級的 `status_emojis` 修改會在 bot 下一次蓋戳記時生效，不需重啟（各 agent 的「避免使用」清單在它下次啟動時更新）。`progress_prefix` 不是反應，而是進度訊息開頭的 emoji |
 | `description` | string | — | 角色描述，加入 backend 原生指令中的 `## Role` |
 | `tags` | string[] | — | 用於探索 instance 能力的標籤 |
@@ -316,8 +316,8 @@ templates:
 | `topic_id` | number\|string | 自動 | 頻道 topic/thread ID。建立時自動分配 |
 | `channel_id` | string | — | 多連線模式中綁定的 adapter ID |
 | `general_topic` | boolean | `false` | 標記為 General Topic（接收未路由的訊息） |
-| `backend` | string | `"claude-code"` | CLI backend：`claude-code`、`codex`、`opencode`、`kiro-cli`、`antigravity`、`grok`、`muse` |
-| `cli_adapter` | `"tmux"` \| `"acp"` | `"tmux"` | instance 以什麼方式執行 CLI（#3731）。`tmux`（終端機 pane，也就是現在的行為）是預設值，所有 backend 都能用。`acp` 改為透過 stdio 執行 CLI 自己的 Agent Client Protocol 伺服器——沒有終端機、不能 `agend attach`——只接受 `backend: grok`（`grok agent stdio`，1.0.77）與 `backend: antigravity`（`agy acp`，1.5.8 與 1.5.9）；其他值或組合是驗證錯誤，只有那個 instance 維持停止，錯誤訊息寫出欄位和值，fleet 的其他部分照常載入、啟動。CLI 版本不在 profile 的清單上時，會以明確訊息拒絕啟動、instance 維持停止，不會退回 `tmux`。切換就是重啟。見 [ACP 模式](features.zh-TW.md#acp-模式cli_adapter-acp)。`defaults.cli_adapter` 只接受 `tmux`。Windows runtime 的 Agent 透過 `native_adapter` 執行，不接受這個設定。 |
+| `backend` | string | `"claude-code"` | CLI backend：`claude-code`、`codex`、`opencode`、`opencode2`、`kiro-cli`、`antigravity`、`grok`、`muse` |
+| `cli_adapter` | `"tmux"` \| `"acp"` | `"tmux"` | instance 以什麼方式執行 CLI（#3731）。`tmux`（終端機 pane，也就是現在的行為）是預設值，所有 backend 都能用。`acp` 改為執行 CLI 自己的 Agent Client Protocol 伺服器，沒有終端機：只適用 `backend: grok`（grok 1.0.77 以上）和 `backend: antigravity`（agy 1.5.8 以上）。`acp` 的 Agent 沒有「檢視」分頁，不能 `agend attach`，也不能用 `/raw`、`/compact`、`/clear`、`/save`；`/model` 和 `/effort` 照常可用。忙碌時送來的訊息會排隊等它的回合，`/steer` 也一樣。它使用 CLI 自己的登入；`acp` 目前不支援 `credential_profile`。設了 `skipPermissions: false` 時，每個工具請求由 fleet admin 在「等你處理」或聊天卡片回答；CLI 版本不會詢問權限時（agy 1.5.24 以後），這個 Agent 不會啟動，並寫明原因。CLI 無法執行它（版本太舊、沒有安裝、沒有登入）時，那個 Agent 維持停止並寫明原因，不會退回 `tmux`。`acp` 的 Agent 不接收 Hub 提問，也不會在 restricted 的 Classic room 或安裝了 request context 時啟動。`acp` Agent 的子對話也用 `acp`。切換就是重啟，會開始新的對話。`defaults.cli_adapter` 只接受 `tmux`。其他值或 backend 是驗證錯誤，只有那個 instance 維持停止。Windows runtime 的 Agent 透過 `native_adapter` 執行，不接受這個設定。 |
 | `kiro_ui` | `"legacy"` \| `"tui"` | `"legacy"`；新建的 instance 會寫入 `"tui"`（#2598） | 僅供 Kiro 使用的啟動模式。所有建立 kiro instance 的方式（`create_instance`、網頁精靈、`agend setup` 或 `agend quickstart` 建立的新 fleet、fleet 自動建立的 General 或 topic）都會寫入 `tui`，除非 fleet 預設已指定。沒有設定的既有項目維持 `legacy`：要搬請用 `migrate_kiro_instance`，不要直接改這個值。`legacy` 跑在 kiro 的 v1 engine，`tui` 跑在 v2 engine；每次啟動都會明確指定，kiro-cli 的預設值或已存的設定都無法把 instance 換到別的 engine（#1109）。在 Kiro v3 介面能無人值守執行之前，`"v3"` 會被設定驗證拒絕（#849）。 |
 | `auto_pause_after` | number | `0`（停用） | 新 Fleet 設為閒置 120 分鐘後暫停。既有 Fleet 保留原設定。0 會停用閒置計時。 |
 | `model` | string | — | 模型覆寫；有效名稱與格式依 backend 而定 |
@@ -326,7 +326,7 @@ templates:
 | `agent_mode` | `"mcp"` \| `"cli"` | `"mcp"` | 所有 backend（含 Antigravity）的預設通訊模式為 MCP；`"cli"` 改用 `agend-agent` HTTP 指令，不啟動 MCP server |
 | `tool_set` | string | `"worker"` | 工具組：`worker`（預設 —— 對話、查詢、做事，沒有管理 fleet 的動詞）、`coordinator`（worker 再加上建立／刪除／重啟 instance、deploy、team、schedule 等）、`full`（全部）、`standard`（30 個）、`minimal`（9 個）。`general`（管理／調度專用工具組，包含完整 fleet 編排工具）不可手設：它由 `general_topic` 指派，手寫會驗證失敗。 |
 | `tool_progress` | `"off"` \| `"standard"` \| `"verbose"` | `"off"` | 頻道進度泡泡中的工具活動：`standard` 只列語意標籤、不含 shell 參數；`verbose` 加上截短的命令預覽。預設關閉，啟用後會向頻道顯示活動。也決定網頁聊天每則回覆上方的活動區塊（#3648；只給登入的 admin）：`off` 不顯示，`standard` 每一步的摘要（工具、路徑、程式名稱——不含指令參數與輸出），`verbose` 再加上指令、參數與輸出 |
-| `effort` | string | — | 預設推理強度（`low`／`medium`／`high`／`xhigh`／`max`，依 backend 限制）。每次啟動（包括接續對話的啟動）都會在 CLI 接受時傳入：`--effort`（claude-code、kiro-cli、antigravity）、`--reasoning-effort`（grok、muse）、`-c model_reasoning_effort`（codex）。claude-code、grok 和 antigravity 需由已安裝版本的 `--help` 列出這個參數；kiro-cli 依版本判斷，codex 則要求模型目錄列出的等級。各 backend 只接受支援的等級；否則 instance 用 CLI 自己的設定啟動，並在紀錄分頁說明原因。antigravity 的模型清單是每個等級各一個模型，所以推理強度會選那個等級的模型（`gemini-3.8-flash-medium` 加 `high` 會以 `gemini-3.8-flash-high` 啟動），`--effort` 不會和 `--model` 一起傳；模型沒有的等級就用設定的模型啟動、不帶推理強度。執行中可用 `/effort` 覆寫 |
+| `effort` | string | — | 預設推理強度（`low`／`medium`／`high`／`xhigh`／`max`，依 backend 限制）。每次啟動（包括接續對話的啟動）都會在 CLI 接受時傳入：`--effort`（claude-code、kiro-cli、antigravity）、`--reasoning-effort`（grok、muse）、`-c model_reasoning_effort`（codex）。在 Google AI Plan 上使用 OpenCode 2 的 Gemini 4 Neon 或 Hydrogen 時，可選 `low`、`medium`、`high` 或 `xhigh`，於重啟後生效（即使請求已採用 AgEnD 設定的推理強度，OpenCode 2 底部可能仍顯示它自己儲存的偏好）。claude-code、grok 和 antigravity 需由已安裝版本的 `--help` 列出這個參數，kiro-cli 依版本判斷，codex 則要求模型目錄列出的等級。各 backend 只接受支援的等級，否則 instance 用 CLI 自己的設定啟動，並在紀錄分頁說明原因。antigravity 的模型清單是每個等級各一個模型，所以推理強度會選那個等級的模型（`gemini-3.8-flash-medium` 加 `high` 會以 `gemini-3.8-flash-high` 啟動），`--effort` 不會和 `--model` 一起傳，模型沒有的等級就用設定的模型啟動、不帶推理強度。執行中可用 `/effort` 覆寫 |
 | `backend_options` | object | — | 以 backend 名稱為鍵的選項，如 `{ codex: { provider: "glm" } }`；`credential_profile` 見下方帳號隔離章節，`claude-code.prompt_cache_ttl` 見「Claude 提示快取 TTL」 |
 | `terminal.enabled` | boolean | `true` | 啟用邏輯終端大小；`false` 固定為相容用的 80×24 |
 | `terminal.columns` | number | `120` | 啟用時的寬度；整數 `80`–`300` |
@@ -337,7 +337,7 @@ templates:
 | `reply_completion_guard` | boolean | `true` | 人類回合結束卻未送出回覆時，一次有界的補結論機制；必須有 backend 支援：Claude Code、成功建立的 Kiro legacy/TUI 啟動，以及 Codex 與 Muse（僅限 CLI 自己的紀錄顯示該輪已結束時）；Kiro v3 與其他 backend 不啟用。Classic defaults／個別 channel 也可設定 |
 | `systemPrompt` | string | — | Agent 自己的指示（儀表板上 Agent「設定 › 基本資料」裡的「Agent 指示」，以前叫「System prompt」，是同一個欄位），寫成 Markdown：內嵌字串或 `file:path`，透過下方列出的 backend 原生指令路徑載入。相對檔案路徑以 instance 的 `working_directory` 解析；多個部分以逗號連接，見 [features](features.zh-TW.md#systemprompt-檔案路徑-systemprompt-file-paths) |
 | `workflow` | string \| false | `"builtin"` | 工作流程：`"builtin"`、`"file:path"`、內嵌內容或 `false`。可放在 instance 或 `defaults`，不可放在 fleet.yaml 頂層 |
-| `skipPermissions` | boolean | 未設 `false` 時視為 `true` | 依 backend 使用不同 bypass flag，見[安全邊界](SECURITY.zh-TW.md)。搭配 `cli_adapter: acp` 時它是權限的唯一開關：開啟時 CLI 帶它自己的旗標（grok `--always-approve`、agy `--dangerously-skip-permissions`），AgEnD 另外把每個請求用「僅此一次允許」回答（絕不選「永遠」）；`false`：請求停在聊天裡等人回答。OpenCode：其 `--help` 有列 `--auto` 時以 `--auto` 啟動（明確的 `deny` 規則仍然有效）；舊版沒有啟動開關，prompt 由執行期回答「Allow once」 |
+| `skipPermissions` | boolean | 未設 `false` 時視為 `true` | 依 backend 使用不同 bypass flag，見[安全邊界](SECURITY.zh-TW.md)。OpenCode 1.x：其 `--help` 有列 `--auto` 時以 `--auto` 啟動（明確的 `deny` 規則仍然有效）；舊版沒有啟動開關，prompt 由執行期回答「Allow once」。OpenCode 2 預設會直接執行 Shell 指令和存取專案外的檔案。把 `skipPermissions` 設為 `false` 後，這兩種操作都會先要求確認。兩種模式下，AgEnD 都會拒絕偵測到的危險指令。 |
 | `cross_instance_visibility` | `"full"` \| `"summary"` \| `"hidden"` | `"full"` | Agent 之間（跨 instance）的訊息在此 instance 主題與 web chat 中顯示多少，不論它是發送方還是接收方：`full` 完整訊息（與以往相同）、`summary` 一行、`hidden` 不顯示。在 `defaults` 設定整個 fleet（也可用 `/visibility`），在這裡為單一 instance 覆寫；Settings 兩者都有。立即生效，不需重啟。訊息送達與 Mirror Topic 一律不受影響 —— 見 [features](features.zh-TW.md#agent-之間的訊息顯示-bot-to-bot-message-visibility)。 |
 | `dashboard` | object | 允許（`appearance` 除外） | 在 `tool_set` 之外，這個 instance 能在 dashboard 上用哪些功能：`appearance`（自己的外觀：主題、圖片、小工具、背景效果、特效、mod 提案；設成 `true` 才開啟，開啟後 Agent 有一個 `web_appearance` 工具）、`task_board`（`task` 工具）、`web_settings`（替人改設定 → 外觀）；Office 改用獨立的 `office_access` 設定。設成 `false` 就關掉：每次呼叫都會被拒絕並說明原因（不用重啟），agent 的工具清單也會立刻拿掉（它的 MCP server 會跟著 fleet.yaml）；沒有任務看板的 agent，啟動說明也不再叫它用看板；重新打開時會通知那個 agent。關閉任務看板的 agent 不能被派卡：不論從 dashboard 還是由其他 agent 指派，看板都不接受它成為卡片（或 `task` 工具任務）的新負責人，dashboard 的負責人選單也會把它反灰；它也收不到任務看板通知。它原本就有的卡片仍保留在它名下。**新的 fleet**（`agend init`、`agend quickstart`、設定頁）不會寫任務看板的設定，所以看板是開的（舊版會寫入 `defaults.dashboard.task_board: false`）。既有的 fleet.yaml 不會被改寫，裡面明寫的 `false` 照舊。某個 instance 的看板關閉時：Tasks 頁會點名並說明去哪裡打開，卡片的留言框會說這則留言叫不醒它，用 `#` 引用卡片送給它時，聊天會說明沒有把卡片交給它。`defaults.dashboard` 套用到所有 instance；instance 自己的設定會逐項合併（例如 `dashboard: { task_board: false }`）。設定頁：agent 對話框 → 進階 → Dashboard 權限，以及 Agent 共用設定。關閉立即生效；打開要先確認。 |
 | `office_access` | boolean | `false` | 允許這個 agent 使用 `office_view`、`office_set`。繼承 `defaults.office_access`，只有 `true` 才開啟。設定頁仍放在 Dashboard 權限；開啟須確認，關閉立即拒絕呼叫並移除工具。修改預設值會立即更新繼承該設定的 agent；個別設定仍優先。獨立存放，讓 2.3.1、2.2.6 能驗證此設定檔並忽略 Office。既有 `dashboard.office` 會在啟動或接受重新載入時保留 `.bak` 備份後轉換；設定頁只寫入新欄位。 |
@@ -401,7 +401,8 @@ MCP server instructions 提供精簡的身分、回覆與跨 instance 通訊契�
 | Claude Code | Instance 內的 `fleet-instructions.md`，用附加式 `--append-system-prompt-file` 載入 |
 | Codex | 工作目錄 `AGENTS.md` 中由 AgEnD 管理的 marker 區塊 |
 | Kiro CLI | instance 自己的 agent `.kiro/agents/agend-<instance>-<fleet>.json` 的 `prompt`；kiro-cli 2.21 以前，以及恢復的對話（切換成 instance 自己 agent 的步驟已暫停，#1800），用 steering 檔 `.kiro/steering/agend-<instance>.md`。恢復時 AgEnD 兩個檔都會寫；本來就以 instance 自己 agent 存檔的對話，讀的是 agent 的 `prompt`，不是 steering 檔 |
-| OpenCode | Instance 內的 `fleet-instructions.md`，加入專案 `opencode.json` 的 `instructions` 陣列 |
+| OpenCode 1.x | Instance 內的 `fleet-instructions.md`，加入專案 `opencode.json` 的 `instructions` 陣列 |
+| OpenCode 2 | 獨立工作階段設定裡的 Agent `fleet-instructions.md` |
 | Antigravity | 工作目錄 `.agents/AGENTS.md` 中的 marker 區塊 |
 | Grok／Muse | 工作目錄 `AGENTS.md` 中的 marker 區塊 |
 
@@ -684,7 +685,7 @@ session 的對話紀錄（`projects/<目錄>/<session>.jsonl`）、它的資料�
 - 舊 profile 保留自己那份，所以切回去會回到同一段對話（含期間新增的部分）。
 - 切換本身不會讓提示快取變空。在同一個快取範圍內（組織；供應商隔離工作區時還包括工作區），模型與提示前綴不變時，
   通常會沿用原本的快取。快取範圍、模型或 profile 設定不同，或快取已過期時，下一次回覆可能要重建快取（這一輪會比較慢，並以完整價格計費）。
-- 回覆會帶 `conversation_carried_over: true`。
+- 回覆會帶 `conversation_carried_over: true`。AgEnD 把對話複製到另一個 Claude 帳號時，會在 Agent 的 **紀錄** 分頁留下紀錄，不會在聊天裡送出複製通知。
 - 設定與登入仍各屬各的 profile，兩邊其他對話紀錄維持原狀。專案自動記憶依上文共用；profile 已有非空記憶目錄時會保留。
 - Agent 自己的 MCP 伺服器也會一起帶過去（M-3749）：用 `claude mcp add` 加在 user scope、以及加在這個 instance 資料夾
   local scope 的伺服器，會合併進新 profile 的 `.claude.json`。新 profile 已有同名的伺服器時保留它原本的設定，不會覆蓋。

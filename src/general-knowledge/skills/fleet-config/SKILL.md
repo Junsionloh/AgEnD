@@ -67,6 +67,22 @@ kiro-cli 3.0 drops the classic engine. Never change `kiro_ui` by hand to move an
 empty conversation. An existing classic instance moves with its conversation through `migrate_kiro_instance`
 (the kiro-engine-migration skill). Ignored by other backends.
 
+## Running grok or agy over ACP (cli_adapter)
+
+`cli_adapter: acp` runs a `backend: grok` (grok 1.0.77+) or `backend: antigravity` (agy 1.5.8+) agent over the CLI's own
+Agent Client Protocol instead of a terminal; unset (or `tmux`) is the terminal, as before. Any other backend with `acp` is
+refused and that agent stays stopped. It is set per agent in fleet.yaml, then the agent is restarted (a new conversation):
+```yaml
+instances:
+  my-grok:
+    backend: grok
+    cli_adapter: acp
+```
+An ACP agent has no View tab or `agend attach`; `/raw`, `/compact`, `/clear` and `/save` are not available, `/model` and
+`/effort` are. It runs on the CLI's own sign-in (no `credential_profile`). With `skipPermissions: false` a fleet admin answers
+each tool request under Needs you or in the chat card; agy 1.5.24 and later never ask over ACP, so such an agy agent does not
+start and says why. It takes no Hub questions. A sub-topic of an ACP agent is ACP too.
+
 ## Reply completion guard
 
 `reply_completion_guard` detects a human-channel turn that ended without a
@@ -125,7 +141,7 @@ Fix all errors before `agend reload`; warnings are advisory.
 - `channel.mode` left out → it is `topic` (say so explicitly if you mean another mode)
 - Wrong indentation (YAML is indent-sensitive)
 - `topic_id` as string vs number (both work, but be consistent)
-- `backend` typo (valid: `claude-code`, `codex`, `opencode`, `kiro-cli`, `antigravity`, `grok`, `muse`); `gemini-cli` was removed in 2.1.12 — use `antigravity`
+- `backend` typo (valid: `claude-code`, `codex`, `opencode`, `opencode2`, `kiro-cli`, `antigravity`, `grok`, `muse`); `gemini-cli` was removed in 2.1.12 — use `antigravity`
 - `model` using wrong format for the backend
 - YAML anchors/aliases (`&x` … `*x`) are fine, but a Settings or tool edit of one place gives that place its own
   value; the others keep theirs (#2208). To change every place, edit fleet.yaml itself.
@@ -137,6 +153,6 @@ Fix all errors before `agend reload`; warnings are advisory.
 
 **After editing config:**
 ```bash
-agend reload              # hot-reload (SIGHUP) — behavior switches apply without restart
+agend reload              # hot-reload (SIGHUP) — creates missing topics for new agents in topic mode and applies behavior switches without restart
 agend restart             # if channel or other cold defaults changed (--yes from a fleet session)
 ```

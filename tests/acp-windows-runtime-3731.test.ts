@@ -5,9 +5,9 @@
 import { describe, expect, it } from "vitest";
 import { validateFleetConfig } from "../src/config-validator.js";
 import { loadFleetConfigSource } from "../src/config.js";
-import { windowsAdapterProblem } from "../src/adapters/config.js";
+import { acpAccountProblem, windowsAdapterProblem } from "../src/adapters/config.js";
 import { NativeInstanceCreateArgs } from "../src/native-instance-input.js";
-import { adapterConfigOf, selectAdapter } from "../src/adapters/select.js";
+import { adapterConfigOf, adapterRefusal, selectAdapter } from "../src/adapters/select.js";
 
 const AGENT = "11111111-1111-4111-8111-111111111111";
 const win = (extra: Record<string, unknown> = {}) => ({
@@ -67,12 +67,14 @@ describe("a native Windows pane always builds the tmux adapter", () => {
 describe("an acp instance and a named account", () => {
   const acp = (extra: Record<string, unknown> = {}) => ({ working_directory: "/tmp/a", backend: "antigravity", cli_adapter: "acp", ...extra });
   const paths = (inst: Record<string, unknown>) => validateFleetConfig({ instances: { a: inst } }).errors.map(e => e.path);
-  // AGEND-279: a named account is accepted with acp (adapters/acp/account.ts runs it); see acp-account-279.test.ts for what the child is given.
-  it("is accepted for grok and antigravity; a bad profile name is still refused", () => {
+  // Only the CLI's own sign-in runs over ACP in this release: a named account is refused, never run on the default sign-in instead.
+  it("is refused for grok and antigravity, naming the field; the same account on a terminal agent is fine", () => {
     expect(paths(acp())).toEqual([]);
-    expect(paths(acp({ backend_options: { antigravity: { credential_profile: "work" } } }))).toEqual([]);
-    expect(paths(acp({ backend: "grok", backend_options: { grok: { credential_profile: "work" } } }))).toEqual([]);
-    expect(paths(acp({ backend_options: { antigravity: { credential_profile: "../x" } } }))).toContain("instances.a.backend_options.antigravity.credential_profile");
+    expect(paths(acp({ backend_options: { antigravity: { credential_profile: "work" } } }))).toEqual(["instances.a.cli_adapter"]);
+    expect(paths(acp({ backend: "grok", backend_options: { grok: { credential_profile: "work" } } }))).toEqual(["instances.a.cli_adapter"]);
     expect(paths({ working_directory: "/tmp/a", backend: "antigravity", backend_options: { antigravity: { credential_profile: "work" } } })).toEqual([]);
+    expect(acpAccountProblem({ cli_adapter: "acp", backend_options: { grok: { credential_profile: "work" } } }, "grok")).toMatch(/credential_profile is not supported over ACP/);
+    expect(adapterRefusal("a", "grok", { cli_adapter: "acp", backend_options: { grok: { credential_profile: "work" } } })?.message).toMatch(/^instances\.a\.cli_adapter: .*credential_profile/);
+    expect(adapterRefusal("a", "grok", { cli_adapter: "acp" })).toBeNull();
   });
 });

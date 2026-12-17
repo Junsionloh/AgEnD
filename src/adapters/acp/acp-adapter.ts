@@ -1,17 +1,29 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AcpClient, AcpRpcError, AcpTransportError, type PermissionRequest } from "./client.js";
+import { UnsupportedCliError } from "../../backend/types.js";
 import { UpdateTranslator } from "./translate.js";
 import { clearChildRecord, retireLeftover, writeChildRecord, type ProcessPorts } from "./child-record.js";
-import { behaviourGate, buildChildEnv, checkVersion, unverifiedBehaviours, type AcpProfile, type BehaviourGate, type GatedBehaviour } from "./profiles.js";
+import { behaviourGate, buildChildEnv, checkVersion, cliText, unverifiedBehaviours, type AcpProfile, type BehaviourGate, type GatedBehaviour } from "./profiles.js";
 import type {
   AdapterCapabilities, AdapterEvent, AdapterHealth, AdapterStartContext, CliAdapter, InstanceRunner,
   PermissionDecision, PromptAck, PromptRequest,
 } from "../types.js";
 
-/** The CLI's version is older than the profile's floor (`AcpProfile.minVersion`). The instance stays stopped. */
-export class AcpVersionRefusedError extends Error {
+/**
+ * The CLI's version is older than the profile's floor (`AcpProfile.minVersion`). The instance stays stopped. An `UnsupportedCliError`, so an
+ * unattended start is not retried: nothing changes until the CLI or the configuration does.
+ */
+export class AcpVersionRefusedError extends UnsupportedCliError {
   constructor(message: string) { super(message); this.name = "AcpVersionRefusedError"; }
+}
+
+/**
+ * `skipPermissions: false` on a CLI release that is not verified to ask for permission over ACP (`asksPermission`): it would run every tool
+ * unasked, so the instance is not started. A refusal like a version refusal: not retried until the configuration or the CLI changes.
+ */
+export class AcpPermissionsUnverifiedError extends AcpVersionRefusedError {
+  constructor(message: string) { super(message); this.name = "AcpPermissionsUnverifiedError"; }
 }
 
 /** The CLI is not signed in (`auth_required`). The instance stays stopped until a person signs in. */
@@ -50,11 +62,6 @@ export interface AcpAdapterOptions {
   readonly env?: NodeJS.ProcessEnv;
   /** Variables set on the child on top of the allow-listed ones. */
   readonly childEnv?: Readonly<Record<string, string>>;
-  /**
-   * A named account's launch (`profile.accountLaunch` of its folder): its variables, and the arguments put right after the
-   * binary. Given, the child is a NAMED account's: the daemon's own account variables are not passed on (`buildChildEnv`).
-   */
-  readonly account?: { readonly env: Readonly<Record<string, string>>; readonly args: readonly string[] };
   readonly logger: { info(o: object, m?: string): void; warn(o: object, m?: string): void; error(o: object, m?: string): void; debug?(o: object, m?: string): void };
   /** Builds the runner this adapter is bound to (the fleet's per-instance object). */
   readonly makeRunner: (adapter: AcpAdapter) => InstanceRunner;
@@ -146,8 +153,6 @@ export class AcpAdapter implements CliAdapter {
   get versionVerified(): boolean { return this._versionVerified; }
   /** How this release stands for one gated behaviour (`unverified` before the first start: no version is known yet). */
   gate(behaviour: GatedBehaviour): BehaviourGate { return behaviourGate(this.opts.profile, behaviour, this._agentVersion); }
-  /** Whether the CLI's own way of adding to a running turn may be used on this release (`verified`), must not be (`unverified`), or does not exist (`absent`). */
-  get interjectGate(): BehaviourGate { return this.opts.profile.interject ? this.gate("interject") : "absent"; }
   /** The gated behaviours this release takes the safe path for (empty before the agent has started: nothing is known then). */
   unverifiedBehaviours(): GatedBehaviour[] { return this._agentVersion === null && !this.client ? [] : unverifiedBehaviours(this.opts.profile, this._agentVersion); }
   get pid(): number | undefined { return this.client?.pid; }
@@ -173,8 +178,8 @@ export class AcpAdapter implements CliAdapter {
     ctx.admission?.();
     const client = new AcpClient({
       command: this.opts.command,
-      args: [...(this.opts.account?.args ?? []), ...profile.args({ model: this.opts.model, effort: this.opts.effort, skipPermissions: this.opts.skipPermissions })],
-      env: buildChildEnv(profile, this.opts.env ?? process.env, { ...this.opts.childEnv, ...this.opts.account?.env }, !!this.opts.account),
+      args: [...profile.args({ model: this.opts.model, effort: this.opts.effort, skipPermissions: this.opts.skipPermissions })],
+      env: buildChildEnv(profile, this.opts.env ?? process.env, { ...this.opts.childEnv }),
       cwd: this.opts.cwd,
       spawn: this.opts.spawn,
       onNotification: (method, params) => this.onNotification(method, params),
@@ -207,6 +212,13 @@ export class AcpAdapter implements CliAdapter {
       this._agentVersion = verdict.version;
       this._versionVerified = verdict.verified;
       if (verdict.warning) this.opts.logger.warn({ version: verdict.version, unverified: unverifiedBehaviours(profile, verdict.version), minVersion: profile.minVersion }, verdict.warning);
+      // Asking a person needs a CLI that asks: on a release not verified to (agy 1.5.24 and later ask for nothing), `skipPermissions: false` cannot
+      // hold, so the instance is not started rather than run every tool unasked (must-fix 4's safe path for this behaviour).
+      if (this.opts.skipPermissions === false && behaviourGate(profile, "asksPermission", verdict.version) !== "verified") {
+        const range = profile.verified.asksPermission;
+        const asks = range ? (range.from === range.through ? range.from : `${range.from}–${range.through}`) : "no release";
+        throw new AcpPermissionsUnverifiedError(`${profile.label} ${verdict.version === null ? "(no version reported)" : cliText(verdict.version, 40)} is not verified to ask for permission over ACP (verified: ${asks}), so skipPermissions: false cannot hold: the instance is not started. Remove skipPermissions: false (tools then run without asking, as in a terminal), or set cli_adapter to tmux for this instance.`);
+      }
       await this.openSession(client, init);
       ctx.admission?.();
     } catch (err) {
@@ -216,8 +228,11 @@ export class AcpAdapter implements CliAdapter {
       this.stopping = false;
       if (err instanceof AcpRpcError && err.authRequired) {
         this.emit({ kind: "auth_required" });
-        throw new AcpAuthRequiredError(`${profile.label} is not signed in (${err.message}). ${this.opts.signInHint?.(profile.label) ?? `Sign in to ${profile.label}, then restart the instance.`}`);
+        throw new AcpAuthRequiredError(`${profile.label} is not signed in (${cliText(err.message, 200)}). ${this.opts.signInHint?.(profile.label) ?? `Sign in to ${profile.label}, then restart the instance.`}`);
       }
+      // A failure's text can carry the CLI's own words (an error it answered, the end of its stderr): one line, masked, bounded before it
+      // becomes a launch warning, a notice or a log line. The refusals above build theirs from labels already.
+      if (err instanceof Error && !(err instanceof AcpVersionRefusedError)) err.message = cliText(err.message, 400);
       throw err;
     }
   }
@@ -282,24 +297,15 @@ export class AcpAdapter implements CliAdapter {
     this.preambleSent = true;
     const sessionId = this.session;
     this.translator.reset();
-    this.extraPrompts.length = 0;
-    this.interjectionTexts.length = 0;
-    // The turn is over when its prompt and every prompt added to it (`interject`, for a CLI that folds a second prompt in) have answered: the last answer is the turn's.
     const turn = this.request(client, sessionId, text)
-      .then(async first => { let last = first; while (this.extraPrompts.length) { const prev = last; last = await this.extraPrompts.shift()!.catch(() => prev); } return last; })
       .catch(err => {
         if (err instanceof AcpRpcError && err.authRequired) this.emit({ kind: "auth_required" });
         throw err;
       })
-      .finally(() => { this.extraPrompts.length = 0; if (this.turn === turn) this.turn = null; });
+      .finally(() => { if (this.turn === turn) this.turn = null; });
     this.turn = turn;
     return turn;
   }
-
-  /** The prompts added to the running turn that have not answered yet (see `interject`). */
-  private readonly extraPrompts: Promise<TurnResult>[] = [];
-  /** Texts grok announced as interjected (`_x.ai/session/interjection`, sent the moment it takes one): tells a late `queued` from a refusal when the answer timed out. */
-  private readonly interjectionTexts: string[] = [];
 
   private request(client: AcpClient, sessionId: string, text: string): Promise<TurnResult> {
     return client.request<Record<string, unknown>>("session/prompt", { sessionId, prompt: [{ type: "text", text }] })
@@ -311,45 +317,7 @@ export class AcpAdapter implements CliAdapter {
     return { accepted: true };
   }
 
-  /** This CLI can add a message to the turn that is running (its own extension) and a turn is running now. */
-  get canInterject(): boolean {
-    const profile = this.opts.profile;
-    // …and this release has that way of adding to a turn (an older one is cancelled and sent next, as for a CLI with none).
-    return !!profile.interject && this.interjectGate === "verified" && !!this.client?.isRunning && !!this.session && this.turn !== null;
-  }
-
-  /**
-   * Add `text` to the running turn without cancelling it (`profile.interject`): with the CLI's own method (grok: true only when it says it took
-   * it), or as a second `session/prompt` that the CLI folds into the turn (agy: true unless it refuses at once). An error, a refusal or no
-   * running turn is false and the caller falls back to cancel and a new prompt. Never called without a running turn. The turn then ends when
-   * its prompt and the added one have both answered (`prompt`). `onLateRefusal`: after this returned true for `prompt`, the CLI refused the second
-   * prompt after all (agy answers within a moment or not at all; a refusal later than the 400 ms looked at here): the caller sends the message again.
-   */
-  async interject(text: string, onLateRefusal?: (error: Error) => void): Promise<false | "taken" | "announced"> {
-    const spec = this.opts.profile.interject, client = this.client, sessionId = this.session;
-    if (!spec || this.interjectGate !== "verified" || !client?.isRunning || !sessionId || this.turn === null) return false;
-    try {
-      if (spec.via === "method") {
-        try { return spec.accepted(await client.request(spec.method, spec.params(sessionId, text), { timeoutMs: 5000 })) ? "taken" : false; }
-        catch (err) {
-          // No answer in time: grok announces an interjection the moment it takes one, so an announcement of this very text means it was taken (and must not be sent again).
-          const announced = this.interjectionTexts.indexOf(text);
-          if (announced >= 0) { this.interjectionTexts.splice(announced, 1);   // one announcement counts for one message
-            this.opts.logger.warn({ error: (err as Error).message }, "acp: the interjection was announced although its answer did not come in time; counted as taken"); return "announced"; }
-          throw err;
-        }
-      }
-      const added = this.request(client, sessionId, text);
-      // Registered before anything is awaited: the CLI answers the first prompt the moment it takes the second, and the turn must not end then.
-      this.extraPrompts.push(added);
-      const refused = await Promise.race([added.then(() => false, () => true), new Promise<boolean>(r => { const t = setTimeout(() => r(false), 400); t.unref?.(); })]);
-      if (refused) throw new Error("the CLI refused a second prompt while one runs");
-      added.catch(err => { this.opts.logger.warn({ error: (err as Error).message }, "acp: the CLI refused the added prompt after taking it"); onLateRefusal?.(err as Error); });
-      return "taken";
-    } catch (err) { this.opts.logger.warn({ error: (err as Error).message }, "acp: the CLI did not take the interjection"); return false; }
-  }
-
-  /** ACP defines no mid-turn input: not offered (capabilities.steer is false). */
+  /** ACP defines no mid-turn input, and this adapter adds nothing to a running turn: a message for a busy agent waits for the turn to end (capabilities.steer is false). */
   steer = undefined;
 
   /** Interrupt the running turn. Waiting permission requests are answered "cancelled" first, as the protocol asks. */
@@ -429,11 +397,6 @@ export class AcpAdapter implements CliAdapter {
     // Any frame is proof of life for the hang timer, even those that carry nothing we show.
     this.lastEvent = Date.now();
     if (method === "_x.ai/models/update") { this.readContextWindow(params); return; }
-    if (method === "_x.ai/session/interjection") {
-      const text = (params as { text?: unknown } | null)?.text;
-      if (typeof text === "string") { this.interjectionTexts.push(text); if (this.interjectionTexts.length > 20) this.interjectionTexts.shift(); }
-      return;
-    }
     if (method === "_x.ai/session_notification" && this.opts.profile.id === "grok") {
       if (this.replaying) return;
       const p = params && typeof params === "object" ? params as Record<string, unknown> : null;

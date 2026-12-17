@@ -30,6 +30,7 @@ import type { ChannelConfig } from "./types.js";
 import {
   clampContextPercent,
   parseContextPercent,
+  parseMuseContextPercent,
   parseTokenContextRatio,
   type TokenContextRatio,
 } from "./context-percent.js";
@@ -44,7 +45,7 @@ import { GENERAL_POINTING_REFUSALS, placeSuffix } from "./topic-link.js";
 /** Where `/dashboard` points a phone user, until the public link (#1367) gives them a menu option. */
 export const WEB_REMOTE_DOCS_URL = "https://github.com/songsid/AgEnD/blob/main/docs/web-dashboard.md#reaching-it-from-elsewhere";
 
-export { parseContextPercent, parseTokenContextRatio } from "./context-percent.js";
+export { parseContextPercent, parseMuseContextPercent, parseTokenContextRatio } from "./context-percent.js";
 export type { TokenContextRatio } from "./context-percent.js";
 
 /** Longest one setMyCommands call may take. */
@@ -57,8 +58,7 @@ type ExecutionFleetContext = FleetContext & {
   instanceLaunchSupportsSteer?(instanceName: string): boolean | undefined;
   /** The instance runs over ACP: it has no terminal, so what is typed into a pane is answered, not sent. */
   instanceRunsAcp?(instanceName: string): boolean;
-  /** How a `/steer` sent now to an ACP instance would be delivered (the runner knows: the CLI's own way in, cancel and a new prompt, or nothing is running). */
-  /** How an interruption from `meta`'s sender would go on an ACP instance (undefined: not ACP); `origin` says whether the sender is a fleet admin. */
+  /** How an interruption from `meta`'s sender would go on an ACP instance (E's; undefined in PR C: a steer is queued). */
   acpSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "idle" | "held" | "held_unverified" | undefined;
   humanOriginIsAdmin?(origin: import("./human-delivery-receipts.js").HumanOrigin | undefined): boolean;
 };
@@ -339,6 +339,7 @@ export function clearCommandForBackend(backend: string): string | null {
     case "codex":
     case "kiro-cli":
     case "antigravity":
+    case "opencode2":
     case "opencode":
     case "muse":
     case "mock":
@@ -464,6 +465,7 @@ export function scrapePaneContext(
       timeout: 2000,
       stdio: ["pipe", "pipe", "pipe"],
     }));
+    if (backend === "muse") return { context: parseMuseContextPercent(pane), tokenRatio: null };
     const tokenRatio = backend === "grok" ? parseTokenContextRatio(pane) : null;
     const context = tokenRatio?.percentage ?? parseContextPercent(pane);
     return { context, tokenRatio };
@@ -1209,8 +1211,12 @@ export class TopicCommands {
         // Refuse rather than cut: a truncated instruction is a different instruction.
         return { sent: false, text: t("compact.instructions_too_long", String(COMPACT_INSTRUCTIONS_MAX)) };
       }
-      const id = notify?.() ?? null;
-      const paste = (content: string) => ipc.send({ type: "raw_paste", content, context_reset: "compact", ...(id ? { notify_written: id } : {}) }) !== false;
+      const id = notify?.() ?? this.ctx.compactFollowId?.(instanceName, backend) ?? null;   // M-4553: a report for any caller
+      const paste = (content: string) => {
+        const sent = ipc.send({ type: "raw_paste", content, context_reset: "compact", ...(id ? { notify_written: id } : {}) }) !== false;
+        if (sent) this.ctx.onCompactSent?.(instanceName, backend, id);   // M-4553: followed up once its write is reported
+        return sent;
+      };
       if (!custom) {
         if (!paste(base)) return { sent: false, text: t("compact.not_connected") };
         return { sent: true, text: t("compact.sent", base) };
@@ -1253,11 +1259,10 @@ export class TopicCommands {
     msg: Pick<InboundMessage, "chatId" | "messageId" | "username" | "userId" | "threadId" | "adapterId" | "source" | "humanOrigin" | "humanOriginalBody"> & { webGuest?: boolean },
   ): string {
     const backend = this.effectiveBackend(instanceName);
-    // ACP defines no mid-turn input (AGEND-279): `/steer` interrupts. The runner adds the message to the running turn where the CLI has its own way
-    // (grok), else cancels the turn and runs this message next in the same session; a message that is not a `/steer` is queued as ever. An idle
-    // agent just receives it, and the reply says which of the three it is.
+    // ACP defines no mid-turn input, and an ACP agent's turn is never cut short for another message: `/steer` is handed over like any
+    // message, the runner queues it behind the running turn, and the reply says so.
     const acp = this.runsAcp(instanceName);
-    const launchSupportsSteer = acp ? true : this.ctx.instanceLaunchSupportsSteer?.(instanceName);
+    const launchSupportsSteer = this.ctx.instanceLaunchSupportsSteer?.(instanceName);
     if (!acp && !instanceSupportsSteer(backend, launchSupportsSteer)) {
       // A backend that answers per launch (kiro, #1405) can steer, just not as this instance runs now.
       return launchSupportsSteer === false ? t("steer.unsupported_launch", backend) : t("steer.unsupported", backend);
@@ -1287,9 +1292,8 @@ export class TopicCommands {
       ? this.ctx.sendHumanControl(instanceName, payload, msg.humanOrigin, msg.humanOriginalBody ?? content)
       : ipc.send(payload) !== false;
     if (!sent) return t("steer.not_connected");
-    if (!acp) return t("steer.sent", instanceName);
-    return t(mode === "add" ? "steer.added_acp" : mode === "interrupt" ? "steer.interrupted_acp" : mode === "held" ? "steer.held_acp"
-      : mode === "held_unverified" ? "steer.held_unverified_acp" : "steer.idle_acp", instanceName);
+    if (acp) return t(["working", "stuck"].includes(this.ctx.getInstanceExecutionState?.(instanceName) ?? "") ? "steer.queued_acp" : "steer.idle_acp", instanceName);
+    return t("steer.sent", instanceName);
   }
 
   /** Ask a Claude Code side question without folding it into the active turn. */
@@ -1962,15 +1966,23 @@ export class TopicCommands {
     return instanceName;
   }
 
-  /** Create Telegram topics for instances that don't have topic_id */
   async autoCreateTopics(): Promise<void> {
-    if (!this.ctx.fleetConfig?.channel?.group_id) return;
-    const botToken = process.env[this.ctx.fleetConfig.channel.bot_token_env];
-    if (!botToken) return;
+    const pending = await this.createMissingTopics();
+    if (!pending.size) return;
+    for (const [name, id] of pending) this.ctx.fleetConfig!.instances[name].topic_id = id;
+    this.ctx.saveFleetConfig();
+  }
 
-    let configChanged = false;
+  /** Resolve missing bindings without mutating live config. Reload checks the batch after the last platform call. */
+  async createMissingTopics(only?: ReadonlySet<string>): Promise<Map<string, number | string>> {
+    const pending = new Map<string, number | string>();
+    if (!this.ctx.fleetConfig?.channel?.group_id) return pending;
+    const botToken = process.env[this.ctx.fleetConfig.channel.bot_token_env];
+    if (!botToken) return pending;
+
     const channels = this.ctx.fleetConfig?.channels ?? (this.ctx.fleetConfig?.channel ? [this.ctx.fleetConfig.channel] : []);
     for (const [name, config] of Object.entries(this.ctx.fleetConfig.instances)) {
+      if (only && !only.has(name)) continue;
       // Native headless runtimes currently publish through shared web chat, not an external channel binding.
       if (config.runtime === "windows") continue;
       if (config.topic_id != null) continue;
@@ -1996,12 +2008,11 @@ export class TopicCommands {
             this.ctx.logger.warn({ name }, "Discord general has no valid general_channel_id — skipping topic bind (set channel.options.general_channel_id)");
             continue;
           }
-          config.topic_id = gcid;
+          pending.set(name, gcid);
         } else {
-          config.topic_id = 1;
+          pending.set(name, 1);
         }
-        configChanged = true;
-        this.ctx.logger.info({ name, topicId: config.topic_id, platformType: owner.type }, "Bound to General topic");
+        this.ctx.logger.info({ name, topicId: pending.get(name), platformType: owner.type }, "Resolved General topic");
         continue;
       }
 
@@ -2015,17 +2026,14 @@ export class TopicCommands {
       try {
         const topicName = basename(config.working_directory);
         const threadId = await this.ctx.createForumTopic(topicName);
-        config.topic_id = threadId;
-        configChanged = true;
-        this.ctx.logger.info({ name, topicId: config.topic_id, topicName }, "Auto-created Telegram topic");
+        pending.set(name, threadId);
+        this.ctx.logger.info({ name, topicId: threadId, topicName }, "Auto-created topic");
       } catch (err) {
         this.ctx.logger.warn({ name, err }, "Failed to auto-create topic");
       }
     }
 
-    if (configChanged) {
-      this.ctx.saveFleetConfig();
-    }
+    return pending;
   }
 
   /**

@@ -11,7 +11,6 @@ import { IpcClient } from "../src/channel/ipc-bridge.js";
 import { AcpAdapter } from "../src/adapters/acp/acp-adapter.js";
 import { AcpRunner } from "../src/adapters/acp/acp-runner.js";
 import { AGY_PROFILE, GROK_PROFILE } from "../src/adapters/acp/profiles.js";
-import { adapterUiView } from "../src/adapters/ui-view.js";
 import { bindAdapter } from "../src/adapters/registry.js";
 import type { InstanceConfig } from "../src/types.js";
 
@@ -64,38 +63,6 @@ describe("a release outside a behaviour's range takes its safe path", () => {
     expect(calls(newer.state).some(c => c.permissionOutcome)).toBe(false);
   });
 
-  it("interjecting: on an unverified release nothing is interjected or cancelled — the message waits in the queue and says why — even for the turn's starter", async () => {
-    const h = await boot({ grok: true, version: "1.0.93" });
-    h.fleet.send({ type: "fleet_inbound", content: "A #linger", meta: meta("a") });
-    await until(() => h.runner.getInstanceState() === "working", 3000, "A is working");
-    expect(h.runner.interruptMode(meta("x"))).toBe("held_unverified");
-    expect(h.runner.interruptMode({ ...meta("y"), actor_admin: "1" })).toBe("held_unverified");
-    h.fleet.send({ type: "steer", content: "B", meta: meta("b") });
-    await until(() => turnEnds(h.runner).length === 2, 8000, "both turns");
-    const log = calls(h.state);
-    expect([log.filter(c => "interject" in c), log.filter(c => "cancelled" in c), turnEnds(h.runner)]).toEqual([[], [], ["end_turn", "end_turn"]]);
-    expect(h.steered).toEqual([{ chatId: "chat-1", messageId: "b", steer: "held_unverified" }]);
-    expect(h.adapter.canInterject).toBe(false);
-  });
 
-  it("the dashboard shows the state on the instance: its release and the behaviours on their safe path (none when all are verified)", async () => {
-    const newer = await boot({ grok: true, version: "1.0.93" });
-    expect(adapterUiView(newer.runner, newer.config)).toMatchObject({ cli_adapter: "acp", acp_cli_version: "1.0.93", acp_unverified: ["ownTool", "interject"] });
-    const ok = await boot({ grok: true, version: "1.0.92" });
-    expect(adapterUiView(ok.runner, ok.config)).toMatchObject({ acp_cli_version: "1.0.92", acp_unverified: [] });
-    await ok.runner.stop();
-    expect(adapterUiView(ok.runner, ok.config)).not.toHaveProperty("acp_unverified");      // not running: nothing to say
-  });
 });
 
-describe("the page's badge says it", () => {
-  it("names the release and what takes its safe path; nothing when all is verified", async () => {
-    // @ts-expect-error a browser module without type declarations
-    const { unverifiedTitle, ModeBadge } = await import("../src/ui/adapter-mode.js");
-    const title = unverifiedTitle({ cli_adapter: "acp", backend: "antigravity", acp_cli_version: "1.5.24", acp_unverified: ["ownTool"] });
-    expect(title).toMatch(/agy 1\.5\.24 is not a verified release for: telling its own agend tools apart/);
-    expect(unverifiedTitle({ cli_adapter: "acp", backend: "grok", acp_cli_version: "1.0.92", acp_unverified: [] })).toBeNull();
-    const badge = ModeBadge({ inst: { cli_adapter: "acp", backend: "grok", acp_cli_version: "1.0.93", acp_unverified: ["interject"] } }) as any;
-    expect(JSON.stringify(badge)).toMatch(/unverified/);
-  });
-});

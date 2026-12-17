@@ -18,7 +18,6 @@ import type { InstanceRunner } from "./adapters/types.js";
 type Daemon = InstanceType<typeof import("./daemon.js").Daemon>;
 import { AcpRunner } from "./adapters/acp/acp-runner.js";
 import { AcpAdapter } from "./adapters/acp/acp-adapter.js";
-import { acpAccountLaunch } from "./adapters/acp/account.js";
 import { acpProfileFor } from "./adapters/acp/profiles.js";
 import { buildAcpLaunch, acpTraceSink } from "./adapters/acp/launch.js";
 import { adapterOf, requestContextTmuxRunner } from "./adapters/registry.js";
@@ -56,7 +55,7 @@ import { thinkingOn } from "./log-service.js";
 import type { TmuxControlClient } from "./tmux-control.js";
 import type { FleetInstructionsParams } from "./instructions.js";
 import type { DeliveryStatus } from "./status-emojis.js";
-import { clearPausedMarker, hasPausedMarker, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
+import { clearPausedMarker, hasPausedMarker, isOpenCodeLimit, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
 import { antigravityCapKey, reportProviderRateLimit } from "./usage/provider-alerts.js";
 import { isFleetStartCommandLine } from "./fleet-lock.js";
 import { GENERAL_PAUSE_ERROR, isGeneralInstance, GENERAL_NAME } from "./general-instance.js";
@@ -158,6 +157,7 @@ const BIN_DIRS: Readonly<Record<string, NonNullable<BackendInstallationInfo["bin
   // install.sh: BIN_DIR="${CODEX_INSTALL_DIR:-$HOME/.local/bin}"; codex there is
   // a symlink into ~/.codex/packages/standalone/current/bin (#1092).
   codex: (env, home) => [env.CODEX_INSTALL_DIR, localBin(home)].filter((d): d is string => !!d),
+  opencode2: (_env, home) => [join(home, ".opencode", "agend-v2", "node_modules", ".bin")],
   opencode: (_env, home) => [join(home, ".opencode", "bin")],
   antigravity: (_env, home) => [localBin(home)],
   grok: (env, home) => [env.GROK_BIN_DIR, join(home, ".grok", "bin")].filter((d): d is string => !!d),
@@ -261,6 +261,9 @@ export interface CredentialHold { published(): void; release(): void; current(co
 export interface LifecycleContext {
   resetHubReception?(name: string, config: InstanceConfig): void;
   commitInstanceRemoval?(name: string, persist: () => void): void;
+  /** M-4539: throws when the removal's commit would refuse (the agent's secret store: writes held, its lock busy).
+   *  Asked before anything is stopped or discarded, so a refusal leaves the agent as it was. */
+  assertInstanceRemovable?(name: string): void;
   assertGeneralBindingStart?(name: string, config: InstanceConfig): void;
   /**
    * #3292 (review P1): the credential this start will launch on, held against Keep sign-in alive from before the CLI reads
@@ -410,7 +413,9 @@ export interface LifecycleContext {
   stopStatuslineWatcher(name: string): void;
   reactMessageStatus(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
   finishDeliveryStatus?(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
-  /** AGEND-279: a web message that asked to interject went another way (see WebSteerState). */
+  /** #3731: a person's message whose turn an earlier daemon never finished (its reply may be lost): tell them where it was written. */
+  noticeInterruptedTurn?(instanceName: string, message: { chatId: string; messageId: string; threadId?: string; adapterId?: string; ts?: string; startedAt: number }): void;
+  /** A web message that asked to interject went another way (E's; see WebSteerState). */
   reportSteer?(instanceName: string, messageId: string, steer: "interrupted" | "refused"): void;
   /** #1005: the instance's own status emojis, for the instructions' "avoid these" line. */
   statusEmojiAvoidList?(instanceName: string): string[];
@@ -1116,6 +1121,14 @@ export class InstanceLifecycle {
       }
       this.ctx.notifyInstanceTopic(name, t("delivery.cancelled_unsent", messages.length, name));
     }, this.ctx.logger, `daemon.human_messages_cancelled[${name}]`));
+    // #3731: an ACP turn an earlier daemon began and never finished (kill -9, OOM, a reboot): its reply may be lost. The person is told once,
+    // where the message was written; the runner removed the record first, so a second start says nothing.
+    daemon.on("human_turn_interrupted", safeHandler((data: { chatId: string; messageId: string; threadId?: string; adapterId?: string; ts?: string; startedAt: number }) => {
+      if (!data || typeof data.messageId !== "string") return;
+      this.ctx.eventLog?.insert(name, "turn_interrupted", { messageId: data.messageId });
+      this.ctx.logger.warn({ name, messageId: data.messageId }, "A message's turn was cut short by a daemon restart — telling the person");
+      this.ctx.noticeInterruptedTurn?.(name, data);
+    }, this.ctx.logger, `daemon.human_turn_interrupted[${name}]`));
     // M-4446: messages still waiting for the CLI when it stopped, that could not be carried to the next one. Each is
     // marked ❌ and the person is told once (a web-only fleet: a Notice in the web chat).
     daemon.on("human_messages_unsent", safeHandler((data: { messages: Array<{ chatId: string; messageId: string; threadId?: string }> }) => {
@@ -1600,20 +1613,10 @@ export class InstanceLifecycle {
     daemon.on("dialog_answer_logged", safeHandler((data: { name: string; event: string; detail: Record<string, unknown> }) => {
       this.ctx.eventLog?.insert(name, data.event, data.detail);
     }, this.ctx.logger, `daemon.dialog_answer_logged[${name}]`));
-    // M-4417: Claude's account question is answered on every switch (the user's rule), so its copy is said in the agent's
-    // chat too — only once the screen proved it (Prism #5144). The account is named only when the notice really goes to the
-    // agent's own fleet topic; a ClassicBot room (readers outside the fleet), the web chat or the fleet-wide fallback get
-    // the line without it.
+    // M-4505: keep confirmed copies in the Log tab without posting to each agent's chat.
     daemon.on("dialog_answer_confirmed", safeHandler((data: { name: string; event: string; detail: Record<string, unknown> }) => {
       if (data.event !== "claude_account_copied") return;
-      // The Log tab's "copied" line is the proved completion too (Prism #5144); the key alone is in the daemon log.
       this.ctx.eventLog?.insert(name, data.event, data.detail);
-      const label = this.ctx.fleetConfig?.instances[name]?.display_name?.trim() || name;
-      const account = typeof data.detail.account === "string" ? data.detail.account : "";
-      // The routing decision itself (Prism #5144): a topic id with no group would fall back to the fleet-wide place.
-      const ownTopic = this.ctx.instanceNoticeRoute?.(name) === "topic" && this.ctx.isClassicInstance?.(name) !== true;
-      this.ctx.notifyInstanceTopic(name, account && ownTopic ? t("inst.claude_account_copied", label, noPlaceMarkers(account))
-        : t("inst.claude_account_copied_unnamed", label));
     }, this.ctx.logger, `daemon.dialog_answer_confirmed[${name}]`));
     // M-4417 (Prism #5144): answered, but no fresh proof of the copy: the Log tab says so; nothing in the chat.
     daemon.on("dialog_answer_unconfirmed", safeHandler((data: { name: string; event: string; detail?: Record<string, unknown> }) => {
@@ -1674,13 +1677,14 @@ export class InstanceLifecycle {
       fleetWide?: boolean;
       verifyQuota?: boolean;
       quotaAdvisory?: true;
+      openCodeLimit?: import("./opencode2-quota.js").OpenCodeLimit;
       skipUsageVerify?: boolean;
       /** #2872: the person's whole one-line notice, localised (posted instead of inst.notification); `message` stays for logs and webhooks. */
       notice?: string;
       inProgress?: boolean;
       pattern?: RegExp;
     }) => {
-      if (data.type === "stale_auth" && this.daemons.get(name) !== daemon) return;
+      if ((data.type === "stale_auth" || data.openCodeLimit) && this.daemons.get(name) !== daemon) return;
       this.ctx.eventLog?.insert(name, "pty_error", { type: data.type, action: data.action });
       this.ctx.logger.warn({ name, errorType: data.type, action: data.action }, `PTY error: ${data.message}`);
 
@@ -1945,7 +1949,8 @@ export class InstanceLifecycle {
         } else {
           // The marker must say auth (2b never auto-wakes a login failure); any
           // other pause-action error is an error pause, not an operator one.
-          const reason: PauseReason = data.type === "stale_auth" ? "stale_auth" : data.type === "auth_error" ? "auth" : data.type === "quota" ? "quota" : "error";
+          const reason: PauseReason = launchedBackend === "opencode2" && isOpenCodeLimit(data.openCodeLimit) ? data.openCodeLimit
+            : data.type === "stale_auth" ? "stale_auth" : data.type === "auth_error" ? "auth" : data.type === "quota" ? "quota" : "error";
           void this.pause(name, reason)
             .catch(err => this.ctx.logger.warn({ err, name }, "auth-error pause failed"))
             .finally(() => { if (!this.isPaused(name)) daemon.requestPauseWhenIdle({ reason }); });
@@ -2135,8 +2140,11 @@ export class InstanceLifecycle {
     if (!p.resolvedBinary) {
       throw new Error(`cli_adapter: acp needs the ${profile.binary} binary, and it was not found in PATH. Install ${profile.label}, or set cli_adapter to tmux for this instance.`);
     }
-    // A named account (`backend_options.<cli>.credential_profile`): the CLI is started on that account's own folder, with none of the default account's variables.
-    const account = acpAccountLaunch(profile, getAgendHome(), p.config.backend_options?.[p.backendName]);
+    // Only the CLI's own sign-in runs over ACP in this release: a named account (`backend_options.<cli>.credential_profile`) is refused, never run
+    // under the default sign-in instead (config validation refuses it first; this is the backstop).
+    if (p.config.backend_options?.[p.backendName]?.credential_profile !== undefined) {
+      throw new Error(`cli_adapter: acp runs ${profile.label} on its own sign-in only; backend_options.${p.backendName}.credential_profile is not supported over ACP yet. Remove it, or set cli_adapter to tmux for this instance.`);
+    }
     const identity = p.runtimeIdentity ?? { kind: "fleet-topic" as const, backend: p.backendName, model: p.config.model ?? "default" };
     let runner!: AcpRunner;
     return new AcpAdapter({
@@ -2147,10 +2155,7 @@ export class InstanceLifecycle {
       model: p.config.model,
       effort: (p.config as InstanceConfig & { effort?: string }).effort,
       skipPermissions: p.config.skipPermissions !== false,
-      ...(account ? { account: { env: account.env, args: account.args } } : {}),
-      // A named account is signed in on its own, never from the Accounts page's default row: say the command that does it.
-      ...(account ? { signInHint: (label: string) => `Sign in the account "${account.name}" on this host with \`${account.loginCommand}\`, then restart the instance.` }
-        : this.ctx.signInHint ? { signInHint: (label: string) => this.ctx.signInHint!(p.backendName, label) } : {}),
+      ...(this.ctx.signInHint ? { signInHint: (label: string) => this.ctx.signInHint!(p.backendName, label) } : {}),
       mcpServers: [],
       logger: this.ctx.logger,
       // AGEND_ACP_TRACE=1 writes every frame to acp-trace.jsonl in the instance directory (owner-only). A debugging aid.
@@ -2591,6 +2596,9 @@ export class InstanceLifecycle {
 
   private async wakeInTransition(name: string, timeoutMs: number, wakeReason: WakeReason, transition: TransitionHandle): Promise<void> {
     assertNoSessionOomStop(this.ctx.getInstanceDir(name));
+    if (wakeReason !== "operator" && this.isPaused(name) && isOpenCodeLimit(readPauseReason(this.ctx.getInstanceDir(name)))) {
+      throw Error(t("opencode2.wake_limit"));
+    }
     const epoch = this.epochOf(name);
     let daemon = this.daemons.get(name);
     if (daemon?.waitForPauseWakeTransition) {
@@ -2832,8 +2840,12 @@ export class InstanceLifecycle {
     if (!config || config.general_topic) return;
     const expected = authorization.expectedWorktree;
     const state = await worktreeChanges(config, this.ctx.getInstanceDir(name), undefined, expected !== undefined);
-    if (expected !== undefined ? state?.preview !== expected : state && state.changes !== 0)
-      throw new UncommittedWorktreeError(name, state?.path ?? config.working_directory ?? "", state?.changes ?? null);
+    // M-4539 (Carbon, Fable on #5311): nothing uncommitted (a clean worktree, or none left) passes whatever was reviewed:
+    // there is nothing to lose, and a reviewed digest can't match a worktree with no changes. Changes refuse unless the
+    // person reviewed exactly these (a digest, never one that couldn't be made).
+    if (state === null || state.changes === 0) return;
+    if (expected === undefined || state.preview === undefined || state.preview !== expected)
+      throw new UncommittedWorktreeError(name, state.path ?? config.working_directory ?? "", state.changes);
   }
 
   /**
@@ -2887,10 +2899,10 @@ export class InstanceLifecycle {
     if (group && !(await processGroupGone(group, check))) { check(); throw new AgentProcessRunningError(name); }
     check();
     const expected = authorization?.expectedWorktree;
+    // M-4539 (Carbon, Fable on #5311): no changes pass whatever was reviewed; changes need exactly the reviewed digest.
     const reviewed = (state: { changes: number | null; preview?: string }) =>
-      expected === undefined ? state.changes === 0 : state.preview === expected;
+      state.changes === 0 || (expected !== undefined && state.preview !== undefined && state.preview === expected);
     const first = await worktreeChanges(config, instanceDir, undefined, expected !== undefined); check();
-    if (!first && expected !== undefined) throw refused(null);
     if (!first) return;                                                     // already gone
     if (!reviewed(first)) throw refused(first.changes);
     // Only a real worktree is moved (its `.git` is git's pointer file), and never over an earlier attempt's copy.
@@ -3028,6 +3040,8 @@ export class InstanceLifecycle {
     // is stopped, unless the caller was told and chose to discard it. Commits are safe either way (the branch stays).
     // FleetManager asks first too (refuseUncommittedWork), before its own clean-up; this is for every other caller.
     await this.refuseUncommittedWork(name, authorization); check();
+    // M-4539: the commit's own refusals (the secret store), asked before anything below stops, cleans up or discards.
+    this.ctx.assertInstanceRemovable?.(name);
 
     const effectiveBackend = config.backend ?? this.ctx.fleetConfig?.defaults?.backend;
     const keepWork = !!(config.worktree_source && config.working_directory && (!authorization.discardChanges || authorization.expectedWorktree !== undefined));
@@ -3081,6 +3095,8 @@ export class InstanceLifecycle {
       } else {
         // M-4372 (#5104 review r4): the discard can't be undone, so a creator delete commits to it here (its grant asked,
         // its clean-up done, a refusal of either before anything is discarded), outside the fallback below.
+        // M-4539: and the commit's own refusals once more, right before it (an update trial may have started meanwhile).
+        this.ctx.assertInstanceRemovable?.(name);
         commitTo();
         try {
           const { execFile: execFileCb } = await import("./child-process.js");

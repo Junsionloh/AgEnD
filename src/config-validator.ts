@@ -23,7 +23,7 @@ import { CROSS_INSTANCE_VISIBILITY_MODES, isCrossInstanceVisibility } from "./cr
 import { dashboardAccessProblem } from "./dashboard-permissions.js";
 import { validWindowsAgentId, validWindowsDirectory } from "./windows-cli-worker.js";
 import { isNativeProviderId, nativeProvider } from "./windows-cli-providers.js";
-import { ADAPTER_BACKENDS, cliAdapterProblem, windowsAdapterProblem } from "./adapters/config.js";
+import { acpAccountProblem, cliAdapterProblem, runtimeProblem, windowsAdapterProblem } from "./adapters/config.js";
 import { updatesProblems } from "./update-settings.js";
 import { connectorConfigProblems } from "./connector-registry.js";
 import { reportingLines } from "./reporting-lines.js";
@@ -55,7 +55,7 @@ export interface ValidationResult {
 }
 
 /** Backends the factory can instantiate (keep in sync with backend/factory.ts). */
-export const KNOWN_BACKENDS = ["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse", "mock"];
+export const KNOWN_BACKENDS = ["claude-code", "codex", "opencode", "opencode2", "kiro-cli", "antigravity", "grok", "muse", "mock"];
 
 /**
  * The error for a backend field: a removed backend names its replacement (#1280); anything else unknown lists the
@@ -207,8 +207,7 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
               } catch (error) {
                 err(`${optionPath}.credential_profile`, error instanceof Error ? error.message : String(error));
               }
-              // An `acp` instance of grok / antigravity runs a named account itself (adapters/acp/account.ts), with no credential home of the terminal backends.
-              if (!credentialHomeSpec(backendName) && !(value.cli_adapter === "acp" && ADAPTER_BACKENDS.acp.includes(backendName))) {
+              if (!credentialHomeSpec(backendName)) {
                 warn(`${optionPath}.credential_profile`,
                   `${backendName} has no credential home yet — the profile will be ignored`);
               }
@@ -256,6 +255,9 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     }
     if (value.board_cards_at_once !== undefined && !(Number.isInteger(value.board_cards_at_once) && (value.board_cards_at_once as number) >= 1)) {
       err(`${path}.board_cards_at_once`, "must be a whole number of at least 1");
+    }
+    if (value.reread_soul_after_compact !== undefined && typeof value.reread_soul_after_compact !== "boolean") {
+      err(`${path}.reread_soul_after_compact`, "must be a boolean");
     }
     if (value.office_access !== undefined && value.office_access !== null && typeof value.office_access !== "boolean") err(`${path}.office_access`, "must be a boolean");
     if (value.office_pack_access !== undefined && value.office_pack_access !== null && typeof value.office_pack_access !== "boolean") err(`${path}.office_pack_access`, "must be a boolean");
@@ -612,6 +614,8 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
   if (config.defaults !== undefined && !isObj(config.defaults)) {
     err("defaults", "must be a mapping");
   } else if (isObj(config.defaults)) {
+    const runtimeError = runtimeProblem(config.defaults.runtime);
+    if (runtimeError) err("defaults.runtime", runtimeError);
     const b = config.defaults.backend;
     const problem = backendProblem(b);
     if (problem) err("defaults.backend", problem);
@@ -705,6 +709,8 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
   }
 
   // ── Instances ─────────────────────────────────────────────
+  // M-4553 (Carbon Review #5313): each agent's own switch; a default would turn it on for every agent unseen.
+  if (isObj(config.defaults) && Object.hasOwn(config.defaults, "reread_soul_after_compact")) err("defaults.reread_soul_after_compact", "belongs under an instance");
   if (isObj(config.defaults) && Object.hasOwn(config.defaults, "reports_to")) {
     err("defaults.reports_to", "belongs under an instance");
   }
@@ -736,10 +742,16 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
       if (problem) err(`instances.${name}.backend`, problem);
       const adapterProblem = cliAdapterProblem(inst.cli_adapter, (typeof inst.backend === "string" ? inst.backend : undefined) ?? (isObj(config.defaults) && typeof config.defaults.backend === "string" ? config.defaults.backend : undefined) ?? "claude-code");
       if (adapterProblem) err(`instances.${name}.cli_adapter`, adapterProblem);
+      else {
+        const instBackend = (typeof inst.backend === "string" ? inst.backend : undefined) ?? (isObj(config.defaults) && typeof config.defaults.backend === "string" ? config.defaults.backend : undefined) ?? "claude-code";
+        const accountProblem = acpAccountProblem(inst, instBackend);
+        if (accountProblem) err(`instances.${name}.cli_adapter`, accountProblem);
+      }
       if (inst.working_directory !== undefined && typeof inst.working_directory !== "string") {
         err(`instances.${name}.working_directory`, "must be a string path");
       }
-      if (inst.runtime !== undefined && inst.runtime !== "wsl" && inst.runtime !== "windows") err(`instances.${name}.runtime`, "must be wsl or windows");
+      const runtimeError = runtimeProblem(inst.runtime);
+      if (runtimeError) err(`instances.${name}.runtime`, runtimeError);
       if (inst.runtime === "windows") {
         const noAdapter = windowsAdapterProblem(inst);
         if (noAdapter) err(`instances.${name}.${noAdapter.key}`, noAdapter.message);

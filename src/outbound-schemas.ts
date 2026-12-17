@@ -13,6 +13,8 @@ import { ReplyPreviewsSchema } from "./reply-preview-spec.js";
 // ── Shared field schemas ────────────────────────────────────────────────
 // Reused across multiple tools; declaring once avoids drift.
 
+export const HubOwnerNoteArgs = z.strictObject({ text: z.string().trim().min(1).refine(text => [...text].length <= 1000) });
+
 const NonEmptyString = z.string().min(1);
 
 const MessageFormat = z.enum(["text", "markdown"]);
@@ -358,7 +360,8 @@ const PackPathArg = z.string().min(1).max(1024);
 const PackSourceArgs = z.object({
   dir: PackPathArg.optional().describe("A folder in your working directory or the fleet's shared folder (<AgEnD home>/shared): its manifest.json and the PNGs the manifest names, at those paths"),
   manifest: z.record(z.string(), z.unknown()).optional().describe("The manifest itself (format 1), with files: each picture's path"),
-  files: z.record(z.string().min(1).max(200), PackPathArg).optional().describe("With manifest: { \"<name the manifest uses>\": \"<path to that PNG>\" } — every picture it names, nothing else"),
+  files: z.record(z.string().min(1).max(200), PackPathArg).optional().describe("With manifest, map each picture name and the optional fontFile to its local path."),
+  fontFile: z.string().min(1).max(200).optional().describe("Optional Test Room dialogue font, a relative .woff2 file name (one per pack, up to 2 MiB)"),
   name: z.string().min(1).max(60).optional().describe("The pack's name in the style picker (default: its id)"),
 }).strict();
 const PackBatchArgs = PackSourceArgs.extend({
@@ -618,7 +621,7 @@ export const CreateInstanceArgs = z.object({
   model: z.string().optional().describe(
     "Model to use. Claude: sonnet, opus, haiku, opusplan, best, Fable, sonnet[1m], opus[1m]. Codex: gpt-4o, o3. Omit for default.",
   ),
-  backend: z.enum(["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse"]).optional()
+  backend: z.enum(["claude-code", "codex", "opencode", "opencode2", "kiro-cli", "antigravity", "grok", "muse"]).optional()
     .describe("CLI backend to use. Defaults to claude-code."),
   backend_options: z.record(z.string(), z.record(z.string(), z.unknown())).optional().describe(
     "Options by backend. Host credential_profile: \"default\" uses the shared login. Codex provider: {codex:{provider:\"glm\"}}.",
@@ -679,7 +682,7 @@ export const SendToInstanceArgs = z.object({
   requires_reply: z.boolean().optional()
     .describe("Whether you expect the recipient to respond. Default: false."),
   correlation_id: z.string().optional()
-    .describe("Reuse the inbound ID per thread. A newer queued message with this ID supersedes its predecessor."),
+    .describe("Reuse the inbound ID per thread. Messages with this ID are delivered in the order sent; a newer one never replaces one still queued."),
   task_summary: z.string().optional()
     .describe("Summary for logs and Telegram."),
   working_directory: z.string().optional()

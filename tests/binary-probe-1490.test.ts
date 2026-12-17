@@ -2,7 +2,7 @@ import * as fleetManagerModule from "../src/fleet-manager.js";
 import * as webApiModule from "../src/web-api.js";
 import { EventEmitter } from "node:events";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 const hooks = vi.hoisted(() => ({ sync: [] as string[], spawn: null as null | ((...a: any[]) => any), spawned: 0 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...real, access: vi.fn(real.access) };
+});
 vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:child_process")>();
   const record = <F extends (...a: any[]) => any>(name: string, fn: F) =>
@@ -399,11 +403,13 @@ describe("GET /ui/backends (#1490)", () => {
     });
     return { endedSynchronously: ended, done: done.then(() => ({ status, body: JSON.parse(text) })), isEnded: () => ended };
   }
+  const expectedBackends = ["antigravity", "claude-code", "codex", "grok", "kiro-cli", "muse", "opencode", "opencode2"];
   const entry = (body: any, name: string) => body.backends.find((b: { name: string }) => b.name === name);
 
   it("answers from asynchronous which children, with no synchronous child process and no blocked handler", async () => {
     const bin = tempDir();
     const codex = file(bin, "codex", 0o755);
+    const opencode2 = file(bin, "opencode2", 0o755);
     file(bin, "grok", 0o644);
     process.env.PATH = `${bin}:/usr/bin:/bin`;
 
@@ -412,10 +418,11 @@ describe("GET /ui/backends (#1490)", () => {
     const { status, body } = await call.done;
     expect(status).toBe(200);
     expect(entry(body, "codex")).toMatchObject({ binary: "codex", installed: true, path: codex });
+    expect(entry(body, "opencode2")).toMatchObject({ binary: "opencode2", installed: true, path: opencode2 });
     expect(entry(body, "grok")).toMatchObject({ installed: false, path: "" });
     expect(entry(body, "claude-code")).toMatchObject({ binary: "claude" });
     expect(body.backends.map((b: { name: string }) => b.name).sort())
-      .toEqual(["antigravity", "claude-code", "codex", "grok", "kiro-cli", "muse", "opencode"]);
+      .toEqual(expectedBackends);
     expect(body.backends.some((b: { unknown?: boolean }) => b.unknown), "every lookup answered").toBe(false);
     expect(hooks.sync, "no synchronous which").toEqual([]);
   });
@@ -444,13 +451,15 @@ describe("GET /ui/backends (#1490)", () => {
     const { status, body } = await call.done;
     expect(status).toBe(200);
     expect(body.backends.every((b: { installed: boolean; unknown?: boolean }) => !b.installed && b.unknown)).toBe(true);
-    expect(hooks.spawned).toBe(7);
+    expect(body.backends).toHaveLength(expectedBackends.length);
+    expect(hooks.spawned, "one child per binary").toBe(expectedBackends.length);
 
     const again = get();
     await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
     const second = await again.done;
     expect(second.body.backends.every((b: { unknown?: boolean }) => b.unknown), "stuck children are not re-run").toBe(true);
-    expect(hooks.spawned, "seven stuck children, not fourteen").toBe(7);
+    expect(second.body.backends).toHaveLength(expectedBackends.length);
+    expect(hooks.spawned, "the second poll starts no additional children").toBe(expectedBackends.length);
   });
 });
 
@@ -484,13 +493,25 @@ describe("/login's installed-backend probe (#1490)", () => {
     expect(hooks.sync).toEqual([]);
   });
 
-  it("completes by the deadline when every lookup hangs, offering nothing as installed", async () => {
+  it.each([false, true])("completes by the deadline when every lookup hangs (previously verified OpenCode 2: %s)", async verified => {
     const fm = await fleet();
     fakeTimers();
     hooks.spawn = hangingSpawn;
-    let installed: Set<string> | undefined;
-    void fm.probeInstalledBackends().then((s) => { installed = s; });
-    await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
-    expect(installed).toEqual(new Set());
+    // Stall the private and native filesystem checks too. Fake time must not
+    // depend on how quickly the host filesystem returns an access result.
+    vi.mocked(access).mockImplementation(() => new Promise<void>(() => {}));
+    const availability = (fm as unknown as { backendAvailability: { get(id: string): { path: string } | undefined } }).backendAvailability;
+    vi.spyOn(availability, "get").mockImplementation(id =>
+      verified && id === "opencode2" ? { path: "/fixture/opencode2" } : undefined);
+    try {
+      let installed: Set<string> | undefined;
+      void fm.probeInstalledBackends().then((s) => { installed = s; });
+      await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS - 1);
+      expect(installed).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(installed).toEqual(new Set(verified ? ["opencode2"] : []));
+    } finally {
+      vi.mocked(access).mockReset();
+    }
   });
 });
