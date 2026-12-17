@@ -1,5 +1,7 @@
+import { creatorGrant, pinCreator } from "./instance-provenance.js";
 import {requireRequestContextPolicy,type RequestContextPolicyPort} from "./request-context-policy.js";
 import { redactForAgent } from "./settings-redaction.js";
+import { ROOM_HISTORY_AGENT_NOTE } from "./hub/room-history-model.js";
 import { ProposeContactChangeArgs, ContactStateArgs, contactProposalRefusal } from "./contact-change-proposals.js";
 import { compactDeliveryStatus, compactSendAck } from "./tool-receipt-output.js";
 import { ContactHeldError } from "./contact-auth-service.js";
@@ -15,7 +17,7 @@ import type { Logger } from "./logger.js";
 import type { RoutingEngine } from "./routing-engine.js";
 import type { InstanceLifecycle, LifecycleCreateArgs } from "./instance-lifecycle.js";
 import { WAKE_UNSUPERVISED_ERROR } from "./instance-lifecycle.js";
-import { isWindowsInstance, WINDOWS_CONFIG_REFUSED, WINDOWS_CREATE_REFUSED } from "./native-instance-registry.js";
+import { isNativePaneInstance, isWindowsInstance, WINDOWS_CONFIG_REFUSED, WINDOWS_CREATE_REFUSED, WINDOWS_TOOL_SET_REFUSED } from "./native-instance-registry.js";
 import type { EventLog } from "./event-log.js";
 import { deliveryContentDigest, deliveryStatusSelector, type DeliveryStatusPage, type DeliveryStatusSelector } from "./delivery-outbox.js";
 import type { z } from "zod";
@@ -51,6 +53,7 @@ import {
   ListTeamsArgs,
   ReplaceInstanceArgs,
   HubSetIntroArgs, HubRoomListArgs, HubRoomHistoryArgs, HubRoomPostArgs, HubRoomMembersArgs, HubPeopleSearchArgs,
+  HubOwnerNoteArgs,
   ReportResultArgs,
   DeliveryStatusArgs,
   RequestInformationArgs,
@@ -64,6 +67,7 @@ import {
   GetEffortArgs,
   ProposeUpdateArgs,
   ClosePollArgs,
+  ProposeSubTopicArgs,
   KiroEngineStatusArgs,
   MigrateKiroInstanceArgs,
   ReconcileKiroInstanceArgs,
@@ -140,10 +144,10 @@ export interface OutboundContext {
   /** M-3674: the last turn another agent started for `name` (a message from another instance it took up), ISO or null. */
   lastAgentTurnOf?(name: string): string | null;
   startInstance(name: string, config: InstanceConfig, topicMode: boolean, kind?: "fleet-topic" | "classic", resumePaused?: boolean): Promise<void>;
-  /** #2942: a Windows create an agent asked for — held as a pending settings change for a fleet admin's General card. */
-  requestWindowsCreate?(requester: string, rawArgs: Record<string, unknown>): Promise<{ id: string; state: string }>;
-  /** #2942: a Windows agent's settings (display_name, description, model) an agent asked to change — held the same way. */
-  requestWindowsConfig?(requester: string, name: string, patch: Record<string, unknown>): Promise<{ id: string; state: string }>;
+  /** #2942: a Windows create an agent asked for — held as a pending settings change for a fleet admin's General card (M-4326: General's own applies at once). */
+  requestWindowsCreate?(requester: string, rawArgs: Record<string, unknown>): Promise<WindowsRequestView>;
+  /** #2942: a Windows agent's settings (display_name, description, model) an agent asked to change — held the same way (M-4326: General's own applies at once, tool_set included). */
+  requestWindowsConfig?(requester: string, name: string, patch: Record<string, unknown>): Promise<WindowsRequestView>;
   /** M-2297: the fleet's stop (lifecycle transition; a native pane closed, never detached). Throws when it cannot. */
   stopInstance(name: string): Promise<{ backgroundWorkEnded: boolean }>;
   /** #3715: a ClassicBot room's account (backend_options.<cli>.credential_profile), written and relaunched as Settings does. */
@@ -195,6 +199,8 @@ export interface OutboundContext {
   /** #1335: True when the delivery_id was pruned AND the caller is the source or target. */
   wasDeliveryIdPrunedForCaller?(deliveryId: string, callerInstance: string): boolean;
   /** Current Daemon generation for authenticated HTTP/CLI ingress. */
+  ownerNoteTurn?(agent: string): string | undefined;
+  queueHubOwnerNote?(agent: string, boot: string, correlation: string, text: string): { queued: true; replaced: boolean } | undefined;
   getDaemonBootId?(instanceName: string): string | undefined;
   /** True for the bounded stop/spawn window of an already planned replacement. */
   isInstanceRestarting?(instanceName: string): boolean;
@@ -202,6 +208,10 @@ export interface OutboundContext {
   hasPendingIdleGatedDelivery?(instanceName: string): boolean;
   /** The running launch's own steer capability (CliBackend.supportsSteer, #1405); undefined when it has none to give. */
   instanceLaunchSupportsSteer?(instanceName: string): boolean | undefined;
+  /** The instance runs over ACP (AGEND-279): `steer: true` interrupts its running turn instead of joining the queue behind earlier sends. */
+  instanceRunsAcp?(instanceName: string): boolean;
+  /** How an interruption from `meta`'s sender would go on an ACP instance (#3731 review: it cancels only the sender's own turn). */
+  acpSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "idle" | "held" | "held_unverified" | undefined;
   saveFleetConfig(): void;
   queueMirrorMessage?(text: string): void;
   /** M-4293: the target's sign-in ended (Claude's own record): why its messages wait, naming the login; else null. */
@@ -260,6 +270,7 @@ export interface OutboundMeta {
   fleetRequestId: string | undefined;
   senderSessionName: string | undefined;
   operationId?: string;
+  hubCorrelation?: string;
   sourceDaemonBootId?: string;
   callerCurrent?: () => boolean;
   /** Server-owned original admission, never tool args, a human authority field or a late current-turn query. */
@@ -481,6 +492,16 @@ function effectiveBackendForTarget(ctx: OutboundContext, instanceName: string): 
 
 // ── Handler implementations ─────────────────────────────────────────────
 
+/**
+ * S-405 (M-4547 P1-1): the instance hosting an external session of this name — never for a configured instance's own
+ * name. A stopped instance has no IPC, and a session elsewhere that once claimed its name must not receive what is sent
+ * to it (fleet-manager.ts refuses such a registration too; this holds even for one made before that check).
+ */
+export function externalSessionHost(ctx: Pick<OutboundContext, "fleetConfig" | "sessionRegistry">, name: string): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(ctx.fleetConfig?.instances ?? {}, name)) return undefined;
+  return ctx.sessionRegistry.get(name);
+}
+
 const sendToInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(SendToInstanceArgs, rawArgs, "send_to_instance");
   if (!v.ok) { respond(null, v.error); return; }
@@ -528,7 +549,7 @@ const sendToInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   let targetInstanceName = targetName;
 
   if (!targetIpc) {
-    const hostInstance = ctx.sessionRegistry.get(targetName);
+    const hostInstance = externalSessionHost(ctx, targetName);
     if (hostInstance) {
       targetIpc = ctx.instanceIpcClients.get(hostInstance);
       targetSession = targetName;
@@ -579,10 +600,16 @@ const sendToInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   // A supplement must not jump ahead of the work it is meant to amend. The
   // facade publishes its idle-gated tail synchronously, so a send immediately
   // followed by steer observes the predecessor and joins the same FIFO queue.
+  // An ACP target is the exception (AGEND-279): its steer is an interruption, which by design goes in front of what is queued.
   const queuedPredecessor = steerCapable
+    && ctx.instanceRunsAcp?.(targetInstanceName) !== true
     && ctx.hasPendingIdleGatedDelivery?.(targetInstanceName) === true;
   const useSteer = steerCapable && !queuedPredecessor;
-  let steerFallbackWarning = steer === true && !useSteer
+  // An ACP target cuts a running turn short only for the instance that started it: another instance's steer waits in the queue, and the sender is told.
+  const acpPlan = useSteer && ctx.instanceRunsAcp?.(targetInstanceName) === true ? ctx.acpSteerMode?.(targetInstanceName, { from_instance: senderLabel }, false) : undefined;
+  let steerFallbackWarning = acpPlan === "held" ? t("delivery.steer_held_acp", targetInstanceName)
+    : acpPlan === "held_unverified" ? t("delivery.steer_held_unverified_acp", targetInstanceName)
+    : steer === true && !useSteer
     ? isExternalSession
       ? t("delivery.steer_external")
       : queuedPredecessor
@@ -767,6 +794,7 @@ const sendToInstance: Handler = async (ctx, rawArgs, respond, meta) => {
       instance, sender: displayLabel(senderLabel), role: "status", text: out.text, ts: new Date().toISOString(),
       ...(out.textLinks.length ? { links: out.textLinks } : {}),
       ...(posted ? { channel: true } : {}),
+      crossInstance: true,                     // M-4432: one agent's message to another (the chat's focus mode hides it)
       ...(requestView?{requestProvenance:requestView.view}:{}),
     });
   };
@@ -824,6 +852,15 @@ function resolveModelWithStatuslineFallback(
 }
 
 /** Presentation only: never feeds the fleet execution-state cache or control gates. */
+/**
+ * M-4344: a Windows pane's status is what the web shows (getInstanceStatus: crashed while this fleet cannot see its pane),
+ * never daemon-map membership alone — describe_instance said running/idle while the web said crashed.
+ */
+function listedStatus(ctx: OutboundContext, name: string, config: InstanceConfig | undefined): "running" | "paused" | "stopped" | "crashed" {
+  const base = ctx.lifecycle.isPaused(name) ? "paused" as const : ctx.lifecycle.daemons.has(name) ? "running" as const : "stopped" as const;
+  return isNativePaneInstance(config) && ctx.getInstanceStatus ? ctx.getInstanceStatus(name) : base;
+}
+
 function instancePresentation(ctx: OutboundContext, name: string) {
   const execution_state = ctx.getInstanceExecutionState?.(name) ?? null;
   const interaction = ctx.getInstanceInteraction?.(name) ?? null;
@@ -841,7 +878,7 @@ const listInstances: Handler = (ctx, rawArgs, respond, meta) => {
   type FullInstance = {
     name: string;
     type: "instance";
-    status: "running" | "paused" | "stopped";
+    status: "running" | "paused" | "stopped" | "crashed";
     instance_state: "idle" | "working" | "stuck" | "paused" | "awaiting_input" | null;
     execution_state: "idle" | "working" | "stuck" | "paused" | null;
     interaction: InteractionSnapshot | null;
@@ -864,8 +901,7 @@ const listInstances: Handler = (ctx, rawArgs, respond, meta) => {
     .filter(([name]) => name !== meta.instanceName && name !== senderLabel)
     .map(([name, config]) => {
       const backend = config.backend ?? "claude-code";
-      const status = ctx.lifecycle.isPaused(name) ? "paused" as const
-        : ctx.lifecycle.daemons.has(name) ? "running" as const : "stopped" as const;
+      const status = listedStatus(ctx, name, config);
       return {
         name,
         type: "instance" as const,
@@ -961,7 +997,7 @@ const listInstances: Handler = (ctx, rawArgs, respond, meta) => {
   // Tier 2: Compact output (no description, no working_directory, no topic_id; active interaction remains visible)
   type CompactInstance = Partial<ReturnType<typeof instancePresentation>> & {
     name: string;
-    status: "running" | "paused" | "stopped";
+    status: "running" | "paused" | "stopped" | "crashed";
     display_name?: string | null;
     backend: string;
     credential_profile: string | null;
@@ -1038,7 +1074,7 @@ const describeInstance: Handler = (ctx, rawArgs, respond) => {
       description: config.description ?? null,
       tags: config.tags ?? [],
       working_directory: config.working_directory,
-      status: ctx.lifecycle.isPaused(targetName) ? "paused" : ctx.lifecycle.daemons.has(targetName) ? "running" : "stopped",
+      status: listedStatus(ctx, targetName, config),
       ...instancePresentation(ctx, targetName),
       last_paused_at: ctx.lifecycle.getLastPausedAt(targetName)
         ? new Date(ctx.lifecycle.getLastPausedAt(targetName)!).toISOString()
@@ -1092,7 +1128,7 @@ const describeInstance: Handler = (ctx, rawArgs, respond) => {
       return;
     }
   }
-  const hostInstance = ctx.sessionRegistry.get(targetName);
+  const hostInstance = externalSessionHost(ctx, targetName);
   if (hostInstance) {
     respond({ name: targetName, type: "session", host: hostInstance, status: "running" });
     return;
@@ -1367,6 +1403,18 @@ const closePoll: Handler = async (ctx, rawArgs, respond, meta) => {
   else respond(null, `close_poll: ${r.error}`);
 };
 
+/** M-4350 PR 2: an agent proposes a sub-topic of itself — a card in its web chat; a person's Start click opens it. */
+const proposeSubTopic: Handler = (ctx, rawArgs, respond, meta) => {
+  const v = validateArgs(ProposeSubTopicArgs, rawArgs, "propose_sub_topic");
+  if (!v.ok) { respond(null, v.error); return; }
+  const fm = ctx as unknown as { subTopics?(): import("./sub-topic-controller.js").SubTopicController };
+  const instance = meta?.instanceName;                                     // the caller's own, never an argument
+  if (!instance || !fm.subTopics) { respond(null, "propose_sub_topic is not available here"); return; }
+  const r = fm.subTopics().propose(instance, v.data);
+  if ("error" in r) respond(null, `propose_sub_topic: ${r.error}`);
+  else respond({ proposed: true, id: r.id, note: "A card with Start and Not now is in your web chat. Nothing starts until a person clicks Start." });
+};
+
 /** M-3694 (S-265): General proposes an AgEnD update; nothing changes until a fleet admin confirms the card. */
 const proposeUpdate: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(ProposeUpdateArgs, rawArgs, "propose_update");
@@ -1389,6 +1437,7 @@ const getEffort: Handler = (ctx, rawArgs, respond, meta) => {
     effortLevelsFor?(n: string): string[];
     effortStrategyFor?(n: string): "runtime" | "restart" | "unsupported";
     resolveInstanceEffort?(n: string): { effort: string | null; source: string };
+    observedEffortFor?(n: string): string | null;
     backendNameForInstance?(n: string): string;
   };
   const strategy = fm.effortStrategyFor?.(name) ?? "unsupported";
@@ -1402,6 +1451,8 @@ const getEffort: Handler = (ctx, rawArgs, respond, meta) => {
     // than parse a sentinel string.
     effort: supported ? resolved.effort : null,
     source: supported ? resolved.source : "unsupported",
+    // M-4466: with none set, the level the CLI reports in use (Claude Code's statusline); null when it reports none.
+    observed_effort: supported && !resolved.effort ? fm.observedEffortFor?.(name) ?? null : null,
     available_levels: levels,
     // "restart" warns the agent that changing this costs a respawn — worth
     // knowing before it changes its own effort mid-task.
@@ -1605,7 +1656,8 @@ const getFleetConfig: Handler = (ctx, rawArgs, respond, meta) => {
     const cfg = ctx.fleetConfig?.instances[v.data.name];
     if (!cfg) { respond(null, `Instance '${v.data.name}' not found`); return; }
     // #4561 F1: credentials an agent never reads — by name, and by shape (webhooks, headers, URL userinfo and queries).
-    respond({ name: v.data.name, config: redactForAgent(cfg) });
+    const { agent_nonce: _agent, creator_nonce: _creator, ...visible } = cfg;
+    respond({ name: v.data.name, config: redactForAgent(visible) });
   } else {
     respond({ defaults: redactForAgent(ctx.fleetConfig?.defaults ?? {}) });
   }
@@ -1637,11 +1689,7 @@ const updateInstanceConfig: Handler = async (ctx, rawArgs, respond, meta) => {
     respond(null, "General cannot change its own tool_set through a tool; use Settings or fleet.yaml (privilege boundary, #804/#814)");
     return;
   }
-  if ((rawArgs as any)?.config?.tool_set !== undefined && typeof target === "string" &&
-      instances && Object.hasOwn(instances, target) && isWindowsInstance(instances[target])) {
-    respond(null, WINDOWS_TOOL_SET_REFUSED);
-    return;
-  }
+  // M-4326: General's tool_set for a Windows agent goes on to its Windows request below (applied at once, validated there).
   // #3715 (M-2961): a ClassicBot room takes its AI account and nothing else. The raw keys decide (the schema strips
   // unknown ones), so an unsupported field is refused rather than dropped.
   if (typeof target === "string" && !(instances && Object.hasOwn(instances, target))
@@ -1659,7 +1707,9 @@ const updateInstanceConfig: Handler = async (ctx, rawArgs, respond, meta) => {
     // config alone would let an unknown field through as an empty request.
     const rawConfig = ((rawArgs as any)?.config ?? {}) as Record<string, unknown>;
     const rawFields = Object.keys(rawConfig).filter(key => rawConfig[key] !== undefined);
-    if (!ctx.requestWindowsConfig || !meta?.instanceName || !rawFields.length || rawFields.some(key => !WINDOWS_MCP_EDITABLE.has(key))) { respond(null, WINDOWS_CONFIG_REFUSED); return; }
+    const editable = meta?.instanceName && isGeneralInstance(ctx.fleetConfig, meta.instanceName) ? WINDOWS_GENERAL_EDITABLE : WINDOWS_MCP_EDITABLE;
+    if (rawFields.includes("tool_set") && editable === WINDOWS_MCP_EDITABLE) { respond(null, WINDOWS_TOOL_SET_REFUSED); return; }
+    if (!ctx.requestWindowsConfig || !meta?.instanceName || !rawFields.length || rawFields.some(key => !editable.has(key))) { respond(null, WINDOWS_CONFIG_REFUSED); return; }
     try {
       const view = await ctx.requestWindowsConfig(meta.instanceName, v.data.name, Object.fromEntries(rawFields.map(key => [key, rawConfig[key]])));
       respond(windowsRequestAnswer(view));
@@ -2176,10 +2226,23 @@ const reportResult: Handler = (ctx, rawArgs, respond, meta) => {
 
 /** #2942: the settings an agent may ask to change on a Windows agent — the web editor's, of those the MCP schema offers. */
 const WINDOWS_MCP_EDITABLE = new Set(["display_name", "description", "model"]);
-/** M-2721 preserves #2942: General's direct profile authority covers portable/local agents only. */
-const WINDOWS_TOOL_SET_REFUSED = "A Windows agent's tool_set is set by a person in Settings on the host; agent requests cannot set it";
-/** #2942: what the agent hears about its request — held for General, or the state it already reached (a repeat). */
-function windowsRequestAnswer(view: { id: string; state: string }): Record<string, unknown> {
+/** #2942 / M-4326: an agent's Windows request as it stands — `direct` when General's own authority decided it at once. */
+export interface WindowsRequestView { id: string; state: string; direct?: true; agent?: string;
+  outcome?: { message?: string; reason_code?: string; detail?: string } | null }
+/** M-4326: General's own request may also set the agent's tool_set (its direct authority, M-2721, Windows agents included). */
+const WINDOWS_GENERAL_EDITABLE = new Set([...WINDOWS_MCP_EDITABLE, "tool_set"]);
+/**
+ * #2942: what the agent hears about its request — held for General, or the state it already reached (a repeat).
+ * M-4326: General's own request was applied at once (`direct`): its outcome, never "pending".
+ */
+function windowsRequestAnswer(view: WindowsRequestView): Record<string, unknown> {
+  if (view.direct) {
+    const outcome = view.outcome;
+    return view.state === "applied"
+      ? { request_id: view.id, state: "applied", ...(view.agent ? { name: view.agent } : {}), message: `Applied: ${outcome?.message ?? "done"} (General's own authority; no confirmation was needed).` }
+      : { request_id: view.id, state: view.state, ...(outcome?.reason_code ? { reason: outcome.reason_code } : {}),
+        message: `Not applied: ${outcome?.message ?? view.state}${outcome?.detail ? ` (${outcome.detail})` : ""}` };
+  }
   return view.state === "pending"
     ? { pending_id: view.id, state: "pending", message: "pending — waiting for a fleet admin to confirm (in General; on a fleet with no chat connection, the owner in the web dashboard's Needs you). Nothing is changed until then." }
     // alpha.2 polish: the same request again (an identical request is answered by the one already decided, for about ten
@@ -2210,10 +2273,14 @@ const createInstance: Handler = async (ctx, rawArgs, respond, meta) => {
     return;
   }
   // #2942: a Windows agent from an agent's request is only ever held as a pending change for a fleet admin's General card.
+  // M-4326: except General's own, which applies at once (its tool_set included); FleetManager decides it by the caller.
   if ((rawArgs as any)?.runtime === "windows") {
-    if ((rawArgs as any)?.tool_set !== undefined) { respond(null, WINDOWS_TOOL_SET_REFUSED); return; }
+    if ((rawArgs as any)?.tool_set !== undefined && !(meta?.instanceName && isGeneralInstance(ctx.fleetConfig, meta.instanceName))) { respond(null, WINDOWS_TOOL_SET_REFUSED); return; }
+    // #5051 review: reporting lines are for ordinary agents' creates; a Windows request gets no default and no parent.
+    const { reports_to: windowsParent, ...windowsArgs } = rawArgs as Record<string, unknown>;
+    if (windowsParent !== undefined && windowsParent !== null) { respond(null, WINDOWS_REPORTS_TO_REFUSED); return; }
     if (!ctx.requestWindowsCreate || !meta?.instanceName) { respond(null, WINDOWS_CREATE_REFUSED); return; }
-    try { respond(windowsRequestAnswer(await ctx.requestWindowsCreate(meta.instanceName, rawArgs as Record<string, unknown>))); }
+    try { respond(windowsRequestAnswer(await ctx.requestWindowsCreate(meta.instanceName, windowsArgs))); }
     catch (err) { respond(null, err instanceof Error ? err.message : WINDOWS_CREATE_REFUSED); }
     return;
   }
@@ -2224,6 +2291,8 @@ const createInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   if ((rawArgs as any)?.sandbox !== undefined) { respond(null, WINDOWS_CREATE_REFUSED); return; }
   const v = validateArgs(CreateInstanceArgs, rawArgs, "create_instance");
   if (!v.ok) { respond(null, v.error); return; }
+  // #5051: an agent's new instance reports to it unless the call names another parent or null.
+  if (v.data.reports_to === undefined) v.data.reports_to = defaultReportsTo(ctx, meta?.instanceName);
   // Reject dangerous working directories
   const dir = v.data.directory;
   if (dir) {
@@ -2243,26 +2312,54 @@ const createInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   else await ctx.lifecycle.handleCreate(v.data, respond, callerAdapterId);
 };
 
+export const WINDOWS_REPORTS_TO_REFUSED = "reports_to is not available when creating a Windows agent. After it's created, set its reports_to in Settings › Advanced › Configuration editor.";
+
+/**
+ * #5051: the creating agent, when it is an instance of this fleet. General is the front desk, not a manager: its
+ * creations stay top-level (leader 12-10). Anyone else's create has no default parent.
+ */
+function defaultReportsTo(ctx: Pick<OutboundContext, "fleetConfig">, caller: string | undefined): string | undefined {
+  if (!caller || !Object.hasOwn(ctx.fleetConfig?.instances ?? {}, caller) || isGeneralInstance(ctx.fleetConfig, caller)) return undefined;
+  return caller;
+}
+
+function manageInstanceGrant(ctx: OutboundContext, caller: string, target: string): false | "self" | "general" | (() => boolean) {
+  if (caller && caller === target) return "self";
+  const instances = ctx.fleetConfig?.instances;
+  if (instances && Object.hasOwn(instances, caller) && instances[caller]?.general_topic === true) return "general";
+  return creatorGrant(() => ctx.fleetConfig?.instances, caller, target) ?? false;
+}
+
 const deleteInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(DeleteInstanceArgs, rawArgs, "delete_instance");
   if (!v.ok) { respond(null, v.error); return; }
-  const targetName = v.data.name;
   const caller = meta.instanceName;
-  const callerConfig = ctx.fleetConfig?.instances[caller];
-  const isSelf = targetName === caller;
-  const isCoordinator = callerConfig?.general_topic === true;
-  if (!isSelf && !isCoordinator) {
-    respond(null, `delete_instance denied: '${caller}' may only delete itself (coordinator instances may delete any)`);
+  const grant = manageInstanceGrant(ctx, caller, v.data.name);
+  if (!grant) {
+    respond(null, `delete_instance denied: '${caller}' may delete only itself and the agents it created (General may delete any)`);
     return;
   }
-  await ctx.lifecycle.handleDelete(v.data, respond);
+  if (typeof grant === "function") await ctx.lifecycle.handleDelete(v.data, respond, grant);
+  else await ctx.lifecycle.handleDelete(v.data, respond);
 };
 
-const replaceInstance: Handler = async (ctx, rawArgs, respond) => {
+const replaceInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(ReplaceInstanceArgs, rawArgs, "replace_instance");
   if (!v.ok) { respond(null, v.error); return; }
-  if (isWindowsInstance(ctx.fleetConfig?.instances?.[v.data.name])) { respond(null, WINDOWS_CONFIG_REFUSED); return; }
-  await ctx.lifecycle.handleReplace(v.data, respond);
+  const caller = meta.instanceName, target = v.data.name;
+  const instances = ctx.fleetConfig?.instances;
+  const entry = instances && Object.hasOwn(instances, target) ? instances[target] : undefined;
+  if (isWindowsInstance(entry)) { respond(null, WINDOWS_CONFIG_REFUSED); return; }
+  const grant = manageInstanceGrant(ctx, caller, target);
+  if (!grant) {
+    respond(null, `replace_instance denied: '${caller}' may replace only itself and the agents it created (General may replace other agents)`);
+    return;
+  }
+  const callerEntry = instances?.[caller];
+  const stillGranted = typeof grant === "function" ? grant : () =>
+    ctx.fleetConfig?.instances[target] === entry && (grant === "self" ||
+      (ctx.fleetConfig?.instances[caller] === callerEntry && callerEntry?.general_topic === true));
+  await ctx.lifecycle.handleReplace(v.data, respond, stillGranted);
 };
 
 const broadcast: Handler = async (ctx, rawArgs, respond, meta) => {
@@ -2332,7 +2429,7 @@ const broadcast: Handler = async (ctx, rawArgs, respond, meta) => {
   const failed: string[] = [];
   const held: Array<{ target: string; authorization_id: string; authorization_state: string }> = [];
   for (const targetName of targetNames) {
-    const hostInstance = ctx.instanceIpcClients.has(targetName) ? targetName : ctx.sessionRegistry.get(targetName);
+    const hostInstance = ctx.instanceIpcClients.has(targetName) ? targetName : externalSessionHost(ctx, targetName);
     if (!hostInstance || !ctx.instanceIpcClients.has(hostInstance)) { failed.push(targetName); continue; }
 
     const correlationId = `bcast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -2541,9 +2638,15 @@ const deployTemplate: Handler = async (ctx, rawArgs, respond, meta) => {
   const v = validateArgs(DeployTemplateArgs, rawArgs, "deploy_template");
   if (!v.ok) { respond(null, v.error); return; }
   const { template: templateName, directory: rawDirectory, name: deploymentNameArg, branch } = v.data;
+  // #5051: every deployed agent reports to the caller unless the call names another parent or null.
+  const reportsTo = v.data.reports_to === undefined ? defaultReportsTo(ctx, meta?.instanceName) : v.data.reports_to;
+  if (reportsTo && !Object.hasOwn(ctx.fleetConfig?.instances ?? {}, reportsTo)) { respond(null, `reports_to: unknown instance "${reportsTo}"`); return; }
   const deploymentName = deploymentNameArg || templateName;
   // Its topics are made in the caller's world and the instances bound to it, as create_instance does.
   const callerAdapterId = meta?.instanceName ? ctx.getWorldForInstance?.(meta.instanceName)?.id : undefined;
+  // M-4372 (#5104 review): the caller pinned once, before any await, for every member: a caller replaced partway through
+  // the deployment is credited with none of the members created after it.
+  const deploymentCreator = meta?.instanceName ? pinCreator(ctx.fleetConfig?.instances, meta.instanceName) : null;
 
   // Reject relative paths; require absolute or ~-prefixed. Resolve and normalize (collapses `..`).
   const expanded = rawDirectory.replace(/^~/, process.env.HOME || "~");
@@ -2619,6 +2722,7 @@ const deployTemplate: Handler = async (ctx, rawArgs, respond, meta) => {
         ...(instanceDef.lightweight != null ? { lightweight: instanceDef.lightweight } : {}),
         ...(instanceDef.workflow !== undefined ? { workflow: instanceDef.workflow } : {}),
         tags: deploymentTags,
+        ...(reportsTo ? { reports_to: reportsTo } : {}),
         ...(branch ? { branch: `${deploymentName}-${role}`, start_point: branch } : {}),
       };
 
@@ -2630,7 +2734,7 @@ const deployTemplate: Handler = async (ctx, rawArgs, respond, meta) => {
             const r = res as { name: string; status?: string };
             resolve({ success: true, name: r.name, status: r.status });
           }
-        }, callerAdapterId, undefined, undefined, meta?.instanceName, meta?.instanceName);
+        }, callerAdapterId, undefined, undefined, meta?.instanceName, meta?.instanceName, undefined, deploymentCreator);
       });
 
       if (!result.success) {
@@ -2703,57 +2807,77 @@ const teardownDeployment: Handler = async (ctx, rawArgs, respond, meta) => {
 
   if (!ctx.fleetConfig) { respond(null, "Fleet config not available"); return; }
 
-  // Find instances by deployment tag
   const deploymentTag = `deployment:${name}`;
-  const deploymentInstances = Object.entries(ctx.fleetConfig.instances)
-    .filter(([_, config]) => config.tags?.includes(deploymentTag))
-    .map(([instanceName]) => instanceName);
-
-  if (deploymentInstances.length === 0) {
+  const members = Object.entries(ctx.fleetConfig.instances).filter(([, entry]) => entry.tags?.includes(deploymentTag));
+  if (members.length === 0) {
     respond(null, `No deployment found with name "${name}"`);
     return;
   }
-  // M-4283 (H2): as delete_instance — General, or the agent that deployed every one of its instances. The tag alone proves
-  // nothing (any create_instance can carry it); deployed_by is written only by deploy_template.
+
   const caller = meta?.instanceName ?? "";
-  if (ctx.fleetConfig.instances[caller]?.general_topic !== true) {
-    const creators = deploymentInstances.map(n => ctx.fleetConfig!.instances[n]?.deployed_by);
-    if (creators.some(c => !c)) {
-      respond(null, `teardown_deployment denied: AgEnD has no record of who deployed "${name}", so only General can tear it down. Nothing was deleted.`);
-      return;
-    }
-    if (creators.some(c => c !== caller)) {
-      respond(null, `teardown_deployment denied: only the agent that deployed "${name}", or General, can tear it down. Nothing was deleted.`);
-      return;
-    }
+  const instances = () => ctx.fleetConfig?.instances;
+  const callerEntry = Object.hasOwn(ctx.fleetConfig.instances, caller) ? ctx.fleetConfig.instances[caller] : undefined;
+  const general = callerEntry?.general_topic === true;
+  const callerNonce = callerEntry?.agent_nonce;
+  const notDeployer = `teardown_deployment denied: only the agent that deployed "${name}", or General, can tear it down.`;
+  if (!general && members.some(([, entry]) => !entry.deployed_by)) {
+    respond(null, `teardown_deployment denied: AgEnD has no record of who deployed "${name}", so only General can tear it down. Nothing was deleted.`);
+    return;
   }
 
+  // deploy_template stamps deployed_by and the existing creator nonce from the same pinned caller. A tag alone, or
+  // a legacy entry with just the deployer's name, cannot grant access to a deployment.
+  const grants = members.map(([instanceName, entry]) => {
+    const creator = general ? null : creatorGrant(instances, caller, instanceName);
+    return () => {
+      const live = instances();
+      return live?.[instanceName] === entry && entry.tags?.includes(deploymentTag) === true &&
+        (general ? live[caller] === callerEntry && callerEntry?.general_topic === true
+          : entry.deployed_by === caller && creator?.() === true);
+    };
+  });
+  if (grants.some(granted => !granted())) {
+    respond(null, `${notDeployer} Nothing was deleted.`);
+    return;
+  }
+
+  const team = ctx.fleetConfig.teams && Object.hasOwn(ctx.fleetConfig.teams, name) ? ctx.fleetConfig.teams[name] : undefined;
+  const memberNames = new Set(members.map(([instanceName]) => instanceName));
+  const ownsTeam = team && team.members.length > 0 && team.members.every(member => memberNames.has(member));
   const deleted: string[] = [];
   const errors: string[] = [];
 
-  for (const instanceName of deploymentInstances) {
+  for (const [index, [instanceName]] of members.entries()) {
+    const granted = grants[index]!;
+    if (!granted()) {
+      errors.push(`${instanceName}: ${notDeployer}`);
+      continue;
+    }
     try {
-      await new Promise<void>((resolve) => {
-        ctx.lifecycle.handleDelete(
-          { name: instanceName, delete_topic: true },
-          (_res, err) => {
-            if (err) errors.push(`${instanceName}: ${err}`);
-            else deleted.push(instanceName);
-            resolve();
-          },
-        );
-      });
+      await ctx.lifecycle.handleDelete({ name: instanceName, delete_topic: true }, (_res, err) => {
+        if (err) errors.push(`${instanceName}: ${err}`);
+        else deleted.push(instanceName);
+      }, granted);
     } catch (e) {
       errors.push(`${instanceName}: ${sanitizeError(e, ctx, `teardown_deployment(${instanceName})`)}`);
     }
   }
 
-  // Delete team if exists (best-effort)
+  // Removing the last member can already have removed the team. A surviving member or replacement team keeps
+  // its place, even if it has the same name as this deployment.
   let teamDeleted = false;
-  if (ctx.fleetConfig.teams?.[name]) {
-    delete ctx.fleetConfig.teams[name];
-    ctx.saveFleetConfig();
-    teamDeleted = true;
+  const teams = ctx.fleetConfig?.teams;
+  const currentTeam = teams && Object.hasOwn(teams, name) ? teams[name] : undefined;
+  const stillDeployer = general ? instances()?.[caller] === callerEntry && callerEntry?.general_topic === true
+    : !!callerNonce && instances()?.[caller]?.agent_nonce === callerNonce;
+  if (ownsTeam && errors.length === 0 && deleted.length === members.length && stillDeployer &&
+    members.every(([instanceName]) => !Object.hasOwn(instances() ?? {}, instanceName))) {
+    if (!currentTeam) teamDeleted = true;
+    else if (currentTeam === team && currentTeam.members.every(member => memberNames.has(member))) {
+      delete teams![name];
+      try { ctx.saveFleetConfig(); teamDeleted = true; }
+      catch (err) { teams![name] = currentTeam; throw err; }
+    }
   }
 
   respond({
@@ -2882,7 +3006,9 @@ const hubRoom = (kind: "list"|"post"|"members"|"history"|"people"|"intro"): Hand
       ...(value.receipt_id ? {receiptId:value.receipt_id} : {})}) ?? {ok:false as const,code:"unavailable"};
     const reasons:Record<string,string>={uncertain:"Not confirmed: this message may already have arrived; do not resend as a fresh call.",stale:"The sending agent or its sharing changed; check hub_room_list before trying again.",invalid:"Check the room, message and files; files are supported only in a compatible one-to-one chat.",conflict:"This operation or duplicate message was already used; check the chat before sending anything else.",unavailable:"No compatible connected Hub is available for this agent.",denied:"This agent is not allowed to post in that chat.",revoked:"The person's permission to ask this agent is no longer current.","not-found":"Use a current chat ID from hub_room_list."};
     respond(!result.ok&&!("message" in result)?{...result,message:reasons[result.code]??"This Hub refused the message; check hub_room_list before trying again."}:result);
-  } else if(kind === "history") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-history-model.js").RoomHistoryOptions;respond(await ctx.hubRoomHistory?.(caller,room,options)??{ok:false,code:"unavailable"});}
+  } else if(kind === "history") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-history-model.js").RoomHistoryOptions;const result=await ctx.hubRoomHistory?.(caller,room,options)??{ok:false as const,code:"unavailable" as const};
+    // M-4354: the agent reads the note in today's words; the wire keeps ROOM_HISTORY_NOTE so Hubs and Fleets of either version still agree.
+    respond(result.ok?{...result,note:ROOM_HISTORY_AGENT_NOTE}:result);}
   else if(kind === "members") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-members-model.js").RoomMemberOptions;respond(await ctx.hubRoomMembers?.(caller,room,...(Object.keys(options).length?[options]:[]))??{ok:false,code:"unavailable"});}
   else if(kind === "people") respond(await ctx.hubPeopleSearch?.(caller,(parsed.data as {q:string}).q)??{ok:false,code:"unavailable"});
   else respond(await ctx.hubRoomList?.(caller) ?? {ok:false,code:"unavailable"});
@@ -2903,6 +3029,15 @@ export const outboundHandlers = new Map<string, Handler>([
   ["list_instances", listInstances],
   ["request_information", requestInformation],
   ["delegate_task", delegateTask],
+  ["hub_owner_note", (ctx, args, respond, meta) => {
+    const parsed = HubOwnerNoteArgs.safeParse(args);
+    if (!parsed.success) { respond(null, t("hubNote.invalid")); return; }
+    const { instanceName, sourceDaemonBootId, hubCorrelation, senderSessionName } = meta;
+    const result = sourceDaemonBootId && hubCorrelation && (!senderSessionName || senderSessionName === instanceName)
+      && meta.callerCurrent?.() !== false && ctx.queueHubOwnerNote?.(instanceName, sourceDaemonBootId, hubCorrelation, parsed.data.text);
+    if (result) respond(result);
+    else respond(null, t("hubNote.inactive"));
+  }],
   ["report_result", reportResult],
   ["describe_instance", describeInstance],
   ["start_instance", startInstance],
@@ -2914,6 +3049,7 @@ export const outboundHandlers = new Map<string, Handler>([
   ["get_effort", getEffort],
   ["propose_update", proposeUpdate],
   ["close_poll", closePoll],
+  ["propose_sub_topic", proposeSubTopic],
   ["kiro_engine_status", kiroEngineStatusHandler],
   ["propose_contact_change", proposeContactChange],
   ["contact_state", contactState],

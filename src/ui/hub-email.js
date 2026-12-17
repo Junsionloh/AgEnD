@@ -1,8 +1,19 @@
 import { html, useEffect, useState } from "/assets/app-html.js";
-import { lang } from "/assets/app-i18n.js";
+import { lang, register, t } from "/assets/app-i18n.js";
 import { Skeleton } from "/assets/ui-states.js";
 import { dateTimeText } from "/assets/clock-text.js";
 import { he } from "./hub-email-strings.js";
+
+register("hubEmailLanguage", {
+  en: {
+    label: "Notification email language", follow: "Follow each person's Hub language (default)",
+    "zh-TW": "Always Traditional Chinese", en: "Always English",
+  },
+  "zh-TW": {
+    label: "電子郵件通知語言", follow: "跟隨每個人的 Hub 語言（預設）",
+    "zh-TW": "一律使用繁體中文", en: "一律使用英文",
+  },
+});
 
 function useEmailSettings(client, scope, admin) {
   const [saved, setSaved] = useState(undefined);
@@ -22,6 +33,25 @@ function useEmailSettings(client, scope, admin) {
   return { saved, setSaved, form, setForm };
 }
 
+function EmailActivity({ activity }) {
+  const time = at => html`<time datetime=${new Date(at).toISOString()}>${dateTimeText(at)}</time>`;
+  const empty = he("noneRecorded"), failure = activity.lastFailure;
+  const number = new Intl.NumberFormat(lang() === "zh-TW" ? "zh-TW" : "en-US");
+  return html`<section aria-labelledby="hub-email-activity-title">
+    <h4 id="hub-email-activity-title">${he("activity")}</h4>
+    <dl class="hub-ov-kv">
+      <div><dt>${he("lastSent")}</dt><dd>${activity.lastSentAt == null ? empty : time(activity.lastSentAt)}</dd></div>
+      <div><dt>${he("lastFailure")}</dt><dd>${failure ? html`${time(failure.at)} ${he(`reason_${failure.reason}`)}` : empty}</dd></div>
+    </dl>
+    <h5>${he("sent7")}</h5>
+    <dl class="hub-ov-kv">
+      ${["mention", "direct", "answer", "test"].map(kind => html`<div key=${kind}>
+        <dt>${he(kind === "test" ? "testEmails" : kind)}</dt><dd>${number.format(activity.sentLast7Days[kind] ?? 0)}</dd>
+      </div>`)}
+    </dl>
+  </section>`;
+}
+
 export function HubEmailAdmin({ client, scope }) {
   const { saved, setSaved, form, setForm } = useEmailSettings(client, scope, true);
   const [busy, setBusy] = useState(false);
@@ -29,7 +59,7 @@ export function HubEmailAdmin({ client, scope }) {
   if (saved === undefined) return html`<${Skeleton} variant="rows" lines=${4} />`;
   if (!saved || !form) return html`<p role="alert">${he("unavailable")}</p>`;
   const set = (key, value) => { setForm({ ...form, [key]: value }); setFeedback(null); };
-  const fields = ["enabled", "host", "port", "security", "user", "sender"];
+  const fields = ["enabled", "host", "port", "security", "user", "sender", "language"];
   const changed = fields.some(key => form[key] !== saved[key]) || !!form.password;
   const save = async e => {
     e.preventDefault();
@@ -46,6 +76,8 @@ export function HubEmailAdmin({ client, scope }) {
     setBusy(true);
     const result = await client.testEmailAdmin(scope);
     setFeedback({ ok: result.ok, text: he(result.ok ? "sent" : result.reason ? `reason_${result.reason}` : "sendFailed") });
+    const refreshed = await client.emailAdmin(scope);
+    if (refreshed.ok) setSaved(refreshed);
     setBusy(false);
   };
   const input = (key, type = "text", opts = {}) => html`<label class="field"><span>${he(key)}</span>
@@ -56,6 +88,11 @@ export function HubEmailAdmin({ client, scope }) {
     <h3>${he("title")}</h3>
     <form onSubmit=${save}>
       <label class="s-hang-row"><input type="checkbox" role="switch" checked=${form.enabled} disabled=${busy} onChange=${e => set("enabled", e.currentTarget.checked)} /><span>${he("enabled")}</span></label>
+      <label class="field"><span>${t("hubEmailLanguage.label")}</span>
+        <select id="hub-email-language" value=${form.language ?? "follow"} disabled=${busy} onChange=${e => set("language", e.currentTarget.value)}>
+          ${["follow", "zh-TW", "en"].map(value => html`<option key=${value} value=${value}>${t(`hubEmailLanguage.${value}`)}</option>`)}
+        </select>
+      </label>
       <div class="grid2">
         ${input("host", "text", { required: form.enabled })}
         ${input("port", "number", { min: 1, max: 65535, required: true })}
@@ -73,6 +110,7 @@ export function HubEmailAdmin({ client, scope }) {
         <button class="btn" type="button" disabled=${busy || changed || !saved.host || !saved.sender} onClick=${test}>${he("test")}</button>
       </div>
     </form>
+    ${saved.activity ? html`<${EmailActivity} activity=${saved.activity} />` : null}
   </section>`;
 }
 

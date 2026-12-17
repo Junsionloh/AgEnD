@@ -33,6 +33,7 @@ import { webTextLinks, type TextLink } from "./topic-link.js";
 import { WEB_REACTIONS_MAX, webReactionsOf } from "./web-reactions.js";
 import { join } from "node:path";
 import { KEPT_FILE, type ArchivedLine, type WebChatArchive } from "./web-chat-archive.js";
+import { webCompactionOf, type WebCompaction } from "./compaction-divider.js";
 
 /** A file shown with a message: an id the dashboard can fetch, never a path. */
 export interface WebChatAttachment { id: string; kind: "photo" | "document"; name: string; size: number; mime: string; width?: number; height?: number }
@@ -63,6 +64,16 @@ export function nextDeliveryState(prev: WebDeliveryState | undefined, next: WebD
   if (prev === undefined || !Object.hasOwn(DELIVERY_RANK, prev)) return next;
   return DELIVERY_RANK[next] > DELIVERY_RANK[prev] ? next : prev;
 }
+
+/**
+ * AGEND-279: how a person's message that asked to interject (Ctrl+Enter, `/steer`) went: `added` into the running turn, `interrupted`
+ * (the turn was cancelled and the message runs next), `sent` (a terminal agent's own steer), `unsupported` (the agent has no way
+ * to interject: the message was queued), `refused` (the CLI took it and then refused it: it is sent again as the next message).
+ */
+/** `held` / `held_unverified` (#3731 review): it could not interject (someone else's turn runs; the CLI release's interjection is not verified) and waits in the queue. */
+export type WebSteerState = "added" | "interrupted" | "sent" | "unsupported" | "refused" | "held" | "held_unverified";
+const STEER_STATES: ReadonlySet<string> = new Set(["added", "interrupted", "sent", "unsupported", "refused", "held", "held_unverified"]);
+export const isWebSteerState = (v: unknown): v is WebSteerState => typeof v === "string" && STEER_STATES.has(v);
 
 export type WebChatRole = "agent" | "user" | "status";
 const ROLES: ReadonlySet<string> = new Set(["agent", "user", "status"]);
@@ -112,13 +123,18 @@ function webChatButtons(raw: unknown): WebChatButtons | undefined {
  * M-4302 P2 (docs/design/agent-secrets.md §4.2): an agent reply's ask for a secret, as the page shows it — never a value.
  * Live only, like buttons: not written to web-chat.json (an ask belongs to the process that made it).
  */
-export interface WebChatSecretRequest { id: string; name: string; for: string; replaces: boolean; state: "open" | "saved" | "expired"; where: "web" | "discord" | "telegram" }
+import type { SecretFormHints } from "./secret-requests.js";
+export interface WebChatSecretRequest extends SecretFormHints { id: string; name: string; for: string; replaces: boolean; state: "open" | "saved" | "expired"; where: "web" | "discord" | "telegram" }
 export function webChatSecretRequest(raw: unknown): WebChatSecretRequest | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== "string" || !/^[0-9a-f]{32}$/.test(r.id) || typeof r.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(r.name)) return undefined;
   if (typeof r.for !== "string" || !r.for) return undefined;
-  return { id: r.id, name: r.name, for: r.for.slice(0, 80), replaces: r.replaces === true,
+  return { ...(typeof r.purpose === "string" ? { purpose: r.purpose.slice(0, 300) } : {}),
+    ...(typeof r.reason === "string" ? { reason: r.reason.slice(0, 300) } : {}),
+    ...(Array.isArray(r.expects) ? { expects: r.expects.filter(v => typeof v === "string" && v.length <= 64).slice(0, 12) } : {}),
+    ...(r.level === "secret" || r.level === "top_secret" ? { level: r.level } : {}),
+    id: r.id, name: r.name, for: r.for.slice(0, 80), replaces: r.replaces === true,
     state: r.state === "saved" || r.state === "expired" ? r.state : "open", where: r.where === "discord" || r.where === "telegram" ? r.where : "web" };
 }
 
@@ -154,6 +170,13 @@ export interface WebChatMessage {
   boot: string;
   /** Where a web user's message has got (absent: nothing reported yet, or not the web user's). */
   delivery?: WebDeliveryState;
+  /**
+   * When a message that had waited (`queued`) was handed to the agent, as the fleet's clock saw it: where the thread puts it
+   * (after the turn that kept it waiting, not where it was typed). Live only; absent for a message that never waited.
+   */
+  sentAt?: string;
+  /** AGEND-279: a message that asked to interject, and how it went (see WebSteerState). A person's messages only. */
+  steer?: WebSteerState;
   /** A new attempt explicitly resets the tick on the same retained bubble. */
   retry?: WebChatRetry;
   id: number;
@@ -191,6 +214,19 @@ export interface WebChatMessage {
    * that landed there; a web message once its channel copy was sent); absent: not shown to guests.
    */
   channel?: true;
+  /**
+   * M-4432: a status line that is one agent's message to another (cross-instance), not a line for the person — the chat's
+   * focus mode hides it. Set where those lines are written (outbound-handlers.ts webNotice).
+   */
+  crossInstance?: true;
+  /** M-4428 PR3: a status line that says the conversation was compacted (compaction-divider.ts) — the chat draws it as one. */
+  compaction?: WebCompaction;
+  /**
+   * M-4428 PR3 (Prism on #5179): a compaction line told after rows that came after it — the id (its own boot's) of the
+   * first of them. It is kept right before that row (in this window, its archive and every page), and the page sorts it
+   * there too; its own id stays the newest (the stream's replay is by id: unchanged).
+   */
+  before?: number;
   /** #1920: the account that wrote it (`<connection id>:<user id>`), for a person's message — a guest sees its own. */
   from?: string;
   /**
@@ -222,6 +258,36 @@ export interface WebChatMessage {
    * link withholds the line while one of them is hidden there (web-api.ts visibleMessages). Kept on disk with the row.
    */
   cards?: string[];
+  /** M-4350 PR 2: a status line about a sub-topic (sub-topic-controller.ts), for the page's card. Kept on disk. */
+  subTopic?: WebChatSubTopic;
+}
+
+/** M-4350 PR 2: what a sub-topic status line carries for the page. Only the server's own lines; validated on the way in. */
+export interface WebChatSubTopic {
+  kind: "started" | "closed" | "archived_idle" | "reopened" | "proposal";
+  title: string;
+  child?: string;
+  /** "closed": the conclusion was written (false: the turn didn't finish). */
+  concluded?: boolean;
+  /** "proposal": its id. */
+  proposal?: string;
+  /** "closed": its worktree, when it holds uncommitted changes. */
+  path?: string;
+}
+const SUB_TOPIC_KINDS: ReadonlySet<string> = new Set(["started", "closed", "archived_idle", "reopened", "proposal"]);
+export function webChatSubTopic(v: unknown): WebChatSubTopic | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const r = v as Record<string, unknown>;
+  if (typeof r.kind !== "string" || !SUB_TOPIC_KINDS.has(r.kind) || typeof r.title !== "string" || !r.title) return undefined;
+  const name = (x: unknown) => typeof x === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(x) ? x : undefined;
+  const child = name(r.child), proposal = name(r.proposal);
+  // eslint-disable-next-line no-control-regex
+  const path = typeof r.path === "string" && r.path.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(r.path) ? r.path : undefined;
+  return {
+    kind: r.kind as WebChatSubTopic["kind"], title: r.title.slice(0, 200),
+    ...(child ? { child } : {}), ...(typeof r.concluded === "boolean" ? { concluded: r.concluded } : {}), ...(proposal ? { proposal } : {}),
+    ...(path ? { path } : {}),
+  };
 }
 
 /** #2341: a status line's card numbers (M-3, S-34), each once, at most this many; anything else is dropped. */
@@ -342,6 +408,8 @@ export interface WebChatHistoryOptions {
 
 /** #1565: a message as it is kept on disk — what was said, never the interactive state; files with their paths. */
 export interface StoredWebChatMessage {
+  /** AGEND-279: see WebChatMessage.steer. */
+  steer?: WebSteerState;
   contactTicket?: ContactBadge;
   requestProvenance?:RequestProvenanceView;
   wrap?:true;
@@ -369,6 +437,11 @@ export interface StoredWebChatMessage {
   links?: TextLink[];
   /** #1920: reached the platform channel; and who wrote it (see WebChatMessage). */
   channel?: true;
+  /** M-4432: one agent's message to another (see WebChatMessage). */
+  crossInstance?: true;
+  /** M-4428 PR3: see WebChatMessage.compaction and .before. */
+  compaction?: WebCompaction;
+  before?: number;
   from?: string;
   /** #1920: when, in its boot's id sequence, it became the channel's (see WebChatMessage). */
   seenSeq?: number;
@@ -378,6 +451,8 @@ export interface StoredWebChatMessage {
   reactions?: string[];
   /** #2341: a status line's card numbers (see WebChatMessage). */
   cards?: string[];
+  /** M-4350 PR 2: a sub-topic line's card (see WebChatMessage). */
+  subTopic?: WebChatSubTopic;
   /** #2281: where it is on a platform (see WebChatPost) — on disk only, never in a row. */
   posts?: WebChatPost[];
 }
@@ -437,6 +512,28 @@ export function isWebMessageId(messageId: string): boolean {
 }
 
 export class WebChatHistory {
+  private readonly answerWaiters = new Set<(entry: WebChatMessage) => void>();
+
+  /** One-shot notification only. Never retain a request past its deadline or pass reply data to a waiter. */
+  waitForAnswer(instance: string, after: { boot: string; id: number } | undefined, ms: number, signal?: AbortSignal): Promise<void> {
+    // Under pressure degrade to the ordinary non-blocking read.
+    if (signal?.aborted || this.answerWaiters.size >= 32) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.answerWaiters.delete(wake);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      const wake = (entry: WebChatMessage) => {
+        if (entry.instance === instance && (after?.boot !== entry.boot || this.at(entry) > after.id)) finish();
+      };
+      const timer = setTimeout(finish, ms);
+      this.answerWaiters.add(wake);
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  }
+
   private nextId = 1;
   /** This process's generation: ids are only unique within it. */
   readonly boot: string;
@@ -494,8 +591,8 @@ export class WebChatHistory {
   /** #1565: what was said, with no interactive state or web delivery ids; native turn identity is durable. */
   private stored(m: WebChatMessage): StoredWebChatMessage {
     const row: StoredWebChatMessage = { boot: m.boot, id: m.id, instance: m.instance, role: m.role, sender: m.sender, text: m.text, ts: m.ts, ...(m.anchor ? { anchor: m.anchor } : {}), ...(m.character ? { character: m.character } : {}), ...(m.click ? { click: { label: m.click.label } } : {}), ...(m.links ? { links: m.links } : {}),
-      ...(m.channel ? { channel: true as const } : {}), ...(m.from ? { from: m.from } : {}), ...(m.seenSeq !== undefined ? { seenSeq: m.seenSeq } : {}),
-      ...(m.replyTo ? { replyTo: m.replyTo } : {}), ...(m.reactions?.length ? { reactions: [...m.reactions] } : {}), ...(m.cards?.length ? { cards: [...m.cards] } : {}), ...(m.role === "agent" && m.previews?.length ? { previews: m.previews } : {}) };
+      ...(m.channel ? { channel: true as const } : {}), ...(m.crossInstance ? { crossInstance: true as const } : {}), ...(m.compaction ? { compaction: { ...m.compaction } } : {}), ...(m.before ? { before: m.before } : {}), ...(m.from ? { from: m.from } : {}), ...(m.seenSeq !== undefined ? { seenSeq: m.seenSeq } : {}),
+      ...(m.replyTo ? { replyTo: m.replyTo } : {}), ...(m.reactions?.length ? { reactions: [...m.reactions] } : {}), ...(m.cards?.length ? { cards: [...m.cards] } : {}), ...(m.subTopic ? { subTopic: { ...m.subTopic } } : {}), ...(m.role === "agent" && m.previews?.length ? { previews: m.previews } : {}) };
     if (nativeHistoryMessageId(m.messageId, m.role)) row.messageId = m.messageId;
     const retired = this.retiredNativeIds.get(m);
     if (retired?.length) row.retiredNativeIds = [...retired];
@@ -605,11 +702,30 @@ export class WebChatHistory {
     return null;
   }
 
+  /**
+   * M-4428 PR3 (Prism on #5179): the id of the first of this boot's newest rows recorded after `at` (ms) — where a line
+   * about something at `at`, told late, belongs. Null when the newest row is not later (it goes at the end). An earlier line
+   * told late is kept before the row it names (recordEntry), and a reply recorded late at its reserved place where its
+   * time puts it, so every row here sits in time order and the first not later ends the search.
+   */
+  firstRecordedAfter(instance: string, at: number): number | null {
+    const messages = this.byInstance.get(instance)?.messages ?? [];
+    let id: number | null = null;
+    for (let i = messages.length - 1, n = 0; i >= 0 && n < 200; i--, n++) {
+      const m = messages[i]!;
+      if (m.boot !== this.boot || !(Date.parse(m.ts) > at)) break;
+      id = m.id;
+    }
+    // A reply still waiting at its reserved place (its files being copied) is one of them, at its own time.
+    for (const [place, p] of this.pendingPlaces) if (p.instance === instance && p.at > at && (id === null || place < id)) id = place;
+    return id;
+  }
+
   /** The id the next message will get minus one: the newest id handed out so far (0 when none). */
   get lastId(): number { return this.nextId - 1; }
 
   /** Record one message; returns it with its id. Text beyond WEB_CHAT_TEXT_MAX is cut. */
-  record(msg: { instance: string; sender: string; text: string; ts: string; contactTicket?: unknown; requestProvenance?:unknown; wrap?:unknown; attachments?: WebChatAttachment[]; messageId?: string; anchor?: string; character?: unknown; role?: string; retryOwner?: unknown; buttons?: unknown; secretRequest?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; posts?: unknown; reserved?: unknown }): WebChatMessage {
+  record(msg: { instance: string; sender: string; text: string; ts: string; steer?: unknown; contactTicket?: unknown; requestProvenance?:unknown; wrap?:unknown; compaction?: unknown; before?: unknown; attachments?: WebChatAttachment[]; messageId?: string; anchor?: string; character?: unknown; role?: string; retryOwner?: unknown; buttons?: unknown; secretRequest?: unknown; previews?: unknown; click?: unknown; links?: unknown; channel?: unknown; crossInstance?: unknown; from?: unknown; replyTo?: unknown; cards?: unknown; subTopic?: unknown; posts?: unknown; reserved?: unknown }): WebChatMessage {
     return this.recordEntry(msg);
   }
 
@@ -617,7 +733,17 @@ export class WebChatHistory {
    * #1774: a message's place, taken now, for one recorded later (an agent's reply whose files are still being copied):
    * `record({ …, reserved })` puts it there — after what came before the reply, before what came while it waited.
    */
-  reserve(): number { return this.nextId++; }
+  reserve(instance?: string, at = Date.now()): number {
+    const id = this.nextId++;
+    // M-4428 PR3 (Prism on #5179): a place held for `instance`'s message of time `at` — a compaction line about an earlier
+    // time, told while it waits, stands before it (firstRecordedAfter). A few kept; one never filled is let go.
+    if (instance) {
+      this.pendingPlaces.set(id, { instance, at });
+      for (const old of this.pendingPlaces.keys()) { if (this.pendingPlaces.size <= PENDING_PLACES_MAX) break; this.pendingPlaces.delete(old); }
+    }
+    return id;
+  }
+  private readonly pendingPlaces = new Map<number, { instance: string; at: number }>();
 
   private recordEntry(msg: Parameters<WebChatHistory["record"]>[0]): WebChatMessage {
     // #1774: a reserved place (this boot's, not yet used) — else the next. A late one is recorded where it was reserved,
@@ -662,22 +788,38 @@ export class WebChatHistory {
     // #2341: only a status line (the server's own text) names board cards.
     const cards = entry.role === "status" ? webCardCodes(msg.cards) : undefined;
     if (cards) entry.cards = cards;
+    // M-4350 PR 2: only a status line (the server's own text) is a sub-topic card.
+    const subTopic = entry.role === "status" ? webChatSubTopic(msg.subTopic) : undefined;
+    if (subTopic) entry.subTopic = subTopic;
     // #1920: only `true` marks a channel's message; only a person's message names its account.
     if (msg.channel === true) entry.channel = true;
+    // M-4432: only a status line is one agent's message to another.
+    if (entry.role === "status" && msg.crossInstance === true) entry.crossInstance = true;
+    const compaction = entry.role === "status" ? webCompactionOf(msg.compaction) : null;
+    if (compaction) entry.compaction = compaction;
+    if (compaction && lineBefore(msg.before, entry.id)) entry.before = msg.before as number;
     if (entry.role === "user" && typeof msg.from === "string" && FROM.test(msg.from)) entry.from = msg.from;
     // #2272: a person's message replies to another; M-3491: so does an agent's reply (its `reply_to`, resolved by the server).
     const replyTo = entry.role === "user" || entry.role === "agent" ? webChatReplyRefOf(msg.replyTo) : undefined;
     if (replyTo) entry.replyTo = replyTo;
+    if (entry.role === "user" && isWebSteerState(msg.steer)) entry.steer = msg.steer;
     // #2281: where it is on a platform, beside the row (the caller that sent or received it knows).
     const posts = webChatPosts(msg.posts);
     if (posts.length) this.posts.set(entry, posts);
     let slot = this.byInstance.get(entry.instance);
     if (!slot) { slot = { messages: [], chars: 0 }; this.byInstance.set(entry.instance, slot); }
     // Always seen now, even with nothing recorded meanwhile: a poll's cursor may already have counted the reserved id.
-    if (reserved !== null) {
-      entry.seenSeq = this.nextId++;
+    if (reserved !== null) { entry.seenSeq = this.nextId++; this.pendingPlaces.delete(reserved); }
+    // M-4428 PR3 (Prism on #5179): a compaction line told late names the row it stands before — one held here, or a place
+    // reserved for this chat's reply still being prepared. Anything else is not where it happened: it goes at the end.
+    if (entry.before !== undefined && !slot.messages.some(m => m.boot === this.boot && m.id === entry.before)
+      && this.pendingPlaces.get(entry.before)?.instance !== entry.instance) delete entry.before;
+    if (reserved !== null || entry.before !== undefined) {
+      // A row recorded late (a reply at its reserved place, #1774) or told late (a compaction line) goes where the page
+      // sorts it — this boot's rows by (`before` − ½, else the id), then the id (chat-render mergeMessages) — so this
+      // window, its archive and every page read from them keep the page's own order.
       let at = slot.messages.length;
-      while (at > 0 && slot.messages[at - 1]!.boot === this.boot && slot.messages[at - 1]!.id > reserved) at--;
+      while (at > 0 && slot.messages[at - 1]!.boot === this.boot && sortsAfter(slot.messages[at - 1]!, entry)) at--;
       slot.messages.splice(at, 0, entry);
     } else slot.messages.push(entry);
     slot.chars += entry.text.length;
@@ -692,6 +834,7 @@ export class WebChatHistory {
     // #1565: a file leaves with its message — nothing is served under its id any more.
     if (evicted.length) this.dropFiles(entry.instance, evicted);
     this.persist(entry.instance);
+    if (entry.role === "agent") for (const wake of this.answerWaiters) wake(entry);
     return entry;
   }
 
@@ -708,7 +851,7 @@ export class WebChatHistory {
       const m = slot.messages[i]!;
       if (m.secretRequest?.id !== next.id) continue;
       if (m.secretRequest.state !== "open") return m;
-      m.secretRequest = { ...m.secretRequest, state: next.state }; this.ticked(m); return m;
+      m.secretRequest = { ...m.secretRequest, state: next.state, ...(next.level ? { level: next.level } : {}) }; this.ticked(m); return m;
     }
     return null;
   }
@@ -838,7 +981,7 @@ export class WebChatHistory {
       const ids = new Set(group.map(m => m.messageId));
       const candidates = slot.messages.filter(m => fingerprint(m) === key && (!m.messageId || ids.has(m.messageId))
         && !m.delivery && !m.attachments?.length && !m.buttons && !m.click && !m.links?.length && !m.channel && !m.from && !m.replyTo
-        && !m.reactions?.length && !m.cards?.length && !this.posts.has(m));
+        && !m.reactions?.length && !m.cards?.length && !m.subTopic && !this.posts.has(m));
       const kept = candidates.slice(0,group.length), assigned = new Set<string>();
       const reserved = new Set(kept.flatMap(m => m.messageId ? [m.messageId] : []));
       for (const message of kept) {
@@ -981,11 +1124,41 @@ export class WebChatHistory {
     if (!m) return null;
     const next = nextDeliveryState(m.delivery, state);
     if (next === m.delivery) return null;
+    // A message that waited and is now with the agent: its place in the thread is this moment.
+    if (m.delivery === "queued" && !m.sentAt && (next === "processing" || next === "delivered")) m.sentAt = new Date().toISOString();
     m.delivery = next; this.ticked(m);
     if (m.retry) {
       if (next === "failed") { m.retry.failedAt = Date.now(); delete m.retry.acknowledged; }
       if (next === "delivered") { delete m.retry.failedAt; delete m.retry.acknowledged; }
     }
+    this.persist(instance);
+    return m;
+  }
+
+  /**
+   * AGEND-279 "Send now": a message that waited was taken out of the queue and interjected now. It says how, and that it was handed over
+   * this moment (`sentAt`: the thread puts it in the turn it went into). Null when there is no such message, or it was no longer waiting.
+   */
+  markSentNow(instance: string, messageId: string, steer: WebSteerState): WebChatMessage | null {
+    const messages = this.byInstance.get(instance)?.messages ?? [];
+    let m: WebChatMessage | undefined;
+    for (let i = messages.length - 1; i >= 0 && !m; i--) if (messages[i]!.messageId === messageId) m = messages[i];
+    if (!m || m.role !== "user" || m.delivery !== "queued") return null;
+    m.steer = steer;
+    if (!m.sentAt) m.sentAt = new Date().toISOString();
+    this.ticked(m);   // a page catching up since its last tick reads the move too
+    this.persist(instance);
+    return m;
+  }
+
+  /** AGEND-279: how a message that asked to interject went. Returns the message when it changed, null when there is no such message or nothing changed. */
+  setSteer(instance: string, messageId: string, steer: WebSteerState): WebChatMessage | null {
+    const messages = this.byInstance.get(instance)?.messages ?? [];
+    let m: WebChatMessage | undefined;
+    for (let i = messages.length - 1; i >= 0 && !m; i--) if (messages[i]!.messageId === messageId) m = messages[i];
+    if (!m || m.role !== "user" || m.steer === steer) return null;
+    m.steer = steer;
+    this.ticked(m);
     this.persist(instance);
     return m;
   }
@@ -1001,12 +1174,28 @@ export class WebChatHistory {
    * the stream sends it on every (re)connect and each poll carries it (#1253 review). Ticks only move forward on
    * the page, so receiving it twice changes nothing.
    */
-  deliveries(since?: number | null): Array<{ instance: string; messageId: string; delivery: WebDeliveryState; boot?: string; id?: number; retry?: WebChatRetry }> {
+  deliveries(since?: number | null): Array<{ instance: string; messageId: string; delivery: WebDeliveryState; sentAt?: string; steer?: WebSteerState; boot?: string; id?: number; retry?: WebChatRetry }> {
     const out: ReturnType<WebChatHistory["deliveries"]> = [];
     for (const [instance, slot] of this.byInstance) {
-      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined && this.moved(m, since)) out.push({ instance, messageId: m.messageId, delivery: m.delivery, ...(m.retry ? { boot: m.boot, id: m.id, retry: { ...m.retry } } : {}) });
+      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined && this.moved(m, since)) out.push({ instance, messageId: m.messageId, delivery: m.delivery, ...(m.sentAt ? { sentAt: m.sentAt } : {}), ...(m.steer ? { steer: m.steer } : {}), ...(m.retry ? { boot: m.boot, id: m.id, retry: { ...m.retry } } : {}) });
     }
     return out;
+  }
+  /**
+   * M-4381: deliveries() as a stream (re)connect sends it, within a byte budget: the ticks that moved most recently. Every
+   * retained message of every agent was in that one frame (half a megabyte on 25 busy agents, more with each one), on
+   * every page load and every reconnect. A tick that moved long ago was seen long ago: the page's history read carries
+   * where each message is now, and a reconnect's catch-up (/ui/poll, its own budget and `gap`) brings the rest.
+   */
+  recentDeliveries(bytes: number = CATCH_UP_MAX.bytes, keep?: (instance: string, m: WebChatMessage) => boolean): { deliveries: ReturnType<WebChatHistory["deliveries"]>; truncated: boolean } {
+    const moved: Array<[number, ReturnType<WebChatHistory["deliveries"]>[number]]> = [];
+    for (const [instance, slot] of this.byInstance) {
+      // #5157 review: `keep` projects before the budget (a guest's own), so what is cut is measured on what it may see.
+      for (const m of slot.messages) if (m.messageId !== undefined && m.delivery !== undefined && (!keep || keep(instance, m))) moved.push([this.tickAt.get(m) ?? 0, { instance, messageId: m.messageId, delivery: m.delivery, ...(m.retry ? { boot: m.boot, id: m.id, retry: { ...m.retry } } : {}) }]);
+    }
+    moved.sort((a, b) => a[0] - b[0]);
+    const w = catchUpWindow(moved.map(([, d]) => d), { messages: Number.MAX_SAFE_INTEGER, bytes });
+    return { deliveries: w.messages, truncated: w.truncated };
   }
 
   /** S-354: the poll's tick cursor, `<boot>-<count>` — what the next poll hands back as `ticks`. */
@@ -1069,9 +1258,11 @@ export class WebChatHistory {
     const k = /^([0-9a-f]{1,32})-(\d{1,15})$/.exec(line.key);
     const role = line.role, text = line.text, sender = line.sender, ts = line.ts;
     if (!k || typeof role !== "string" || !ROLES.has(role) || typeof text !== "string" || typeof sender !== "string" || typeof ts !== "string") return null;
-    const { key: _key, attachments: files, ...rest } = line;
+    const { key: _key, attachments: files, compaction: rawCompaction, before: rawBefore, ...rest } = line;
     const attachments = Array.isArray(files) ? files.slice(0, 20).flatMap(f => this.archivedFile(f, instance)) : [];
-    return { ...(rest as object), ...(attachments.length ? { attachments } : {}), boot: k[1]!, id: Number(k[2]), instance, role: role as WebChatRole, sender, text: text.slice(0, WEB_CHAT_TEXT_MAX), ts, archived: true } as WebChatMessage;
+    const compaction = role === "status" ? webCompactionOf(rawCompaction) : null;   // M-4428 PR3: as a kept row's
+    const before = compaction && lineBefore(rawBefore, Number(k[2])) ? { before: rawBefore as number } : {};
+    return { ...(rest as object), ...(attachments.length ? { attachments } : {}), ...(compaction ? { compaction } : {}), ...before, boot: k[1]!, id: Number(k[2]), instance, role: role as WebChatRole, sender, text: text.slice(0, WEB_CHAT_TEXT_MAX), ts, archived: true } as WebChatMessage;
   }
   /**
    * M-3281: an archived message's file as the page reads it — the archive's kept copy served under its id (the file ledger's
@@ -1213,6 +1404,15 @@ const ANCHOR_ID = /^[A-Za-z0-9._:-]{1,80}$/;
 /** A Test Room character id, as a scene manifest declares one (scene-actions.ts). */
 const CHARACTER_ID = /^[a-z0-9_-]{1,40}$/;
 
+/** Within a boot, where the page shows a row: a compaction line told late right before the row it names, else by id. */
+const placeOf = (m: WebChatMessage): number => m.before !== undefined ? m.before - 0.5 : m.id;
+/** Whether `a` comes after `b` on the page (same boot): by place, then id (chat-render mergeMessages). */
+const sortsAfter = (a: WebChatMessage, b: WebChatMessage): boolean => placeOf(a) > placeOf(b) || (placeOf(a) === placeOf(b) && a.id > b.id);
+/** M-4428 PR3: places held for messages being prepared (reserve) that a compaction line may stand before. */
+const PENDING_PLACES_MAX = 64;
+/** M-4428 PR3: a compaction line's `before` — an earlier id of its own boot (validated wherever a row is read back). */
+const lineBefore = (v: unknown, id: number): boolean => typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v < id;
+
 function restoredRow(raw: unknown, instance: string, thisBoot: string): { message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[]; retiredNativeIds: string[] } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -1245,14 +1445,21 @@ function restoredRow(raw: unknown, instance: string, thisBoot: string): { messag
   if (links) message.links = links;
   const cards = role === "status" ? webCardCodes(r.cards) : undefined;
   if (cards) message.cards = cards;
+  const subTopic = role === "status" ? webChatSubTopic(r.subTopic) : undefined;
+  if (subTopic) message.subTopic = subTopic;
   // #1920: as recorded — a row from before these were written has neither, so a guest is never shown it.
   if (r.channel === true) message.channel = true;
+  if (role === "status" && r.crossInstance === true) message.crossInstance = true;   // M-4432
+  const compaction = role === "status" ? webCompactionOf(r.compaction) : null;         // M-4428 PR3
+  if (compaction) message.compaction = compaction;
+  if (compaction && lineBefore(r.before, r.id)) message.before = r.before as number;
   // #2085 (made the channel's late) and #1774 (recorded late): either way, where it stands in its boot's sequence.
   if (typeof r.seenSeq === "number" && Number.isSafeInteger(r.seenSeq) && r.seenSeq > r.id) message.seenSeq = r.seenSeq;
   if (typeof r.anchor === "string" && ANCHOR_ID.test(r.anchor)) message.anchor = r.anchor;
   if ((role === "user" || role === "agent") && typeof r.character === "string" && CHARACTER_ID.test(r.character)) message.character = r.character;
   const replyTo = role === "user" || role === "agent" ? webChatReplyRefOf(r.replyTo) : undefined;
   if (replyTo) message.replyTo = replyTo;
+  if (role === "user" && isWebSteerState(r.steer)) message.steer = r.steer;
   const reactions = webReactionsOf(r.reactions);
   if (reactions) message.reactions = reactions;
   const files = !Array.isArray(r.attachments) ? [] : r.attachments.slice(0, 20).flatMap((a): RestoredFile[] => {

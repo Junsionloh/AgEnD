@@ -38,6 +38,12 @@ One agent is one instance: a daemon driving one CLI in its own tmux pane, with
 its own transcript, topic or room, and tool set. `instance` is the config and
 runtime word (`fleet.yaml` `instances`); `agent` is the everyday word.
 
+An instance can have one dashboard reporting parent via `instances.<name>.reports_to`. General is a root. A
+reporting line describes the organization in Org chart, the Custom sidebar and Office. Team membership, message
+routing, and tool authority have their own settings. An agent created with `create_instance` or `deploy_template`
+reports to the agent that created it (except one General created) unless the call passes another `reports_to` or
+`null`.
+
 - Can: chat and call MCP tools within its tool set; message peers with
   `send_to_instance`, `delegate_task`, `report_result`.
 - Can't: exceed its tool set, or touch another instance's state except through
@@ -75,7 +81,7 @@ and owns the General topic. An instance runs under the `general` tool set when
 `general_topic: true` or its name is `general`.
 
 - Can: use the coordinator tools except repository leases, including the read-only debug tools, and directly set another agent’s `tool_set` to a writable profile (`full`, `standard`, `worker`, `coordinator` or `minimal`).
-- Can’t: use `checkout_repo` or `release_repo` under the default General profile, assign the role-derived `general` profile, or pass `skipPermissions` through either configuration tool. General cannot change its own `tool_set` through either tool (including a create operation that resolves to itself); a person may still set it in Settings or fleet.yaml. An explicitly narrowed General remains narrowed. This direct exception covers portable/local agents only. Native Windows keeps its separate admin request for creation and for display name, description or model changes; set its `tool_set` in Settings on the host.
+- Can’t: use `checkout_repo` or `release_repo` under the default General profile, assign the role-derived `general` profile, or pass `skipPermissions` through either configuration tool. General cannot change its own `tool_set` through either tool (including a create operation that resolves to itself); a person may still set it in Settings or fleet.yaml. An explicitly narrowed General remains narrowed. Native Windows agents are included: General's create_instance and update_instance_config (display name, description, model, `tool_set`) for one apply at once, with no admin confirmation. Another agent's Windows request still waits for a fleet admin (General's card, or Needs you for an admin whose web sign-in is verified), and cannot set `tool_set`.
 - Code: `src/tool-permissions.ts`, `src/general-instance.ts`, `src/outbound-handlers.ts`.
 - Refs: fleet decisions 9e3bea6c and 36525f1b.
 
@@ -319,7 +325,7 @@ well. Forms that work: move the files to the trash or recycle bin (on Linux `tra
 from trash-cli or `gio trash`; on Windows or a WSL `/mnt/` drive, the Windows Recycle
 Bin), or ask the person to run the command themselves.
 
-AgEnD also scans the command text a Claude Code or Codex agent hands to its shell tool
+AgEnD also scans the command text a Claude Code, Codex or OpenCode 2 agent hands to its shell tool
 before it runs, because Claude Code's own check covers `rm` only and Codex's own check
 covers forced `rm` only. The scan denies `find` with a
 `-delete` or `-exec rm` action, and `cd` on a variable that may be empty (`cd $DIR`,
@@ -337,17 +343,26 @@ untouched and their own hooks still run. For Codex it is in the instance's own
 untouched and no other hook is trusted by it. If the scan fails, or the command is nested deeper than it
 reads, the command goes through and the instance's `danger-guard.log` says so. If the
 check can't start at all, the command runs, and Claude Code also reports a hook error.
+For OpenCode 2, when `skipPermissions` is
+on (default), AgEnD loads a private plugin that runs this same shell analyzer before
+execution (`tool.execute.before`) and allows ordinary shell commands and external
+directory access without prompting; with `skipPermissions: false`, OpenCode 2 prompts for
+approval and AgEnD still rejects detected dangerous shell prompts with Escape.
+OpenCode 2 doesn't write danger-guard.log. If its guard plugin can't load, OpenCode 2 asks for approval instead of running the command. In both permission modes the check runs on the full shell command before it executes, including parts the terminal wraps or cuts off; only the default mode also answers OpenCode 2's own approval prompts.
 Agents on other backends (Grok, Kiro, Antigravity) don't have this check yet. Nor do
 Codex agents on Windows, or Codex agents whose settings turn hooks off or allow only
 managed hooks. Where AgEnD can see that hooks are off, `danger-guard.log` says so.
 
+The guard also blocks `find` actions `-exec`, `-execdir`, `-ok` and `-okdir` that invoke `rm` or `unlink` directly. The variable rule applies to `pushd` too. Even with a literal directory, a later `rm`, `rmdir` or `unlink` in the same command after `cd` or `pushd` is denied. Run the deletion separately with a literal path. The guard also refuses `rmdir .` and `rmdir ./`.
+
 - Can: decline the main agent's and a subagent's dangerous command; deliver the notice
   once, also when a message reaches the agent at the same moment; deny `find -delete`
-  and `cd` on a variable that may be empty before Claude Code runs them.
+  and `cd` on a variable that may be empty before Claude Code, Codex or OpenCode 2 runs them.
 - Can't: run the command for the agent, or approve it on the person's behalf.
 - Code: `src/backend/claude-code.ts` (`CLAUDE_DANGEROUS_COMMAND_BLOCKED_NOTICE`);
-  `src/daemon.ts` (`deliverPendingDialogNotice`); `src/backend/claude-danger-guard.ts`.
-- Refs: #4780, #4781, #4878, #4988.
+  `src/daemon.ts` (`deliverPendingDialogNotice`); `src/backend/claude-danger-guard.ts`;
+  `src/backend/opencode2.ts`.
+- Refs: #4780, #4781, #4878, #4988, #5278, #5290.
 
 ## request-based contact approvals (Settings → Access & security)
 
@@ -509,10 +524,11 @@ used percentages and relative resets, vendor-reported binding windows, stale/cac
 hints, and Codex reset tickets/credits. Missing binding evidence is not a guess.
 Use `detail: true` (CLI `--detail`) for the complete JSON including capacity and
 localization metadata; do not request it routinely. A shared capacity footnote
-appears once. `get_usage_report` keeps the API-equivalent basis once at the top
-and omits speed stats by default; `detail: true` restores its full legacy shape.
-Amounts are API-equivalents, never money spent. Both report modes preserve the
-caller scope and estimated/not-priced marks. Web usage and `/usage` are unchanged.
+appears once. `get_usage_report` returns `key`, `total`, `cacheRead`, `output`,
+`requests` and `amount` in each row and the totals. Amounts are API-equivalents.
+Use `detail: true` for instance, model, profile and backend lists, speed and flags.
+Check those flags before describing estimates or pricing coverage. Both modes
+preserve caller scope. Web usage and `/usage` are unchanged.
 
 The admin `/status` table lists instance, backend, credential profile, model,
 context, effort and execution state, without a cost column. Usage reports retain
@@ -551,9 +567,11 @@ too, but they are connected only from the dashboard (Settings → Accounts);
 
 ## managed Claude credentials (Settings → AI accounts)
 
-**Managed Claude credentials (M-3419)** — Accounts → Connect (also Needs you → Connect account) offers the existing subscription login, a token obtained with setup-token, or an Anthropic API key. Pasting, replacing and removing saved credentials requires the local dashboard and a current verified administrator, even though ordinary subscription login can run over a public link. Never put a key/token in chat, an agent tool call or a proposal. Values are encrypted; Save makes no model request and reports saved-unverified. Source-class checks are not provider validation. A fresh normal successful request bound to the current launch/profile/credential revision marks it Verified with a timestamp. A 401/403 shows Needs replacement; network/unconfirmed errors stay Unknown and do not mean the credential is invalid. No extra model request is sent. Replacing, removing or changing source clears the stamp. Managed profiles do not show an old subscription identity, meters or keep-alive. Used-profile changes list affected users, require idle local panes and positive old-pane retirement before commit; busy/paused/unknown consumers refuse, and failed restarts are listed. Removing the saved value leaves the profile disconnected; explicitly choosing Subscription switches back to its native login. Profile/conversation assignments stay. A managed secret must be removed before deleting its profile. Removing AgEnD's copy does not revoke it at Anthropic. The launcher clears ambient credentials and uses a private API-key helper or child-only setup-token environment. Organization-managed Claude settings are unsupported. Same-OS-user agents are not isolated from runtime secrets.
+**Managed Claude credentials (M-3419)** — Accounts → Connect (also Needs you → Connect account) offers the existing subscription login, a token obtained with setup-token, or an Anthropic API key. Pasting and removing saved credentials require the local dashboard and a current verified administrator, even though ordinary subscription login can run over a public link. Never put a key/token in chat, an agent tool call or a proposal. Values are encrypted; Save makes no model request and reports saved-unverified. Source-class checks are not provider validation. A fresh normal successful request bound to the current launch/profile/credential revision marks it Verified with a timestamp. A 401/403 shows Needs replacement; network/unconfirmed errors stay Unknown and do not mean the credential is invalid. No extra model request is sent. Replacing, removing or changing source clears the stamp. Managed profiles do not show an old subscription identity, meters or keep-alive. Used-profile changes list affected users, require idle local panes and positive old-pane retirement before commit; busy/paused/unknown consumers refuse, and failed restarts are listed. Removing the saved value leaves the profile disconnected; explicitly choosing Subscription switches back to its native login. Profile/conversation assignments stay. A managed secret must be removed before deleting its profile. Removing AgEnD's copy does not revoke it at Anthropic. The launcher clears ambient credentials and uses a private API-key helper or child-only setup-token environment. Organization-managed Claude settings are unsupported. Same-OS-user agents are not isolated from runtime secrets.
 
-For the token method, **Get a token for me** opens a private browser sign-in on the local host. It uses the same verified-admin gate, a 10-minute Connect-account deadline and an owned cleanup; only safe sign-in controls reach the page, and the printed token goes directly to encrypted storage after cleanup. Paste remains available. Cancel or expiry never changes the selected source; if saving is uncertain, read account status before retrying. No model request is made by this flow.
+For the token method, **Get a token for me** opens a private browser sign-in on the local host. On this computer, an administrator signed in with `agend web` can also use **Get a token for me**. It uses a 10-minute Connect-account deadline and an owned cleanup; only safe sign-in controls reach the page, and the printed token goes directly to encrypted storage after cleanup. Cancel or expiry never changes the selected source; if saving is uncertain, read account status before retrying. No model request is made by this flow.
+
+On the fixed link, administrators who authorized their browser through Discord or Telegram can also use **Get a token for me**. AgEnD sends you a direct message when replacement starts and when the new token is saved. Pasting credentials still requires the local dashboard.
 
 ## native Windows agent / paired PC / runtime
 

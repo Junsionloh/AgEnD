@@ -52,6 +52,83 @@ const rowOf = (backend: string, acct: string) => card(backend).querySelector(`.s
 const text = (el: any) => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
 
 describe("Settings → Agents → Accounts (#3212)", () => {
+  it.each(["en", "zh-TW"])("an expired access token with a refresh grant offers sign-in again while renewal is pending (%s)", async language => {
+    i18n.setLang(language, { store: false });
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[2],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected: false, renewalPending: true, canRenew: true, keepAlive: true, plan: "team", lastOutcome: "transient" },
+    }] }] };
+    await mount();
+    const line = rowOf("claude-code", "work").querySelector("[data-usage-signin=pending]");
+    expect(text(line?.querySelector(".s-auth-state"))).toBe(language === "en" ? "Renewal pending" : "等待更新");
+    expect(text(line.querySelector(".s-actions"))).toContain(language === "en" ? "Sign in again" : "重新登入");
+    expect(text(line.querySelector("[data-usage-signin-pending]"))).toContain("Claude");
+    expect(text(line.querySelector("[data-usage-renew]"))).toBe(language === "en" ? "Renew now" : "立即更新");
+    expect(text(line.querySelector("[data-usage-renew-hint]"))).toContain("OK");
+    const actions = line.querySelector(".s-actions");
+    const buttons = [...actions.querySelectorAll(".btn")];
+    expect(text(actions.querySelector("[data-usage-renew-hint] small"))).toBe(language === "en" ? "This uses a little of your quota." : "這會用掉少量額度。");
+    expect(buttons.map(button => button.className)).toEqual(["btn btn-sm btn-primary", "btn btn-sm", "btn btn-sm btn-ghost"]);
+    expect(buttons[0]).toBe(line.querySelector("[data-usage-renew]"));
+    expect(text(line.querySelector(".s-account-title-left small"))).toContain("team");
+    for (const selector of ["[data-usage-signin-pending]", "[data-usage-renew-hint]"]) {
+      const help = line.querySelector(selector);
+      const tip = help.querySelector('[role="tooltip"]');
+      expect(tip.hidden).toBe(true);
+      fire(help.querySelector(".info-tip-btn"), "click"); await settle(2);
+      expect(tip.hidden).toBe(false);
+      fire(p.document, "keydown", { key: "Escape" }); await settle(2);
+      expect(tip.hidden).toBe(true);
+    }
+    expect(line.querySelector(".s-usage-signin-keep .check input").checked).toBe(true);
+    expect(line.querySelector(".s-usage-signin-keep .check .info-tip")).toBeNull();
+    expect(line.querySelector("[data-usage-signin-ended]")).toBeNull();
+  });
+  it("hides the cost and renewal hint when renewal is unavailable", async () => {
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[2],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected: false, canRenew: false },
+    }] }] };
+    await mount();
+    const line = rowOf("claude-code", "work").querySelector("[data-usage-signin=none]");
+    expect(text(line.querySelector(".btn-primary"))).toBe("Connect");
+    expect(line.querySelector("[data-usage-renew]")).toBeNull();
+    expect(line.querySelector("[data-usage-renew-hint]")).toBeNull();
+    expect(text(line)).not.toContain("quota");
+  });
+  it("only a Renew now press posts the manual request and pending exposes Sign in again", async () => {
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[2],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected: true, canRenew: true, keepAlive: true },
+    }] }] };
+    const sent: unknown[] = [];
+    (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
+      if (url !== "/ui/accounts/claude-usage") return fetchFake(url);
+      sent.push(JSON.parse(String(init?.body)));
+      return { ok: true, json: async () => ({ result: "pending" }) };
+    };
+    try {
+      await mount();
+      const line = () => rowOf("claude-code", "work").querySelector("[data-usage-signin]");
+      expect(sent).toEqual([]);
+      expect(text(line())).not.toContain("Sign in again");
+      fire(line().querySelector("[data-usage-renew]"), "click");
+      await settle(8);
+      expect(sent).toEqual([{ profile: "work", renew: true }]);
+      expect(text(line())).toContain("Sign in again");
+    } finally { (globalThis as any).fetch = fetchFake; }
+  });
+  it.each(["en", "zh-TW"])("labels an external setup-token without hiding the account meter (%s)", async language => {
+    i18n.setLang(language, { store: false });
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[0], envSetupToken: true, usageSubscription: "ended" }] }] };
+    await mount();
+    const row = rowOf("claude-code", "default");
+    expect(text(row.querySelector(".s-auth-state"))).toBe(language === "en" ? "connected" : "已連接");
+    expect(text(row.querySelector(".s-account-meta-bar .tag"))).toBe(language === "en" ? "Agents: setup-token" : "Agent：setup-token");
+    expect(text(row.querySelector("[data-usage-subscription]"))).toBe(language === "en" ? "Usage needs a sign-in" : "查看用量需要登入");
+    expect(text(row.querySelector(".s-account-usage"))).toBe(language === "en" ? "7d37%" : "本週37%");
+    expect(row.querySelector(".s-account-signout")).toBeNull();
+  });
   it("M-2825: an ended sign-in's badge says to reconnect — 「需要重新連接」 / needs reconnecting — not just 'not connected'", async () => {
     view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[1], profile: "helenwu", reconnect: true }, VIEW.clis[0]!.rows[1]] }] };
     await mount();

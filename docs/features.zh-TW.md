@@ -250,7 +250,7 @@ Instance 透過權限組允許的工具協作。一般 worker 可以找到同儕
 - `send_to_instance` — 傳訊息給另一個 fleet instance；支援結構化的 metadata（`request_kind`、`requires_reply`、`correlation_id`、`task_summary`）
 - `start_instance` — 喚醒已停止的 instance，好讓你傳訊息給它
 - `create_instance` — 建立新 instance 和它的 topic（目錄可省略；省略時自動建立 `~/.agend/workspaces/<name>`）；支援用 `branch` 建立 git worktree 隔離
-- `delete_instance` — 移除 instance，並預設一併刪除它自己的 topic（`delete_topic: false` 會保留；在 Discord 上 topic 是頻道，訊息記錄也會一起刪除；General topic 永遠不會刪除；結果會說明平台是否真的刪掉了 topic，沒刪的話原因是什麼）
+- `delete_instance` — 移除 instance，並預設一併刪除它自己的 topic（`delete_topic: false` 會保留；在 Discord 上 topic 是頻道，訊息記錄也會一起刪除；General topic 永遠不會刪除；結果會說明平台是否真的刪掉了 topic，沒刪的話原因是什麼）。只有 Agent 自己、General，或建立它的 Agent 可以刪除它。它自己的 git worktree 有未提交的變更時，刪除會被拒絕，直到變更提交，或呼叫時加上 `discard_changes: true`。儀表板的刪除對話框會先顯示有幾項。worktree 裡 AgEnD 自己的檔案不算在內，分支和已提交的內容一律保留。git 忽略的檔案（例如 `node_modules`）不算在內，會隨 worktree 一起移除。
 - `replace_instance` — 把 instance 換成全新的（交接 + 刪除 + 建立）
 - `describe_instance` — 取得某個 instance 的詳細資訊（描述、模型、最後活動）
 - `set_display_name` — 設定顯示名稱，會出現在訊息、活動紀錄與其他 agent 看到的地方
@@ -276,7 +276,7 @@ Instance 透過權限組允許的工具協作。一般 worker 可以找到同儕
 
 ### 投遞追蹤（`delivery_status`）
 
-跨 instance 的傳送只要 fleet 一接手就會立刻回傳（`{ sent, queued }`，附上 `operation_id` / `delivery_id`）；之後由 fleet 透過持久化的 outbox 負責投遞。`delivery_status` 可以查出某次投遞進行到哪裡，查詢時要剛好指定 `delivery_id`、`operation_id`、`correlation_id` 或 `message_id` 其中之一（可用 `limit` 分頁，最多 100 筆，搭配 `cursor`）。一筆紀錄會經過 `queued`、`delivering`、`submission_started`、`reconciliation_pending`、`retry_wait`，最後變成 `delivered`、`failed`、`uncertain` 或 `cancelled`。`uncertain` 代表訊息可能已經送達：先用 `delivery_status` 查明再確認，只有顯示 `failed` 時才重送。
+跨 instance 的傳送只要 fleet 一接手就會立刻回傳（`{ sent, queued }`，附上 `operation_id` / `delivery_id`）；之後由 fleet 透過持久化的 outbox 負責投遞。`delivery_status` 可以查出某次投遞進行到哪裡，查詢時要剛好指定 `delivery_id`、`operation_id`、`correlation_id` 或 `message_id` 其中之一（可用 `limit` 分頁，最多 100 筆，搭配 `cursor`）。一筆紀錄會經過 `queued`、`delivering`、`submission_started`、`reconciliation_pending`、`retry_wait`，最後變成 `delivered`、`failed`、`uncertain` 或 `cancelled`。`uncertain` 代表訊息可能已經送達：先用 `delivery_status` 查明再確認，只有顯示 `failed` 時才重送。同一串（同一個 `correlation_id`）要送給同一個目標的後續訊息，會排在還在等送出的訊息後面，不會取代它。只有靜默排程較新的一次，仍會取代還沒開始送的舊的那次。
 
 每筆紀錄也會說明它怎麼被投遞、到了 CLI 之後怎麼了（#1201）：
 - `delivery_mode`：`steer`（插進進行中的回合）或 `idle_queue`（作為下一則訊息），與 `send_to_instance` 回報的一致。
@@ -401,7 +401,11 @@ Tasks 分頁就是看板本身（設計：[task-board](design/task-board.md)，�
 - **卡片是一個頁面。** 打開卡片會佔滿整個分頁（桌機是用滿視窗寬度的寬版頁面；手機是單欄），並有自己的網址（`?card=M-3`）：按上一頁會回到你來的看板或清單，位置也還在。主欄是卡片本身的內容——標題和人寫的規格（目標、範圍、完成定義〔子任務是驗收條件〕、背景；沒填的欄位收成一顆小小的 **+ 新增** 按鈕，不佔一整塊空白，點一下就在原處展開編輯），接著是 **Agent** 寫下的和正在做的（目前狀態、產出、活動；沒有內容時只有一行安靜的狀態條）、子任務（有外框的清單，標題列有完成數／總數和進度條，最後一列輸入標題就能新增）——接著是**動態**：留言、進度紀錄和變更歷史合成一條時間軸（舊的在上，可以只看其中一種），留言框在最下面。側欄是**屬性**，分三組：核心狀態（狀態、負責人、優先度、大小）、專案與協作（專案、看板負責人、派工、關注者）、流程控制（**待我確認**開關、相依卡片）；**標記卡住**在頁首工具列，跟複製連結和 **⋯** 放在一起。手機上是單欄：標題、規格、Agent 狀態條、子任務、屬性、動態。屬性是**標籤**——點一下，從選單選，選了就存。文字就在原處編輯：點一下、輸入，點別處或按 Ctrl+Enter 就存（Esc 放棄修改）；每個欄位不再有各自的儲存／取消按鈕。存檔還在進行時繼續輸入的文字會保留：輸入框維持開啟，接著再存。訪客和唯讀的公開連結只能看這個頁面：上面沒有任何會修改、建立或移動卡片的控制（透過公開連結登入的管理員，則和儀表板一樣可以修改看板）。
 - **留言裡的 @。** 在留言框輸入 `@` 會列出 fleet 的 instance 名稱（關閉任務看板的 instance 會列出但不能選）；用方向鍵加 Enter、Tab 或點一下，就會把 `@<instance 名稱>` 打進文字裡。這只是文字，留言會照原樣送出。清單只會出現在任務板真的會把它當成提及的地方：緊接在字母、數字、`_`、`.`、`-`、`@`、`/`、`\` 後面（像 e-mail、路徑）不會出現，在 code 裡（反引號或 ``` 區塊）也不會；清單只列 fleet 裡現有的 instance。
 - **你確認。** 在網頁上開的主任務做完會停在待確認；子任務只有勾了才會。agent 開的主任務不需要你確認（#2434）：agent 自己完成內部工作（審查、接手、修正）；agent 勾了要確認的卡，由派工的 agent 確認（沒有派工者時由負責人確認），你也仍然可以確認。只有人能把卡從待確認改成完成或退回（附上要改什麼，負責人會看到）：在網頁登入的人，或在聊天室「待你處理」裡的 fleet 管理員（按確認；退回則是回覆 bot 發的提示）；取消勾選或重新打開已完成的工作，只有在網頁登入的人可以：instance 對這種卡的 `done` 會變成 `review`，只帶 web token 的請求也照 instance 的規則處理。agent 把自己的卡移到待確認、而且沒有別人要確認時，卡會直接完成；最後一張子任務完成而自動進入待確認的卡，由它的 agent 確認，也會通知那個 agent（#2756）。有子任務的主任務會跟著子任務變化：有子任務開始就進行中，全部完成就等你確認；你也可以把它標成卡住，在已確認的主任務底下新增子任務（只有你可以）會把它重新打開。
-- **版本。** 每張卡都有版本。你開始編輯之後 instance 才寫入的話，你的修改會被拒絕；畫面會載入最新內容、保留你的修改，再存一次就會覆蓋。
+- **切換 ACP agent 的 Runtime 或 CLI**（設定 → 該 agent → Runtime & model → 切換 Runtime／CLI）：ACP 只在這台主機上、只支援 grok 與 antigravity，所以把 agent 移到 Windows 電腦、或換成沒有 ACP 的 CLI，會改回終端機模式（移除 `cli_adapter`，`skipPermissions` 保留）；換成另一個有 ACP 的 CLI 則保持 ACP。對話框會說明是哪一種。儲存前會用和載入設定時相同的規則檢查結果，停止任何東西之前就拒絕，所以絕不會存出載入不了的 `fleet.yaml`。
+
+**沒登入。** CLI 沒登入的 ACP instance 會維持停止，並說明在這台主機上哪裡可以登入（啟動失敗的提示和 Log 都有）：儀表板在這裡能連接該 CLI 時是 **設定 → AI 帳號**；否則是同一個 CLI 的終端模式 agent 的 **檢視** 分頁，或在聊天頻道傳 `/login`（例如 agy 在擋掉 `unshare` 的主機上讀不到版本時）。
+
+**版本。** 每張卡都有版本。你開始編輯之後 instance 才寫入的話，你的修改會被拒絕；畫面會載入最新內容、保留你的修改，再存一次就會覆蓋。
 - **聊天室也能處理（需開啟）。** 設定 `needs_you.task_board: true`（自 2.3.0 起預設關閉）後，等你確認的卡片，以及你派出去而卡住的卡片（卡片在問你），會出現在**等你處理**：每個 bot 在 General 的那則訊息會列出自己 agent 的卡，等你確認的卡有**確認**和**退回**按鈕，卡住的卡有**回覆**按鈕（一次最多三張卡，fleet 管理員才按得動）。退回和回覆需要寫內容：回覆 bot 發的那則提示訊息，你的回覆就是退回理由或答案。只有你派出去的卡會等你（#2434）：agent 派出去的卡由那個 agent 確認或回覆，不會出現在任何「等你處理」。
 - **不用拖曳也能操作。** 卡片標題本身是按鈕：Enter 打開，Alt+← / Alt+→ 移到前一欄或後一欄，Alt+↑ / Alt+↓ 在同一欄裡上下移。每張卡和每一行清單都有 **⋯** 按鈕，會打開卡片的選單，裡面有**移到**——給沒有右鍵、也不能拖曳的手機和觸控螢幕用。手機上看板**一次只顯示一個狀態**：五個狀態的切換列，每個都有數量。卡片頁上的**狀態**標籤和**位置**（上移、下移）也一樣能移。
 - **卡片選單和下一張。** 在卡片上按右鍵（看板的卡、清單的一行、等你處理的一列），或在卡片上按選單鍵（Shift+F10），或按它的 **⋯** 按鈕，會出現它的選單：**打開**；等你處理時的**確認**、**退回**或**回覆**；**移到**別的狀態（規則跟拖曳一樣）；改**負責人**和**優先度**；**複製連結**、**複製卡號**；**取消這張卡…**。每一項要填的東西都跟卡片頁一樣（卡住的原因、退回要改什麼）。按住 Shift 再按右鍵，或在選取的文字上按右鍵，仍然是瀏覽器自己的選單。卡片打開時，卡號旁的箭頭（或 **K** / **J**）可以跳到上一張／下一張，順序跟頁面顯示的一樣：看板的各欄，或首頁等你處理的卡；從主任務打開的子任務，會在同一張主任務的子任務之間切換。在文字框以外按 Esc 會回上一頁。
@@ -672,7 +676,7 @@ defaults:
 - **斜線指令**：共 29 個名稱（28 個命令加上 `/web` 別名），包括 `/chat`、`/steer`、`/btw`、`/cancel`、`/ctx`、`/compact`、`/model`、`/backend`、`/effort`、`/web`、`/usage`、`/login`；需要管理員權限的會標上 🔒（這個標記和實際執行權限檢查的是同一張表產生的）。
 - **按鈕與選單**：權限核准（Allow / Always / Deny）、後端選單、取消，以及 hang / model / effort 選擇器。
 - **Reaction**：對 bot 訊息按的 reaction（包括其他 bot 按的）會轉給 agent；投遞狀態戳記可依 instance 或頻道設定；persona emoji 可以用伺服器 emoji。
-- **附件**：圖片、檔案和音訊都會下載；轉傳的訊息會保留圖片；回覆一張圖片時會把那張圖一起帶上。
+- **附件**：圖片、檔案和音訊都會下載；轉傳的訊息會保留圖片；回覆一張圖片時會把那張圖一起帶上。在房間裡貼的圖片連結，只會從公開位址下載，不會從你自己網路內的位址下載，而且有時間和大小上限。直接上傳到 Discord 的圖片不受影響。
 - **長訊息**會以 2000 字元切分，不會切斷 code fence；斜線指令的長回覆改用 embed。
 - **穩定性**：gateway watchdog 會把停滯的連線重新接上，共用的送訊佇列遇到頻率限制會自動退避。
 
@@ -829,6 +833,16 @@ kiro-cli 的 V3 引擎在 TUI 啟動前會問 **Trust this workspace?**：在尚
 
 ## Web Dashboard
 
+開啟輸入框下方的「專注」，就能隱藏工具步驟和 Agent 之間的往來。這個瀏覽器的所有對話和分頁都會沿用這項選擇。按「顯示全部」就能再看到隱藏的內容。
+
+已驗證的管理員可在本機非 Windows Agent 的對話中選「📎 → 傳送機密」。無法附加檔案時，請按鑰匙按鈕。填好名稱，再將內容貼入遮罩欄位。Agent 在對話中收到名稱和路徑。這台電腦的使用者和共用該資料夾的其他 Agent 都能讀取檔案。
+
+「high（預設）」表示這個 Agent 沒有指定推理強度，CLI 回報目前使用 high。你指定的強度會優先顯示。支援推理強度的 Agent 在你未指定、CLI 也未回報時會顯示「auto」。
+
+在執行 AgEnD 的電腦上，開啟儀表板的「設定 → AgEnD 連接器」。新增或匯入 MCP 伺服器，測試連線、檢查工具並選擇能使用它的 Agent。重新啟動這些 Agent 後生效。工具清單有變動時，請再檢查一次。
+
+在本機儀表板的「設定 → 存取與安全 → 個人助理」建立權杖，顯示時就複製下來。助理可以透過本機網址或固定網址連線，雲端版 Muse 需要固定網址。中斷連接時，請在這裡撤銷權杖。
+
 Fleet 會在 `127.0.0.1`（`health_port`，預設 19280）提供網頁儀表板。其中的 `/ui` 就是**網頁聊天**：選一個 instance，就能在瀏覽器裡跟它對話。這和那個 instance 在 Telegram 或 Discord 上的是同一段對話：從網頁送出的訊息會以 `🌐 web · <你的名字>: …` 出現在 topic，Agent 的回覆兩邊都看得到。用 `/web` 的驗證碼登入時，對 Agent 來說你就是你的 Discord 或 Telegram 帳號（用它的使用者 id，`@web`：一般的請求 agent 會當作是你本人提出的；發布、破壞性操作、花費或密鑰則要你帳號點頭，授權那個瀏覽器即可——之後就是 `@web:v`；見 [web-dashboard.zh-TW.md](web-dashboard.zh-TW.md#agent-看到的是誰1827)）。可以傳檔案和圖片（📎、貼上或拖進來）、按 Stop，也看得到每則訊息送到哪一步；沒有設定任何聊天平台的 fleet，也能只靠儀表板操作。`/view` 是以檢視為主的總覽，`/settings` 是 fleet 設定。
 
 用一次性登入碼登入：傳 `/web`（fleet 管理員），或在主機上執行 `agend web`。開啟[訪客登入](#訪客網頁登入-guest-web-sign-in-225)後（2.2.5，預設關閉），其他人傳 `/web` 會以訪客身分登入，只看得到他們在聊天中本來就能用的 agent。要從手機或其他電腦使用，請看[從別的裝置連線](web-dashboard.zh-TW.md#從別的裝置連線)。完整說明在 [web-dashboard.zh-TW.md](web-dashboard.zh-TW.md)。
@@ -845,7 +859,7 @@ Fleet 會在 `127.0.0.1`（`health_port`，預設 19280）提供網頁儀表板�
 
 - **裝置碼** — `codex` 和 `grok`：網址和代碼會貼在聊天室。
 - **瀏覽器終端機** — `claude-code` 和 `kiro-cli`：AgEnD 會開一個一次性的網頁終端機，執行登入指令，你在那裡完成登入（必要時把代碼貼回去）。這個連結預設只在這台機器上有效（可透過 SSH 轉發、tailscale 或你自己的 proxy 連過去）。
-- **只安裝** — `opencode` 和 `muse` 在這裡沒有登入流程。`antigravity` 不支援遠端登入，因為 `agy` 沒有獨立的登入指令。
+- **只安裝** — `opencode`、`opencode2` 和 `muse` 在這裡沒有登入流程（`opencode2` 會另外安裝到 `~/.opencode/agend-v2`，不更動 `PATH` 或 OpenCode 1.x）。`antigravity` 不支援遠端登入，因為 `agy` 沒有獨立的登入指令。
 
 **先安裝（#2980）。** 安裝程式在沒有終端機可提問的環境下執行（stdin 來自 `/dev/null`，有 `setsid` 時也會用），以較低的 CPU 與磁碟優先權執行，並以你帳號的登入 shell 作為 `$SHELL`，讓 PATH 設定寫進你終端機會讀的 rc 檔。它要問的問題（sudo 密碼、「要取代嗎？」）會立刻失敗，並回報最後幾行。發起安裝的聊天會收到一則訊息，每隔幾秒更新為安裝程式的最後 15 行（去除 ANSI、遮蔽機密），結束時顯示最終狀態：完成、失敗或 10 分鐘後停止。取消、逾時和 fleet 停止都會結束整個安裝。安裝成功後立刻就在 fleet 的 PATH 上，不必重啟。
 
@@ -1249,7 +1263,7 @@ Grok 使用 x.ai 的 OAuth device flow。第一次啟動時：
 
 ## OpenCode 後端 (OpenCode backend)
 
-OpenCode（`backend: opencode`）的設定方式和其他後端相同。
+OpenCode 1.x（`backend: opencode`）的設定方式和其他後端相同。
 
 ```yaml
 instances:
@@ -1258,11 +1272,20 @@ instances:
     model: provider/model   # 格式同 `opencode models` 列出的
 ```
 
-- **設定與指示。** OpenCode 會讀取工作目錄裡的 `opencode.json`。AgEnD 會合併進這個檔案，而不是整個取代：它會以自己的鍵（`<server>-<instance>`，好讓多個 instance 共用同一個目錄）加入這個 instance 的 MCP server，並把 instance 目錄裡的 `fleet-instructions.md` 加進 `instructions` 清單。你自己的項目都會保留。
+- **設定與指示。** OpenCode 1.x 會讀取工作目錄裡的 `opencode.json`。AgEnD 會合併進這個檔案，而不是整個取代：它會以自己的鍵（`<server>-<instance>`，好讓多個 instance 共用同一個目錄）加入這個 instance 的 MCP server，並把 instance 目錄裡的 `fleet-instructions.md` 加進 `instructions` 清單。你自己的項目都會保留。
 - **權限。** 在 `skipPermissions`（預設）下，如果 OpenCode 的 `--help` 有列出 `--auto`，就會帶這個旗標啟動；你設定裡明確的 `deny` 規則仍然有效。較舊的 OpenCode 不帶任何啟動旗標，它的「Permission required」提示會在執行期以「Allow once」回應。
 - **Session 恢復。** 只會恢復 AgEnD 替這個 instance 記錄的 session（`--session <id>`）。絕不使用 OpenCode 的 `--continue`：它是全域的，可能會接到別的目錄的 session。
 - **操作。** 取消用 Escape（Ctrl+C 會讓 OpenCode 結束）；`/compact` 和 `/clear` 會直接轉給它。不支援推理強度。`list_models` 會讀取 `opencode models`。
 - **登入。** `/login opencode` 會在 CLI 尚未安裝時幫你裝好，但沒有登入流程：請在主機上用 OpenCode 自己登入（AgEnD 會用 `opencode auth list` 檢查結果）。
+
+### OpenCode 2
+
+OpenCode 2（`backend: opencode2`）是獨立於 OpenCode 1.x 的 Fleet 主機後端，原本使用 `opencode` 的 Agent 會保留 1.x 後端。
+
+- **安裝與更新。** 可在 **設定 → AI 帳號與金鑰** 或透過 `/login opencode2` 安裝與更新 AgEnD 已檢查的版本（另外安裝於 `~/.opencode/agend-v2`，不更動 `PATH` 或 OpenCode 1.x，僅供主機使用，不提供 Windows Runtime 或儀表板登入），請在 OpenCode 2 內設定供應商。
+- **設定、指示與技能。** AgEnD 透過 `OPENCODE_CONFIG_CONTENT` 獨立啟動且不改寫 `opencode.json`，略過 `~/.claude/skills` 與 `.claude/skills`（由 `.agents/skills` 載入 AgEnD 技能），在初始與接續的工作階段指示中更新實際使用的模型，並從終端畫面確認送出的人類訊息。
+- **權限。** 預設（`skipPermissions` 省略或為 `true`）會直接執行 Shell 指令與專案外檔案存取，同時由 AgEnD 的 Shell 分析器在執行前拒絕偵測到的危險指令。設為 `skipPermissions: false` 時兩者都會要求核准，AgEnD 仍會以 Escape 拒絕危險提示。
+- **操作與推理強度。** 取消使用 Escape，支援 `/compact` 與 `/clear`，`list_models` 會讀取 OpenCode 2 的模型清單（`provider/model`）。在 Google AI Plan 上使用 Gemini 4 Neon 或 Hydrogen 時，可在 **推理強度** 或透過 `/effort` 選擇 `low`、`medium`、`high` 或 `xhigh`（重啟後生效，即使請求已採用 AgEnD 設定的推理強度，OpenCode 2 底部可能仍顯示它自己儲存的偏好）。
 
 ## 自動暫停與喚醒 (Auto-Pause & Wake)
 
@@ -1440,7 +1463,7 @@ fleet 在單一事件迴圈上運作，迴圈上任何慢的事都會拖住其�
 - **Agent 發布外觀包**（#2692）：替某個 agent 打開 **辦公室外觀包** 後（`office_pack_access: true`，獨立的開關，沒設定就是關閉），它可以檢查、上傳、取代、刪除與還原辦公室的外觀包；每次變更都會記錄、在 General 通知管理員，而且預設要等管理員核准。見[讓 agent 管理外觀包](office.zh-TW.md#讓-agent-管理外觀包)。
 - **Fleet → 快取**（`/ui/fleet/cache`，#1468）：每個 instance 的提示快取過期分析與保溫建議。資料來自本機 transcript，以牌價計算，並顯示查證日期。2.2.5 起（#2010）會顯示 5 分鐘與 1 小時快取寫入的比例，並實際量測 5 分鐘快取能撐多久：計算每個 instance 過去 7 天內 5 到 60 分鐘的間隔，至少有 10 個時，若最多 10% 重寫了快取，就當作 1 小時來模擬；若至少一半重寫了，卡片會建議改用 `backend_options.claude-code.prompt_cache_ttl: "1h"` 而不是保溫（這個自選設定會在 instance 下次啟動時帶入 `CLAUDE_CODE_PROMPT_CACHE_TTL`；不設定時由 CLI 自己決定）。agent 可以用 `get_cache_report` 讀取同一份報告：General、coordinator 與 full 權限組合看得到所有 instance，其他 instance 只看得到自己那一列。
 - **Fleet → 用量**（`/ui/fleet/usage`，2.2.5，#2122）：每個 agent 的 token、請求數、已送達訊息數與依牌價換算的 API 等值（不是實際花費），可依 agent、backend、模型、憑證 profile 或 team 分組，期間可選今天、7 天、本月、全部或自訂日期；附每日趨勢、能分辨「沒有用量」與「未收集」的日曆熱度圖，以及同一份資料的 CSV。可量測 Claude Code、Codex、Grok、Muse、OpenCode 與 Antigravity（Codex 與 Muse 的快取寫入顯示為「未回報」；Muse Spark 1.3 依牌價，其他 Muse 模型仍未定價）；Kiro 不記錄 token 數，依文字長度估算並標示「估算」；其他 CLI 會列出原因。自 fleet 啟動起收集並保留 400 天；agent 以 `get_usage_report` 讀取。◔ 用量對話框有連到這裡的連結。
-  - **速度**（#3066）：每個模型本身生成時的每秒輸出 token 數（不含工具執行時間），以「速度」欄與「各模型速度」卡片呈現，並列出可計時的請求數；累積 30 個可計時的回應後，另顯示 p10–p90 範圍。`get_usage_report` 以 `speed` 回傳。Claude Code 的回應從第一個 token（以思考區塊開頭時，由其思考時間推得）計到最後一個區塊。Codex 的回應則以回應時窗計時，依 codex 0.147 之後寫入的項目時間：從第一個模型項目開始到最後一個結束，扣除伺服器端網頁搜尋的時間。rollout 不標記第一個 token，所以這個時窗可能含有一部分等待第一個 token 的時間。方法參考 [tokdash](https://github.com/JingbiaoMei/tokdash)（MIT，Jingbiao Mei；見 `THIRD_PARTY_NOTICES.md`）。
+  - **速度**（#3066）：每個模型本身生成時的每秒輸出 token 數（不含工具執行時間），以「速度」欄與「各模型速度」卡片呈現，並列出可計時的請求數。累積 30 個可計時的回應後，另顯示 p10–p90 範圍。`get_usage_report` 加上 `detail: true` 後以 `speed` 回傳。Claude Code 的回應從第一個 token（以思考區塊開頭時，由其思考時間推得）計到最後一個區塊。Codex 的回應則以回應時窗計時，依 codex 0.147 之後寫入的項目時間：從第一個模型項目開始到最後一個結束，扣除伺服器端網頁搜尋的時間。rollout 不標記第一個 token，所以這個時窗可能含有一部分等待第一個 token 的時間。方法參考 [tokdash](https://github.com/JingbiaoMei/tokdash)（MIT，Jingbiao Mei；見 `THIRD_PARTY_NOTICES.md`）。
 - **新增 agent**（2.2.5，#2074）：側欄清單最後的按鈕會打開新增 agent 對話框。側欄收合時，☰ 旁邊的 **+** 有同樣的作用；手機上它在選單抽屜裡。只有能新增 agent 的 session 看得到它。
 - **篩選側欄時**（2.2.5，#1936）：你正在看的 instance 會留在最上面的**目前**底下，不論是否符合篩選。
 - **可以點開 instance 的名稱**（2.2.5，#1990）：聊天裡跨 instance 的狀態行中，對方的名稱會打開它的聊天；提示卡片裡的 instance 名稱會打開它的 View。agent 或人寫的訊息永遠不會有這種連結。
@@ -1631,3 +1654,49 @@ General、coordinator 與 full 權限組合的 instance，可以用 `get_web_set
 - 還原預設值：主機設定與那個人的自訂 CSS（這台裝置上的自訂 CSS 開關留給本人決定）。
 
 只能在頁面上做的事：從那個人的電腦選檔案（mod、效果資料夾、CSS 素材、身分卡圖片）、這個瀏覽器自己的開關（只在這台裝置關閉自訂 CSS、暫停播放）、下載匯出檔，以及身分卡上傳限制。`get_web_settings` 會把這些列在 `page_only`。`web-appearance` skill 會帶 General 一步步完成。
+
+## ACP 模式（`cli_adapter: acp`）
+
+**grok** 或 **antigravity**（`agy`）的 instance 可以不開終端機 pane，改為透過 CLI 自己的 [Agent Client Protocol](https://agentclientprotocol.com) 伺服器執行（#3731）。這是每個 instance 自行選擇的功能；其他 instance 完全照舊，tmux 仍是預設。
+
+```yaml
+instances:
+  grok-acp:
+    backend: grok            # 或：antigravity
+    cli_adapter: acp
+    working_directory: /path/to/project
+    tool_progress: standard      # 聊天的活動區塊依各 agent 的 tool_progress 顯示（off：沒有區塊）
+    # skipPermissions: false     # 預設開啟（和 tmux 一樣）；false：權限請求會在聊天裡等人回答
+web:
+  log_thinking: true         # 選填：admin 也能看到思考文字（和任何 backend 一樣，顯示在聊天區塊）
+  log_tab: true              # 選填：Log 分頁也顯示同樣的步驟和權限卡片
+```
+
+在網頁上，這兩種 backend 的 instance 表單有 **執行方式**（終端機／ACP）可選；切換前會先確認，因為會重啟 instance、並失去終端機畫面。
+
+**你會得到什麼。** 每則回覆上方的聊天活動區塊（#3648）即時顯示思考（只有 admin，而且要開 `web.log_thinking`）、工具呼叫與進度、agent 的文字，內容依該 agent 的 `tool_progress` 裁切，和任何 backend 一樣。預設（`skipPermissions`）下需要權限的工具呼叫會直接執行並標 **auto**；`skipPermissions: false` 時，權限請求是區塊裡的一張卡片，有 **允許**、**拒絕**、**取消這回合**，有請求在等的時候區塊會自己展開。兩個頁面都是即時取得 ACP instance 的步驟，不是從逐字稿檔案讀。**取消** 會中斷這回合，並把所有等待中的權限請求以「已取消」回答。重啟之後 instance 會用儲存的對話繼續（`session/load`），聊天也還看得到之前的內容。
+
+**有什麼不同。**
+
+| | tmux | acp |
+|---|---|---|
+| 終端機畫面、`agend attach`、直接對 CLI 打字 | 有 | 沒有（隱藏並拒絕） |
+| 閒置／忙碌 | 讀畫面 | 有一個未完成的 `session/prompt` |
+| 卡住 | 畫面不再變動 | 回合進行中、超過 `hang_detector.timeout_minutes`（預設 10）沒有 agent 的任何訊息（等人回答權限請求不算卡住） |
+| 權限 | 預設跳過（`skipPermissions`，用 CLI 自己的旗標） | 預設跳過，同一個設定；`skipPermissions: false` 才在聊天裡詢問 |
+| 回合中途送訊息 | 排隊到回合結束；`/steer` 可插入（grok） | 由送的人決定：一般訊息排隊到回合結束、依序送出（預設）；`/steer <訊息>`（或其他 instance 在 `send_to_instance`／`delegate_task` 帶 `steer: true`）**插話**：兩個 CLI 都把訊息加進進行中的回合、不取消（grok 用它自己的 `_x.ai/interject`，agy 把第二個 `session/prompt` 折進這一輪）；CLI 不收時才取消進行中的回合，再在同一個 session 接著送這則 |
+| context % | 讀畫面 | 依 CLI 自己回報的內容：agy 的 `usage_update`，grok 則是它每次模型呼叫的 token 回報，除以該模型的視窗（顯示在儀表板、`/ctx`、`/status`；第一次模型呼叫之前是空的） |
+| 額度通知 | 讀畫面上的額度上限訊息 | 不支援：ACP 沒有額度或上限事件（grok 的 `usage` 是另一個指令，`/usage` 仍然讀得到）；失敗的回合會在聊天裡顯示成一行錯誤 |
+| 回覆聊天 | agent 的 `reply` 工具 | 同一個工具；人發起的回合若沒用它就結束，agent 的文字會當作回覆送出 |
+| `checkout_repo`、`release_repo`、網頁主題／Office 工具 | 有 | 尚未支援（工具回傳錯誤） |
+| 閒置自動暫停（`auto_pause_after`） | 有 | 有：同一個計時（距離上次有工作送到 agent 或上一回合結束的分鐘數，重啟後仍保留），閒置改由回合狀態判斷、不看畫面；回合進行中或有權限請求在等人時不會暫停，General 也不會。暫停時 agent 行程會停止，下一則訊息會再啟動並接續對話 |
+
+**安全。** 權限用和終端機模式同一個設定 `skipPermissions`，**沒設成 `false` 就是跳過**。跳過時：CLI 以它自己的開關啟動（grok `agent --always-approve`、agy `acp --dangerously-skip-permissions`），AgEnD 另外把每個 `session/request_permission` 都自己用「僅此一次允許」回答，當作保底。它絕不選「永遠允許」或「永遠拒絕」（那會改變 CLI 自己保存的狀態）；請求裡沒有「僅此一次允許」時也不會改選別的，那個請求和沒跳過時一樣等人回答。不會有權限卡片；這樣執行的每個工具呼叫（CLI 帶了旗標會自己放行，所以不會來問）都會在聊天區塊與 Log 上標 **auto**，計畫與 AgEnD 自己的 `reply` 除外。`skipPermissions: false`（設定 → 該 agent → Runtime & model → **跳過工具權限詢問**）：請求會以卡片停在聊天裡，有 **允許**、**拒絕**、**取消這回合**（有 Telegram 或 Discord 連線的 fleet 也會在該 agent 的話題裡貼一張帶按鈕的卡片：**僅此一次允許**、**拒絕**、**取消這回合**；只採用該連線所屬 fleet admin 的回答，非 admin 點了會被拒絕，請求在任何地方被回答或回合結束時卡片會收合，請求裡的機密在那裡會和其他 CLI 對話框一樣被遮蔽——從儀表板回答也一樣有效；只用網頁的 fleet 沒有聊天可貼，儀表板的卡片就是唯一的地方）；但 instance 自己的 `agend` MCP 工具（`reply`、`react`、`task`、`send_to_instance`…）會直接「僅此一次允許」，不然聊天無法運作。判斷只看 CLI 自己設定的欄位（grok：`UseTool` variant、`use_tool` meta 與 `agend__<tool>` 名稱；agy：種類為 `other` 的工具、其註冊名稱 `mcp_agend_<tool>`），絕不看模型寫的參數或標題文字，所以只是提到 agend 工具的 shell 或檔案呼叫仍會詢問；認不出來的一律詢問。會啟動、取代或移除 instance 的工具（`create_instance`、`delete_instance`、`replace_instance`、`start_instance`、`restart_instance`）以及 `checkout_repo`／`release_repo` 也一樣會詢問，只有 `skipPermissions` 會放行，和終端機模式相同。取消、停止或當機都會把所有等待中的請求以「已取消」回答——絕不會變成允許。只有 fleet admin 能回答請求或看到思考文字。AgEnD 不宣告任何 `fs/*` 或 `terminal/*` capability，CLI 自己處理檔案與程序，agent 對這兩者的請求都會收到「method not found」。CLI 以不經 shell、明確指定環境變數的方式啟動（不含 fleet 或網頁的 token），並在 `session/new` 收到這個 instance 專屬的 `agend` MCP server（stdio），絕不與其他 instance 共用。
+
+**排隊或插話。** ACP 沒辦法把輸入放進進行中的回合，所以送給忙碌 agent 的訊息只有兩種：排隊，或插話，由送的人決定。一般訊息排隊，這一輪結束才送（預設，和終端機一樣）。聊天或儀表板的 `/steer <訊息>`，或其他 instance 帶 `steer: true`（和終端機 agent 用的是同一個欄位）則是插話。**標準 ACP 沒有把輸入加進進行中回合的方法，所以看 CLI 而定。** **grok** 有自己的擴充 `_x.ai/interject`（`{sessionId, text}` → `{status: "queued"}`，grok 1.0.14 起，`initialize` 不會宣告）：訊息加進進行中的回合，grok 做完目前這一步就讀到；什麼都不取消（正在跑的工具會繼續跑），這一輪只結束一次。**agy** 沒有這個方法，但它會把同一個 session 在第一個還在跑時送來的第二個 `session/prompt` 折進進行中的回合（agy 1.5.9 實測：進行中的工具不會被取消，第一個請求立刻回 `end_turn`、工作繼續，第二個請求在全部做完才回）。AgEnD 就這樣送，而且要兩個請求都回應了才算這一輪結束，所以佇列和閒置自動暫停的計時不會在第一個回應時就往前走。**否則**（CLI 拒絕、發生錯誤、grok 回的不是 `queued`）AgEnD 才取消：對進行中的回合送 `session/cancel`（正在等人回答的權限請求以「取消」收掉，Telegram／Discord 的卡片也會收合），等回合以 `cancelled` 結束，就在**同一個 session** 把這則當下一個 prompt 送出，前面加一句話說明上一輪被打斷（被使用者或另一個 agent）、這是同一段對話；這種做法排在已經排隊的訊息前面，那些訊息照原順序留在它後面。agent 閒置時兩種都直接送出（沒有進行中的回合時兩種都不用：grok 會從 `_x.ai/interject` 自己開一輪）。`/steer` 的回覆會說是這三種的哪一種。終端機 agent 的 `/steer` 和 `steer` 完全不變。
+
+**具名帳號。** ACP instance 可以像終端機模式一樣用具名帳號執行：`backend_options.<cli>.credential_profile: work`（grok 或 antigravity）。CLI 會以該帳號自己的資料夾啟動，也就是 AgEnD home 底下的 `credential-profiles/<cli>/<名稱>`：grok 用 `GROK_HOME` 指向它（登入、對話和設定都在裡面），agy 在執行檔後面直接帶 `--app_data_dir` 並加上 registry 的 `SSH_CONNECTION` pin，與終端機 backend 的啟動方式相同。每個帳號的資料夾都是各自真實的資料夾（路徑上任何一層若是連結都會被拒絕），具名帳號的子行程也不會拿到 daemon 自己的帳號變數（`XAI_API_KEY`、`GROK_*`、`GEMINI_API_KEY`、`GOOGLE_*`、`ANTIGRAVITY_*`），所以不可能用預設帳號的登入執行。新帳號要先登入一次；登入前 instance 會維持停止，並說明要在主機上執行的指令（`GROK_HOME="<資料夾>" grok login --device-auth`，或 `agy --app_data_dir … acp --login`）。
+
+**版本。** 每個 CLI 有一個 profile，內含的是最低版本，不是清單：能運作的最舊版本（grok `1.0.77`、agy `1.5.8`），以及驗證過的最新版本（grok `1.0.77`、agy `1.5.9`）。低於最低版本會以訊息拒絕，說明最低版本與升級方式，instance 維持停止（不會改用 tmux 啟動）。其他版本一律照常啟動——比驗證過的最新版更新時，只在 log 記一行「未驗證的版本」，不跳卡、不拒絕——依版本決定的功能（插進進行中的回合：grok ≥ `1.0.14`、agy ≥ `1.5.0`）另外按版本判斷，不支援就退回取消這一輪。grok 以 `--no-auto-update`（和終端機模式相同）與 `--no-leader` 啟動。CLI 必須已登入；未登入的 CLI 會回報並讓 instance 維持停止。
+
+**要知道的限制。** 在 tmux 模式建立的對話不會在 ACP 模式接續（儲存的 session id 是分開的），所以切換會開始新的對話。grok 與 agy 只有部分回合會送出思考；沒有時，時間軸就不顯示。ACP 模式下 agy 的模型尚不能選擇（grok 的 `model` 與 `effort` 以啟動參數傳入）。

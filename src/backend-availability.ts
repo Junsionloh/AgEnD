@@ -25,6 +25,8 @@
  * - Each pass still asks whether each binary is there (`which`, and one `sh` test of the install directories, both
  *   bounded children) — never a CLI.
  */
+import { claudeUserSettings, hasClaudeEnvToken } from "./claude-env-login.js";
+import { discoverOpenCode2, type OpenCode2Cache } from "./backend/opencode2-probe.js";
 import { parseVersion, parseRelease, staticBackendVersion, STATIC_VERSION_FILES } from "./backend-version-static.js";
 export { parseVersion, parseRelease, staticBackendVersion, STATIC_VERSION_FILES } from "./backend-version-static.js";
 import { homedir } from "node:os";
@@ -35,6 +37,7 @@ import { binaryProbe, spawnProbeCommand, PROBE_DEADLINE_MS, type ProbeChild } fr
 import { BACKEND_INSTALLATION_INFO } from "./instance-lifecycle.js";
 import { KIRO_SUPPORTED_MIN } from "./backend/kiro.js";
 import { hostFacts } from "./cli-registry.js";
+import { codexHostSelection } from "./codex-host-selection.js";
 
 export type AvailabilityState = "usable" | "not_installed" | "not_signed_in" | "too_old" | "unknown";
 /** A login's state: `not_required` — the CLI talks to a provider of its own (codex's custom provider), no login of ours. */
@@ -105,6 +108,8 @@ export function availabilityState(a: { installed: boolean | null; version: strin
 
 /** What the store needs from the host; tests pass fakes (no CLI, no account, no network). */
 export interface AvailabilityProbes {
+  /** Resolve and verify candidates together, without running the chosen CLI twice. */
+  openCode2?: typeof discoverOpenCode2;
   /** The executable's path, null when it is not installed, undefined when there was no answer in time. */
   resolve(backend: string): Promise<string | null | undefined>;
   /** `<path> --version`, parsed; null when there is no answer. */
@@ -118,6 +123,7 @@ export interface AvailabilityProbes {
 }
 
 export class BackendAvailabilityStore {
+  private readonly openCode2Cache: OpenCode2Cache = new Map();
   private rows = new Map<string, BackendAvailability & { signature: string | null }>();
   private queue: Promise<void> = Promise.resolve();
   private pending = new Set<string>();
@@ -175,13 +181,16 @@ export class BackendAvailabilityStore {
    * AGEND-144 (Prism on #3539, P2-3): ONE fresh, successful version reading of the executable that resolves NOW — for the one decision that must not rest on a retained value: an
    * update's admission. It is not the published row: `probeOne` keeps the version it knew for the same path when a probe fails (right for the pickers, which fail open), so a
    * binary replaced in place whose version cannot be read would still show the old number. Here a missing executable, no answer or an unreadable version is null — never a retained
-   * value. Nothing is published or cached; it takes its place in the same one-probe-at-a-time queue.
+   * value. A native switch supplies the npm executable it already identified in the login shell. Nothing is published or cached; the read takes its place in the same probe queue.
    */
-  freshVersion(backend: string): Promise<{ path: string; version: string } | null> {
+  freshVersion(backend: string, selectedPath?: string): Promise<{ path: string; version: string } | null> {
     if (!this.rows.has(backend)) return Promise.resolve(null);
     const run = this.queue.then(async () => {
+      if (!selectedPath && backend === "opencode2" && this.probes.openCode2) {
+        return (await this.probes.openCode2({ fresh: true }).catch(() => null)) ?? null;
+      }
       let path: string | null | undefined;
-      try { path = await this.probes.resolve(backend); } catch { path = undefined; }
+      try { path = selectedPath ?? await this.probes.resolve(backend); } catch { path = undefined; }
       if (!path) return null;
       const version = await this.probes.version(backend, path).catch(() => null);
       return version ? { path, version } : null;
@@ -193,18 +202,32 @@ export class BackendAvailabilityStore {
   private async probeOne(backend: string, force: boolean): Promise<void> {
     const previous = this.rows.get(backend)!;
     let path: string | null | undefined;
-    try { path = await this.probes.resolve(backend); } catch { path = undefined; }
+    let verified: string | undefined;
+    if (backend === "opencode2" && this.probes.openCode2) {
+      const found = await this.probes.openCode2({ fresh: force, cache: this.openCode2Cache }).catch(() => undefined);
+      path = found && found.path;
+      verified = found?.version;
+    } else {
+      try { path = await this.probes.resolve(backend); } catch { path = undefined; }
+    }
     // No answer: keep what was known (fail open — never turn a usable backend into "unknown" or worse on a timeout).
     if (path === undefined) { this.rows.set(backend, { ...previous, checkedAt: previous.checkedAt === null ? null : this.now() }); return; }
     const signature = path ? await this.probes.signature(backend, path).catch(() => null) : "absent";
     // Nothing changed since the last full probe: no CLI is started (the leader's cost rule).
-    if (!force && signature !== null && signature === previous.signature && previous.checkedAt !== null) {
+    if (!force && (!verified || verified === previous.version) && signature !== null && signature === previous.signature && previous.checkedAt !== null) {
       this.rows.set(backend, { ...previous, checkedAt: this.now() }); return;
     }
     let version: string | null = null, auth: AuthState = "unknown";
     if (path) {
-      version = await this.probes.version(backend, path).catch(() => null);
-      auth = await this.probes.auth(backend).catch(() => "unknown" as const);
+      version = verified ?? await this.probes.version(backend, path).catch(() => null);
+      // Both majors install "opencode". A confirmed v2 binary cannot launch
+      // legacy agents. Keep the signature so a restored v1 is picked up.
+      if (backend === "opencode" && version?.startsWith("2.")) {
+        path = null;
+        version = null;
+      } else {
+        auth = await this.probes.auth(backend).catch(() => "unknown" as const);
+      }
     }
     // A version probe that failed keeps the version we knew for the same binary.
     if (path && version === null && previous.path === path) version = previous.version;
@@ -262,6 +285,12 @@ export async function findExecutableIn(binary: string, dirs: readonly string[]):
 
 /** Found the way the launch finds it (resolveBinary): on PATH, else in a known install directory. */
 export async function resolveBackendBinary(backend: string): Promise<string | null | undefined> {
+  if (backend === "opencode2") {
+    const found = await discoverOpenCode2({ fresh: true });
+    return found && found.path;
+  }
+  const selected = backend === "codex" ? codexHostSelection() : null;
+  if (selected) return findExecutableIn("codex", [dirname(selected.binary)]);
   const binary = BACKEND_INSTALLATION_INFO[backend]?.binary;
   if (!binary) return null;
   const onPath = await binaryProbe.probe(binary);
@@ -273,24 +302,43 @@ export async function resolveBackendBinary(backend: string): Promise<string | nu
 }
 
 /** Whether `systemd-run --user --scope` works here (Linux with a user manager); learned once. */
-let scopeWorks: Promise<boolean> | null = null;
-function canScope(): Promise<boolean> {
+let scopeWorks: Promise<boolean | undefined> | null = null;
+function canScope(): Promise<boolean | undefined> {
   if (process.platform !== "linux") return Promise.resolve(false);
-  return scopeWorks ??= answer(spawnProbeCommand("systemd-run", ["--user", "--scope", "-q", "-p", "MemoryMax=64M", "--", "echo", "ok"]), 5000).then(a => a === "ok");
+  return scopeWorks ??= answer(spawnProbeCommand("systemd-run", ["--user", "--scope", "-q", "-p", "MemoryMax=64M", "--", "echo", "ok"]), 5000).then(a => {
+    if (a !== undefined) return a === "ok";
+    scopeWorks = null; // A missed deadline says nothing about host capabilities.
+    return undefined;
+  });
 }
 /** The cap a `--version` run gets: no CLI started for a probe can take the fleet's memory (one OOM took a fleet down). */
 export const VERSION_PROBE_MEMORY = "512M";
 
 /** Whether `unshare -rn` works here (a user and a network namespace, so a CLI runs with no network); learned once. */
-let netlessWorks: Promise<boolean> | null = null;
-function canRunNetless(): Promise<boolean> {
+let netlessWorks: Promise<boolean | undefined> | null = null;
+function canRunNetless(): Promise<boolean | undefined> {
   if (process.platform !== "linux") return Promise.resolve(false);
-  return netlessWorks ??= answer(spawnProbeCommand("unshare", ["-rn", "--", "echo", "ok"]), 3000).then(a => a === "ok");
+  return netlessWorks ??= answer(spawnProbeCommand("unshare", ["-rn", "--", "echo", "ok"]), 3000).then(a => {
+    if (a !== undefined) return a === "ok";
+    netlessWorks = null; // A missed deadline says nothing about host capabilities.
+    return undefined;
+  });
 }
 /** Each CLI's own "do not update" switches, set for a `--version` run (belt and braces: there is no network anyway). */
 export const NO_UPDATE_ENV: Readonly<Record<string, string>> = {
   DISABLE_AUTOUPDATER: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", NO_UPDATE_NOTIFIER: "1", CI: "1",
 };
+// The availability store and its instance daemons share a Fleet process.
+// Remember only positive v2 evidence, by file (including aliases), never an
+// admission. A replacement at the same path must get its own verdict.
+const observedOpenCode2 = new Set<string>();
+async function openCodeFile(path: string): Promise<string | null> {
+  try {
+    const s = await stat(path, { bigint: true });
+    return s.isFile() ? [s.dev, s.ino, s.size, s.ctimeNs].join(":") : null;
+  } catch { return null; }
+}
+
 /**
  * The version, without letting any CLI change anything or reach the network (the leader's rule, #2078):
  * 1. what is on disk (staticBackendVersion) — every OS, every backend;
@@ -298,15 +346,58 @@ export const NO_UPDATE_ENV: Readonly<Record<string, string>> = {
  *    with the CLIs' no-update switches, a deadline and (where systemd can) a memory cap; muse never (STATIC_VERSION_FILES);
  * 3. else unknown — never a networked `--version`. No version is no "too old" claim: the backend stays selectable.
  */
+export async function probeOpenCode2Version(path: string): Promise<string | null | undefined> {
+  const known = await staticBackendVersion("opencode2", path);
+  if (known) return known;
+  const line = await offlineVersionLine(path, true);
+  if (line === undefined) return undefined;
+  return line?.match(/^opencode v(2\.\d+\.\d+)$/)?.[1] ?? null;
+}
+
 export async function probeBackendVersion(backend: string, path: string): Promise<string | null> {
+  if (backend === "opencode2") return await probeOpenCode2Version(path) ?? null;
+  if (backend === "opencode") return legacyOpenCodeVersion(path);
   const known = await staticBackendVersion(backend, path);
   if (known || STATIC_VERSION_FILES[backend]) return known;
-  if (!(await canRunNetless())) return null;
+  const line = await offlineVersionLine(path, false);
+  return parseVersion(line);
+}
+
+// Fleet startup can race the first refresh. Both callers use the same
+// netless, deadline-bound probe, with a memory scope whenever available.
+// Only the separate OpenCode 2 discovery path requires a scope.
+async function legacyOpenCodeVersion(path: string): Promise<string | null> {
+  const file = await openCodeFile(path);
+  const known = await staticBackendVersion("opencode", path, true);
+  const line = known ? null : await offlineVersionLine(path, false);
+  const version = known ?? line?.match(/^opencode v(2\.\d+\.\d+)$/)?.[1]
+    ?? line?.match(/^1\.\d+\.\d+$/)?.[0] ?? null;
+  if (file && version?.startsWith("2.") && file === await openCodeFile(path)) {
+    observedOpenCode2.add(file);
+  }
+  return version;
+}
+
+/** Both installers own the same path. Check that exact file before a 1.x launch. */
+export async function openCodeLaunchMajor(path: string): Promise<1 | 2 | null> {
+  const file = await openCodeFile(path);
+  if (file && observedOpenCode2.has(file)) return 2;
+  const version = await legacyOpenCodeVersion(path);
+  if (file && observedOpenCode2.has(file)) return 2;
+  return version ? (version.startsWith("1.") ? 1 : 2) : null;
+}
+
+async function offlineVersionLine(path: string, requireScope: boolean) {
+  const netless = await canRunNetless();
+  if (!netless) return netless === undefined ? undefined : null;
   const argv = ["unshare", "-rn", "--", "env", ...Object.entries(NO_UPDATE_ENV).map(([k, v]) => `${k}=${v}`), path, "--version"];
-  const child = (await canScope())
+  const scoped = await canScope();
+  // OpenCode 2 probes can land on the shared 1.x binary. Never run it uncapped.
+  if (requireScope && !scoped) return scoped === undefined ? undefined : null;
+  const child = scoped
     ? spawnProbeCommand("systemd-run", ["--user", "--scope", "-q", "-p", `MemoryMax=${VERSION_PROBE_MEMORY}`, "--", ...argv])
     : spawnProbeCommand(argv[0]!, argv.slice(1));
-  return parseVersion(await answer(child, 5000));
+  return answer(child, 5000);
 }
 
 /**
@@ -371,6 +462,7 @@ export async function probeOfflineAuth(backend: string, env: NodeJS.ProcessEnv =
   const login = OFFLINE_LOGINS[backend];
   if (!login) return "unknown";
   if (login.keys?.some(k => (env[k] ?? "").trim())) return "valid";
+  if (backend === "claude-code" && hasClaudeEnvToken(env, home)) return "valid";
   for (const file of login.files(env, home)) {
     try { if ((await stat(file)).size > 0) return "valid"; } catch { /* next */ }
   }
@@ -380,7 +472,8 @@ export async function probeOfflineAuth(backend: string, env: NodeJS.ProcessEnv =
 /** mtime and size of the binary and the login files: the probe runs a CLI again only when this changes. */
 export async function availabilitySignature(backend: string, path: string, env: NodeJS.ProcessEnv = process.env, home = homedir()): Promise<string | null> {
   const parts: string[] = [];
-  for (const file of [path, ...(OFFLINE_LOGINS[backend]?.files(env, home) ?? [])]) {
+  const settings = backend === "claude-code" ? [claudeUserSettings(env, home)] : [];
+  for (const file of [path, ...settings, ...(OFFLINE_LOGINS[backend]?.files(env, home) ?? [])]) {
     try { const st = await stat(file); parts.push(`${file}:${st.mtimeMs}:${st.size}`); } catch { parts.push(`${file}:-`); }
   }
   for (const k of OFFLINE_LOGINS[backend]?.keys ?? []) parts.push(`${k}:${env[k] ? 1 : 0}`);
@@ -425,6 +518,7 @@ export async function structuredLoginMarker(backend: string, path: string): Prom
 
 /** The host's probes. */
 export const hostAvailabilityProbes: AvailabilityProbes = {
+  openCode2: discoverOpenCode2,
   resolve: resolveBackendBinary,
   version: probeBackendVersion,
   loginMarker: structuredLoginMarker,

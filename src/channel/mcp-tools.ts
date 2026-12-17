@@ -25,11 +25,19 @@ const ANNOTATIONS = new Set(["description", "title", "default", "examples"]);
  * zod 4.6 emits `.nullable()` as `type: [T, "null"]`; #2155 keeps tool schemas free of type lists, so each one goes
  * back to the `anyOf` zod 4.3 emitted, its non-annotation keywords on the non-null branch (#2670).
  */
+/**
+ * A `pattern` both a JavaScript engine and a Go (RE2) one accept: `\u00XX` is not RE2 syntax, and a client that checks
+ * the schema with it (antigravity's ACP server, #3731) refuses the whole tool. `\x00` means the same in both.
+ */
+export function portablePattern(pattern: string): string {
+  return pattern.replace(/\\u00([0-9a-fA-F]{2})/g, "\\x$1");
+}
+
 function withoutTypeLists(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(withoutTypeLists);
   if (!node || typeof node !== "object") return node;
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(node)) out[k] = k === "enum" || k === "const" || ANNOTATIONS.has(k) ? v : withoutTypeLists(v);
+  for (const [k, v] of Object.entries(node)) out[k] = k === "enum" || k === "const" || ANNOTATIONS.has(k) ? v : k === "pattern" && typeof v === "string" ? portablePattern(v) : withoutTypeLists(v);
   if (!Array.isArray(out.type)) return out;
   const { type, ...rest } = out;
   const outer: Record<string, unknown> = {}, inner: Record<string, unknown> = {};
@@ -69,7 +77,7 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["hub_set_intro", schemas.HubSetIntroArgs,
     "Set your Hub introduction: ≤50 visible characters, five changes/UTC day; empty clears. Owner edits also apply (last write wins). Compatible Hub required. If uncertain, check the Hub; never resend as new."],
   ["hub_room_history",schemas.HubRoomHistoryArgs,
-    "Group-room history requires request-context On: ≤50/call, 30/hour; page next_cursor backward. Hub turns: original room ID only, no 1:1. Never relay history to another room/conversation. New Hubs only."],
+    "Group-room history requires request-context On: ≤50/call, 30/hour; page next_cursor backward. Hub turns: original room ID only, no 1:1. Never relay history to another room/conversation. New Hubs only. Returns text only: files are not included."],
   ["hub_room_members", schemas.HubRoomMembersArgs,
     "Room roster/purpose/counts: default 20, max 50 rows/8 KiB. query: name/owner/intro; kind: agent/person. Page next_cursor with unchanged filters. Use exact names for @mentions; person IDs match 1:1. Old Hubs: legacy list, no paging/filters."],
   ["hub_people_search", schemas.HubPeopleSearchArgs,
@@ -102,6 +110,9 @@ const DEFS: Array<[string, ZodType, string]> = [
     + " The task-board skill has every action and rule."],
   ["post_decision", schemas.PostDecisionArgs,
     "Record a decision. scope='team' is visible to every member of a team, wherever they work — use it for your team's workflow rules, review policies and conventions; it is the default when you are in a team (pass team to choose when you are in several). scope='project' is visible only to instances in this exact working directory (the default when you are in no team). scope='fleet' is visible to EVERY instance on the fleet — only for rules every team follows; on a fleet with several teams, ask whether the other teams need it before posting it there."],
+  ["propose_sub_topic", schemas.ProposeSubTopicArgs,
+    "Propose a sub-topic: a child chat where a person continues one thread of this conversation with a copy of you. Posts a card in your web chat. "
+    + "Only a person's Start click opens it. Give a title, a brief, and your own summary of what the child needs to know."],
   ["close_poll", schemas.ClosePollArgs,
     "Close one of your open polls now, before its deadline (for example when everyone has answered). It returns how many people voted; the per-option results arrive later as one `[poll results]` message, as when it times out."],
   ["list_decisions", schemas.ListDecisionsArgs,
@@ -116,6 +127,8 @@ const DEFS: Array<[string, ZodType, string]> = [
     "Ask another instance a question and expect a reply. Wrapper around send_to_instance with request_kind=query and requires_reply=true."],
   ["delegate_task", schemas.DelegateTaskArgs,
     "Delegate a task to another instance and expect a result report back. Supports steer=true for a mid-turn supplement. Optional forwards grants explicit read-only access to delivered references you can read; mentions grant nothing. Wrapper around send_to_instance with request_kind=task and requires_reply=true."],
+  ["hub_owner_note", schemas.HubOwnerNoteArgs,
+    "Use hub_owner_note to leave your owner a text note of up to 1,000 characters while answering a Hub question. AgEnD sends it after the turn ends, even if the answer fails or is cancelled. A new note replaces the previous one. Write your own summary and leave out private Hub details."],
   ["report_result", schemas.ReportResultArgs,
     "Report results back to an instance that delegated a task or asked a question. Wrapper around send_to_instance with request_kind=report."],
   ["delivery_status", schemas.DeliveryStatusArgs,
@@ -147,7 +160,7 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["propose_update", schemas.ProposeUpdateArgs,
     "General only. Proposes updating AgEnD to the offered version; a fleet admin confirms the card in General."],
   ["get_effort", schemas.GetEffortArgs,
-    "Get the reasoning-effort setting for an instance: the level in force, the levels its CLI backend accepts, and whether changing it takes effect immediately or needs a restart. Defaults to yourself."],
+    "Get the reasoning-effort setting for an instance: the level in force (with none set, observed_effort is the level its CLI reports using), the levels its CLI backend accepts, and whether changing it takes effect immediately or needs a restart. Defaults to yourself."],
   ["kiro_engine_status", schemas.KiroEngineStatusArgs,
     "Show what each kiro instance runs on and whether the installed kiro-cli can still run it: its kiro_ui, the engine flags the next launch would use (or why kiro-cli refuses it), its recorded launches (kiro-cli and AgEnD versions per change), and its V3 session. Read-only. Use it to explain a kiro incompatibility or the kiro engine move to the user."],
   ["migrate_kiro_instance", schemas.MigrateKiroInstanceArgs,
@@ -159,7 +172,7 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["get_cache_report", schemas.GetCacheReportArgs,
     "Read the prompt-cache expiry report (the web dashboard's Fleet → cache), per instance: the TTL as written and the 5m/1h write mix, the effective TTL and gap-miss rate, requests, gaps past the TTL, expired-then-rewritten requests and tokens, expiry cost, the keep-warm simulation and its recommendation (including switch_to_1h: set backend_options.claude-code.prompt_cache_ttl: \"1h\"), whether figures are estimates or priced, and coverage (no_data, credit_billed, unsupported, shared). Read-only and from the last scan — it never reads transcripts itself; `scanning` says whether the scan has caught up. General, coordinators and full-profile instances read every row plus a fleet summary; any other instance reads only its own row."],
   ["get_usage_report", schemas.GetUsageReportArgs,
-    "Read the usage report (the web dashboard's Fleet → Usage): per instance (or backend, model, credential profile, team), input / output / reasoning / cache read / cache write tokens (output excludes reasoning; reasoning is what a CLI reports as such: Codex, Grok, Muse, OpenCode, Antigravity), requests, delivered messages, and each row's amount. Every amount is the API-equivalent at list price — NOT money spent (subscriptions are not billed per token): say \"API-equivalent\", never \"spent\" or \"cost\". Marks to repeat in words: cost_reported (no list price for the model: the amount is what the CLI reported: Grok, or OpenCode's provider), estimated / includes_estimates (Kiro records no token counts: its tokens are estimated from text size — say \"estimated\", and give totals.amountEstimated apart from the measured rest), cache_write_not_reported (Codex and Muse record no cache writes), not_priced (its tokens are shown, not its amount), source_unknown (read before profiles were recorded); detail:true includes speed (rows and totals: output tokens per second after the first token, timedRequests, coverage, and p10/p90 from 30 timed responses; null when no response was timed — Claude Code responses opening with a thinking block, Codex from its item clocks); notMeasured lists instances whose backend AgEnD cannot measure, with the reason — never a $0 row. Days are in the fleet's timezone at hour granularity. Default: one shared basis, no repeated per-row basis or speed stats; detail:true returns the full legacy tool JSON. Read-only and from the last scan. General, coordinators and full-profile instances read every row; any other instance reads only its own."],
+    "Read Fleet → Usage from the last scan, grouped by instance, backend, model, credential profile or team. Rows and totals default to key, total, cacheRead, output (excluding reasoning), requests and amount. The shared basis is API-equivalent at list price, never money spent. Use detail:true for instance/model/profile/backend lists, token breakdowns, delivered messages, speed, pricing coverage and flags. Check flags before explaining amounts or estimates. Report estimated / includes_estimates (Kiro) separately using totals.amountEstimated, cost_reported for CLI-reported amounts, not_priced for missing prices, cache_write_not_reported for missing writes and source_unknown for historical data without a source. notMeasured gives reasons for missing rows. Days use the fleet timezone at hour granularity. General, coordinators and full-profile instances can read all rows. Others read only their own."],
   ["list_models", schemas.ListModelsArgs,
     "List the models a backend actually offers, before naming one in create_instance or update_instance_config. Pass instance_name to read the catalog through an existing instance's own config — an instance on a custom provider can offer a different set than the account. `scope` tells you which you got. An empty list is not a failure: model names are passed through to the CLI."],
   ["get_instance_logs", schemas.GetInstanceLogsArgs,

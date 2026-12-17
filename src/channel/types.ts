@@ -133,7 +133,7 @@ export interface ChannelAdapter extends EventEmitter {
    * topics are their own channel and won't be found by a guild text-channel scan). */
   /** #1651: "html" is the platform's parse mode, as on sendText; "markdown" is an agent's markdown (Telegram converts it
    * escape-first to HTML). Discord always renders Markdown. */
-  editMessage(chatId: string, messageId: string, text: string, threadId?: string, opts?: { format?: "html" | "markdown" }): Promise<void>;
+  editMessage(chatId: string, messageId: string, text: string, threadId?: string, opts?: { format?: "html" | "markdown"; exactChannel?: boolean }): Promise<void>;
   /** Edit a message's text AND remove any inline buttons/components. Used to
    * retire a Cancel button after the agent replies or a timeout elapses.
    * threadId locates the message when it lives in a topic/thread (Discord
@@ -151,7 +151,7 @@ export interface ChannelAdapter extends EventEmitter {
   /** #1266: this adapter puts `SendOpts.replyButtons` on the message it sends. */
   readonly supportsReplyButtons?: boolean;
   /** #1266: show a reply's buttons as ended — the choice and who made it, or expired — on the message carrying them. */
-  settleReplyButtons?(chatId: string, messageId: string, threadId: string | undefined, labels: readonly string[], outcome: ReplyButtonsOutcome): Promise<void>;
+  settleReplyButtons?(chatId: string, messageId: string, threadId: string | undefined, labels: readonly string[], outcome: ReplyButtonsOutcome, setId?: string): Promise<void>;
   /** #1823: this adapter shows a poll (`SendOpts.replyPoll`) and redraws it (`renderPoll`). */
   readonly supportsPolls?: boolean;
   /** #1823: redraw a poll's buttons and status (its options, "N answered", the countdown; at close, the tally). */
@@ -176,13 +176,6 @@ export interface ChannelAdapter extends EventEmitter {
    * adapters keep working — callers fall back to a plain add when absent.
    * threadId follows the same routing rule as react. */
   unreact?(chatId: string, messageId: string, emoji: string, threadId?: string): Promise<void>;
-
-  sendApproval(
-    prompt: PermissionPrompt,
-    callback: (decision: "approve" | "approve_always" | "deny") => void,
-    signal?: AbortSignal,
-    threadId?: string,
-  ): Promise<ApprovalHandle>;
 
   downloadAttachment(fileId: string): Promise<string>;
   /**
@@ -250,6 +243,7 @@ export interface ChannelAdapter extends EventEmitter {
   getTopicIconStickers?(): Promise<{ customEmojiId: string; emoji: string }[]>;
 }
 
+/** @deprecated The legacy channel tool-approval prompt has been removed. */
 export interface ApprovalHandle {
   cancel(): void;
 }
@@ -307,8 +301,7 @@ export interface SendOpts {
   /** #1823: the reply's buttons are a poll's options: this is how it looks when posted (it replaces `replyButtons`). */
   replyPoll?: PollRender;
   /**
-   * #1686: URL buttons on the message's last chunk (Telegram inline_keyboard `url` rows). Ignored by adapters
-   * that do not support them (Discord, etc.).
+   * #1686: URL buttons on the last chunk (Telegram inline keyboard or Discord link buttons).
    */
   urlButtons?: Array<{ label: string; url: string }>;
   /**
@@ -406,12 +399,14 @@ export interface Attachment {
   transcription?: string;
 }
 
+/** @deprecated The legacy channel tool-approval prompt has been removed. */
 export interface PermissionPrompt {
   tool_name: string;
   description: string;
   input_preview?: string;
 }
 
+/** @deprecated The legacy channel tool-approval prompt has been removed. */
 export interface ApprovalResponse {
   decision: "approve" | "approve_always" | "deny";
   respondedBy?: { channelType: string; userId: string };

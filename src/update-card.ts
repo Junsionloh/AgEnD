@@ -193,12 +193,16 @@ export class UpdateOfferCard {
       now: () => this.deps.now(),
       current: () => !this.stopped,
       // Pause and pin must not cancel the row. allowed() false is permission-revoked.
-      allowed: () => true,
+      allowed: row => this.isNewer(row.version),
       idle: () => this.idle(),
       launch: (row, control) => this.deps.launchIdle(row.version, control, row.id),
       changed: row => this.mirrorLocal(row),
     });
     this.stored = this.read();
+    this.dropStaleOffer();
+    // The queue commits separately from the card file. Even a missing card can leave a pinned wait.
+    const pending = this.queue.pending();
+    if (pending && pending.state !== "updating" && !this.isNewer(pending.version)) this.queue.cancel(pending.id, "owner");
     this.reconcileIdleClaim();
     this.settleLeftoverRun();
   }
@@ -208,6 +212,23 @@ export class UpdateOfferCard {
     clearTimeout(this.timer);
     this.queue.close();
     this.db.close();
+  }
+
+  private isNewer(version: string): boolean {
+    try {
+      const current = this.deps.currentVersion();
+      return !!current && (compareSemver(version, current) ?? 0) > 0;
+    } catch { return false; }
+  }
+
+  // A restart can precede the next registry check by an hour. Keep active runs and their outcomes.
+  private dropStaleOffer(): void {
+    const card = this.stored;
+    if (!card || (card.state !== "offered" && card.state !== "not-now" && card.state !== "scheduled" && card.state !== "waiting-idle")) return;
+    if (this.isNewer(card.version)) return;
+    this.stored = null;
+    this.stopWait(card);
+    this.save();
   }
 
   /** Drop an offer the latest check no longer makes. Leaves a wait or an update alone. */
@@ -220,6 +241,8 @@ export class UpdateOfferCard {
 
   noteOffer(offer: UpdateOfferInput): void {
     if (this.stopped) return;
+    this.dropStaleOffer();
+    if (!this.isNewer(offer.version)) return;
     const prev = this.stored;
     if (prev?.owner === "hub" && (prev.state === "waiting-idle" || prev.state === "updating")) return;
     if (prev?.state === "updating") return;
@@ -293,6 +316,10 @@ export class UpdateOfferCard {
     if (this.stopped) return;
     const active = row.state === "waiting" || row.state === "starting" || row.state === "updating";
     if (active) {
+      if (row.state !== "updating" && !this.isNewer(row.version)) {
+        this.dropStaleOffer();
+        return;
+      }
       if (this.stored?.state === "updating" && this.stored.owner !== "hub") return;
       const local = this.queue.pending();
       if (local && local.id !== row.id && local.state !== "updating") this.queue.cancel(local.id, "owner");
@@ -312,6 +339,11 @@ export class UpdateOfferCard {
       return;
     }
     if (this.stored?.owner !== "hub" || this.stored.queueId !== row.id) return;
+    if (row.reason === "already-current") {
+      this.stored = null;
+      this.save();
+      return;
+    }
     if (row.state === "done") this.stored = { ...this.stored, state: "done" };
     else if (row.state === "failed" || row.state === "rolled-back") this.stored = { ...this.stored, state: "failed", failed: { cause: "other", rolledBack: row.state === "rolled-back" } };
     else this.stored = { ...this.stored, state: "offered" };
@@ -367,7 +399,7 @@ export class UpdateOfferCard {
     if (this.settings().pin) return { ok: false, status: 409, body: { key: "card_changed", error: "pinned" } };
     this.promote();
     const card = this.stored;
-    if (!card) return { ok: false, status: 409, body: { key: "card_changed", error: "nothing_offered" } };
+    if (!card || (card.state !== "updating" && !this.isNewer(card.version))) return { ok: false, status: 409, body: { key: "card_changed", error: "nothing_offered" } };
     if (action === "now" && body.confirm !== "update-agend") return { ok: false, status: 400, body: { error: 'confirm must be the literal "update-agend"' } };
     const blocked = this.deps.preflight?.(action);
     if (blocked) return { ok: false, status: 412, body: { key: "preflight", preflight: blocked.preflight } };
@@ -504,8 +536,10 @@ export class UpdateOfferCard {
   }
 
   private promote(): void {
+    if (this.stopped) return;
+    this.dropStaleOffer();
     const card = this.stored;
-    if (!card || this.stopped) return;
+    if (!card) return;
     const now = this.deps.now();
     if (card.state === "not-now" && now >= (card.notNowUntil ?? 0)) {
       this.stored = { ...card, state: "offered" };

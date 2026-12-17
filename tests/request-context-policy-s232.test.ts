@@ -6,9 +6,9 @@ import {captureRequestContextCall,type RequestContextCallAdmission} from "../src
 import {assertSharingPolicyAnswer,assertRequestContextOperation,assertRequestHubContactImage,REQUEST_CONTEXT_POLICY_COPY,RequestContextPolicyError} from "../src/request-context-policy.js";
 import {requestContextDigest} from "../src/request-context-store.js";
 import type {RequestContextV1} from "../src/request-context-protocol.js";
-function fixture(ingress:RequestContextV1["ingress"]="hub",audience:"hub"|"room"="hub"){
+function fixture(ingress:RequestContextV1["ingress"]="hub",audience:"hub"|"room"="hub", derived=false){
  const id=randomUUID(),room=randomUUID();let live=true;
- const context:RequestContextV1={ref:{version:1,contextId:id,rootContextId:id},rootEvidenceRef:"fixture",ingress,initiatingActor:ingress==="hub"?{kind:"person",platform:"hub",hubId:"demo-hub",id:"directory/demo-person"}:{kind:"person",platform:"discord",userId:"demo-person"},source:{instance:"demo-source",incarnation:"v1"},sourceAudience:{kind:audience,ref:room}};
+ const context:RequestContextV1={ref:{version:1,contextId:derived ? randomUUID() : id,rootContextId:id,...(derived ? {parentContextId:id} : {})},rootEvidenceRef:"fixture",ingress,initiatingActor:ingress==="hub"?{kind:"person",platform:"hub",hubId:"demo-hub",id:"directory/demo-person"}:{kind:"person",platform:"discord",userId:"demo-person"},source:{instance:"demo-source",incarnation:"v1"},sourceAudience:{kind:audience,ref:room}};
  const lease=captureRequestContextCall({token:randomUUID(),inputId:"admitted",context,wireSha256:requestContextDigest("input"),owner:{instance:"demo-source",incarnation:"v1",workGeneration:"work",daemonBootId:"boot",spawnGeneration:1,launchFenceEpoch:0,deliveryEpoch:0}},()=>live);
  const admission:RequestContextCallAdmission={coverage:"covered",lease};
  return {context,room,admission,live:(value:boolean)=>{live=value;},call:(tool:string,args:Record<string,unknown>={})=>assertRequestContextOperation({instance:"demo-source",tool,args,admission})};
@@ -17,7 +17,8 @@ it.each(["send_to_instance","request_information","report_result"])("permits cov
 it.each(["create","update","move","done","attach","watch","unwatch","claim","release","upload","create_project","move_project"])("task %s refuses before any delayed work is made",action=>{const f=fixture();expect(()=>f.call("task",{action})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.tasks);});
 it.each(["list","get","mine","projects"])("task %s remains a role-checked read",action=>{expect(fixture().call("task",{action}).kind).toBe("read");});
 it.each(["create_schedule","update_schedule","delete_schedule","create_instance","deploy_template","create_team","post_decision","update_decision"])("%s cannot create a durable outside derivative",tool=>{expect(()=>fixture().call(tool)).toThrow(REQUEST_CONTEXT_POLICY_COPY.en[tool.endsWith("_schedule")?"schedules":["create_instance","deploy_template"].includes(tool)?"agents":tool==="create_team"?"teams":"decisions"]);});
-it.each(["set_web_settings","update_instance_config","update_fleet_defaults","restart_instance","set_display_name","reply","edit_message","hub_offer_policy","hub_set_intro","set_web_widget"])("Hub %s never gains owner authority from a contact release",tool=>{expect(()=>fixture().call(tool,{rootApproved:true,authority:"owner"})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);});
+it.each(["reply","edit_message"])("Hub %s says the turn answers a Hub question, even with a contact release (M-4356)",tool=>{expect(()=>fixture().call(tool,{rootApproved:true,authority:"owner"})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.hubturn);});
+it.each(["set_web_settings","update_instance_config","update_fleet_defaults","restart_instance","set_display_name","hub_offer_policy","hub_set_intro","set_web_widget"])("Hub %s never gains owner authority from a contact release",tool=>{expect(()=>fixture().call(tool,{rootApproved:true,authority:"owner"})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);});
 it("broadcast has its own plain refusal rather than a partial send loop",()=>{expect(()=>fixture().call("broadcast")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.broadcast);});
 it.each([{forwards:["old-owner-receipt"]},{meta:{forwards:"old-owner-receipt"}},{receiptId:"owner-receipt"}])("forwards cannot be hidden in another message shape",args=>{expect(()=>fixture().call("send_to_instance",args)).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.forwards);});
 it.each([{steer:true},{requestedKind:"steer"},{kind:"steer"},{type:"steer"}])("requested steering refuses even if a backend would downgrade",args=>{expect(()=>fixture().call("send_to_instance",args)).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.steer);});
@@ -109,4 +110,14 @@ it("a policy-bound answer can report only to the original Hub question", () => {
  for (const tool of ["reply", "task", "create_schedule", "send_to_instance", "hub_offer_policy"]) {
   expect(() => assertSharingPolicyAnswer(cid, tool, route)).toThrow();
  }
+});
+
+it("only a live root Hub request can leave an owner note under request-context policy", () => {
+  const hub = fixture();
+  expect(hub.call("hub_owner_note", { text: "summary" }).kind).toBe("ordinary");
+  hub.live(false);
+  expect(() => hub.call("hub_owner_note")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.stale);
+  expect(() => fixture("owner").call("hub_owner_note")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);
+  expect(() => fixture("hub", "room", true).call("hub_owner_note")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);
+  expect(() => assertSharingPolicyAnswer("hub-q", "hub_owner_note", { text: "summary" })).toThrow();
 });

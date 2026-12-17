@@ -170,7 +170,7 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); rmSync(dataDir, { recursive: true, force: true }); });
 
-const INSTALLED = new Set(["claude-code", "codex", "kiro-cli", "opencode"]);
+const INSTALLED = new Set(["claude-code", "codex", "kiro-cli", "opencode", "opencode2"]);
 
 function fleet(instance: Record<string, unknown> = {}, opts: { status?: string; busy?: boolean } = {}) {
   const fm = new FleetManager(dataDir);
@@ -198,6 +198,9 @@ function fleet(instance: Record<string, unknown> = {}, opts: { status?: string; 
   const editMessage = vi.fn().mockResolvedValue(undefined);
   const editMessageRemoveButtons = vi.fn().mockResolvedValue(undefined);
   const adapter = { id: "telegram", type: "telegram", promptUser, sendText, editMessage, editMessageRemoveButtons } as any;
+  fm.adapter = adapter;
+  fm.adapters.set("telegram", adapter);
+  fm.adapters.set("discord", { ...adapter, id: "discord", type: "discord" });
   return { fm, any, saves, adapter, promptUser, sendText, editMessage, editMessageRemoveButtons, worker: () => fm.fleetConfig!.instances.worker as any };
 }
 
@@ -206,7 +209,7 @@ async function click(f: ReturnType<typeof fleet>, label: string): Promise<void> 
   const call = f.promptUser.mock.calls.at(-1)!;
   const button = (call[2] as Array<{ id: string; label: string }>).find(b => b.label === label || b.label.startsWith(`${label} `));
   expect(button, `a "${label}" button on "${call[1]}"`).toBeTruthy();
-  expect(await f.any.handleBackendSelection({ callbackData: button!.id, userId: "admin", chatId: "chan", messageId: `menu-${f.promptUser.mock.calls.length}` }, "telegram")).toBe(true);
+  expect(await f.any.handleBackendSelection({ callbackData: button!.id, userId: "admin", chatId: "chat", threadId: "topic", messageId: `menu-${f.promptUser.mock.calls.length}` }, "telegram")).toBe(true);
 }
 const settle = () => new Promise(r => setTimeout(r, 0));
 
@@ -393,7 +396,7 @@ describe("the Telegram flow", () => {
     // #2072: every backend, never a removed or test-only one; one this host cannot run says why.
     const na = t("backend.reason_not_installed");
     expect((f.promptUser.mock.calls[0][2] as Array<{ label: string }>).map(b => b.label))
-      .toEqual(["✓ claude-code", "codex", "opencode", "kiro-cli", `antigravity — ${na}`, `grok — ${na}`, `muse — ${na}`]);
+      .toEqual(["✓ claude-code", "codex", "opencode", "opencode2", "kiro-cli", `antigravity — ${na}`, `grok — ${na}`, `muse — ${na}`]);
     await click(f, "codex");
     await click(f, "GPT-5.5");
     expect(f.any.saveFleetConfig).not.toHaveBeenCalled();
@@ -430,7 +433,7 @@ describe("the Telegram flow", () => {
     await click(f, t("backend.cancel_button"));
     expect(f.editMessageRemoveButtons.mock.calls.at(-1)![2]).toBe(t("backend.cancelled"));
     const consumed = f.promptUser.mock.calls[0][2][0].id;
-    await f.any.handleBackendSelection({ callbackData: consumed, userId: "admin", chatId: "chan" }, "telegram");
+    await f.any.handleBackendSelection({ callbackData: consumed, userId: "admin", chatId: "chat", threadId: "topic", messageId: "menu-1" }, "telegram");
     await settle();
     expect(f.any.saveFleetConfig).not.toHaveBeenCalled();
     expect(f.any.restartSingleInstance).not.toHaveBeenCalled();
@@ -442,10 +445,10 @@ describe("the Telegram flow", () => {
     await f.fm.runBackendCommand("worker", "/backend", "admin", "chan", f.adapter, "chat", "topic", "telegram");
     const ack = vi.fn();
     const id = f.promptUser.mock.calls[0][2][1].id;
-    await f.any.handleBackendSelection({ callbackData: id, userId: "stranger", chatId: "chan", ack }, "telegram");
-    expect(ack).toHaveBeenCalledWith(t("buttons.admin_only"));
+    await f.any.handleBackendSelection({ callbackData: id, userId: "stranger", chatId: "chat", threadId: "topic", messageId: "menu-1", ack }, "telegram");
+    expect(ack).toHaveBeenCalledWith(t("menu.only_opener"));
     expect(f.promptUser).toHaveBeenCalledTimes(1);
-    await f.any.handleBackendSelection({ callbackData: id, userId: "admin", chatId: "chan" }, "telegram");
+    await f.any.handleBackendSelection({ callbackData: id, userId: "admin", chatId: "chat", threadId: "topic", messageId: "menu-1" }, "telegram");
     expect(f.promptUser).toHaveBeenCalledTimes(2);
   });
 
@@ -569,7 +572,7 @@ describe("Discord", () => {
     const pick = async (from: ReturnType<typeof vi.fn>, label: string) => {
       const buttons = from.mock.calls.at(-1)![1] as Array<{ id: string; label: string }>;
       const id = buttons.find(b => b.label === label || b.label.startsWith(`${label} `))!.id;
-      await f.any.handleBackendSelection({ callbackData: id, userId: "admin", chatId: "chan" }, "discord");
+      await f.any.handleBackendSelection({ callbackData: id, userId: "admin", chatId: "chan", messageId: "reply" }, "discord");
     };
     await pick(s.respondChoices, "codex");
     await pick(s.respondChoices, "GPT-5.5");
@@ -598,9 +601,9 @@ describe("the web chat", () => {
     const run = (args: string, confirm?: string) => f.fm.webCommand({ instance: "worker", command: "backend", args, ...(confirm ? { confirm } : {}) }, { publicLink: true });
     const first = await run("");
     const na = t("backend.reason_not_installed");
-    expect(first.body.choices).toMatchObject({ current: "claude-code", options: [{ id: "claude-code" }, { id: "codex" }, { id: "opencode" }, { id: "kiro-cli" },
+    expect(first.body.choices).toMatchObject({ current: "claude-code", options: [{ id: "claude-code" }, { id: "codex" }, { id: "opencode" }, { id: "opencode2" }, { id: "kiro-cli" },
       { id: "antigravity", disabled: na }, { id: "grok", disabled: na }, { id: "muse", disabled: na }] });
-    expect(first.body.choices!.options.slice(0, 4).every((o: { disabled?: string }) => !o.disabled)).toBe(true);
+    expect(first.body.choices!.options.slice(0, 5).every((o: { disabled?: string }) => !o.disabled)).toBe(true);
     expect(first.body.choices!.prompt).toBe(t("backend.menu", "claude-code · opus"));
     const second = await run("codex");
     expect(second.body.choices!.options.map(o => o.id)).toEqual(["codex default", "codex gpt-5.5"]);

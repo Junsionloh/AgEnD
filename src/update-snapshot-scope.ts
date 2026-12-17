@@ -29,6 +29,14 @@ interface Rule { match: (rel: string) => boolean; kind: ExcludeKind; rule: strin
 const under = (dir: string) => (rel: string) => rel === dir || rel.startsWith(`${dir}/`);
 const exactly = (...names: string[]) => (rel: string) => names.includes(rel);
 const base = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
+const underAgentSecrets = under("agent-secrets"), underSecretKeys = under("secret-keys"), underSecretMigrations = under("secret-migrations");
+export const isAgentSecretUserState = (rel: string): boolean => underAgentSecrets(rel) || underSecretKeys(rel) || underSecretMigrations(rel);
+
+const linuxMachines = under("runtime-linux-machines.json"), linuxDispatch = under("runtime-linux-dispatch");
+export const isLinuxPairingState = (rel: string) => linuxMachines(rel) || linuxDispatch(rel);
+export const isAssistantInboxState = under("assistant-inbox");
+/** Earlier updaters could snapshot these stores. Never rewind revocations or notification sequences. */
+export const preserveOnRestore = (rel: string): boolean => isAgentSecretUserState(rel) || isLinuxPairingState(rel) || isAssistantInboxState(rel);
 
 /** §5.1's exclude list. Order doesn't matter: a path excluded by any rule is excluded. */
 export const EXCLUDED: readonly Rule[] = [
@@ -39,6 +47,10 @@ export const EXCLUDED: readonly Rule[] = [
   // S-329: which attempt a web Go back's line reads, recorded by its updater (update-goback-outcome.ts).
   { rule: "update-goback-result.json", kind: "journal", match: exactly("update-goback-result.json") },
   { rule: "workspaces/", kind: "user-state", match: under("workspaces") },
+  // Go back must not resurrect deleted or replaced secrets. Keep the records and key together as live user state.
+  { rule: "agent-secrets/, secret-keys/, secret-migrations/", kind: "user-state", match: isAgentSecretUserState },
+  // M-4350: a sub-topic's own folder when its parent's folder is outside git — a working directory, like workspaces/.
+  { rule: "sub-topics/", kind: "user-state", match: under("sub-topics") },
   { rule: "credential-profiles/", kind: "user-state", match: under("credential-profiles") },
   { rule: "cx/", kind: "user-state", match: under("cx") },
   // muse's isolated XDG home per instance (backend/muse.ts): links into the user's ~/.config — the CLI's own config
@@ -54,6 +66,11 @@ export const EXCLUDED: readonly Rule[] = [
   { rule: "fleet.pid, fleet.lock (+ its reclaim/handoff/tmp files)", kind: "runtime", match: rel => rel === "fleet.pid" || rel === "fleet.lock" || rel.startsWith("fleet.lock.") },
   { rule: ".update.lock, .service.lock (+ reclaim markers)", kind: "runtime", match: rel => /^\.(update|service)\.lock(\.reclaim)?$/.test(rel) },
   { rule: "tunnel.lease, web.token, view.token", kind: "runtime", match: exactly("tunnel.lease", "web.token", "view.token") },
+  // Keep Linux revocations and connection generations across Go back.
+  { rule: "runtime-linux-machines.json", kind: "user-state", match: linuxMachines },
+  { rule: "runtime-linux-dispatch/", kind: "user-state", match: linuxDispatch },
+  // Rewinding a consumer sequence can replay acknowledged events or reuse a spent cursor.
+  { rule: "assistant-inbox/", kind: "user-state", match: isAssistantInboxState },
   { rule: LOCAL_PANE_LAYOUT_FLOOR, kind: "user-state", match: exactly(LOCAL_PANE_LAYOUT_FLOOR) },
   { rule: ".state-lease.sqlite (+ -journal)", kind: "lease", match: exactly(".state-lease.sqlite", ".state-lease.sqlite-journal") },
   { rule: ".hub-owner.sqlite (+ -journal)", kind: "lease", match: exactly(...HUB_OWNER_LEASE_FILES) },
@@ -114,6 +131,7 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("delivery-outbox.db", "pre-commit", "delivery outbox (opened at start)"),
   home("profiles.db", "pre-commit", "web profiles (opened at start)"),
   home("reply-buttons.db", "pre-commit", "reply buttons (opened at start)"),
+  home("prompts.db", "pre-commit", "durable prompts (opened at start)"),
   home("instances", "pre-commit", "instance state at start (instances/<name>/…)"),
   home("tmux", "pre-commit", "private tmux server"),
   home("tmux-migration.json", "pre-commit", "tmux migration"),
@@ -137,7 +155,15 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("cache-codex-rollouts.json", "pre-commit", "cache service's codex rollout metadata; unknown entries are skipped (cache-service)", { olderBuildRebuilds: true }),
   home("usage-last-good.json", "pre-commit", "usage last-good rows; another version or shape is ignored (usage-api loadLastGood)", { olderBuildRebuilds: true }),
   // ── Ordinary operation (post-commit) ──
-  home("workspaces", "post-commit", "agent launch (the agents' working directories)"),
+  home("host-monitoring-suggestion-dismissed", "post-commit", "Settings decision on the host monitoring suggestion"),
+  home("workspaces", "post-commit", "agent launch and legacy agent-secret migration"),
+  // Trial starts skip migration, and the Fleet and CLI refuse store writes until the update commits.
+  home("agent-secrets", "post-commit", "encrypted agent records, metadata and notices (agent-secret-store), including migration"),
+  home("secret-migrations", "post-commit", "one-time legacy workspace import receipts"),
+  home("secret-keys", "post-commit", "agent secrets key (via agent-secret-store)"),
+  home("sub-topics", "post-commit", "sub-topic start, outside git (src/sub-topic-controller.ts: the child's own folder)"),
+  home("sub-topic-notes.json", "post-commit", "sub-topic close: a parent's held notes (src/sub-topic-controller.ts)"),
+  home("sub-topic-proposals.json", "post-commit", "propose_sub_topic: an agent's open proposals (src/sub-topic-controller.ts)"),
   home("credential-profiles", "post-commit", "agent launch (the CLIs' homes, each profile's .claude.json)"),
   home("cx", "post-commit", "codex backend at agent launch"),
   home("instances/*/muse-xdg", "post-commit", "muse backend at agent launch (its isolated XDG home: links into ~/.config)"),
@@ -156,9 +182,12 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("bin", "post-commit", "cloudflared install"),
   home(".env", "post-commit", "quickstart settings"),
   home("classicBot.yaml", "post-commit", "ClassicBot"),
+  home("codex-host-selection.json", "post-commit", "confirmed host Codex launcher selection"),
   home("credential-vault", "post-commit", "credential vault"),
   // S-338: in the snapshot like .env and credential-vault, so a rollback restores the secrets and recorded tool lists
   // together with the fleet.yaml mcp_servers they belong to.
+  home("runtime-linux-dispatch", "post-commit", "paired Linux dispatch receipts and unresolved turns"),
+  home("runtime-linux-machines.json", "post-commit", "paired Linux machine identities and revocations, independent of Windows v1"),
   home("connectors", "post-commit", "AgEnD connectors: the gateway secret file and recorded tool lists (connector-secrets, connector-tools); in the snapshot scope, not EXCLUDED"),
   home("delivery-audit", "post-commit", "delivery audit"),
   home("forged-envelope-reports.json", "post-commit", "envelope reports"),
@@ -166,10 +195,13 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("hub-classic-private.json", "post-commit", "Hub ClassicBot sharing"),
   home("hub-contact-windows.json", "post-commit", "Hub contact windows"),
   home("hub-policy-reminded.json", "post-commit", "Hub sharing-policy reminders already sent (M-4097 P3)"),
+  home("assistant-inbox", "post-commit", "personal assistant reply notifications"),
+  home("muse-door-tokens.json", "post-commit", "Muse door owner tokens (muse-door-tokens)"),
   home("pending-owner-notices.json", "post-commit", "owner notices"),
   home("skipped-skills.json", "post-commit", "skill sync"),
   home("web-app-icon", "post-commit", "web settings"),
   home("web-authority.json", "post-commit", "web sign-in"),
+  home("web-authorization-cards.json", "post-commit", "web sign-in"),
   home("web-authorizations.json", "post-commit", "web sign-in"),
   home("web-devices.json", "post-commit", "web sign-in"),
   home("web-host-authorized", "post-commit", "web host"),
@@ -181,11 +213,13 @@ export const WRITER_INVENTORY: readonly Writer[] = [
   home("web-scene-assets", "post-commit", "web Test Room scenes' private asset libraries (#4915)"),
   home("web-owner-css", "post-commit", "web theme"),
   home("web-pins.json", "post-commit", "web pins"),
+  home("web-remote-access.json", "post-commit", "web remote access and per-admin TOTP (web-remote-access)"),
   home("web-sessions.json", "post-commit", "web sessions"),
   home("web-seen-users.json", "post-commit", "web chat mention names (M-3827)"),
   home("web-themes", "post-commit", "web themes"),
   home("web-themes.json", "post-commit", "web themes"),
   home("needs-you-message.json", "post-commit", "Needs-you hub"),
+  home("needs-you-replies.json", "post-commit", "Needs-you reply receipts"),
   home("agy-statusline.sh", "post-commit", "antigravity backend at agent launch"),
   home("shared", "post-commit", "web office packs (web-office-pack-read; its stateDir is the home)"),
   home("signin-launch", "post-commit", "web sign-in links — via web-signin-link's join over the home it is passed (cli.ts passes DATA_DIR)"),

@@ -20,6 +20,8 @@ import { sectionPath } from "/assets/app-route.js";
 import { backendLabel } from "/assets/instance-nav.js";
 import {AgentRuntimeSettings} from "./agent-runtime-settings.js";
 import { AgentConnectorsRow } from "./agent-connectors-row.js";
+import { SoulReminderField, soulReminderSuggested } from "./agent-soul-reminder.js";   // M-4553: a new module
+import { isGeneralForm, reportsToChoices, rt } from "./reports-to-field.js";   // M-4329: a new module (never a stale named import)
 import { AgentSecrets, sx } from "./agent-secrets.js";
 import "./settings-strings.js";
 import "./settings-default-model-strings.js";   // its words, wherever a picker of this file is used (#2072: Fleet's create dialog too)
@@ -34,9 +36,10 @@ import {
   ACCESS_MODES, AGENT_MODES, CH_TYPES, DASHBOARD_CHOICES, DASHBOARD_FEATURES, HANG_TIMEOUT_DEFAULT_MINUTES, LOG_LEVELS, TOOL_PROGRESS, TOOL_SETS,
   VISIBILITY_MODES, accessConfirmations, agentForm, agentPatch, backendOptions, changedFields, channelId, channelsOf,
   chLabel, dashboardDefault, hasOwn, impactOf, newConnectionImpact, nonNegative, nonNegativeInteger, positive, replyGuardSupported, sameValue, visibilityDefault,
-  classicWebEchoEffective, toolSetDefault, worstImpact,
+  classicWebEchoEffective, shortName, toolSetDefault, worstImpact,
 } from "./settings-model.js";
 import { ModelRefresh, useRefreshableModels, mw } from "./model-picker.js";
+import { ExecutionModeFields, adaptersOf, effectiveMode } from "./adapter-mode.js";
 import "./settings-codex-copy.js";   // M-2446: the Speed field's words (a retained old settings-strings lacks them)
 import { AccountSelect } from "./accounts-view.js";   // #3212: the Account field (a new module: never a stale named import)
 import { capsOf } from "./cli-caps.js";
@@ -156,7 +159,8 @@ export function EffortField({ m, id = "ag-effort" }) {
     setBusy(false); setRev((x) => x + 1);
     if (ctx.reloadLive) await ctx.reloadLive();
   };
-  const options = [{ value: "", label: ew("modelDefault"), disabled: !!effort }, ...levels.map((l) => ({ value: l, label: l })),
+  // M-4466: none set, and the running CLI reports its level: "Default (high)" (the account's saved setting, not the model's).
+  const options = [{ value: "", label: !effort && !unsavedModel && typeof state.observed === "string" && state.observed ? ew("modelDefaultNow", state.observed) : ew("modelDefault"), disabled: !!effort }, ...levels.map((l) => ({ value: l, label: l })),
     ...(effort && !levels.includes(effort) ? [{ value: effort, label: ew("notOffered", effort), disabled: true }] : [])];
   return html`<div class="field"><${Label} text=${ew("label")} schema=${EFFORT_SCHEMA} field="instance.effort" htmlFor=${id} tip=${ew("tip")} />
     <select key=${`${effort || ""}:${rev}`} id=${id} value=${effort || ""} disabled=${busy || unsavedModel} aria-busy=${busy ? "true" : undefined} onChange=${pick}>
@@ -389,8 +393,13 @@ export function useAgentForm({ name, inst, ctx }) {
   const acctBackend = f.backend || defaults.backend || "claude-code";
   const ownAccount = (inst.backend_options && inst.backend_options[acctBackend] && inst.backend_options[acctBackend].credential_profile) || "";
   const [acct, setAcct] = state("account", ownAccount);
+  // #3731: the modes the chosen backend can run. Until the host's list is read, what the agent has now stays as it is (a
+  // staged change never turns an ACP agent back to the terminal because a list was slow).
+  const backendRows = useBackendRows();
+  const adapters = backendRows ? adaptersOf(backendRows, f.backend) : (f.cli_adapter === "acp" ? ["tmux", "acp"] : ["tmux"]);
+  const mode = effectiveMode(f.cli_adapter, adapters);
   const pending = () => {
-    const patch = agentPatch({ ...f, status_emojis: emojis.value }, inst, defaults, visibilityBaseline, emojis.baseline);
+    const patch = agentPatch({ ...f, cli_adapter: mode, status_emojis: emojis.value }, inst, defaults, visibilityBaseline, emojis.baseline);
     if (inst.runtime === "windows" || acct === ownAccount) return patch;
     const opts = { ...(patch.backend_options || {}) };
     opts[acctBackend] = { ...(opts[acctBackend] || {}), credential_profile: acct || null };
@@ -399,6 +408,7 @@ export function useAgentForm({ name, inst, ctx }) {
   const stage = (done) => {
     if (!ready) return;
     const patch = pending();
+    // A mode change restarts the agent (a terminal appears or goes): the Save asks (stageAgent adds the question), once, for every way in.
     if (Object.keys(patch).length) ctx.stageAgent(name, inst, patch);
     if (done) done();
   };
@@ -410,7 +420,7 @@ export function useAgentForm({ name, inst, ctx }) {
   const inheritedBackend = !inst.backend && f.backend === (defaults.backend || "claude-code");
   const L = (text, field, id, tip) => html`<${Label} text=${text} schema=${schema} field=${field} htmlFor=${id} tip=${tip} />`;
   return { name, inst, ctx, fleet, schema, defaults, f, setF, set, setInherit, emojis, setEmojis, ids, kiroUi, errors, generalError, failoverWarn, ready,
-    acctBackend, acct, setAcct, pending, stage, shown, dh, inh, inheritedBackend, L };
+    acctBackend, acct, setAcct, adapters, mode, pending, stage, shown, dh, inh, inheritedBackend, L };
 }
 
 /** The agent dialog's categories, in order (the Details & settings page lists the same ones, with Overview before them). */
@@ -426,7 +436,7 @@ const Info = ({ children }) => html`<p class="s-info"><span aria-hidden="true">�
  * do and each with its ⓘ). `m`: useAgentForm's result. `onDelete`: the page's "Delete agent…" (the dialog has none).
  */
 export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
-  const { f, set, setInherit, schema, defaults, inst, name, ctx, errors, shown, inh, L: originalLabel, ids, kiroUi, acct, acctBackend, setAcct, inheritedBackend, generalError, failoverWarn, setF, emojis, setEmojis } = m;
+  const { f, set, setInherit, schema, defaults, inst, name, ctx, errors, shown, inh, L: originalLabel, ids, kiroUi, acct, acctBackend, setAcct, adapters, inheritedBackend, generalError, failoverWarn, setF, emojis, setEmojis } = m;
   const fieldId = key => key == null ? key : `${idPrefix}${key}`;
   const L = (text, field, key, tip) => originalLabel(text, field, fieldId(key), tip);
   const windows = inst.runtime === "windows";
@@ -447,6 +457,8 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
       <${AgentTemplateTools} idPrefix=${idPrefix} name=${name} m=${m} /></${Card}>`}</div>`;
   if (cat === "runtime") return html`<div class="ap-grid">
     <${Card} title=${pt("cardRuntime")}>
+      ${windows ? null : html`<${ExecutionModeFields} id=${fieldId("ag-mode")} adapters=${adapters} mode=${f.cli_adapter} skip=${f.skipPermissions}
+        onMode=${set("cli_adapter")} onSkip=${set("skipPermissions")} impact=${html`<${Impact} schema=${schema} field="instance.cli_adapter" />`} />`}
       <${AgentRuntimeSettings} idPrefix=${idPrefix} name=${name} inst=${{ ...inst, backend: f.backend }} inherited=${inheritedBackend ? html`<${Inherited} ...${inh("backend", f.backend, "#g-be", "backend")} />` : null} disabled=${Object.keys(m.pending()).length > 0 || ctx.staged?.size > 0} onChanged=${() => { ctx.reload(); if (m.onChanged) m.onChanged(); }} />
       ${!windows && capsOf(acctBackend)?.namedAccounts ? html`<${AccountSelect} id=${fieldId("ag-account")} backend=${acctBackend} value=${acct} onChange=${setAcct} />` : null}
     </${Card}>
@@ -496,6 +508,8 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
         <${Override} inherit=${f.inherit.lightweight} onInherit=${setInherit("lightweight")} inherited=${inh("lightweight", defaults.lightweight ?? false, null)}>
           <label class="check"><input aria-label=${tn("lightweight")} type="checkbox" disabled=${f.inherit.lightweight} checked=${shown("lightweight", f.lightweight, defaults.lightweight ?? false)}
             onChange=${(e) => set("lightweight")(e.target.checked)} /><span>${pt("checkEnable")}</span></label></${Override}></div>
+      ${windows ? null : html`<${SoulReminderField} f=${f} set=${set} backend=${f.backend || defaults.backend || "claude-code"} idPrefix=${idPrefix}
+        suggested=${soulReminderSuggested(ctx.fleet, name, isGeneralForm(name, f.general_topic, inst))} />`}
     </div>${windows ? null : html`<${AgentConnectorsRow} fleet=${ctx.fleet} inst=${inst} f=${f} set=${set} live=${ctx.live && ctx.live[name]} idPrefix=${idPrefix} />`}</${Card}>
     ${/* M-4302: the agent's secrets — their own reads and writes, not this form's. */ ""}
     ${windows || inst.machine_id ? null : html`<${Card} title=${sx("title")} span=${true}><${AgentSecrets} name=${name} /></${Card}>`}</div>`;
@@ -540,6 +554,7 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
       <div class="field">${L(pt("lbl_boardCards"), "instance.board_cards_at_once", "ag-cards", pt("tip_boardCards"))}
         <input id=${fieldId("ag-cards")} type="number" min="1" step="1" class=${errors.cards ? "invalid" : ""} value=${f.board_cards_at_once} onInput=${(e) => set("board_cards_at_once")(e.target.value)} />
         ${errors.cards ? html`<p class="feedback error" role="alert">${pt(errors.cards)}</p>` : null}</div></${Card}>
+    ${windows ? null : html`<${ReportsToCard} m=${m} id=${fieldId("ag-reports-to")} label=${L} />`}
     <${Card} title=${pt("cardDashboard")} span=${true}>
       <fieldset class="field dash-perms"><legend>${L(tn("dashboardAccess"), "instance.dashboard")}</legend>
         <p class="note">${tn("dashboardAccessHint")}</p>
@@ -556,6 +571,26 @@ export function AgentFields({ m, cat, onDelete, idPrefix = "" }) {
   </div>`;
 }
 AgentFields.paneIds = true;
+
+/**
+ * M-4329: the org chart's "Reports to" (`reports_to`, #5058): any other agent of this fleet that is not already under
+ * this one, or nobody. General is always a root, so its picker is off with a note; ticking the General box clears the
+ * parent in the same save (agentPatch). A saved parent this fleet no longer has stays shown, so saving changes nothing.
+ */
+export function ReportsToCard({ m, id, label: L }) {
+  const { f, set, ctx, name, inst } = m;
+  const instances = (ctx.fleet && ctx.fleet.instances) || {};
+  const general = isGeneralForm(name, f.general_topic, inst);
+  const value = general ? "" : f.reports_to || "";
+  const choices = reportsToChoices(instances, name);
+  const options = [{ value: "", label: rt("none") },
+    ...(value && !choices.includes(value) ? [{ value, label: rt("unknown", value) }] : []),
+    ...choices.map((n) => ({ value: n, label: shortName(n, instances[n] || {}) }))];
+  return html`<${Card} title=${rt("card")}>
+    <div class="field">${L(rt("label"), "instance.reports_to", "ag-reports-to", rt("tip"))}
+      <${Select} id=${id} value=${value} disabled=${general} onChange=${set("reports_to")} options=${options} />
+      ${general ? html`<p class="note">${rt("generalNote")}</p>` : null}</div></${Card}>`;
+}
 
 export function AgentDialog({ name, inst, ctx, onClose }) {
   const m = useAgentForm({ name, inst, ctx });

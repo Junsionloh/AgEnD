@@ -465,9 +465,11 @@
     }
     (existing || []).forEach(add);
     (incoming || []).forEach(add);
-    // Within one boot the id is the order; across boots (a restart) the time is.
+    // Within one boot the id is the order; across boots (a restart) the time is. M-4428 PR3 (Prism on #5179): a compaction
+    // line told late names the row it stands before (`before`, an earlier id of its boot) and is placed right before it.
+    function place(m) { return typeof m.before === "number" && m.before > 0 && m.before < m.id ? m.before - 0.5 : m.id; }
     out.sort(function (a, b) {
-      if ((a.boot || "") === (b.boot || "")) return a.id - b.id;
+      if ((a.boot || "") === (b.boot || "")) return place(a) - place(b) || a.id - b.id;
       var ta = String(a.ts || ""), tb = String(b.ts || "");
       return ta < tb ? -1 : ta > tb ? 1 : 0;
     });
@@ -487,7 +489,10 @@
     return DELIVERY_RANK[next] > DELIVERY_RANK[prev] ? next : prev;
   }
 
-  /** The list after a delivery report for `messageId`: the same list when nothing moved, else a copy. */
+  /**
+   * The message after a delivery report: the same object when nothing moved, else a copy. Besides the tick, a report may say
+   * `sentAt` (when a message that waited was handed to the agent) and `steer` (how an interjection went).
+   */
   function deliveryMessage(had, update) {
     var retry = update.retry, old = had.retry;
     if (retry && typeof retry.owner === "string" && Number.isSafeInteger(retry.attempt) && retry.attempt >= 0) {
@@ -502,7 +507,11 @@
     }
     if (had.retry && update.messageId && update.messageId !== had.messageId) return had;
     var next = nextDeliveryState(had.delivery, update.delivery);
-    return next === had.delivery ? had : Object.assign({}, had, { delivery: next });
+    var patch = {};
+    if (next !== had.delivery) patch.delivery = next;
+    if (typeof update.sentAt === "string" && update.sentAt && !had.sentAt) patch.sentAt = update.sentAt;
+    if (typeof update.steer === "string" && update.steer && had.steer !== update.steer) patch.steer = update.steer;
+    return Object.keys(patch).length ? Object.assign({}, had, patch) : had;
   }
   function applyDelivery(list, messageId, delivery, update) {
     var msgs = list || [];
@@ -600,6 +609,9 @@
   function composerKey(ev, opts) {
     if (!ev || ev.key !== "Enter" || ev.isComposing || ev.keyCode === 229) return "none";
     if (opts && opts.touch) return "newline";
+    // AGEND-279: a composer that interjects (`opts.steer`) takes Ctrl+Enter (⌘+Enter on a Mac) as "steer"; its owner decides what that does
+    // (an agent that is working takes the message into its turn, an idle one just sends). Any other composer keeps it as it was.
+    if (opts && opts.steer && (ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey) return "steer";
     if (ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return "newline";
     return "send";
   }

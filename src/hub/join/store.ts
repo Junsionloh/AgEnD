@@ -34,7 +34,7 @@ export type JoinRecord = Omit<z.infer<typeof schema>, "binding" | "delivery" | "
   binding: JoinBinding; delivery: DeliveryBinding | null; receipt: DeliveryReceipt | null;
 };
 export class CompanyJoinRecords {
-  constructor(readonly db: Database.Database, private readonly now: () => number) {}
+  constructor(readonly db: Database.Database, private readonly now: () => number, private readonly sessionCurrent = (_record: JoinRecord) => true) {}
   get(id: string): JoinRecord {
     validated(uuid, id);
     const row = this.db.prepare("SELECT body FROM hub_company_join_requests WHERE id=?").get(id) as { body: string } | undefined;
@@ -61,10 +61,19 @@ export class CompanyJoinRecords {
   }
   insert(record: JoinRecord): void {
     if (!this.db.inTransaction) throw new HubProtocolError("uncertain");
-    this.db.prepare("DELETE FROM hub_company_join_requests WHERE retain_until<=?").run(this.now());
-    const count = (this.db.prepare("SELECT COUNT(*) n FROM hub_company_join_requests").get() as { n: number }).n;
+    const now = this.now(), total = () => (this.db.prepare("SELECT COUNT(*) n FROM hub_company_join_requests").get() as { n: number }).n;
+    this.db.prepare("DELETE FROM hub_company_join_requests WHERE retain_until<=?").run(now);
+    let count = total();
+    // S-394: only when the cap would refuse, make room from requests nobody took up — no person bound, nothing issued — whose
+    // ten-minute outer deadline has passed, oldest first. Unauthenticated push (and cancel) rows otherwise held the table for
+    // the audit days and refused real redemptions. Without cap pressure they stay readable as before; a bound row never goes.
+    if (count >= 1024) {
+      this.db.prepare(`DELETE FROM hub_company_join_requests WHERE id IN (SELECT id FROM hub_company_join_requests
+        WHERE person IS NULL AND json_extract(body,'$.issuedHash') IS NULL AND outer_deadline<=? ORDER BY outer_deadline, rowid LIMIT ?)`).run(now, count - 1023);
+      count = total();
+    }
     if (count >= 1024) throw new HubProtocolError("backpressure");
-    const pending = (this.db.prepare("SELECT COUNT(*) n FROM hub_company_join_requests WHERE stage='pending' AND outer_deadline>?").get(this.now()) as { n: number }).n;
+    const pending = (this.db.prepare("SELECT COUNT(*) n FROM hub_company_join_requests WHERE stage='pending' AND outer_deadline>?").get(now) as { n: number }).n;
     if (pending >= 256) throw new HubProtocolError("backpressure");
     this.db.prepare("INSERT INTO hub_company_join_requests VALUES(?,?,?,?,?,?)").run(record.binding.requestId, null, record.stage,
       record.outerDeadline, record.retainUntil, canonicalArguments(record));
@@ -73,13 +82,16 @@ export class CompanyJoinRecords {
   reservations(owner: { realm: string; objectId: string }, except?: string): number {
     const rows = this.db.prepare("SELECT id FROM hub_company_join_requests WHERE person=? AND stage='identity-approved' AND outer_deadline>?")
       .all(personKeyString(owner), this.now()) as { id: string }[];
-    return rows.filter(row => { const r = this.get(row.id); return row.id !== except && !r.invitationId && r.redeemDeadline !== null && r.redeemDeadline > this.now(); }).length;
+    return rows.filter(row => { const r = this.get(row.id); return row.id !== except && !r.invitationId && r.redeemDeadline !== null && r.redeemDeadline > this.now() && this.sessionCurrent(r); }).length;
   }
   /** Retained automatic/manual admissions share the global headroom until their original ten-minute deadline. */
   retained(code = false): number {
     const rows = this.db.prepare("SELECT id FROM hub_company_join_requests WHERE (json_extract(body,'$.enrolmentCodeId') IS NOT NULL)=? AND person IS NOT NULL AND outer_deadline>? AND (stage='identity-approved' OR json_extract(body,'$.issuedHash') IS NOT NULL)")
       .all(Number(code), this.now()) as { id: string }[];
-    return rows.length;
+    return rows.filter(({ id }) => {
+      const record = this.get(id);
+      return record.issuedHash !== null || record.redeemDeadline !== null && record.redeemDeadline > this.now() && this.sessionCurrent(record);
+    }).length;
   }
   bindingDigest(binding: JoinBinding): string { return sha256(canonicalArguments(validateJoinBinding(binding))); }
 }

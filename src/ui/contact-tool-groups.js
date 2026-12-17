@@ -13,7 +13,7 @@ export const TOOL_GROUPS = Object.freeze([
   { id: "fleet", tools: ["get_fleet_status", "get_fleet_config", "validate_config", "get_effort", "list_models", "kiro_engine_status",
     "update_instance_config", "update_fleet_defaults", "migrate_kiro_instance", "reconcile_kiro_instance", "get_web_settings", "set_web_settings", "propose_contact_change", "contact_state", "propose_update"] },
   { id: "agents", tools: ["create_instance", "delete_instance", "replace_instance", "start_instance", "stop_instance", "restart_instance",
-    "pause_instance", "wake_instance", "create_team", "update_team", "delete_team"] },
+    "pause_instance", "wake_instance", "create_team", "update_team", "delete_team", "propose_sub_topic"] },
   { id: "usage", tools: ["get_usage", "get_usage_report", "get_cache_report", "get_instance_logs"] },
   { id: "schedules", tools: ["create_schedule", "list_schedules", "update_schedule", "delete_schedule"] },
   { id: "tasks", tools: ["task", "post_decision", "list_decisions", "update_decision"] },
@@ -23,7 +23,7 @@ export const TOOL_GROUPS = Object.freeze([
     "office_set_style", "office_pack_check", "office_pack_list", "office_pack_upload", "office_pack_delete", "office_pack_restore",
     "scene_actions", "scene_act"] },
   { id: "repos", tools: ["checkout_repo", "release_repo", "deploy_template", "teardown_deployment", "list_deployments"] },
-  { id: "hub", tools: ["hub_room_list", "hub_room_post", "hub_room_members", "hub_room_history", "hub_people_search", "hub_policy", "hub_offer_policy", "hub_set_intro"] },
+  { id: "hub", tools: ["hub_owner_note", "hub_room_list", "hub_room_post", "hub_room_members", "hub_room_history", "hub_people_search", "hub_policy", "hub_offer_policy", "hub_set_intro"] },
 ].map((g) => Object.freeze({ id: g.id, tools: Object.freeze(g.tools) })));
 
 const GROUP_OF = new Map(TOOL_GROUPS.flatMap((g) => g.tools.map((tool) => [tool, g.id])));

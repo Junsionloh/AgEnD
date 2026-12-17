@@ -49,7 +49,10 @@ describe("one fleet UI across runtimes",()=>{
     expect(roster.textContent).toContain("Master");expect(roster.textContent).toContain("linux-agent");expect(roster.textContent).toContain("Windows");
     expect(roster.querySelector(`a[href="/ui/chat/${nativeName}"]`)).not.toBeNull();
     const nativeLink=roster.querySelector(`a[href="/ui/chat/${nativeName}"]`);
-    expect(nativeLink.textContent).not.toContain(nativeName);expect(nativeLink.querySelector(".inst-alt")?.textContent).toBe("Codex");
+    expect(nativeLink.querySelector(".inst-name")?.textContent).toBe("Master");
+    expect(nativeLink.querySelector(".inst-alt")?.textContent).toBe("Codex");
+    expect(nativeLink.getAttribute("title")).toContain(nativeName);
+    expect(nativeLink.textContent).not.toContain(nativeId);
     expect(p.root.querySelector(".old-native-list, .windows-agent-nav")).toBeNull();
   });
   it("uses shared history, message rendering and the shared send endpoint for Windows",async()=>{
@@ -165,8 +168,9 @@ describe("one fleet UI across runtimes",()=>{
     p.root.querySelectorAll('[role="menuitem"]').find((button:any)=>/Delete/i.test(button.textContent)).click();await settle();
     const input=p.root.querySelector("dialog input");input.value=`delete ${nativeName}`;fire(input,"input");await settle();
     p.root.querySelector("dialog .btn-danger").click();await settle(6);
-    expect(sent.find(item=>item.path===`/ui/instances/${nativeName}`&&item.method==="DELETE")).toBeTruthy();
-    expect(sent.some(item=>item.path===`/ui/instances/${nativeName}/delete`)).toBe(false);
+    expect(sent.find(item=>item.path===`/ui/instances/${nativeName}/delete`)).toMatchObject({
+      method:"POST",body:{confirm:`delete ${nativeName}`},
+    });
   });
   it("stages supported native metadata through the same settings editor",async()=>{
     const stageAgent=vi.fn();const inst={runtime:"windows",native_agent_id:nativeId,backend:"codex",display_name:"Master",working_directory:"C:\\Workspace",native_sandbox:"read-only",model:"",description:"",systemPrompt:"",tags:[]};

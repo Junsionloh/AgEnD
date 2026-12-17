@@ -72,6 +72,10 @@ function keepsNativeMenu(e, doc) {
  *   canReply() → boolean (false: no Reply — a page that cannot send); t(key).
  *   M-3271 (optional — the Fleet chat's, for an admin; the Hub passes none): pin(row) pins or unpins it; pinned(row) → boolean
  *   (Unpin, not Pin); canPin(row) → boolean (false: no item — a status line, a page that may not pin).
+ *   M-4350 PR 2 (optional — the Fleet chat's): subTopic(row) opens the sub-topic form from that message; canSubTopic(row)
+ *   → boolean (true: offered); subTopicLabel, its words (the Fleet's strings, so this shared module has none of its own).
+ *   M-4522 (optional — a Hub chat's): withdraw(row) takes back that question of mine; canWithdraw(row) → boolean (true: it
+ *   still waits for an answer); withdrawLabel, its words (or a function giving them when the menu opens).
  * Returns a function that removes everything (and closes an open menu).
  */
 export function installMessageActions(list, deps) {
@@ -101,10 +105,15 @@ export function installMessageActions(list, deps) {
     closeMenu();
     const items = [];
     if (deps.canReply?.(row) !== false) items.push(["reply", deps.t("chat.reply"), () => deps.reply(row)]);
+    // M-4522 (optional — a Hub chat's): take back this question of mine while it still waits; withdrawLabel, its words.
+    if (typeof deps.withdraw === "function" && deps.canWithdraw?.(row) === true)
+      items.push(["withdraw", typeof deps.withdrawLabel === "function" ? deps.withdrawLabel(row) : deps.withdrawLabel, () => deps.withdraw(row)]);
     if (typeof deps.pin === "function" && deps.canPin?.(row) !== false) {
       const on = deps.pinned?.(row) === true;
       items.push([on ? "unpin" : "pin", deps.t(on ? "chat.unpin" : "chat.pin"), () => deps.pin(row)]);
     }
+    // M-4350 PR 2 (optional — the Fleet chat's, for an admin; the Hub passes none): branch into a sub-topic from here.
+    if (typeof deps.subTopic === "function" && deps.canSubTopic?.(row) === true) items.push(["subTopic", deps.subTopicLabel, () => deps.subTopic(row)]);
     // M-3127: a Hub room's messages take a reaction (deps.react: the thread's quick picker under that message); the Fleet passes none.
     if (typeof deps.react === "function" && deps.canReact?.(row) !== false) items.push(["react", deps.reactLabel || "React", () => deps.react(row)]);
     items.push(["copyText", deps.t("chat.copyText"), async () => { const ok = await deps.copyText(String(row.click?.label ?? row.text ?? "")); deps.notice(deps.t(ok ? "chat.copied" : "chat.copyFailed"), ok); }]);

@@ -204,6 +204,10 @@ export function guestStatus(status: unknown, scope: ReadonlySet<string>): { inst
     if (typeof i.last_reply_channel === "string") out.last_reply = i.last_reply_channel;
     // #2855: the web commands a guest may run on it (its palette) — the table's "anyone" cells, worked out by the fleet.
     if (Array.isArray(i.guest_commands)) out.commands = i.guest_commands;
+    // M-4327: whether it has a terminal (its View) and usage — only those two booleans, so a trusted guest's View never
+    // opens a terminal a Windows agent does not have. Nothing else of its runtime or capabilities.
+    const caps = i.capabilities && typeof i.capabilities === "object" ? i.capabilities as Record<string, unknown> : null;
+    if (caps && typeof caps.terminal === "boolean") out.capabilities = { terminal: caps.terminal, ...(typeof caps.usage === "boolean" ? { usage: caps.usage } : {}) };
     instances.push(out);
   }
   return { instances };
@@ -227,8 +231,9 @@ export function guestSeesMessage(m: WebChatMessage, guest: GuestRequest, scope: 
  * guest may see the message it quotes — otherwise just that it replies to an earlier message (`hidden`).
  */
 export function guestMessage(m: WebChatMessage, guest: GuestRequest, scope?: ReadonlySet<string>): Record<string, unknown> {
-  const { from, previews: _previews, channel: _channel, messageId, anchor, delivery, seenSeq: _seen, replyTo, retry, ...rest } = m;
+  const { from, previews: _previews, channel: _channel, messageId, anchor, delivery, seenSeq: _seen, replyTo, retry, subTopic, ...rest } = m;
   void _channel; void _seen;
+  const { path: _privatePath, ...publicTopic } = subTopic ?? {};
   const mine = from === accountOf(guest.owner);
   // #2085 review: a click's `text` is what the agent was given — the button's value too, which the platform never
   // shows. A guest gets the label, as the channel showed it.
@@ -239,7 +244,7 @@ export function guestMessage(m: WebChatMessage, guest: GuestRequest, scope?: Rea
   // A guest's input or private-room echo must not turn arbitrary ids into cache lookups.
   const mentionNames = !mine && m.channel === true && guest.mentionNames
     ? messageMentionNames(rest.click ? rest.click.label : rest.text, q => guest.mentionNames!(m.instance, q)) : undefined;
-  return { ...rest, ...click, ...quote, ...(mentionNames ? { mentionNames } : {}), ...(mine ? { mine: true, ...(retry ? { retry } : {}) } : {}), ...(mine && messageId ? { messageId } : {}), ...(mine && anchor ? { anchor } : {}), ...(mine && delivery ? { delivery } : {}) };
+  return { ...rest, ...(subTopic ? { subTopic: publicTopic } : {}), ...click, ...quote, ...(mentionNames ? { mentionNames } : {}), ...(mine ? { mine: true, ...(retry ? { retry } : {}) } : {}), ...(mine && messageId ? { messageId } : {}), ...(mine && anchor ? { anchor } : {}), ...(mine && delivery ? { delivery } : {}) };
 }
 const visibleList = (rows: readonly WebChatMessage[], guest: GuestRequest, scope: ReadonlySet<string>) =>
   rows.filter((m) => guestSeesMessage(m, guest, scope)).map((m) => guestMessage(m, guest, scope));
@@ -283,6 +288,10 @@ export function guestFrameData(event: string, data: unknown, scope: ReadonlySet<
 /** The ticks a guest is caught up with: its own messages' only. */
 export function guestDeliveries(history: WebChatHistory, guest: GuestRequest, scope: ReadonlySet<string>, since?: number | null): Array<{ instance: string; messageId: string; delivery: WebDeliveryState }> {
   return history.deliveries(since).filter((t) => scope.has(t.instance) && history.findByMessageId(t.instance, t.messageId)?.from === accountOf(guest.owner));
+}
+/** M-4381: a guest's deliveries as a stream (re)connect sends them: its own, the most recently moved, within the budget. */
+export function guestRecentDeliveries(history: WebChatHistory, guest: GuestRequest, scope: ReadonlySet<string>): ReturnType<WebChatHistory["recentDeliveries"]> {
+  return history.recentDeliveries(undefined, (instance, m) => scope.has(instance) && m.from === accountOf(guest.owner));
 }
 /** The ended (or open-poll) buttons a guest is caught up with: on replies it may see. */
 export function guestButtonStates(history: WebChatHistory, guest: GuestRequest, scope: ReadonlySet<string>, since?: number | null): Array<{ instance: string; buttons: WebChatButtons }> {

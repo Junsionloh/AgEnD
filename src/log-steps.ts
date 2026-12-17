@@ -17,7 +17,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { LINE_MAX_BYTES, LONG_HEAD_BYTES, boundaryBefore, openTranscript, type LongLine } from "./transcript-jsonl.js";
 import { redactSecrets, shellProgramName, type ToolProgressLevel } from "./tool-progress.js";
 
-export type StepKind = "user" | "assistant" | "thinking" | "tool" | "error" | "turn_end" | "state";
+export type StepKind = "user" | "assistant" | "thinking" | "tool" | "error" | "turn_end" | "state" | "permission";
 /** What a tool call does, for its icon and words on the page. */
 export type StepCat = "read" | "edit" | "search" | "run" | "web" | "mcp" | "agent" | "plan" | "message" | "other";
 export type StepStatus = "running" | "done" | "failed" | "interrupted";
@@ -50,12 +50,24 @@ export interface LogStep {
   /** Characters cut from `body` (0 or absent: nothing), or the bytes of a result too long to read (`bodyBytes`). */
   bodyCut?: number;
   bodyBytes?: number;
-  /** state: what happened ("compacted"); error: a status code. */
+  /** state: what happened ("compacted"); error: a status code; permission: the chosen option's name once answered ("cancelled" when the turn was). */
   note?: string;
+  /** tool (#3731, `cli_adapter: acp`): the CLI asked to run it and AgEnD's policy allowed it (`skipPermissions`), not a person. */
+  auto?: boolean;
   /** AGEND-181: what ties this step to a row of the chat ledger (see StepAnchor). Only user steps and `reply` calls carry one. */
   anchor?: StepAnchor;
+  /**
+   * assistant (`cli_adapter: acp`): this text went to the chat as a bubble (AgEnD sent the turn's closing text as the reply,
+   * the agent having used no `reply` tool). The bubble is the text's place; the chat's activity block does not repeat it.
+   */
+  sent?: true;
   modelSwitch?: ModelSwitch;
   servedModel?: string;
+  /**
+   * permission: the choices the CLI offered (#3731, `cli_adapter: acp`). The page offers Allow (the `allow_once` one) and
+   * Deny (`reject_once`), never an `*_always` choice; the step's `id` is the request id the answer names.
+   */
+  options?: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" }[];
   /**
    * M-3541: a subagent the call started in the background (Claude Code's `async_launched` result). The call itself is
    * done; the subagent's own running/done is the chat's Subagents row, so the page says "started in the background".
@@ -115,6 +127,12 @@ const ASSIGN_SECRET = new RegExp(`(^|[^A-Za-z0-9_.-])(${NAME})(\\s*[=:]\\s*)${VA
  * when it looks like a key — 16+ key characters with a letter and a digit — so prose after the word stays.
  */
 const POSITIONAL_SECRET = new RegExp(`(^|[^A-Za-z0-9_.-])(${NAME})([ \\t]+)([A-Za-z0-9/+=_.-]{16,})(?![A-Za-z0-9/+=_.-])`, "gim");
+/**
+ * The MySQL / MariaDB clients' password glued to `-p` (`mysql -u root -pS3cret shop`): no name, no `=`, so no rule above sees it. Only
+ * after one of those commands, only lowercase `-p` followed by a value (`-P3306` is the port; a bare `-p` asks for the password), so
+ * `mkdir -p`, `ssh -p 8080` and `-pthread` are left alone.
+ */
+const MYSQL_PASSWORD = /(\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mariadb|mariadb-dump|mariadb-admin)\b[^\n|;&]*?\s)-p(?=[^\s-])\S+/g;
 /** A value that is not a secret whatever its name says: a number (max_tokens: 100), a boolean, null. */
 const PLAIN = /^(?:-?\d+(?:\.\d+)?|true|false|null|none|\[REDACTED\])$/i;
 /**
@@ -144,7 +162,8 @@ export function maskSecrets(text: string): string {
     .replace(JSON_SECRET, (m, a: string, v: string, b: string) => (PLAIN.test(v) ? m : `${a}[REDACTED]${b}`))
     .replace(FLAG_SECRET, (m, k: string, sep: string, d?: string, sq?: string, esc?: string, bare?: string) => masked(m, `${k}${sep}`, d, sq, esc, bare))
     .replace(ASSIGN_SECRET, (m, pre: string, k: string, sep: string, d?: string, sq?: string, esc?: string, bare?: string) => masked(m, `${pre}${k}${sep}`, d, sq, esc, bare))
-    .replace(POSITIONAL_SECRET, (m, pre: string, k: string, sep: string, v: string) => (/[A-Za-z]/.test(v) && /\d/.test(v) ? `${pre}${k}${sep}[REDACTED]` : m)))
+    .replace(POSITIONAL_SECRET, (m, pre: string, k: string, sep: string, v: string) => (/[A-Za-z]/.test(v) && /\d/.test(v) ? `${pre}${k}${sep}[REDACTED]` : m))
+    .replace(MYSQL_PASSWORD, "$1-p[REDACTED]"))
     .replace(OPAQUE, (m) => (looksOpaque(m) ? "[REDACTED]" : m));
 }
 
@@ -1155,3 +1174,6 @@ export function chatStep(step: LogStep, level: Exclude<ToolProgressLevel, "off">
   }
   return { ...rest, ...(keep ? { subject: keep } : {}) };
 }
+
+/** The masking and bounding every step's strings go through, for a producer that is not a transcript parser (#3731). */
+export { subjectOf as stepSubject, inputOf as stepInput, bodyOf as stepBody };

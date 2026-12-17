@@ -1,3 +1,4 @@
+import { promptReason } from "../src/prompts/reasons.js";
 /**
  * M-3770 slice 1.5 (design #4480 §3.1): the update card in General's chat — one per fleet, following the fleet's card
  * (S-234's UpdateOfferCard): posted with Update when idle / Tonight / Not now when an offer newly qualifies; a fleet
@@ -100,6 +101,22 @@ const press = (f: any, g: any, action: string, userId = "1") => {
 };
 
 describe("M-3770 1.5: the update card in General's chat", () => {
+  it("M-4476 expires an old Update now button without asking or reposting", async () => {
+    setLocale("en");
+    const f = await fleet();
+    try {
+      const g = await general(f);
+      offer(f, "2.4.4-beta.17");
+      await vi.waitFor(() => expect(g.alerts).toHaveLength(1));
+      f.fm.runningAgendVersion.mockReturnValue("2.4.4-beta.19");
+      expect(await press(f, g, "now").run).toBe(true);
+      expect(g.retired.at(-1)).toMatch(/expired/i);
+      await f.fm.syncUpdateChatCard();
+      expect(g.alerts).toHaveLength(1);
+      expect(f.fm.updateOfferView()).toBeNull();
+    } finally { await f.stop(); }
+  });
+
   it("posts once when an offer qualifies: the two sentences, Update when idle / Tonight / Not now; never twice, never web-only", async () => {
     setLocale("en");
     const f = await fleet();
@@ -480,6 +497,28 @@ describe("M-3967: the chat card's Update now, the wait's buttons, and /update sh
     return { ack, run: f.fm.handleUpdateNowCallback({ callbackData: id, userId, username: userId === "1" ? "Example owner" : "someone", chatId: "-100", threadId: "7", messageId: `m${g.alerts.length}`, ack }, "tg", g.adapter) };
   };
 
+  it("M-4476 rejects a stale confirmation, cached web start and pinned idle launch", async () => {
+    setLocale("en");
+    const f = await fleet();
+    try {
+      const g = await general(f);
+      offer(f);
+      await vi.waitFor(() => expect(g.alerts).toHaveLength(1));
+      expect(await press(f, g, "now").run).toBe(true);
+      await vi.waitFor(() => expect(g.alerts).toHaveLength(2));
+      f.fm.runningAgendVersion.mockReturnValue("2.3.5-beta.3");
+      expect(await nowPress(f, g, "go").run).toBe(true);
+      expect(g.retired.at(-1)).toMatch(/expired/i);
+      expect(f.fm.webUpdate.updateState().offer).toBeNull();
+      vi.spyOn(f.fm, "refreshUpdateOffer").mockResolvedValue(undefined); // Keep the cached target for the launch check.
+      expect(await f.fm.startWebUpdate("admin", () => true)).toMatchObject({ ok: false, status: 409 });
+      const control = { current: () => true, claim: vi.fn(() => true) };
+      expect(await f.fm.launchHubUpdate({ id: "old", version: "2.3.5-beta.2" }, control)).toBe(false);
+      expect(control.claim).not.toHaveBeenCalled();
+      expect(f.fm.launchInstalledUpdate).not.toHaveBeenCalled();
+    } finally { await f.stop(); }
+  });
+
   it("S-277: one working agent — the question says '1 agent is working (…). It stops …' (singular)", async () => {
     setLocale("en");
     const f = await fleet();
@@ -520,7 +559,7 @@ describe("M-3967: the chat card's Update now, the wait's buttons, and /update sh
       // Through the fleet's callback dispatch, as a platform press arrives.
       const keepId = g.alerts.at(-1).choices.find((c: any) => c.id.endsWith(":keep")).id as string;
       await f.fm.dispatchAdapterCallback({ callbackData: keepId, userId: "1", username: "Example owner", chatId: "-100", threadId: "7", messageId: "m2", ack: vi.fn() }, "tg", g.adapter);
-      expect(g.retired.at(-1)).toBe("Not updated. The update card stays as it was.");
+      expect(g.retired.at(-1)).toBe("The update offer is still open.");
       expect(web).not.toHaveBeenCalled();
       await vi.waitFor(() => expect(g.alerts).toHaveLength(3));                          // the card, with its buttons again
       expect(g.alerts[2].choices.map((c: any) => c.label)).toEqual(["Update now", "Update when idle", "Tonight", "Not now"]);
@@ -559,17 +598,17 @@ describe("M-3967: the chat card's Update now, the wait's buttons, and /update sh
       for (const userId of ["1", "9"]) {
         const again = click(userId);
         expect(await again.run).toBe(true);
-        expect(again.ack).toHaveBeenCalledWith("Updating to 2.3.5-beta.3…");
+        expect(again.ack).toHaveBeenCalledWith(promptReason(userId === "1" ? "busy" : "unknown"));
       }
       expect(g.retired).toHaveLength(before);                                              // the message is not edited (never "expired")
       expect(web).toHaveBeenCalledTimes(1);                                                // nothing else started
       release({ ok: true });
       expect(await first.run).toBe(true);
       expect(g.retired.slice(before)).toEqual([]);                                         // the outcome says the same: no second edit
-      // After it is answered, a late press is the ordinary expired one.
+      // The settled prompt is no longer busy. This rig stubs the card edit.
       const late = click("1");
       expect(await late.run).toBe(true);
-      expect(late.ack).toHaveBeenCalledWith(expect.stringMatching(/expired/));
+      expect(late.ack).toHaveBeenCalledWith(promptReason("unknown"));
     } finally { await f.stop(); }
   });
 
@@ -788,7 +827,7 @@ describe("M-4000: a Discord slash /update's card takes its presses", () => {
       // The first card's button is spent; the second card's is accepted.
       const old = press("when-idle");
       expect(await old.run).toBe(true);
-      expect(old.ack).toHaveBeenCalledWith(expect.stringContaining("expired"));
+      expect(old.ack).toHaveBeenCalledWith(promptReason("unknown"));
       const ack = vi.fn();
       const id = second.choices.find((c: any) => c.id.endsWith(":when-idle")).id as string;
       expect(await f.fm.handleUpdateCardCallback({ callbackData: id, userId: "1", username: "Example owner", chatId: GUILD, threadId: "800000000000000009", messageId: "reply2", ack }, "discord-main", f.fm.adapters.get("discord-main"))).toBe(true);

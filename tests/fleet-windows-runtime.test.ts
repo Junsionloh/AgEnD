@@ -22,6 +22,7 @@ import { deliveryContentDigest } from "../src/delivery-outbox.js";
 import type { RequestContextCallLease } from "../src/request-context-call.js";
 import { SettingsExecution } from "../src/settings-transaction.js";
 import { authorizeExplicitInstanceRemoval } from "../src/instance-removal.js";
+import yaml from "js-yaml";
 
 const roots:string[]=[],outboxes:DeliveryOutbox[]=[];
 const id="12345678-1234-4321-abcd-123456789012", thread="12345678-1234-4321-abcd-123456789013";
@@ -172,6 +173,29 @@ describe("Fleet Windows runtime adapter",()=>{
     f.runtime.remove(name,()=>true);
     expect(f.fleet.teams).toEqual({shared:{members:["linux"],description:"Keep"}});expect(f.removed).toHaveBeenCalledWith(name,expect.objectContaining({runtime:"windows"}));
   });
+  it.each([false,true])("deletes a Windows manager through FleetManager and clears its surviving report in the same save (save failure=%s)",async fails=>{
+    // #5051 review: FleetManager validates the candidate fleet.yaml before it commits, so a dangling parent refused the deletion.
+    const f=fixture(), {name}=await f.create(), root=mkdtempSync(join(tmpdir(),"agend-native-reporting-"));roots.push(root);
+    const path=join(root,"fleet.yaml");
+    writeFileSync(path,yaml.dump({defaults:{},instances:{[name]:f.fleet.instances[name],report:{working_directory:root,reports_to:name}}}));
+    const fm=new FleetManager(root) as any;fm.loadConfig(path);
+    const runtime=new FleetWindowsRuntime({owner:{dataDir:f.home},fleet:()=>fm.fleetConfig,save:()=>fm.saveFleetConfig(),history:f.history,emit:()=>{}} as any,{store:f.store,bridge:f.bridge});
+    fm.fleetWindowsRuntime=runtime;
+    const save=vi.spyOn(fm,"saveFleetConfig");
+    if(fails)save.mockImplementationOnce(()=>{throw Error("failed to write");});
+    const remove=fm.removeInstance(name,authorizeExplicitInstanceRemoval("delete-instance-tool"));
+    const written=()=>yaml.load(readFileSync(path,"utf8")) as any;
+    if(fails){
+      await expect(remove).rejects.toThrow("failed to write");
+      expect(fm.fleetConfig.instances.report.reports_to).toBe(name);expect(fm.fleetConfig.instances[name]).toBeDefined();
+      expect(written().instances.report.reports_to).toBe(name);
+    }else{
+      await remove;
+      expect(fm.fleetConfig.instances[name]).toBeUndefined();expect(fm.fleetConfig.instances.report).not.toHaveProperty("reports_to");
+      expect(written().instances).toEqual({report:{working_directory:root}});
+    }
+    expect(save).toHaveBeenCalledOnce();
+  });
   it("waits for terminal provider evidence for durable work and preserves failed/unknown outcomes",async()=>{
     const f=fixture(), {name}=await f.create(), beforeStart=vi.fn();
     const pending=f.runtime.execute(name,{requestId:id,content:"delegated work",meta:{from_instance:"linux"}},{beforeStart});
@@ -190,7 +214,9 @@ describe("Fleet native routing and durable lane",()=>{
     fm.nativeInstanceRuntime=()=>native;
     fm.lifecycle=new Proxy({},{get(){throw Error("Linux lifecycle must not be accessed for a Windows instance");}});
     Object.defineProperty(fm,"daemons",{value:new Map()});fm.scheduleDeliveryOutboxPump=vi.fn();fm.logger={warn:vi.fn(),debug:vi.fn()};
-    const outbox={contactAuthorizations:{origin:vi.fn(()=>undefined),operationTicket:vi.fn(()=>undefined)},begin:vi.fn(()=>"begun"),complete:vi.fn(),retryBeforeBegin:vi.fn(),admit:vi.fn()};fm.deliveryOutbox=outbox;
+    const outbox={contactAuthorizations:{origin:vi.fn(()=>undefined),operationTicket:vi.fn(()=>undefined)},begin:vi.fn(()=>"begun"),complete:vi.fn(),retryBeforeBegin:vi.fn(),admit:vi.fn(),
+      // S-406: admission and its origin step in one transaction (DeliveryOutbox.admitWith); here, admit then the step.
+      admitWith:vi.fn((input:unknown,then:(a:unknown)=>void)=>{const a=outbox.admit(input);then(a);return a;})};fm.deliveryOutbox=outbox;
     return {fm,native,outbox};
   }
   it("routes start/stop/wake/restart/status/delivery to the adapter before touching tmux lifecycle",async()=>{

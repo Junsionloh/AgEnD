@@ -8,13 +8,14 @@ import {hp} from "./hub-personal-agent-strings.js";
 // - with @所有 Agent in the text, a line above says how many answer now and how many after they come back;
 // - under the box, always: messages with no @agent are seen only by the people in the room;
 // - `/` is plain text here (no slash commands); a refusal is worded where the Fleet chat words "Not sent: …".
-import { html, useEffect, useState, useRef } from "/assets/app-html.js";
+import { html, useEffect, useLayoutEffect, useMemo, useState, useRef } from "/assets/app-html.js";
 import { ComposerInput, touchScreen } from "/assets/chat-composer.js";
 import { register, t } from "/assets/app-i18n.js";
 import { Icon } from "/assets/ui-icons.js";
 import { hroom } from "./hub-room-strings.js";
 import { presenceDot } from "./hub-room-presence.js";
 import { pasteToAttach } from "./hub-attachments.js";
+import { holdSend, registerDraftSource } from "/assets/page-reload.js";
 
 const ONLINE = new Set(["online", "idle", "working"]);
 const agentsOf = (detail) => (detail?.members || []).filter((m) => m.kind === "agent" || m.kind === "later");
@@ -158,6 +159,12 @@ export function allBar(detail) {
 }
 
 const REFUSALS = { "all-mention-off": "errAllMention", "not-member": "errNotMember", archived: "errArchived" };
+// M-4399: Withdraw — my open question taken back (the Fleet chat's Stop, in a Hub chat).
+// M-4522 (Lumen #4, #16): it takes back the newest of my waiting questions, and says so; Esc only where there is a keyboard.
+register("hubWithdrawButton", { en: { label: "Withdraw", title: "Withdraw your latest question (Esc)", titleTouch: "Withdraw your latest question" },
+  "zh-TW": { label: "撤回", title: "撤回你最新的問題（Esc）", titleTouch: "撤回你最新的問題" } });
+// M-4523 (M-4431 item 5): a draft brought back by a reload, whose files could not come with it.
+register("hubDraftFiles", { en: { lost: "Attachments weren't kept. Attach them again." }, "zh-TW": { lost: "附件沒有保留，請重新附加。" } });
 // M-4217: a person's messages to agents go at 5 a minute (the box keeps the words; send again in a moment).
 register("hubRoomPace", {
   en: { agentsPaced: "Not sent: you can send agents up to 5 messages a minute. Wait a moment and send it again." },
@@ -181,6 +188,14 @@ export function refusalText(r) {
     : status >= 500 || code === "unavailable" ? "sendUnavailable" : "";
   return hroom("notSentBecause", why ? hroom(why) : hroom("sendRefused", code || String(status)));
 }
+/**
+ * M-4396: why a send was refused, for a sending bubble, which says "Not sent: {0}" itself: refusalText without its own
+ * "Not sent: " (the pacing refusal carries it too), so the bubble never says it twice.
+ */
+export function refusalReason(r) {
+  const text = refusalText(r), lead = hroom("notSentBecause", "");
+  return lead && text.startsWith(lead) ? text.slice(lead.length) : text;
+}
 /** M-4027: a new post's idempotency key (the Hub takes a UUID). */
 export function newPostKey() {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
@@ -203,27 +218,278 @@ export function retryable(r) {
  * the files waiting, drawn first in the box (where the 1:1 chat puts its PendingFiles). Neither given: no Attach.
  * M-4169: `waiting` — the room's read is out: the box in its full shape, held (no words of the room's, nothing sent).
  * M-4170: a read still out after SLOW_READ_MS (not one that failed: `readFailed`) says so in the held box ("Loading…").
+ * M-4399: `withdraw` ({ onClick, busy }) — one of my questions is open (the caller gives none while files are waiting or
+ * uploading: the box is then about to send them): with nothing in the box, Send is Withdraw (as the
+ * Fleet chat's Send is Stop while its agent works), and Esc withdraws, only then (M-4431: never over a draft) and
+ * unless a dialog or menu that Esc closes is open.
  */
 const SLOW_READ_MS = 1000;
-export function RoomComposer({ store, detail, reply = null, onReply = () => {}, closed = false, waiting = false, readFailed = false, blockedNote = null, inputRef, insertRef, editRef = null, attach = null, pending = null, canSendEmpty = false }) {
-  const [value, setValue] = useState(""), [msg, setMsg] = useState(null), [busy, setBusy] = useState(false), [pick, setPick] = useState(0);
+/**
+ * M-4394: what was typed in each room and ask chat — its text, the bound mentions, the message it replies to, and the key
+ * of a send whose outcome is unknown (retry) — kept for the page's life, as the Fleet chat keeps its drafts
+ * (chat-store.js). Keyed by the caller (`draftKey`: the sign-in and the room), so a draft is only ever its own room's;
+ * a successful send empties it; a session boundary drops them all.
+ * #5146 review: each pending send has a version (invalidated by an edit) and the page an epoch (it moves when
+ * the drafts are dropped): a send that is refused after its composer is gone puts its draft back only when nothing newer
+ * was typed for that room since the send emptied it, and only in the session it was sent from.
+ */
+const hubDrafts = new Map(), draftVersions = new Map();
+let draftEpoch = 0;
+const draftSig = (d) => (d && (d.text || d.reply || d.filesLost) ? JSON.stringify([d.text || "", (d.bindings || []).map((b) => [b.id, b.name, b.start]), d.reply ?? null, d.retry ?? null, !!d.filesLost]) : "");
+/**
+ * M-4523 (M-4431 item 5): the files kept with each room's draft (hub-room-thread.js's outbox reports how many, by the same
+ * key). A reload can't carry a file: the draft it carries says its files were left behind (`filesLost`), and the box says so.
+ */
+const draftFiles = new Map();
+export function noteHubDraftFiles(key, n) {
+  if (!key) return;
+  if (n > 0) draftFiles.set(key, n); else draftFiles.delete(key);
+  draftMarksChanged();
+}
+/**
+ * M-4523 (M-4431 item 12): which rooms hold a draft (words, a reply, or files) — the chat list's 「草稿」. Its subscribers
+ * hear only when a room starts or stops holding one, never on each key typed.
+ */
+const draftMarkSubs = new Set();
+let draftMarkSig = "";
+/** Something to send: words (not only spaces), a reply, or files — never a bare "files were left behind" (Neon on #5287). */
+const holdsDraft = (d, files) => !!((d?.text || "").trim() || d?.reply || files > 0);
+/** `force`: a draft changed from outside its box (a refusal or a reload put words back): the rows read it again. */
+/**
+ * Carbon on #5287: the rooms whose box is on screen now (a split view shows two) — their rows show no mark (the box
+ * shows the draft), and typing there never redraws the list. Counted per key: a room shown in two panes is one.
+ */
+const shownDrafts = new Map();
+export function showingHubDraft(key) {
+  if (!key) return () => {};
+  shownDrafts.set(key, (shownDrafts.get(key) || 0) + 1); draftMarksChanged(true);
+  return () => { const n = (shownDrafts.get(key) || 0) - 1; if (n > 0) shownDrafts.set(key, n); else shownDrafts.delete(key); draftMarksChanged(true); };
+}
+function draftMarksChanged(force = false) {
+  const sig = [...new Set([...hubDrafts.keys(), ...draftFiles.keys()])].filter((k) => !shownDrafts.has(k) && holdsDraft(hubDrafts.get(k), draftFiles.get(k) || 0)).sort().join("\u0000");
+  if (sig === draftMarkSig && !force) return;
+  draftMarkSig = sig;
+  for (const fn of [...draftMarkSubs]) { try { fn(); } catch { /* one list's failure stops no other */ } }
+}
+export function watchHubDraftMarks(fn) { draftMarkSubs.add(fn); return () => draftMarkSubs.delete(fn); }
+/**
+ * A room's draft as the chat list shows it (`roomId` under the page's sign-in now), or null: { text, files }. A room
+ * (`room`) or an older Hub's one-to-one question (`ask`, Carbon on #5287); none while its box is on screen.
+ */
+export function hubRoomDraft(roomId) {
+  if (!hubSession || !roomId) return null;
+  for (const kind of ["room", "ask"]) {
+    const key = `${kind}\n${hubSession}\n${roomId}`, d = hubDrafts.get(key), files = draftFiles.get(key) || 0;
+    if (shownDrafts.has(key)) return null;
+    if (holdsDraft(d, files)) return { text: String(d?.text || ""), files };
+  }
+  return null;
+}
+export function hubDraft(key) { return key ? hubDrafts.get(key) || null : null; }
+// M-4461: only an in-flight send needs a slot. Never reuse a token after deleting its room's entry.
+let nextDraftVersion = 0;
+export function hubDraftVersion(key) {
+  const version = ++nextDraftVersion;
+  if (key) draftVersions.set(key, version);
+  return version;
+}
+export function finishHubDraftSend(key, version) {
+  if (draftVersions.get(key) === version) draftVersions.delete(key);
+}
+export function hubDraftEpoch() { return draftEpoch; }
+/** A session boundary (signed out, another account, a session reset): every draft goes, and older sends are fenced. */
+export function forgetHubDrafts() { hubDrafts.clear(); draftVersions.clear(); draftFiles.clear(); draftEpoch++; draftMarksChanged(); }
+export function keepHubDraft(key, draft) {
+  if (!key) return;
+  const next = draftSig(draft);
+  if (next === draftSig(hubDrafts.get(key))) return;                  // the same as kept: no new version
+  if (next) hubDrafts.set(key, draft); else hubDrafts.delete(key);
+  draftVersions.delete(key);
+  draftMarksChanged();
+}
+// M-4381 PR2: a reload keeps the rooms' unsent text, and a quiet one waits while there is any. #5160: only for the same
+// person, and never a credential in storage. A draft's key here is `<kind>\n<login>\n<CSRF>\n<id>` (panel-hub.js
+// signedInAs: the in-memory fence of one sign-in, unchanged); what is carried is `<kind>\n<id>` for the login alone —
+// no CSRF — and it comes back under the key of that login's session now (setHubDraftSession). Another login: dropped.
+let hubSession = null, hubSessionKnown = null, knownNow = () => {};
+hubSessionKnown = new Promise((r) => { knownNow = r; });
+/**
+ * #5160 (leader): the Hub's session changed in this page (`login\nCSRF` before and now, null for none). Every draft goes
+ * as before (forgetHubDrafts: in-flight sends stay fenced), but the old login's are parked in memory — without the
+ * CSRF — and come back under the new key when that same login is signed in next; another login, never.
+ */
+let parked = null;   // { login, drafts: [[kind, id, draft]] }
+// A reload hands over the entire source at once and consumes the storage slot. Keep only recent
+// write IDs for duplicate pageshow events, never a second copy of every draft or its session key.
+const restoredHub = new Set();
+const MAX_RESTORED_WRITES = 64;
+export function hubDraftsSessionChanged(was, next) {
+  if (was) {
+    const login = was.split("\n")[0], drafts = [];
+    // Prism on #5287: a draft whose only content is the unseen files note is parked too (until it is seen).
+    for (const [k, d] of hubDrafts) { const p = k.split("\n"); if (p.length >= 4 && `${p[1]}\n${p[2]}` === was && d && ((d.text || "").trim() || d.filesLost) && !draftFiles.has(k)) drafts.push([p[0], p.slice(3).join("\n"), d]); }
+    // M-4523 (Neon on #5287): a draft with files is parked too, saying its files were left behind (as a reload's is).
+    for (const k of draftFiles.keys()) { const p = k.split("\n"); if (p.length >= 4 && `${p[1]}\n${p[2]}` === was) drafts.push([p[0], p.slice(3).join("\n"), { ...(hubDrafts.get(k) || { text: "", bindings: [] }), filesLost: true }]); }
+    parked = drafts.length ? { login, drafts } : parked && parked.login === login ? parked : null;
+    forgetHubDrafts();
+  }
+  if (next) {
+    const login = next.split("\n")[0];
+    if (parked && parked.login === login) for (const [kind, id, d] of parked.drafts) { const key = `${kind}\n${next}\n${id}`; if (!hubDraft(key)) keepHubDraft(key, d); }
+    parked = null;                                            // restored for that login, or another person's: never shown
+  }
+}
+/** panel-hub.js: who the Hub page is signed in as now (`login\nCSRF`, or null). */
+export function setHubDraftSession(signedIn) {
+  hubSession = signedIn || null;
+  if (hubSession) knownNow(hubSession.split("\n")[0]);
+}
+const carriedKey = (key) => { const p = key.split("\n"); return p.length >= 4 ? [p[0], p.slice(3).join("\n"), p[1]] : null; };
+registerDraftSource({
+  id: "hub",
+  who: async () => { const login = await hubSessionKnown; return login ? `hub-login:${login}` : null; },
+  // Signed out with drafts parked (#5163 review): they are the parked login's, kept for that login alone.
+  whoNow: () => (hubSession ? `hub-login:${hubSession.split("\n")[0]}` : parked ? `hub-login:${parked.login}` : null),
+  save: () => {
+    const out = {};
+    if (!hubSession && parked) for (const [kind, id, d] of parked.drafts) out[`${kind}\n${id}`] = d;   // no CSRF: none stored
+    else {
+      // Prism on #5287: …and a draft whose only content is the unseen files note, until it is seen.
+      for (const [k, d] of hubDrafts) { const c = carriedKey(k); if (c && d && ((d.text || "").trim() || d.filesLost)) out[`${c[0]}\n${c[1]}`] = d; }
+      // M-4523: a draft with files goes too, saying its files were left behind (a reload carries no file).
+      for (const k of draftFiles.keys()) { const c = carriedKey(k); if (c) out[`${c[0]}\n${c[1]}`] = { ...(hubDrafts.get(k) || { text: "", bindings: [] }), filesLost: true }; }
+    }
+    return Object.keys(out).length ? out : null;
+  },
+  restore: (kept, owner, from) => {
+    // One snapshot of the session: the owner is proved against it, and every key is built from it (#5160 review).
+    const snap = hubSession;
+    if (!snap || !kept || typeof kept !== "object" || owner !== `hub-login:${snap.split("\n")[0]}`) return;
+    if (from) {
+      if (restoredHub.has(from)) return;
+      restoredHub.add(from);
+      if (restoredHub.size > MAX_RESTORED_WRITES) restoredHub.delete(restoredHub.values().next().value);
+    }
+    for (const [k, d] of Object.entries(kept)) {
+      const at = k.indexOf("\n"); if (at < 0 || !d || typeof d.text !== "string") continue;
+      const key = `${k.slice(0, at)}\n${snap}\n${k.slice(at + 1)}`;
+      // #5163 review: never over something typed since — the kept text goes below it (unless it is that very text, or
+      // was put back here already), and a box already on screen gets it through its watcher, as a refused send does.
+      const have = hubDraft(key);
+      if (have && have.text === d.text && (!d.filesLost || have.filesLost)) continue;
+      const next = !have || !(have.text || "").trim() ? d
+        : have.text === d.text ? { ...have, filesLost: true }
+        : { ...have, text: `${have.text}\n\n${d.text}`, ...(d.filesLost ? { filesLost: true } : {}) };
+      keepHubDraft(key, next);
+      for (const fn of [...(draftWatchers.get(key) || [])]) { try { fn(next); } catch { /* one box's failure stops no other */ } }
+    }
+    draftMarksChanged(true);   // M-4523 (Neon on #5287): a row already marked shows the words put back
+  },
+  // Parked drafts count only while signed out — what `save` keeps then (signed in, they're back in hubDrafts or dropped).
+  unsent: () => ({ text: [...hubDrafts.values()].some((d) => d && (d.text || "").trim()) || (!hubSession && !!parked?.drafts.length), files: false }),
+});
+/**
+ * A refused send's draft back, unless the room's draft moved since the send emptied it (`since`) or the session ended
+ * (`epoch`). #5146 review: the box shown for that room now (this composer, or the one of the room opened again before the
+ * answer came) gets it too — the same fence decides both.
+ */
+const draftWatchers = new Map();
+export function watchHubDraft(key, fn) {
+  if (!key) return () => {};
+  const set = draftWatchers.get(key) || new Set(); set.add(fn); draftWatchers.set(key, set);
+  return () => { set.delete(fn); if (!set.size) draftWatchers.delete(key); };
+}
+/**
+ * M-4396: a failed send put back in its room's box (the sending bubble's Put back): its words before what is typed there
+ * now (each mention moved with them), its reply when none is started, and its post key while nothing else was typed.
+ */
+export function putBackHubDraft(key, put) {
+  if (!key || !put) return false;
+  const cur = hubDraft(key) || { text: "", bindings: [] };
+  const lead = put.text ? (cur.text ? `${put.text}\n` : put.text) : "";
+  const draft = {
+    text: lead + (cur.text || ""),
+    bindings: [...(put.bindings || []).map((b) => ({ ...b })), ...(cur.bindings || []).map((b) => ({ ...b, start: b.start + lead.length }))],
+    reply: cur.reply || put.reply || null,
+    retry: cur.text ? null : (put.retry || null),
+  };
+  keepHubDraft(key, draft);
+  for (const fn of [...(draftWatchers.get(key) || [])]) { try { fn(draft); } catch { /* one box's failure stops no other */ } }
+  draftMarksChanged(true);
+  return true;
+}
+/**
+ * M-4398: a room's draft moved to its own window (hub-popout.js, once that window said it has it): emptied here, and the
+ * box shown for the room now empties with it — its words, mentions and the message it replied to.
+ */
+export function clearHubDraft(key) {
+  if (!key) return false;
+  keepHubDraft(key, null);
+  const empty = { text: "", bindings: [], reply: null, retry: null, cleared: true };
+  for (const fn of [...(draftWatchers.get(key) || [])]) { try { fn(empty); } catch { /* one box's failure stops no other */ } }
+  draftMarksChanged(true);
+  return true;
+}
+export function restoreHubDraft(key, draft, since, epoch) {
+  if (!key || epoch !== draftEpoch || !since || draftVersions.get(key) !== since) return false;
+  keepHubDraft(key, draft);
+  for (const fn of [...(draftWatchers.get(key) || [])]) { try { fn(draft); } catch { /* one box's failure stops no other */ } }
+  draftMarksChanged(true);
+  return true;
+}
+export function RoomComposer({ hidden = false, pane = null, bubbleRef = null, draftKey = "", store, detail, reply = null, onReply = () => {}, closed = false, waiting = false, readFailed = false, blockedNote = null, inputRef, insertRef, editRef = null, attach = null, pending = null, canSendEmpty = false, withdraw = null }) {
+  const saved = useMemo(() => hubDraft(draftKey), [draftKey]);
+  const [value, setValue] = useState(() => saved?.text || ""), [msg, setMsg] = useState(null), [busy, setBusy] = useState(false), [pick, setPick] = useState(0);
   // M-3533: the mentions put in the box for a member, where they were put; each edit moves or retires them by its own
   // range (editRange: the selection when it began, the caret after), never by guessing from the text.
-  const bindings = useRef([]), edit = useRef({ input: null, key: null, ime: null, composing: false });
+  // M-4523: this draft's files were left behind by a reload — said under the box until files are attached again or it is sent.
+  const [filesLost, setFilesLost] = useState(() => !!saved?.filesLost);
+  useEffect(() => { if (canSendEmpty) setFilesLost(false); }, [canSendEmpty]);
+  // …and once it has been seen: leaving the room drops it from the draft (Neon on #5287: never a note that can't go).
+  // Carbon on #5287: seen only where it was drawn — not behind the office, a closed room's banner, a paused share or a
+  // box still held for the room's read (which may yet close it).
+  const lostSeen = useRef(false);
+  if (!filesLost) lostSeen.current = false; else if (!hidden && !closed && !blockedNote && !waiting) lostSeen.current = true;
+  // The box on screen: its room's row in the list shows no 「草稿」 (the box shows it), a split view's second pane too.
+  useLayoutEffect(() => showingHubDraft(draftKey), [draftKey]);
+  useEffect(() => () => {
+    if (!lostSeen.current) return;
+    const d = hubDraft(draftKey);
+    if (d?.filesLost) { const { filesLost: _gone, ...rest } = d; keepHubDraft(draftKey, rest); }
+  }, [draftKey]);
+  const bindings = useRef(saved?.bindings ? saved.bindings.map((b) => ({ ...b })) : []), edit = useRef({ input: null, key: null, ime: null, composing: false });
+  // M-4394: back in a room — the message its draft replied to comes back with it (unless the page already set one).
+  useEffect(() => { if (saved?.reply && !reply) onReply(saved.reply); }, [draftKey]);
+  // #5146 review: a refused send's draft, put back while this box is the room's (restoreHubDraft decides; see there).
+  useLayoutEffect(() => watchHubDraft(draftKey, (d) => {
+    bindings.current = (d.bindings || []).map((b) => ({ ...b })); retryOf.current = d.retry || null;
+    setValue(d.text || ""); if (d.reply) onReply(d.reply); else if (d.cleared) onReply(null);
+    if (d.filesLost) setFilesLost(true); else if (d.cleared) setFilesLost(false);
+  }), [draftKey]);
+  // …and what is in the box now is the room's draft (the send empties the box at once, so a sent draft is gone). Kept as
+  // each change is drawn (a layout effect), not after the next paint: a room left within that frame keeps its last state.
+  useLayoutEffect(() => { keepHubDraft(draftKey, { text: value, bindings: bindings.current.map((b) => ({ ...b })), reply, retry: retryOf.current, ...(filesLost ? { filesLost: true } : {}) }); }, [draftKey, value, reply, filesLost]);
   const own = useRef(null), input = inputRef || own;
+  // M-4396: the room page's sending bubble says a refusal in these words and puts a failed send back through here.
+  if (bubbleRef) bubbleRef.current = { refusal: refusalReason, putBack: (put) => putBackHubDraft(draftKey, put),
+    // A send's room left before its refusal: that room's draft comes back, unless something newer was typed for it since.
+    restore: (key, draft, since, epoch) => restoreHubDraft(key, draft, since, epoch) };
   // M-4027: the key of a send whose outcome is unknown (no answer, busy, unavailable), with exactly what it sent. Retrying
   // that same draft sends the same key, so a post the Hub stored before its answer was lost is not stored twice; a changed
   // draft is a new post with a new key.
-  const retryOf = useRef(null);
+  // #5146 review: a draft brought back carries its send's key, so retrying the same words after a room switch is the same post.
+  const retryOf = useRef(saved?.retry || null);
   const [caret, setCaret] = useState(0);
   const at = mentionAt(value, caret), options = at ? mentionOptions(detail, at.query) : [];
   const palette = at && options.length ? options : null, chosen = palette ? palette[Math.min(pick, palette.length - 1)] : null;
   const room = detail?.room || {}, group = room.kind === "group";
   const short = useShortPlaceholder();
+  // M-4399: the button is Withdraw only with nothing in the box to send; Esc follows the button (M-4431).
+  const showsWithdraw = !!withdraw && !value.trim() && !canSendEmpty && !waiting;
   const [slow, setSlow] = useState(false);
   useEffect(() => { setSlow(false); if (!waiting) return undefined; const timer = setTimeout(() => setSlow(true), SLOW_READ_MS); return () => clearTimeout(timer); }, [waiting]);
   // M-3117: the Fleet chat's box takes the focus when its conversation opens (panel-chat.js Composer): a room's too.
-  useEffect(() => { if (!closed && !waiting) input.current?.focus(); }, [room.id || "", closed, waiting]);
+  useEffect(() => { if (!closed && !waiting && (!pane || pane.focused)) input.current?.focus(); }, [room.id || "", closed, waiting]);
   // 「在這裡 @ 它」 from the members panel or the office card: the mention goes into the box, after what is there, bound to
   // the member it was picked for (`bind`: { name, id }; see boundMentions).
   if (insertRef) insertRef.current = (text, bind = null) => {
@@ -263,20 +529,41 @@ export function RoomComposer({ store, detail, reply = null, onReply = () => {}, 
   const send = async () => {
     // M-3125: `canSendEmpty` — files are ready to go, so a post may be the files alone (the server takes it).
     const text = value.trim(); if ((!text && !canSendEmpty) || busy || closed || waiting) return;
-    setBusy(true); setMsg(null);
+    setBusy(true); setMsg(null); setFilesLost(false);
     // M-3951: the box empties at once, as the Fleet chat's does (the message is already drawn); a refusal puts it back
     // unless something new was typed meanwhile.
     const was = { value, bindings: bindings.current, reply };
     setValue(""); bindings.current = []; onReply(null);
+    // #5146 review: the room's draft is empty from this send on, at once (whether or not this composer is still here when
+    // the answer comes); `since`/`epoch`: what a refusal may put back, below.
+    keepHubDraft(draftKey, null);
+    const since = hubDraftVersion(draftKey), epoch = hubDraftEpoch();
     const mentions = boundMentions(was.value, detail, was.bindings), replyTo = was.reply ? was.reply.roomMessage : undefined;
     const draft = JSON.stringify([text, mentions, replyTo ?? null]);
     const idempotencyKey = retryOf.current?.draft === draft ? retryOf.current.key : newPostKey();
-    const r = await store.send(text, { mentions, ...(replyTo ? { replyTo } : {}), idempotencyKey });
+    // M-4396: what the room page needs to put this send back in the box (its words as typed, mentions, reply).
+    // M-4396 (Prism on #5159): a put-back post's key goes with the files it was posted with (the room page decides
+    // whether this send is that same post).
+    const retryFiles = retryOf.current?.draft === draft && typeof retryOf.current.files === "string" ? retryOf.current.files : undefined;
+    // M-4381 PR2 (#5160 review): the text is in no draft until this is answered — a reload waits for it. (A room page
+    // takes it into its outbox at once, which holds it from there.)
+    const sendHold = {};
+    holdSend(sendHold, true);
+    let r;
+    try { r = await store.send(text, { mentions, ...(replyTo ? { replyTo } : {}), idempotencyKey, source: was.value, bindings: was.bindings, reply: was.reply, draftKey, since, epoch, ...(retryFiles !== undefined ? { retryFiles } : {}) }); }
+    finally {
+      // Allow the synchronous refusal below to put the draft back before releasing its token.
+      queueMicrotask(() => { finishHubDraftSend(draftKey, since); holdSend(sendHold, false); });
+    }
     setBusy(false);
     // Prism #4676 (1): remember the key that was actually sent — the room page gives a key a new one when its files changed.
     retryOf.current = !r.ok && retryable(r) ? { draft, key: typeof r.sentKey === "string" ? r.sentKey : idempotencyKey } : null;
     if (!r.ok) {
-      if (!input.current?.value) { setValue(was.value); bindings.current = was.bindings; if (was.reply) onReply(was.reply); }
+      // The room's draft again — with this send's key — unless something newer was typed for the room since (here or in
+      // the room opened again), or the session it was sent from has ended. Then the box here, if it is still shown and empty.
+      // With no key (a caller that keeps no drafts) the box here, if it is still empty, as before.
+      if (draftKey) restoreHubDraft(draftKey, { text: was.value, bindings: was.bindings.map((b) => ({ ...b })), reply: was.reply, retry: retryOf.current }, since, epoch);
+      else if (!input.current?.value) { setValue(was.value); bindings.current = was.bindings; if (was.reply) onReply(was.reply); }
       setMsg({ text: refusalText(r), retry: retryable(r) });
     }
   };
@@ -288,6 +575,10 @@ export function RoomComposer({ store, detail, reply = null, onReply = () => {}, 
     if (palette && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setPick((i) => (i + (e.key === "ArrowDown" ? 1 : palette.length - 1)) % palette.length); return; }
     if (palette && (e.key === "Enter" || e.key === "Tab") && !e.isComposing) { e.preventDefault(); complete(chosen); return; }
     if (palette && e.key === "Escape") { e.preventDefault(); setCaret(-1); return; }
+    // M-4399: Esc withdraws my open question (the Fleet chat's Esc stops its reply) — not while something Esc closes is open.
+    // M-4431 (PR3): only while the button shows Withdraw — an empty box (nothing typed, nothing to send) — never over a draft.
+    if (e.key === "Escape" && showsWithdraw && !withdraw.busy && !closed && !e.defaultPrevented
+      && !document.querySelector("dialog[open], .menu-list, .pop")) { e.preventDefault(); withdraw.onClick(); return; }
     // Enter sends, Shift+Enter is a new line — the Fleet chat's own rule (and a phone's).
     if (globalThis.AgendChatRender?.composerKey(e, { touch: touchScreen() }) === "send") { e.preventDefault(); void send(); }
   };
@@ -316,11 +607,14 @@ export function RoomComposer({ store, detail, reply = null, onReply = () => {}, 
     ${group && value.includes(hroom("mentionAll")) ? html`<p class="note hub-room-allbar" role="status">${allBar(detail)}</p>` : null}
     ${reply ? html`<div class="reply-bar" data-trust="composer" role="status"><span class="reply-text">${reply.sender ? `${reply.sender} · ` : ""}${String(reply.text || "").slice(0, 80)}</span>
       <button type="button" class="icon-btn reply-cancel" title=${hroom("cancel")} aria-label=${hroom("cancel")} onClick=${() => { onReply(null); input.current?.focus(); }}><${Icon} name="close" size=${14} /></button></div>` : null}
-    <${ComposerInput} inputRef=${input} value=${value} attach=${attach} onPaste=${onPaste} held=${waiting} placeholder=${waiting ? (slow && !readFailed ? t("app.loading") : "") : room.assistant ? hroom("composerAssistant") : group ? (short ? hroom("composerShort") : hroom("composer", room.name || "")) : hroom("composerDirect", room.name || "")} onValue=${track} onKeyDown=${onKeyDown}
+    <${ComposerInput} ids=${pane?.secondary ? { msgIn: "hubSecondMsg", sendBtn: "hubSecondSend", attachBtn: "hubSecondAttach" } : undefined} inputRef=${input} value=${value} attach=${attach} onPaste=${onPaste} held=${waiting} placeholder=${waiting ? (slow && !readFailed ? t("app.loading") : "") : room.assistant ? hroom("composerAssistant") : group ? (short ? hroom("composerShort") : hroom("composer", room.name || "")) : hroom("composerDirect", room.name || "")} onValue=${track} onKeyDown=${onKeyDown}
       controls=${palette ? paletteId : undefined} expanded=${!!palette} activeDescendant=${chosen ? optId(chosen) : undefined}
       stop=${{ hidden: true, disabled: true, title: t("chat.stopReply"), label: t("chat.stopReply"), onClick: () => {} }}
-      send=${{ hidden: false, disabled: (!value.trim() && !canSendEmpty) || busy || waiting, label: t("chat.send"), onClick: () => { void send(); } }} />
+      send=${showsWithdraw
+        ? { hidden: false, stop: true, disabled: !!withdraw.busy, label: t("hubWithdrawButton.label"), title: t(touchScreen() ? "hubWithdrawButton.titleTouch" : "hubWithdrawButton.title"), onClick: () => withdraw.onClick() }
+        : { hidden: false, disabled: (!value.trim() && !canSendEmpty) || busy || waiting, label: t("chat.send"), onClick: () => { void send(); } }} />
   </div>
+  ${filesLost && !waiting ? html`<p class="note hub-draft-files-lost" role="status">${t("hubDraftFiles.lost")}</p>` : null}
   ${msg ? html`<p class="err" role="alert">${msg.text}${msg.retry ? html` <button type="button" class="btn btn-sm" onClick=${send}>${hroom("retrySend")}</button>` : null}</p>` : null}
   ${/* M-3311 (3): the Fleet chat's line under the box — Enter sends, Shift+Enter a new line — and a group room's @agent hint after it. */ ""}
   <div class=${`composer-row${group ? " hub-hints" : ""}`}><span class="hint hub-enter-hint">${t(touchScreen() ? "chat.nativeComposerHintTouch" : "chat.nativeComposerHint")}</span>${group ? html`<span class="hint hub-room-hint">${hroom("composerHint")}</span>` : null}</div>`;

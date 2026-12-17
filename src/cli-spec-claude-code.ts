@@ -1,11 +1,12 @@
 /** Claude Code (Anthropic). See cli-capability.ts for what each capability means. Built-ins only: part of the Runtime bundle. */
-import { notYetBuilt, yes, type CliSpec } from "./cli-capability.js";
+import { byDesign, notYetBuilt, yes, type CliSpec } from "./cli-capability.js";
 
 export const CLAUDE_CODE_SPEC = {
   id: "claude-code",
   host: {
-    install: yes({ binary: "claude", command: "curl -fsSL https://claude.ai/install.sh | bash" }),
-    update: yes({ binary: "claude", command: "curl -fsSL https://claude.ai/install.sh | bash -s {version}" }),
+    // Bash on an empty download exits successfully. Preserve a download failure in the installer's verdict.
+    install: yes({ binary: "claude", command: "bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash'" }),
+    update: yes({ binary: "claude", command: "bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash -s {version}'", nativeMigration: "install" }),
     chatLogin: yes({ aliases: ["claude"], mode: "paste-code" }),
     dashboardSignIn: yes({ named: true }),
     structuredSignIn: yes({ argv: ["claude", "auth", "login"], rank: 1, ends: "success-line", screen: "login-flow", answer: "code", named: true }),
@@ -15,8 +16,11 @@ export const CLAUDE_CODE_SPEC = {
     namedAccounts: yes({ env: "CLAUDE_CONFIG_DIR", home: "relocate-home", carry: "carries" }),
     signOut: yes({ binary: "claude", args: ["auth", "logout"] }),
     keepAlive: yes(),
+    /** M-4553 (#5301): its own compactions are recorded in a transcript AgEnD reads (the soul.md reminder follows them). */
+    transcriptCompactions: yes(),
     accountCard: yes({ rank: 0 }),
     usage: yes({ providerId: "claude", name: "Claude", rank: 0, profileRows: true, hostRows: true, pools: "single", windows: ["session", "weekly"] }),
+    idleSessionCheckpoint: byDesign("Claude Code checkpoints its session id from statusline.json and lifecycle transitions rather than idle polling."),
   },
   runtime: {
     provider: yes({

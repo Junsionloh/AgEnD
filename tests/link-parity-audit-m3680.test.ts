@@ -25,6 +25,8 @@ import { bindGatewayRequest } from "../src/web-request-context.js";
 
 /** Paths the sweep cannot settle by itself, or that stay off the link on purpose — each with why. */
 const NAMED: Record<string, string> = {
+  "/ui/permission": "#3731 ACP permission answer: a fleet admin's on the dashboard reached directly only (refused for a gateway request and a guest)",
+  "/ui/send-now": "#3731 ACP Send now: never over the public link (refused for a gateway request, as /ui/permission)",
   "/ui/scene-sessions/x/x": "#4567 Test Room: the person's own scenes on the dashboard reached directly only (never the public link; testRoomCaller refuses a gateway request)",
   "/ui/scene-sessions/x/close": "#4567 Test Room: the person's own scenes on the dashboard reached directly only (never the public link; testRoomCaller refuses a gateway request)",
   "/ui/scene-sessions": "#4567 Test Room: the person's own scenes on the dashboard reached directly only (never the public link; testRoomCaller refuses a gateway request)",
@@ -55,7 +57,6 @@ const NAMED: Record<string, string> = {
   "/ui/api/contact-authorizations${s ": "template with a query: GET /ui/api/contact-authorizations is routed (#4433)",
   "/ui/chat": "a page address (the shell)",
   "/ui/claude-credentials": "Claude credentials: this computer only, verified admin (credential_local_verified_required)",
-  "/ui/claude-credentials/setup-token": "Claude credentials: this computer only, verified admin (credential_local_verified_required)",
   "/ui/devices/x": "/ui/devices/<lookup|approve|deny|signout>: routed",
   "/ui/file": "a prefix (/ui/file/<id> is routed)",
   "/ui/hub/personal-agent": "the retired Personal agents pointer is served by the Hub listener, not a Fleet route",
@@ -95,6 +96,11 @@ describe("1. every route the dashboard calls is on the public link's list, or na
     const stale = Object.keys(NAMED).filter((p) => !paths.has(p) || routed(p));
     expect(stale, "a named path the dashboard no longer calls, or now routed: drop its name").toEqual([]);
   });
+  it("routes the dashboard's Chat and Settings delete methods", () => {
+    expect(isPublicWebRoute("POST", "/ui/instances/windows-abc/delete")).toBe(true);
+    expect(isPublicWebRoute("DELETE", "/api/settings/fleet/instances/windows-abc")).toBe(true);
+    expect(isPublicWebRoute("DELETE", "/ui/instances/windows-abc")).toBe(false);
+  });
   it("the admin routes this audit settled, with their real methods and shapes", () => {
     const H = "0123456789abcdef0123456789abcdef";
     for (const [m, p] of [["GET", "/api/ai-usage"], ["POST", "/api/card/dev/portrait"], ["POST", "/api/hub/member/pairing/connect"], ["POST", "/api/hub/member/sharing-policy-notice"], ["POST", "/api/settings/instances/dev/pause"],
@@ -110,9 +116,20 @@ describe("1. every route the dashboard calls is on the public link's list, or na
       ["GET", "/api/settings/hub/web-aliases"], ["POST", "/api/settings/hub/web-aliases/commit"]] as const) {
       expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, true]);
     }
-    // Credentials stay local. The retired owner-notice route is gone.
-    for (const [m, p] of [["GET", "/ui/claude-credentials"], ["POST", "/ui/claude-credentials/setup-token"], ["POST", `/api/settings/hub/sharing-notices/${H}${H}/undo`]] as const) {
+    for (const method of ["GET", "POST"]) expect(isPublicWebRoute(method, "/ui/claude-credentials/setup-token")).toBe(true);
+    // Direct credential writes stay local. The retired owner-notice route is gone.
+    for (const [m, p] of [["GET", "/ui/claude-credentials"], ["PUT", "/ui/claude-credentials"], ["DELETE", "/ui/claude-credentials"], ["POST", `/api/settings/hub/sharing-notices/${H}${H}/undo`]] as const) {
       expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, false]);
+    }
+    // M-4320: the Fleet's Muse door — one MCP route for a bound owner token. On the public link's route list, named
+    // (fixed) link only: the gateway answers 404 on the quick tunnel (public-web-gateway.ts, isPublicMuseDoorRoute).
+    for (const [m, p] of [["POST", "/mcp/fleet"]] as const) {
+      expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, true]);
+    }
+    // M-4320: the door's token routes ride the fixed link only so the Settings tab reads its refused note there;
+    // the handler refuses every gateway request (403, local only).
+    for (const [m, p] of [["GET", "/api/settings/muse-door"], ["POST", "/api/settings/muse-door"], ["POST", "/api/settings/muse-door/revoke"]] as const) {
+      expect([m, p, isPublicWebRoute(m, p)]).toEqual([m, p, true]);
     }
   });
 });

@@ -42,6 +42,11 @@ export interface NeedsYouItem {
   promptAt?: { adapterId: string; chatId: string; threadId?: string; messageId?: string };
   /** delivery: the outbox row; Acknowledge offered. */
   deliveryId?: string;
+  /** M-4350 PR 2: sub_topic_uncommitted — the card's values (F1–F5); its buttons post /ui/sub-topics/pending. */
+  subTopicPending?: { child: string; parent: string; title: string; path: string; branch?: string; files?: string[]; /** This card's decision id: its click names it. */ id: string;
+    /** M-4558: no discard digest could be made (a nested repository, or a worktree that couldn't be read): Discard keeps
+     *  it until the person has cleaned it up. */
+    unchecked?: true };
   /** missed (Telegram downtime): the persisted row; Acknowledge offered. */
   missedId?: string;
   /** auth_paused (#2233): the login the dashboard can sign in for it (its backend, and its credential profile). */
@@ -101,7 +106,8 @@ export type NeedsYouReason =
   | "missed_offline"                                                // missed while the fleet was down
   | "task_review" | "task_blocked" | "task_stalled" | "backend_signin" | "config_invalid" | "config_fallback"
   | "hub_proposal" | "hub_execution_hold" | "hub_unavailable" | "hub_member_unavailable" | "hub_share_lapsed" | "hub_policy_setup"
-  | "tmux_hold";                                                    // M-2457: the bundled tmux's server/window held
+  | "tmux_hold"                                                     // M-2457: the bundled tmux's server/window held
+  | "sub_topic_uncommitted";                                        // M-4350 PR 2: a sub-topic due for deletion holds uncommitted work
 
 /** S-51: the Hub (or this fleet's Hub membership) is held: why, as the composition's reason code and localized text. */
 export interface HubHoldInput {
@@ -139,6 +145,8 @@ export interface PromptInput {
   instance: string;
   text: string;
   policyRecourse?: true;
+  /** #3731: an ACP agent's permission request (its chat card): the item is a permission, answered with its buttons by the request's step id. */
+  acpPermission?: true;
   actions: Array<{ id: string; label: string; hint?: string; role?: import("./backend/types.js").RemoteCardRole; input?: true; confirmation?: import("./backend/types.js").RemoteCardOption["confirmation"] }>;
   /** M-3757: the card's compact form. */
   view?: import("./backend/types.js").RemoteCardView;
@@ -249,6 +257,8 @@ export interface NeedsYouInputs {
   hubPolicyHolds?: HubPolicyHoldInput[];
   runtimeUpdates?: RuntimeUpdateAttentionInput[];
   tmuxHolds?: TmuxHoldInput[];
+  /** M-4350 PR 2: sub-topics whose deletion waits on a person's Keep, Commit to the branch or Discard. */
+  subTopicDeletes?: import("./sub-topic-controller.js").SubTopicPendingDelete[];
   missedOffline?: MissedOfflineInput[];
   /** The live world that owns an instance, or undefined (no channel, or its world is gone). */
   ownerOf: (instance: string) => string | undefined;
@@ -288,7 +298,7 @@ export function deriveNeedsYou(inputs: NeedsYouInputs): NeedsYouItem[] {
     const reason = PROMPT_REASON[p.prefix];
     if (!reason) continue;
     items.push({
-      id: `prompt:${p.nonce}`, type: "prompt", instance: p.instance, reason: p.policyRecourse ? "codex_policy_recourse" : reason,
+      id: `prompt:${p.nonce}`, type: "prompt", instance: p.instance, reason: p.policyRecourse ? "codex_policy_recourse" : p.acpPermission ? "permission" : reason,
       ...(p.view ? { view: p.view } : {}),
       ...(p.policyRecourse ? { policyHandoff: inputs.instances.find(i => i.name === p.instance)?.policyHandoff,
         policyOptionCount: policyRecourseChoices(p.actions.filter(a => /^opt-/.test(a.id)).map(a => a.label)).count,
@@ -426,6 +436,14 @@ export function deriveNeedsYou(inputs: NeedsYouInputs): NeedsYouItem[] {
   for (const hold of inputs.tmuxHolds ?? []) items.push({
     id: `tmux-hold:${hold.instance ?? "-"}:${hold.key}`, type: hold.instance ? "instance" : "config", instance: hold.instance ?? "",
     reason: "tmux_hold", detail: hold.detail, since: hold.since,
+  });
+
+  // M-4350 PR 2 (§8): a sub-topic due for deletion (retention, over the archived cap, or its parent deleted) holds
+  // uncommitted work: nothing is removed until a person chooses (the page posts /ui/sub-topics/pending).
+  for (const d of inputs.subTopicDeletes ?? []) items.push({
+    id: `sub-topic:${d.child}`, type: "instance", instance: d.child, reason: "sub_topic_uncommitted", detail: d.path, since: d.since,
+    subTopicPending: { ...(d.files ? { files: d.files } : {}), child: d.child, parent: d.parent, title: d.title, path: d.path, ...(d.branch ? { branch: d.branch } : {}), id: d.id,
+      ...(d.preview ? {} : { unchecked: true as const }) },
   });
 
   // Hub proposals remain display-only in the member owner's local inbox.

@@ -311,9 +311,10 @@ export class HubCatalogService {
   }
   /** A synchronous use of the picker/catalog view, within its current permission transaction. */
   async withRoomVisible<T>(ctx: HubRequestContext, use: (view: HubCatalogView, db: Database.Database) => T): Promise<T> {
-    return this.withVisible(ctx, use, true);
+    return this.withVisible(ctx, use, { roomDiscovery: true });
   }
-  async withVisible<T>(ctx: HubRequestContext, use: (view: HubCatalogView, db: Database.Database) => T, roomDiscovery = false): Promise<T> {
+  async withVisible<T>(ctx: HubRequestContext, use: (view: HubCatalogView, db: Database.Database) => T,
+    { roomDiscovery, listingRead }: { roomDiscovery?: true; listingRead?: true } = {}): Promise<T> {
     const person = await ctx.requirePerson(), me = personKeyString(person), now = this.core.now();
     const initial = this.core.atomic((db) => {
       const names = (id: string) => db.prepare("SELECT display_name, login_label FROM hub_people WHERE person=?").get(id) as { display_name: string; login_label: string } | undefined;
@@ -345,10 +346,19 @@ export class HubCatalogService {
     // A grant may precede its recipient's first sign-in. Resolve display labels by the grant's immutable key,
     // without manufacturing a Hub person row. Existing signed-in people's labels retain the normal path.
     const recipientNames = new Map<string, { login: string; displayName?: string } | null>();
+    const missing = new Map<string, PersonKey>();
     for (const exposure of initial.mine) for (const grant of exposure.grants) {
       if (grant.subject.kind !== "person") continue;
       const id = personKeyString(grant.subject.person);
-      if (!grant.subjectLogin && !recipientNames.has(id)) recipientNames.set(id, await this.core.current(grant.subject.person));
+      if (!grant.subjectLogin) missing.set(id, grant.subject.person);
+    }
+    // Keep directory admission and eligibility checks per recipient. Bound each wave so
+    // one owner's list cannot consume the entire Hub pool or start more work after failure.
+    const entries = [...missing];
+    for (let i = 0; i < entries.length; i += 4) {
+      await Promise.all(entries.slice(i, i + 4).map(async ([id, key]) => {
+        recipientNames.set(id, await this.core.current(key));
+      }));
     }
     if (recipientNames.size) await ctx.current();
     const mine = initial.mine.map(exposure => ({ ...exposure, grants: exposure.grants.map(grant => {
@@ -356,7 +366,7 @@ export class HubCatalogService {
       const name = recipientNames.get(personKeyString(grant.subject.person));
       return name ? { ...grant, subjectLogin: name.login, subjectName: name.displayName ?? name.login } : grant;
     }) }));
-    const context = this.core.groupContext(ctx);
+    const context = { ...this.core.groupContext(ctx), listingRead };
     let subjectProof = await this.core.grantAccess(initial.askable.map(g => g.grant.id), person, context);
     // Choose candidates synchronously; slow operational reads must not reuse an aged subject allow at disclosure.
     const candidates = initial.askable.filter(c => grantApplies(c.grant, c.exposure, person, this.core.now(), subjectProof));

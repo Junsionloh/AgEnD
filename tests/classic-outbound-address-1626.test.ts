@@ -64,6 +64,7 @@ const samples: Record<string, Record<string, unknown>> = {
   hub_policy: {}, hub_offer_policy: { levels: [{title:"Reply with dates",example:"Friday",withholds:"Notes"},{title:"Confirm progress",example:"Completed",withholds:"Dates"}] },
   hub_set_intro: { text: "I handle notes." }, hub_room_list: {}, hub_room_post: { room: "Weekly", text: "Update" },
   hub_room_history: { room: "Weekly" },
+  hub_owner_note: { text: "Owner update" },
   hub_room_members: { room: "Weekly" }, hub_people_search: { q: "Alex" },
   reply: { text: "hello" }, react: { message_id: "m", emoji: "👍" },
   edit_message: { message_id: "m", text: "edited" }, download_attachment: { file_id: "file" },
@@ -77,7 +78,7 @@ const samples: Record<string, Record<string, unknown>> = {
   delete_team: { name: "team" }, list_teams: {}, update_team: { name: "team" },
   describe_instance: { name: "peer" }, list_instances: {}, start_instance: { name: "peer" },
   restart_instance: { name: "peer" }, pause_instance: { name: "peer" }, wake_instance: { name: "peer" },
-  stop_instance: { name: "peer" }, get_fleet_status: {}, get_effort: {}, kiro_engine_status: {}, migrate_kiro_instance: { name: "peer" }, close_poll: { poll_id: "a".repeat(32) },
+  stop_instance: { name: "peer" }, get_fleet_status: {}, get_effort: {}, kiro_engine_status: {}, migrate_kiro_instance: { name: "peer" }, close_poll: { poll_id: "a".repeat(32) }, propose_sub_topic: { title: "t", summary: "s" },
   propose_contact_change: { change: { kind: "mode", target: "room", mode: "restricted" } }, contact_state: {}, propose_update: {},
   reconcile_kiro_instance: { name: "peer", keep_session_id: "original", archive_session_id: "newer" },
   get_usage: {}, get_cache_report: { window: "24h" }, get_usage_report: { range: "today" }, get_web_settings: {}, set_web_settings: { change: { what: "restore_defaults" } }, list_models: {}, get_instance_logs: { name: "peer" }, get_fleet_config: {},
@@ -176,6 +177,19 @@ describe("ClassicBot outbound address scope (#1626)", () => {
     const result = await h.dispatch("delivery_status", args);
     expect(result.result).toBeNull();
     expect(result.error).toContain("Unrecognized key");
+  });
+
+  it.each([undefined, "topic"])("pins a restricted Discord edit to the room or thread %s", async threadId => {
+    const h = harness();
+    vi.spyOn(h.fm as unknown as { contactGeneration(name: string): string }, "contactGeneration").mockReturnValue("room-generation");
+    vi.spyOn(h.fm, "restrictedClassicRouting").mockReturnValue({ adapterId: "owner", chatId: "room", threadId });
+    const format = threadId ? "markdown" : undefined;
+    const reply = await h.dispatch("edit_message", {
+      chat_id: "other", thread_id: "other", message_id: "2".repeat(17), text: "edit", format,
+    });
+    expect(reply.error).toBeUndefined();
+    expect(h.adapter.editMessage).toHaveBeenCalledWith("room", "2".repeat(17), "edit", threadId,
+      { format, exactChannel: true });
   });
 
   it.each(["reply", "react", "edit_message", "download_attachment"])("%s still forces the Classic Discord room", async tool => {

@@ -42,7 +42,14 @@ const VersionLine = typeof hostInstall.VersionLine === "function" ? hostInstall.
 register("accounts", {
   en: {
     title: "Accounts", hint: "Each CLI's connections on this AgEnD host and on paired computers: the default one and named accounts (credential profiles), who uses them and their weekly usage.",
+    copies: "Old Claude conversation copies", reviewCopies: "Review copies", copiesTotal: "{0} copies · {1} total",
+    copiesReason: "The current account has a newer copy of each conversation below.",
+    copiesClean: "Clean up", copiesConfirm: "Clean up this copy? You can restore it for 7 days.",
+    copiesRestore: "Restore", copiesUntil: "Restore by {0}", copiesModified: "Last modified {0}",
+    copiesEmpty: "No old copies to clean up.", copiesError: "Couldn’t update the list. Review the copies again.",
     loading: "Reading accounts…", failed: "Could not read the accounts.", empty: "No CLI is installed or used by an agent on this host.",
+    setupTokenBadge: "Agents: setup-token", usageConnected: "Usage: signed in", usageMissing: "Usage: not signed in",
+    usageEnded: "Usage needs a sign-in", signInForUsage: "Sign in for usage",
     def: "Default connection", profile: "Account “{0}”", state_usable: "connected", state_not_signed_in: "not connected", state_reconnect: "needs reconnecting", state_unknown: "not checked",
     state_not_installed: "not installed", state_too_old: "too old",
     usedBy: "used by {0}", usedByNone: "used by no agent", agents: "{0} agents", agent: "1 agent", channels: "{0} ClassicBot rooms", channel: "1 ClassicBot room",
@@ -76,7 +83,14 @@ register("accounts", {
   },
   "zh-TW": {
     title: "帳號", hint: "這台 AgEnD 主機與已配對電腦上各 CLI 的連接：預設連接與具名帳號、誰在使用，以及每週用量。",
+    copies: "舊的 Claude 對話副本", reviewCopies: "查看副本", copiesTotal: "{0} 份副本，共 {1}",
+    copiesReason: "目前的帳號已有下列對話的較新副本。",
+    copiesClean: "清理", copiesConfirm: "要清理這份副本嗎？你可以在 7 天內還原。",
+    copiesRestore: "還原", copiesUntil: "請在 {0} 前還原", copiesModified: "上次修改時間：{0}",
+    copiesEmpty: "沒有可清理的舊副本。", copiesError: "無法更新清單，請重新查看副本。",
     loading: "正在讀取帳號…", failed: "無法讀取帳號。", empty: "這台主機上沒有安裝或被 Agent 使用的 CLI。",
+    setupTokenBadge: "Agent：setup-token", usageConnected: "用量：已登入", usageMissing: "用量：尚未登入",
+    usageEnded: "查看用量需要登入", signInForUsage: "登入以查看用量",
     def: "預設連接", profile: "帳號「{0}」", state_usable: "已連接", state_not_signed_in: "尚未連接", state_reconnect: "需要重新連接", state_unknown: "未確認",
     state_not_installed: "未安裝", state_too_old: "版本太舊",
     usedBy: "使用者：{0}", usedByNone: "沒有 Agent 使用", agents: "{0} 個 Agent", agent: "1 個 Agent", channels: "{0} 個 ClassicBot 房間", channel: "1 個 ClassicBot 房間",
@@ -143,7 +157,7 @@ export function listenAccountsEvent() {
 let reading = null, started = 0, applied = 0;
 /** #4957: the usage key generation this page has text for — src/usage/key-generation.ts USAGE_KEYS_GENERATION (a test pins them equal). Its own
  * constant, not an import: a tab that kept an older shared module would fail to link a new named import (#3321). */
-const USAGE_KEYS = 1;
+const USAGE_KEYS = 3;
 /**
  * Read GET /ui/accounts. A read already running is joined — unless `fresh` (#3291 review, Prism P2-4: after a write, the
  * view must come from a read that began after it): then a new read starts, and an older one that answers later never
@@ -234,6 +248,55 @@ function loginEndsText(ends, now = Date.now()) {
   return now >= from.getTime() ? tx("endsUntil", dateTimeText(to)) : tx("endsBetween", dateTimeText(from), dateTimeText(to));
 }
 
+function TranscriptCopies() {
+  const [inventory, setInventory] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [selected, setSelected] = useState(null);
+  async function request(action, id) {
+    if (busy) return;
+    setSelected(null);
+    setBusy(true);
+    setFailed(false);
+    try {
+      const response = await fetch("/ui/accounts/transcript-copies", {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, id }),
+      });
+      if (!response.ok) throw Error();
+      setInventory(await response.json());
+    } catch { setFailed(true); setInventory(null); }
+    finally { setBusy(false); }
+  }
+  const size = n => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KiB" : (n / 1048576).toFixed(1) + " MiB";
+  const count = inventory?.rows.filter(row => !row.until).length;
+  return html`<section class="s-account-rows" aria-busy=${busy} data-transcript-copies>
+    <div class="s-row s-account-row">
+      <div class="s-account-title-bar">
+        <strong>${tx("copies")}</strong>
+        <button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => request("list")}>${busy ? tx("loading") : tx("reviewCopies")}</button>
+      </div>
+      <div role="status" class="note">${failed ? tx("copiesError") : !inventory ? null :
+        count ? tx("copiesTotal", count, size(inventory.total)) + " · " + tx("copiesReason") : tx("copiesEmpty")}</div>
+    </div>
+    ${inventory?.rows.map(row => html`<div key=${row.id} class="s-row s-account-row">
+      <div class="s-account-title-bar">
+        <strong>${row.agent} · ${row.profile} · ${size(row.bytes)}</strong>
+        <button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => row.until ? request("restore", row.id) : setSelected(row)}>
+          ${tx(row.until ? "copiesRestore" : "copiesClean")}
+        </button>
+      </div>
+      <div class="note">${tx("copiesModified", dateTimeText(new Date(row.modified)))}
+        ${row.until ? " · " + tx("copiesUntil", dateTimeText(new Date(row.until))) : null}</div>
+    </div>`)}
+    ${selected ? html`<${Dialog} title=${tx("copies")} onClose=${() => setSelected(null)} actions=${html`
+      <button type="button" class="btn" onClick=${() => setSelected(null)}>${tx("cancel")}</button>
+      <button type="button" class="btn btn-primary" onClick=${() => request("clean", selected.id)}>${tx("copiesClean")}</button>`}>
+      <p>${selected.agent} · ${selected.profile} · ${size(selected.bytes)}</p><p>${tx("copiesConfirm")}</p>
+    </${Dialog}>` : null}
+  </section>`;
+}
+
 export function AccountsView({ instances, stageAgent, stageDefault, openAgent, rooms, stageClassic, openRoom }) {
   const { loaded, failed, view } = useStore(accountsStore);
   // Settings read its data again (after a Save): so does this view.
@@ -284,6 +347,7 @@ export function AccountsView({ instances, stageAgent, stageDefault, openAgent, r
     ${!clis.length ? html`<p class="note">${tx("empty")}</p>` : clis.map((cli) => html`<${Card} key=${cli.backend} cli=${cli} running=${running(cli.backend)} openAgent=${openAgent} onMove=${begin((row) => setMove({ cli, row }))} stageDefault=${stageDefault}
       onAdd=${begin((machine) => setAdding(machine ? { cli, machine } : cli))} onRemove=${begin((row) => setRemoving({ cli, row }))} onSignIn=${begin((target) => (target.machine ? openMachineSignIn(target) : openSignIn(target)))}
       onSignOut=${begin((row, mode) => setSigningOut({ cli, row, mode }))} />`)}
+    <${TranscriptCopies} />
     ${move ? html`<${MoveDialog} cli=${move.cli} row=${move.row} instances=${instances} stageAgent=${stageAgent} rooms=${rooms} stageClassic=${stageClassic} onClose=${() => setMove(null)} />` : null}
     ${adding ? html`<${AddAccountDialog} cli=${adding.machine ? adding.cli : adding} machine=${adding.machine || null} label=${cliLabel((adding.machine ? adding.cli : adding).backend)} onClose=${() => setAdding(null)}
       onAdded=${(name) => { const mine = ++interaction.current, a = adding; void (a.machine ? machineAdded(a.machine, name, () => mounted.current && interaction.current === mine, a.cli.backend) : accountAdded(a.backend, name, () => mounted.current && interaction.current === mine)); }} />` : null}
@@ -421,7 +485,7 @@ function Row({ cli, row, onMove, onRemove, onSignIn = openSignIn, onSignOut, ope
   // AGEND-124: the computer's OWN login of a CLI whose Runtime signs it out (Antigravity: `signOutOwn`) is signed out from here too; Claude Code's never is.
   const manageable = !machine || (row.signIn && (!!row.profile || row.signOutOwn === true));
   const managed=!!row.credentialUnavailable||row.credential?.source==="managed";
-  const canSignOut = !managed && manageable && typeof onSignOut === "function" && row.state === "usable" && SIGN_OUT_CLIS.has(row.backend);
+  const canSignOut = !row.envSetupToken && !managed && manageable && typeof onSignOut === "function" && row.state === "usable" && SIGN_OUT_CLIS.has(row.backend);
   const who = managed ? "" : identityText(row.identity);
   // AGEND-133 (#3521): a CLI that is not installed on the host gets Install on its default row (the server looks up the command; the page sends the CLI's id).
   const canInstall = !machine && !row.profile && row.state === "not_installed" && !!row.install;
@@ -439,7 +503,7 @@ function Row({ cli, row, onMove, onRemove, onSignIn = openSignIn, onSignOut, ope
         ${row.usedBy.fleetDefault && cli.profiles ? html`<span class="tag s-account-default-tag">${machine ? tx("machineDefaultTag") : tx("fleetDefaultTag")}</span>` : null}</div>
       ${readOnly ? null : html`<span class="s-actions">
         ${canInstall ? html`<${InstallButton} backend=${row.backend} blocked=${running} />` : null}
-        ${row.signIn && typeof onSignIn === "function" ? html`<button type="button" class=${row.state === "not_signed_in" ? "btn btn-sm btn-primary" : "btn btn-sm"} disabled=${running} onClick=${() => onSignIn({ backend: row.backend, ...(row.profile ? { profile: row.profile } : {}), ...(machine ? { machine } : {}),...(managed?{method:row.credential?.kind==="setup-token"?"oauth":"api"}:{}) })}>${row.credential?.kind?credentialText("replace"):row.state === "usable" ? tx("signInAgain") : tx("signIn")}</button>` : null}
+        ${row.signIn && typeof onSignIn === "function" ? html`<button type="button" class=${row.state === "not_signed_in" ? "btn btn-sm btn-primary" : "btn btn-sm"} disabled=${running} onClick=${() => onSignIn({ backend: row.backend, ...(row.profile ? { profile: row.profile } : {}), ...(machine ? { machine } : {}),...(managed?{method:row.credential?.kind==="setup-token"?"oauth":"api"}:{}) })}>${row.credential?.kind?credentialText("replace"):row.envSetupToken ? tx("signInForUsage") : row.state === "usable" ? tx("signInAgain") : tx("signIn")}</button>` : null}
         ${!machine && cli.profiles && row.state !== "not_signed_in" && row.state !== "not_installed" && typeof onMove === "function" ? html`<button type="button" class="btn btn-sm" onClick=${() => onMove(row)}>${tx("moveHere")}</button>` : null}
         ${canSignOut && !machine && !row.profile && row.signIn ? html`<button type="button" class="btn btn-sm s-account-switch" disabled=${running} onClick=${() => onSignOut(row, "switch")}>${manageWords.switchAccount()}</button>` : null}
         ${managed&&row.credential?.kind?html`<button type="button" class="btn btn-sm danger" disabled=${running} onClick=${()=>removeClaudeCredential(row.profile)}>${credentialText("remove")}</button>`:null}
@@ -448,6 +512,8 @@ function Row({ cli, row, onMove, onRemove, onSignIn = openSignIn, onSignOut, ope
       </span>`}
     </div>
     <div class="s-account-meta-bar">
+      ${row.envSetupToken ? html`<span class="tag">${tx("setupTokenBadge")}</span>
+        <span class="tag" data-usage-subscription>${tx(row.usageSubscription === "connected" ? "usageConnected" : row.usageSubscription === "ended" ? "usageEnded" : "usageMissing")}</span>` : null}
       ${managed?html`<span class="tag">${row.credential?.kind?credentialText(row.credential.kind==="setup-token"?"tokenTag":"apiTag"):tx("state_not_signed_in")}</span>`:null}
       ${managed&&credentialVerificationTime(row.credential)?html`<small data-credential-verified-at>${credentialVerificationTime(row.credential)}</small>`:null}
       ${who ? html`<span class="tag s-account-identity">${who}</span>` : null}
