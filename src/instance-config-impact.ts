@@ -96,6 +96,8 @@ const INSTANCE_FIELDS = [
   "only_agend_connectors",
   // S-339 (C7): read by the agent's daemon, which keeps the config it started with: an agent restart.
   "mcp_servers_in_hub_answers",
+  // AGEND-244: library skills mounted on the agent — published at each start, so an agent restart (cold, like the keys above).
+  "library",
 ] as const;
 
 /** ClassicBot channel fields the settings page renders. */

@@ -617,7 +617,10 @@ import { companyJoinSession } from "./authority/company-join.js";
 import { allowedHostNames, applyWebSecurityHeaders, hostnameOf, isHostAllowed, LOOPBACK_HOST_NAMES, WEB_HOST_REJECTED_MESSAGE } from "./web-host-guard.js";
 import { createPreviewListener, normalizeOrigin, previewAvailability, previewSettings, type PreviewAvailability, type PreviewListener, type PreviewOffCode } from "./web-preview.js";
 import { isCanvasWorkerTool, CANVAS_WORKER_EXPERIMENTAL_MESSAGE } from "./web-experimental.js";
-import { bundledSkillContents } from "./bundled-skills.js";
+import { bundledSkillContents, parseBundledSkillRoles } from "./bundled-skills.js";
+import { NATIVE_SKILLS_DIR_SEGMENTS } from "./native-skills-dir.js";
+import { LIBRARY_SKILLS_MANIFEST, LibraryStore, normalizeMount, syncLibrarySkills } from "./library/index.js";
+import { LEGACY_MCP_MESSAGE, legacyMcpFiles } from "./library/legacy-mcp.js";
 import { fleetLevelDifferences, fleetLevelSignature, appendedConnections } from "./fleet-level-config.js";
 import { checkSelfRestartAllowance, recordSelfRestartAttempt } from "./self-restart-limit.js";
 import { SecretStore } from "./secret-store.js";
@@ -14468,6 +14471,9 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       if (requestContextStart && !requestContextStart.current()) throw new SupersededStartError(name);
       const binary = BACKEND_INSTALLATION_INFO[backend]?.binary;
       if (binary && !windows) noteResolvedBinary(binary, resolved ?? binary);
+      // AGEND-244: library skills mounted by an administrator; before the bundled sync, so a name the bundle has just taken
+      // is released first. Nothing happens for an agent with no mount and no record of an earlier one.
+      if (!windows && (config.general_topic || kind === "fleet-topic")) this.syncInstanceLibrarySkills(name, config, backend);
       if (!windows && config.general_topic) {
         this.ensureGeneralInstructions(config.working_directory, backend, name, instructionMode);
       } else if (!isWindowsInstance(config) && kind === "fleet-topic") {
@@ -22536,6 +22542,12 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     let warnings: Array<{ path: string; message: string }> = [];
     try { warnings = validateFleetConfig(this.rawFleetConfig, { rooms: readClassicRoomNames(this.dataDir) }).warnings; } catch (err) { this.logger.debug({ err }, "fleet.yaml validation failed (startup warnings)"); }
     for (const w of warnings) this.logger.warn({ path: w.path }, `fleet.yaml: ${w.path ? `${w.path}: ` : ""}${w.message}`);
+    // AGEND-417: an earlier fork build's Library MCP files (library/mcp/*.yaml, mcp-confirmed.json): left as they are and never used; said once
+    // here (the fleet.yaml keys are said by the validator above).
+    try {
+      const left = legacyMcpFiles(this.dataDir);
+      if (left.files || left.confirmations) this.logger.warn({ files: left.files, confirmations: left.confirmations }, LEGACY_MCP_MESSAGE);
+    } catch { /* only a note */ }
     for (const { backend, name } of straySharedProfileFolders(this.dataDir)) {
       this.logger.warn({ backend, profile: name }, `Ignoring leftover credential-profiles/${backend}/${name}: "default" selects the shared login. The folder was left in place.`);
     }
@@ -30914,26 +30926,8 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     return workDir;
   }
 
-  /**
-   * Where each backend natively loads on-demand skills from, relative to the
-   * workspace. Backends without a native skill mechanism (opencode, grok,
-   * antigravity) are deliberately absent: dropping files a CLI
-   * never reads is clutter, not capability. Unknown directories are ignored
-   * by older CLI versions, so publishing is fail-open across upgrades.
-   */
-  private static SKILLS_DIR_SEGMENTS: Record<string, string[]> = {
-    "kiro-cli": [".kiro", "skills"],
-    "claude-code": [".claude", "skills"],
-    "codex": [".agents", "skills"],
-    // Live-verified: OpenCode and Antigravity scan .agents/skills; Grok's
-    // vendor-canonical location is .grok/skills.
-    "opencode": [".agents", "skills"],
-    "grok": [".grok", "skills"],
-    // Live-verified on muse 1.3.0: `muse skills list --source project` sees
-    // .agents/skills and ignores .muse/skills.
-    "muse": [".agents", "skills"],
-    "antigravity": [".agents", "skills"],
-  };
+  /** Where each backend natively loads on-demand skills from (src/native-skills-dir.ts; the library overview reads the same table). */
+  private static SKILLS_DIR_SEGMENTS: Record<string, string[]> = NATIVE_SKILLS_DIR_SEGMENTS;
 
   /** Copy general-knowledge steering + all role-eligible skills to General. */
   private syncGeneralKnowledge(workDir: string, backend: string, mode: RequestContextKnowledgeMode = requestContextInstructionMode(this.requestContextPolicy)): void {
@@ -30970,6 +30964,54 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       mode,
     );
     this.logger.debug({ workDir, backend, role }, "Synced role-based bundled skills");
+  }
+
+  /** AGEND-244: what `syncInstanceLibrarySkills` has already said per skills folder, so a start-up repeats nothing it said before. */
+  private librarySkillsSaid = new Map<string, string>();
+
+  /**
+   * AGEND-244: publish the library skills an administrator mounted on this agent (`library.skills`) into its CLI's skills folder.
+   * Runs beside — never inside — the bundled-skill sync: its own record (`.agend-library-skills.json`), and an agent with no mount
+   * and no record there is not touched at all. Agents that share one workspace share its skills folder, so the folder gets the
+   * UNION of their mounts (otherwise each start would remove what the other agent was given). Fail-open like the bundled sync.
+   */
+  private syncInstanceLibrarySkills(name: string, config: InstanceConfig, backend: string): void {
+    const skillSegments = FleetManager.SKILLS_DIR_SEGMENTS[backend];
+    if (!skillSegments || isWindowsInstance(config)) return;
+    try {
+      const instances = this.fleetConfig?.instances ?? {};
+      // The common case — no agent in the fleet has a mount and this folder has no record of one — costs two lookups and nothing
+      // else (no backend is built to resolve the workspace). Only antigravity's workspace differs from the configured path.
+      const inUse = !!config.library?.skills?.length || Object.values(instances).some(def => !!def.library?.skills?.length);
+      if (!inUse && backend !== "antigravity"
+          && !existsSync(join(config.working_directory, ...skillSegments, LIBRARY_SKILLS_MANIFEST))) return;
+      const destSkills = join(this.resolveKnowledgeWorkDir(config.working_directory, backend, name), ...skillSegments);
+      const mount = new Set(normalizeMount(config.library?.skills));
+      for (const [other, def] of Object.entries(instances)) {
+        if (other === name || !def.library?.skills?.length || isWindowsInstance(def)) continue;
+        const otherBackend = def.backend ?? this.fleetConfig?.defaults?.backend ?? "claude-code";
+        const otherSegments = FleetManager.SKILLS_DIR_SEGMENTS[otherBackend];
+        if (!otherSegments) continue;
+        const otherDir = def.working_directory;
+        if (!otherDir) continue;
+        if (join(this.resolveKnowledgeWorkDir(otherDir, otherBackend, other), ...otherSegments) === destSkills) {
+          for (const id of normalizeMount(def.library.skills)) mount.add(id);
+        }
+      }
+      const knowledge = join(dirname(fileURLToPath(import.meta.url)), "general-knowledge", "skills");
+      const reserved = new Set<string>();
+      try { for (const n of readdirSync(knowledge)) if (existsSync(join(knowledge, n, "SKILL.md"))) reserved.add(n); } catch { /* no bundle here */ }
+      const result = syncLibrarySkills({ destSkills, mount: [...mount], store: new LibraryStore(this.dataDir), reserved });
+      const said = JSON.stringify([result.skipped, result.removed, result.kept]);
+      if ((result.skipped.length || result.removed.length || result.kept.length) && this.librarySkillsSaid.get(destSkills) !== said) {
+        this.librarySkillsSaid.set(destSkills, said);
+        if (result.skipped.length) this.logger.warn({ skipped: result.skipped, destSkills, name }, "Library skills not published (see reason per skill)");
+        if (result.removed.length) this.logger.info({ removed: result.removed, destSkills, name }, "Removed library skills that are no longer mounted");
+        if (result.kept.length) this.logger.info({ kept: result.kept, destSkills, name }, "Library skill folders left in place: they were changed after AgEnD published them");
+      }
+    } catch (err) {
+      this.logger.warn({ err, name, backend }, "Failed to sync library skills — continuing startup");
+    }
   }
 
   /**
@@ -31180,28 +31222,17 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
 
   /** Read AgEnD's roles extension from SKILL.md YAML frontmatter. */
   private readManagedSkillRoles(skillPath: string): ManagedSkillRole[] {
-    const fallback: ManagedSkillRole[] = ["general"];
     try {
-      const content = readFileSync(skillPath, "utf-8");
-      const match = content.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-      if (!match) return fallback;
-      const document = parseDocument(match[1]);
-      if (document.errors.length > 0) throw document.errors[0];
-      const frontmatter = document.toJS() as { roles?: unknown } | null;
-      if (!frontmatter || frontmatter.roles === undefined) return fallback;
-      if (!Array.isArray(frontmatter.roles)) throw new Error("roles must be an array");
-      const roles = [...new Set(frontmatter.roles)]
-        .filter((value): value is ManagedSkillRole => value === "general" || value === "worker" || value === "classic");
-      if (roles.length !== frontmatter.roles.length || roles.length === 0) {
-        throw new Error("roles must contain only general, worker and/or classic");
-      }
-      return roles;
-    } catch (err) {
+      const { roles, error } = parseBundledSkillRoles(readFileSync(skillPath, "utf-8"));
+      if (error === undefined) return roles;
       // Fail closed for workers: malformed or unknown metadata keeps the
       // backwards-compatible General-only behavior instead of leaking an
       // administrative skill into worker workspaces.
+      this.logger.warn({ err: error, skillPath }, "Invalid bundled skill roles — defaulting to General only");
+      return roles;
+    } catch (err) {
       this.logger.warn({ err, skillPath }, "Invalid bundled skill roles — defaulting to General only");
-      return fallback;
+      return ["general"];
     }
   }
 

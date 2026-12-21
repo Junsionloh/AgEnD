@@ -926,6 +926,97 @@ html:has(.shell), html:has(.shell) body { overflow: hidden; }
 /* #1724: a disabled schedule — its own look (not the green of "done"): a dashed, muted badge and a dimmed row */
 .pill.off { background: transparent; color: var(--text-3); border: 1px dashed var(--border-strong); }
 .row-item.is-off { opacity: 0.62; }
+/* A row that needs a look (the library: an item whose file changed, is missing or breaks a rule). */
+.row-item.is-warn { box-shadow: inset 3px 0 0 var(--warn); }
+/* AGEND-248: the Library overview — the Settings page's own layout (.p-settings: category list beside the chosen category; a phone shows the
+   list, then the category). Rows are one compact line; an agent is a tag. Tokens only; the rows take the card-inside tone the Hub's lists use. */
+.p-library .lib-group { display: flex; flex-direction: column; gap: var(--s-2); }
+.p-library .lib-group > h4 { margin: 0; }
+.p-library .lib-card .row-item { background: var(--surface-2); }
+.p-library .lib-card .empty { padding: var(--s-4) var(--s-2); }
+/* AGEND-257: one row layout for every item in every category — two lines, always. Line 1: name and description (one line, the description gives way).
+   Line 2: who uses it, what it is for or how big it is, built in or team. The actions are one column on the right, centered on the row, so
+   "Details" never moves with the content: a row with many agents, one with none, built in or the team's, all have the same two lines. Agent tags
+   never wrap ("+N" is the rest); a screen under 600px keeps only "Details" in the row (Export and Delete are in the dialog it opens). */
+.p-library .lib-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "ico main act" "ico meta act"; column-gap: var(--s-3); row-gap: var(--s-1); align-items: center; flex-wrap: nowrap; }
+.p-library .lib-ico { grid-area: ico; display: inline-flex; align-self: center; color: var(--text-2); }
+.p-library .lib-main { grid-area: main; display: flex; align-items: baseline; gap: var(--s-2); min-width: 0; }
+.p-library .lib-main > .strong { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-library .lib-desc { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-library .lib-meta { grid-area: meta; display: flex; align-items: center; flex-wrap: nowrap; gap: var(--s-2); min-width: 0; overflow: hidden; }
+.p-library .lib-meta > * { flex: none; }
+.p-library .lib-meta > .lib-tags { flex: 0 1 auto; min-width: 0; }
+.p-library .lib-kind { background: var(--surface); }
+.p-library .lib-actions { grid-area: act; display: flex; align-items: center; gap: var(--s-1); justify-self: end; align-self: center; }
+.p-library .lib-tags { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: var(--s-1); min-width: 0; overflow: hidden; }
+@media (max-width: 599px) {
+  .p-library .lib-row .lib-act-extra, .p-library .lib-row .lib-size { display: none; }
+  .p-library .lib-tag { max-width: 6em; }
+}
+/* The Skills card of an agent's settings: two sections ("Assigned to this agent" with "+ Add"; "Built in", collapsed), each a bordered list, a divider between rows. */
+.lib-card .lib-sec { margin-top: var(--s-3); }
+.lib-card .lib-sec:first-of-type { margin-top: 0; }
+.lib-sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-3); margin-bottom: var(--s-2); }
+.lib-sec-text { min-width: 0; }
+.lib-sec-title { margin: 0; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--text); text-transform: none; letter-spacing: 0; }
+.lib-sec-hint { margin: var(--s-1) 0 0; }
+.lib-card .lib-card-add { flex: none; }
+.lib-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border-strong); border-radius: var(--r-md); overflow: hidden; background: var(--surface); }
+.lib-li { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3); min-width: 0; }
+.lib-li + .lib-li { border-top: 1px solid var(--border-strong); }
+.lib-li.is-off .lib-li-main { opacity: 0.62; }
+.lib-li-ico { flex: none; display: inline-flex; color: var(--text-2); }
+.lib-li-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lib-li-name { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
+.lib-switch .s-switch input[type="checkbox"] { position: absolute; inset: 0 auto 0 0; width: 38px; height: 100%; margin: 0; opacity: 0; cursor: pointer; }   /* the page's own Switch: its checkbox is the track, as in a .field */
+.lib-li-name > .strong { font-weight: var(--fw-semibold); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-li-name > .pill { flex: none; white-space: nowrap; }
+.lib-li-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-li-desc:empty { display: none; }
+.lib-li-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); font-size: var(--fs-xs); }
+.lib-li-ctl { flex: none; display: inline-flex; align-items: center; gap: var(--s-2); }
+.lib-empty { padding: var(--s-4); border: 1px dashed var(--border-strong); border-radius: var(--r-md); color: var(--text-2); text-align: center; font-size: var(--fs-sm); }
+.lib-builtin-toggle { display: inline-flex; align-items: center; gap: var(--s-2); padding: var(--s-1) var(--s-2); margin-left: calc(var(--s-2) * -1); border: 0; border-radius: var(--r-sm); background: none; color: var(--text-2); font: inherit; cursor: pointer; }
+.lib-builtin-toggle:hover { background: var(--surface-2); color: var(--text); }
+.lib-builtin-toggle svg { transition: transform 0.15s; transform: rotate(-90deg); }
+.lib-builtin-toggle[aria-expanded="true"] svg { transform: rotate(0); }
+.lib-builtin-box .lib-sec-hint { margin: var(--s-1) 0 var(--s-2); }
+.lib-card .pill { white-space: nowrap; }
+.lib-picker-filter { margin-bottom: var(--s-3); }
+.lib-picker-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-1); }
+.lib-picker-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); width: 100%; padding: var(--s-2) var(--s-3); border: 0; border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.lib-picker-item:hover:not(:disabled) { background: var(--surface-2); }
+.lib-picker-item:disabled { opacity: 0.55; cursor: not-allowed; }
+.lib-picker-desc { flex: 1 1 12em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-picker-note { flex-basis: 100%; }
+/* The skill dialog: Preview / Edit tabs, the frontmatter as fields, the Markdown, the files; and the import dialog's list of what the file holds. */
+.lib-skill .lib-tabs { align-self: flex-start; }
+.lib-skill .lib-pane { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; }
+.lib-skill .lib-fields { display: flex; flex-direction: column; gap: var(--s-2); margin: 0; }
+.lib-skill .lib-field { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: var(--s-3); align-items: baseline; }
+.lib-skill .lib-field dt { color: var(--text-3); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; }
+.lib-skill .lib-field dd { margin: 0; overflow-wrap: anywhere; }
+.lib-skill .lib-md { max-height: 22rem; }
+.lib-skill .lib-files-h { margin: 0; }
+.lib-skill .lib-files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-1); }
+.lib-skill .lib-file-row { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
+.lib-skill .lib-file-row code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-skill .lib-src, .lib-import .lib-src { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-xs); }
+.lib-skill textarea { font-family: var(--font-mono); font-size: var(--fs-sm); width: 100%; }
+.lib-import .lib-import-list { display: flex; flex-direction: column; gap: var(--s-3); }
+.lib-import .lib-import-skill { display: flex; flex-direction: column; gap: var(--s-2); padding: var(--s-3) var(--s-4); }
+.lib-import .lib-import-skill.is-bad { box-shadow: inset 3px 0 0 var(--danger-fill); }
+.lib-import .lib-import-skill > .btn { align-self: flex-start; }
+.lib-import .lib-import-head { display: flex; align-items: center; gap: var(--s-2); }
+.lib-import .lib-clash { border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--s-2) var(--s-3); margin: 0; display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; }
+.lib-import .lib-results { margin: 0; padding-left: var(--s-5); display: flex; flex-direction: column; gap: var(--s-1); }
+.p-library .s-page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.p-library .lib-tag { display: inline-flex; align-items: center; gap: var(--s-1); max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-transform: none; letter-spacing: 0; text-decoration: none; border: 0; cursor: pointer; font-family: var(--font-ui); background: var(--surface); }
+.p-library .lib-tag:hover { background: var(--accent-dim); color: var(--accent); }
+.p-library .lib-tag.warn { background: var(--warn-bg); color: var(--warn); }
+.p-library .lib-tag:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.p-library .lib-foot { margin: var(--s-3) 0 0; }
 .row-item.sched { flex-wrap: nowrap; }
 .row-item.sched .sched-text { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 2px; }
 .sched-actions { display: inline-flex; flex: none; gap: var(--s-1); }

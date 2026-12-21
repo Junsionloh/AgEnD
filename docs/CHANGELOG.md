@@ -6,8 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **An agent's export and import carry its Library skills (AGEND-245).** Export has a box for the Library's skills and *Bundle their definitions* (off: the file only names each skill by id and hash). Loading a file shows each skill against this computer's Library as present / differs / missing-embedded / missing; a different local version is never overwritten, a bundled skill is read with the Library's own rules and added only after you tick it, and the form — not `fleet.yaml` — gets the ids. The `library` block's elements are provisional (upstream #3638 reserved the block without defining them); its `mcp` list stays empty (MCP servers are AgEnD connectors); the version stays `agend_export: 1`.
+
 ### Changed
 - **A beta is a release candidate first: it publishes to npm `@rc`, and reaches `@beta` only when it is promoted.** A `vX.Y.Z-beta.N` tag used to publish straight to `@beta`, so every beta install's `agend update` and update notice picked it up before it had run anywhere. It now publishes to the new `@rc` dist-tag. After it has run on a test host (`agend update --rc`), the new **Promote beta** workflow moves `@beta` to that exact version: nothing is rebuilt, beta never moves backwards, and the move is verified. Beta users see nothing until then. A host that installed from `@rc` follows `@beta` again afterwards. Stable (`@latest`) and alpha (`@alpha`) publishing is unchanged. (#2987)
+- **Library: downgrading with `library.paused` set (AGEND-261).** An agent whose `library` setting has a `paused` list is refused by an AgEnD from before it existed ("`library` has an unknown key `paused`"), so the config check fails after a downgrade. Remove the `paused` key (move its ids back into `skills` if you want them given) before going back; nothing else about the `library` setting changed.
 
 ## [2.4.0] - 2026-12-02
 

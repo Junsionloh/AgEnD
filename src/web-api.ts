@@ -17,7 +17,7 @@ import { answerMuseDoor, checkMuseDoorBinding, checkMuseDoorCall, museDoorBearer
 import { MuseDoorTokens } from "./muse-door-tokens.js";
 import { pipeline } from "node:stream/promises";
 import { handleContactAuthorizationApi, type ContactApiHost } from "./contact-auth-api.js";
-import { buildAgentExport, parseAgentExport } from "./agent-export.js";
+import { buildAgentExport, parseAgentExport, parseAgentLibrary } from "./agent-export.js";
 import { STRUCTURED_PROFILE_BACKENDS } from "./structured-signin-transport.js";
 import { hubModeOf, hubNameOf, type HubSwitches } from "./hub-mode.js";
 import { validCredentialProfileName } from "./runtime-credential-profiles.js";
@@ -37,6 +37,11 @@ import type { PaneContextSource } from "./pane-context-cache.js";
 import { settingsRequestExecution, settingsRequestLocalAdmin, settingsRequestRequester, settingsWrite, isSettingsReplay } from "./settings-request-capability.js";
 import { readBoundedWebBody } from "./web-body.js";
 import { hasEnhancedDialogue, MAX_SCENE_SAVE_BYTES } from "./ui/test-room-features.js";
+import { handleLibraryRequest } from "./library/web.js";
+import { LibraryStore } from "./library/store.js";
+import { applyLibrary, compareLibrary, resolveLibraryExport, type ImportChoice, type LibraryChoices } from "./library/agent-transfer.js";
+import { builtinSkillNames } from "./library/transfer.js";
+import { isLibraryId } from "./library/schema.js";
 import type { OwnerCssStore } from "./web-owner-css-store.js";
 import { APP_ICON_MAX_BYTES, type AppIconStore } from "./web-app-icon.js";
 import { withAppIconLinks } from "./web-icons.js";
@@ -607,7 +612,9 @@ export interface WebApiContext extends ClaudeCredentialApi {
     channel?: { group_id?: number | string; mode?: string };
     health_port?: number;
     web?: { echo_to_channel?: boolean; usage_panel?: boolean; usage_report_on_public_link?: boolean; office_levels?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { enabled?: boolean; public_link?: boolean } };
-    defaults?: { backend?: string; effort?: string; task_board?: { archive_after_days?: number } };
+    defaults?: { backend?: string; effort?: string; task_board?: { archive_after_days?: number }; mcp_servers?: string[] };
+    /** AGEND-417: the AgEnD connectors, read (never written) by the Library's overview. */
+    mcp_servers?: Record<string, import("./connector-registry.js").ConnectorServerConfig>;
     instances: Record<string, { topic_id?: number | string; working_directory: string; description?: string; display_name?: string; backend?: string; model?:string; backend_options?:Record<string,Record<string,unknown>>; runtime?: "wsl" | "windows"; machine_id?: string; native_agent_id?: string; native_sandbox?: "read-only" | "workspace-write" }>;
     teams?: Record<string, { members: string[]; description?: string }>;
   } | null;
@@ -893,6 +900,29 @@ export interface WebApiContext extends ClaudeCredentialApi {
     getRetry?(id: string): unknown;
     delete(id: string): void;
   } | null;
+}
+
+/** AGEND-245: the administrator's per-skill choices for a file's Library entries (`{ skills: { id: { action, as? } } }`); null when not that shape. */
+function readImportChoices(raw: unknown): LibraryChoices | null {
+  if (raw === undefined) return { skills: {} };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: LibraryChoices = { skills: {} };
+  for (const [kind, group] of Object.entries(raw as Record<string, unknown>)) {
+    // AGEND-417: `mcp` choices (an earlier build's dialog) are not read — MCP servers are AgEnD connectors.
+    if (kind !== "skills") continue;
+    if (group === undefined) continue;
+    if (!group || typeof group !== "object" || Array.isArray(group)) return null;
+    const entries = Object.entries(group as Record<string, unknown>);
+    if (entries.length > 200) return null;
+    for (const [id, c] of entries) {
+      if (!isLibraryId(id) || !c || typeof c !== "object" || Array.isArray(c)) return null;
+      const { action, as } = c as Record<string, unknown>;
+      if (action !== "use" && action !== "add" && action !== "rename" && action !== "skip") return null;
+      if (as !== undefined && (typeof as !== "string" || as.length > 64)) return null;
+      out.skills[id] = { action, ...(typeof as === "string" ? { as } : {}) } satisfies ImportChoice;
+    }
+  }
+  return out;
 }
 
 /** Parse JSON body from request. */
@@ -3194,9 +3224,13 @@ export function handleWebRequest(
     return true;
   }
 
-  // AGEND-163: an agent's portable settings as a file, and the way back. Both only compute (nothing is written: loading a
-  // file fills the Settings form, and the person still saves it there), and both are for the admin, as Settings is.
-  if (method === "POST" && (path === "/ui/agent-export/build" || path === "/ui/agent-export/parse")) {
+  // AGEND-163: an agent's portable settings as a file, and the way back. Build and parse only compute (nothing is written: loading a
+  // file fills the Settings form, and the person still saves it there), and all of them are for the admin, as Settings is.
+  // AGEND-245: the file's `library` block (skills). `build` reads the Library; `library-status` compares a file's entries with this computer's
+  // Library (reads only); `library-apply` stores what the administrator chose — the one step here that writes, and only the Library's own files
+  // (never an agent's settings: the answer is the list of ids the form may take).
+  const AGENT_EXPORT_ROUTES = ["/ui/agent-export/build", "/ui/agent-export/parse", "/ui/agent-export/library-status", "/ui/agent-export/library-apply"];
+  if (method === "POST" && AGENT_EXPORT_ROUTES.includes(path)) {
     const admission = adminAdmissionOf(req, url, ctx);
     if (!admission) { json(res, 403, { error: "admin_required" }); return true; }
     void (async () => {
@@ -3209,16 +3243,37 @@ export function handleWebRequest(
         json(res, 200, parseAgentExport(body.text));
         return;
       }
+      if (path === "/ui/agent-export/library-status" || path === "/ui/agent-export/library-apply") {
+        const lib = parseAgentLibrary(body.text);
+        if (!lib) { json(res, 400, { error: "invalid_request" }); return; }
+        const store = new LibraryStore(ctx.dataDir);
+        const host = { builtin: builtinSkillNames() };
+        if (path === "/ui/agent-export/library-status") { json(res, 200, { ok: true, ...compareLibrary(store, lib, host) }); return; }
+        const agent = body.instance;
+        const choices = readImportChoices(body.choices);
+        if (typeof agent !== "string" || !isSafeInstanceName(agent) || !Object.hasOwn(ctx.fleetConfig?.instances ?? {}, agent)) { json(res, 404, { error: "unknown_instance" }); return; }
+        if (!choices) { json(res, 400, { error: "invalid_request" }); return; }
+        json(res, 200, { ok: true, ...applyLibrary(store, lib, choices, host) });
+        return;
+      }
       const name = body.instance, include = body.include;
-      if (typeof name !== "string" || !isSafeInstanceName(name) || !Array.isArray(include) || include.some(g => typeof g !== "string")) { json(res, 400, { error: "invalid_request" }); return; }
+      if (typeof name !== "string" || !isSafeInstanceName(name) || !Array.isArray(include) || include.some(g => typeof g !== "string") || (body.embed !== undefined && typeof body.embed !== "boolean")) { json(res, 400, { error: "invalid_request" }); return; }
       // The agent's own saved settings: `ctx.fleetConfig.instances[name]` has the fleet's defaults merged into it, and an export
       // must hold only what this agent itself sets.
       const inst = Object.hasOwn(ctx.fleetConfig?.instances ?? {}, name) ? ctx.rawInstanceConfig?.(name) : undefined;
       if (!inst) { json(res, 404, { error: "unknown_instance" }); return; }
-      json(res, 200, buildAgentExport(name, inst, include as string[]));
+      const library = typeof ctx.dataDir === "string" ? resolveLibraryExport(new LibraryStore(ctx.dataDir), inst.library,
+        { skills: include.includes("librarySkills"), embed: body.embed === true }) : undefined;
+      json(res, 200, buildAgentExport(name, inst, include as string[], library));
     })().catch(() => { if (!res.headersSent) json(res, 500, { error: "agent_export_failed" }); });
     return true;
   }
+
+  // AGEND-243: the Skill library's storage routes (src/library/web.ts). Admin only; nothing here reaches an agent.
+  if (path.startsWith("/ui/library/") && handleLibraryRequest({ method, path, url, req, res, home: ctx.dataDir, json, readJson: parseBody,
+    admission: () => adminAdmissionOf(req, url, ctx), stillOpen: () => permitWebContinuation(req, res, ctx),
+    fleet: () => ({ instances: ctx.fleetConfig?.instances as never, defaultBackend: ctx.fleetConfig?.defaults?.backend,
+      mcpServers: ctx.fleetConfig?.mcp_servers, defaultMcpServers: ctx.fleetConfig?.defaults?.mcp_servers }) })) return true;
 
   if (method === "GET" && path === "/ui/models") {
     const backend = url.searchParams.get("backend") ?? "";
