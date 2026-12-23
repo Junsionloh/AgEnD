@@ -45,7 +45,7 @@ import { RequestOperationBindingV1Schema, type RequestContextV1, type RequestOpe
 import { registerRequestContextDispatcher, assertRequestContextCompatibility, activateRequestContextBarrier, type RequestContextCompatibilityOptions, type RequestContextDispatchVersion } from "./request-context-compatibility.js";
 import { validateRuntimeTranscriptReference, type RuntimeTranscriptReference } from "./runtime-pane-transcript-protocol.js";
 import { WorkingStateJournal, type WorkingStateSnapshot, type WorkingStateReference } from "./working-state-journal.js";
-import { steerInboundEnvelope, btwInboundEnvelope, initializeHumanReceipts, createHumanReceipt, getHumanReceipt, bindHumanReceipt, settleHumanReceipt, queryHumanReceipt, maxWebAuthorityEpoch, deliveredMessageHours, pruneMessageHours,
+import { steerInboundEnvelope, btwInboundEnvelope, initializeHumanReceipts, createHumanReceipt, getHumanReceipt, bindHumanReceipt, rebindUnwrittenHumanReceipt, settleHumanReceipt, queryHumanReceipt, maxWebAuthorityEpoch, deliveredMessageHours, pruneMessageHours,
   type HumanOrigin, type HumanReceiptRow, type HumanReceiptProof } from "./human-delivery-receipts.js";
 
 export const DURABLE_DELIVERY_MAX_ATTEMPTS = 8;
@@ -68,6 +68,8 @@ export interface DaemonDeliveryPort {
    * Optional — the concrete DeliveryOutbox already satisfies it via get().
    */
   get?(deliveryId: string): { state: OutboxState } | undefined;
+  /** M-5325: the interruption's one receipt, written before anything but the coordinator tells the agent to go on. */
+  settleInterruptedWork?(instance: string, bootId: string, reason: string): "settled" | "already" | "none";
   /** #1201: the CLI's transcript shows this attempt's delivery consumed (see DeliveryOutbox.markConsumed). */
   markConsumed?(deliveryId: string, targetBootId: string, attemptNo: number, via: ConsumedVia, evidence: string): MarkConsumedResult;
   /** M-4293: a delivered message the CLI swallowed (its sign-in had ended) and could not send again in time. */
@@ -754,6 +756,14 @@ export class DeliveryOutbox extends EventEmitter {
     return changed;
   }
   get workingRecovery(): WorkingRecoveryStore { return this.recoveryStore ??= new WorkingRecoveryStore(this.db); }
+
+  /** The agent's last request came from outside its owner (the durable pointer request context keeps for a restart). */
+  heldRequestContext(instance: string): boolean { return new RequestContextRecoveryStore(this.db, () => {}).pointer(instance) !== null; }
+
+  settleInterruptedWork(instance: string, bootId: string, reason: string): "settled" | "already" | "none" {
+    this.workingStateJournal ??= new WorkingStateJournal(this.db);
+    return this.workingRecovery.settleElsewhere(instance, bootId, reason);
+  }
 
   admitWorkingRecovery(episode: RecoveryEpisode, content: string, advisory = false): boolean {
     const inserted = this.workingRecovery.admit(episode, () => this.insertInternalNotice(episode.instance, `working-recovery:${episode.key}`, content, new Date(), undefined, WORKING_RECOVERY_KIND), advisory);
@@ -1839,6 +1849,10 @@ export class DeliveryOutbox extends EventEmitter {
   getHumanReceipt(id: string): HumanReceiptRow | undefined { return getHumanReceipt(this.db, id); }
   bindHumanReceipt(id: string, target: string, ownerKey: string, wire: string, managerBootId: string): HumanReceiptRow {
     return bindHumanReceipt(this.db, id, target, ownerKey, wire, managerBootId);
+  }
+  /** M-5142: a kept, never-written message's receipt moves to the next CLI's write (human-delivery-receipts.ts). */
+  rebindUnwrittenHumanReceipt(id: string, target: string, ownerKey: string, wire: string, managerBootId: string): HumanReceiptRow {
+    return rebindUnwrittenHumanReceipt(this.db, id, target, ownerKey, wire, managerBootId);
   }
   /** Composed exec owner only. The pane IPC settlement can never settle this run owner. */
   prepareRequestContextNativeHumanInput(input:Parameters<typeof prepareRequestNativeHumanInput>[2]){

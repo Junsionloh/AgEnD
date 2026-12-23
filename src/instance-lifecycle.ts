@@ -16,6 +16,10 @@ import { measureSyncWork } from "./sync-work-attribution.js";
 import { hostFacts, hostIds } from "./cli-registry.js";
 import type { InstanceRunner } from "./adapters/types.js";
 type Daemon = InstanceType<typeof import("./daemon.js").Daemon>;
+import { AcpRunner } from "./adapters/acp/acp-runner.js";
+import { AcpAdapter } from "./adapters/acp/acp-adapter.js";
+import { acpProfileFor } from "./adapters/acp/profiles.js";
+import { buildAcpLaunch, acpTraceSink } from "./adapters/acp/launch.js";
 import { adapterOf, requestContextTmuxRunner } from "./adapters/registry.js";
 import { adapterConfigOf, selectAdapter } from "./adapters/select.js";
 import { REMOVED_BACKENDS, isRemovedBackend, removedBackendMessage } from "./backend/removed.js";
@@ -273,6 +277,9 @@ export interface LifecycleContext {
    *  Asked before anything is stopped or discarded, so a refusal leaves the agent as it was. */
   assertInstanceRemovable?(name: string): void;
   assertGeneralBindingStart?(name: string, config: InstanceConfig): void;
+  /** M-5142: a fresh receipt preparation for a kept, never-written message the next CLI sends (FleetManager). */
+  prepareHumanReceiptRedelivery?(name: string, daemon: import("./daemon.js").Daemon,
+    request: { receiptId: string; content: string; meta: Record<string, string> }): string | null;
   /**
    * #3292 (review P1): the credential this start will launch on, held against Keep sign-in alive from before the CLI reads
    * it — waits while a renewal of that same sign-in runs (a Codex refresh token is single-use). `published()` once the
@@ -284,9 +291,13 @@ export interface LifecycleContext {
   reconcileNativePaneBeforeStart?(name: string, daemon: Daemon): Promise<boolean>;
   closeRetainedNativePane?(name: string): Promise<void>;
   nativePanePinnedSession?(name:string):string|null;
+  /** #3731: the sentence that tells a person where to sign `backend` in on this host (the dashboard when it can, else a terminal or /login). */
+  signInHint?(backend: string, label: string): string;
   onNativePaneRecoverySettled?(name:string):void;
   holdNativePaneRecovery?(name:string,error:unknown):boolean;
   setNativePanePaused?(name: string, paused: boolean): void;
+  /** M-5325: a person paused this agent: what it was on before is not something to continue later. */
+  noteStoppedByPerson?(name: string): void;
   invalidateNativeMcp?(name: string): void;
   readonly agentCredentials?: Pick<import("./agent-credentials.js").AgentCredentials, "issue" | "invalidate">;
   readonly fleetConfig: FleetConfig | null;
@@ -367,6 +378,8 @@ export interface LifecycleContext {
    */
   /** `profile` (#1699 part 2): the button signs that credential profile in, not the backend's default login. */
   offerBackendLogin?(targetInstance: string, backend: string, profile?: string): Promise<void>;
+  /** Whether the dashboard has a sign-in button for this account now: an older CLI, or one whose version is not known, may have none. */
+  signInFromDashboard?(backend: string, profile: string | null): boolean;
   /**
    * The credential profile an instance's CLI signs in with on `backend` (#1699 follow-up), or null for that backend's
    * default login. Absent: every instance is on the default login (as before profiles).
@@ -421,6 +434,8 @@ export interface LifecycleContext {
   stopStatuslineWatcher(name: string): void;
   reactMessageStatus(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
   finishDeliveryStatus?(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
+  /** #3731: a person's message whose turn an earlier daemon never finished (its reply may be lost): tell them where it was written. */
+  noticeInterruptedTurn?(instanceName: string, message: { chatId: string; messageId: string; threadId?: string; adapterId?: string; ts?: string; startedAt: number }): void;
   /** #1005: the instance's own status emojis, for the instructions' "avoid these" line. */
   statusEmojiAvoidList?(instanceName: string): string[];
   startPersistedPausedInstance(name: string, transition?: TransitionHandle): Promise<void>;
@@ -569,6 +584,8 @@ const AUTH_ALERT_COOLDOWN_MS = 5 * 60_000;
  * token-free check answers for all of them.
  */
 const AUTH_VERIFY_CACHE_MS = 60_000;
+/** #5737: a held General's sign-in recheck: one daemon, one hold episode (its `since`). */
+interface GeneralSignInWatch { daemon: unknown; since: number; startedAt: number; checking: boolean; timer: ReturnType<typeof setInterval> }
 
 /**
  * #2872: a one-line notice ("⚠️ Grok weekly limit used up — paused") where it is posted. In the instance's own topic
@@ -963,6 +980,95 @@ export class InstanceLifecycle {
    * (re-login once). The per-instance daemon cooldown can't dedupe across
    * instances, so the fleet-level map does it here.
    */
+  /**
+   * #5737: Generals held for an expired sign-in (they cannot pause), each with its token-free recheck. A watch belongs to
+   * one daemon and one hold episode (the hold's `since`): a replaced daemon, or a hold that ended and began again, is a
+   * new episode with a watch of its own.
+   */
+  private generalSignInWatch = new Map<string, GeneralSignInWatch>();
+  /** How often a held General's sign-in is checked (token-free: the CLI's own status, no model call). */
+  private static get GENERAL_SIGNIN_RECHECK_MS(): number { return 60_000; }
+
+  /** The episode `daemon` holds now, or null when it holds none. */
+  private static signInHoldSince(daemon: unknown): number | null {
+    return (daemon as { claudeSignInLostIssue?(): { since: number } | null }).claudeSignInLostIssue?.()?.since ?? null;
+  }
+
+  /** Whether `watch` is still this General's: the same daemon, still live, still in the same hold episode. */
+  private generalWatchCurrent(name: string, watch: GeneralSignInWatch | undefined): watch is GeneralSignInWatch {
+    return !!watch && this.daemons.get(name) === watch.daemon && InstanceLifecycle.signInHoldSince(watch.daemon) === watch.since;
+  }
+
+  /** Retire `name`'s watch when it is no longer current (or `watch` exactly, when given). */
+  private retireGeneralWatch(name: string, watch?: GeneralSignInWatch): void {
+    const current = this.generalSignInWatch.get(name);
+    if (!current || (watch && current !== watch)) return;
+    clearInterval(current.timer);
+    this.generalSignInWatch.delete(name);
+  }
+
+  /** #5737: whether `daemon` (General) already holds for its sign-in under a current watch: it was told once this episode. */
+  private generalHeldNow(name: string, daemon: unknown): boolean {
+    const watch = this.generalSignInWatch.get(name);
+    if (watch && !this.generalWatchCurrent(name, watch)) this.retireGeneralWatch(name, watch);
+    const live = this.generalSignInWatch.get(name);
+    return !!live && live.daemon === daemon;
+  }
+
+  /**
+   * #5737: hold General (`daemon`) for its sign-in and recheck it until a token-free check passes, then restart it (its
+   * CLI holds the old login in memory) and say so once. False when it cannot hold (not a local Claude Code pane, or no
+   * longer this name's daemon): the caller keeps its old path.
+   */
+  private holdGeneralForSignIn(name: string, daemon: unknown): boolean {
+    if (this.daemons.get(name) !== daemon) return false;
+    if (this.generalHeldNow(name, daemon)) return true;
+    if (InstanceLifecycle.signInHoldSince(daemon) === null && !(daemon as { holdForEndedSignIn?(): boolean }).holdForEndedSignIn?.()) return false;
+    const since = InstanceLifecycle.signInHoldSince(daemon);
+    if (since === null) return false;
+    this.retireGeneralWatch(name);
+    this.ctx.logger.warn({ name }, "General's sign-in expired and General cannot pause: its deliveries wait until it signs in again");
+    const watch: GeneralSignInWatch = { daemon, since, startedAt: Date.now(), checking: false, timer: setInterval(() => this.recheckGeneralSignIn(name, watch), InstanceLifecycle.GENERAL_SIGNIN_RECHECK_MS) };
+    watch.timer.unref?.();
+    this.generalSignInWatch.set(name, watch);
+    return true;
+  }
+
+  /**
+   * One recheck, single-flight per watch. Each step re-proves the watch is current (same daemon, same hold episode), so
+   * a hold that ended meanwhile (an answer from the model, a new CLI) is never restarted or announced. The watch stays
+   * through the restart; a restart that fails leaves it to retry on the next tick while the same hold is current.
+   */
+  private recheckGeneralSignIn(name: string, watch: GeneralSignInWatch): void {
+    if (watch.checking) return;
+    if (!this.generalWatchCurrent(name, watch)) { this.retireGeneralWatch(name, watch); return; }
+    watch.checking = true;
+    // A fresh answer each time: the cached "invalid" from the error itself would otherwise outlive the sign-in.
+    const backend = this.backendOf(name);
+    this.authVerifyCache.delete(InstanceLifecycle.loginKey(backend, this.profileOf(name, backend)));
+    void this.verifyAuthError(name).then(async verdict => {
+      if (verdict !== "valid") return;
+      if (!this.generalWatchCurrent(name, watch)) { this.retireGeneralWatch(name, watch); return; }
+      const secs = Math.round((Date.now() - watch.startedAt) / 1000), mins = Math.floor(secs / 60);
+      this.ctx.logger.info({ name, downtime_s: secs }, "General's sign-in works again — restarting it to pick the sign-in up");
+      try { await this.ctx.restartSingleInstance(name); }
+      catch (err) { this.ctx.logger.warn({ err, name }, "General's restart after its sign-in failed; retrying on the next check"); return; }
+      // Prism r2: announce only while this is still the watch on record and the agent that now runs is not held again
+      // (a newer hold took over during the restart: its own watch says when that one ends).
+      const owned = this.generalSignInWatch.get(name) === watch;
+      this.retireGeneralWatch(name, watch);
+      const successor = this.daemons.get(name);
+      const successorHold = successor ? InstanceLifecycle.signInHoldSince(successor) : null;
+      const newerHold = successorHold !== null && !(successor === watch.daemon && successorHold === watch.since);
+      if (!owned || newerHold) {
+        this.ctx.logger.info({ name }, "General restarted after its sign-in, but a newer hold took over — no recovery announced");
+        return;
+      }
+      this.ctx.notifyInstanceTopic(name, t("inst.recovered", name, mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`));
+    }).catch(err => this.ctx.logger.warn({ err, name }, "General sign-in recheck failed"))
+      .finally(() => { watch.checking = false; });
+  }
+
   private notifyAuthErrorOnce(name: string, message: string, notificationTarget = name): void {
     const backend = this.backendOf(name);
     // #1699 follow-up: a credential profile is a login of its own — its own alert, its own instances, its own fix.
@@ -995,13 +1101,28 @@ export class InstanceLifecycle {
       this.notifyIncident(notificationTarget, "auth_error", `🔑 ${t("inst.auth_saved_credential_refused")}\n\nAffects ${scope}. ${t("inst.auth_saved_credential_replace")}`);
       return;
     }
-    const remedy = chatLogin
+    // M-5230: name only a sign-in that works. Chat's /login declines Antigravity (its account is connected on the dashboard,
+    // which wakes its agents) and has no flow for Muse or OpenCode.
+    const flow = LOGIN_FLOWS[backend];
+    const chatSignsIn = !!flow && flow.remoteLogin !== "unsupported";
+    const structured = chatSignsIn ? null : hostFacts(backend, "structuredSignIn");
+    let hasButton = false;
+    if (structured) try { hasButton = this.ctx.signInFromDashboard?.(backend, profile ?? null) === true; } catch { /* not known: say what to do without the button too */ }
+    const remedy = structured && hasButton
+      ? `Press Connect or Reconnect on its account in Settings → AI accounts & keys on the dashboard; \`/login\` does not work for ${backend}.`
+      : structured
+      ? `If its account in Settings → AI accounts & keys on the dashboard has a Connect or Reconnect button, press it. If not, update ${hostFacts(backend, "install")?.binary ?? backend}${structured.minVersion ? ` to ${structured.minVersion} or newer` : ""}, or sign in on the host with \`${profileLogin ?? flow?.command ?? backend}\` and wake the affected instance(s). \`/login\` does not work for ${backend}.`
+      : chatLogin
       // 721ca0c3: never guide a person to type a host command — the chat sign-in is the way.
       ? `Use \`/login ${backend} ${profile}\` to sign that profile in remotely.`
       : profileLogin
       ? `Run \`${profileLogin}\` on the host, then wake the affected instance(s).`
       : backend === "opencode"
         ? "Run `opencode auth login` in a terminal, then wake the affected instance(s)."
+      : backend === "muse"
+        ? "AgEnD has no sign-in for Muse: run `muse login` on the host, then wake the affected instance(s)."
+      : !chatSignsIn
+        ? `AgEnD has no sign-in for ${backend}: sign in to it on the host, then wake the affected instance(s).`
         : `Use \`/login ${backend}\` to re-login remotely.`;
     const shared = profile
       ? "Credentials are shared per profile — one sign-in restores all of them; affected instances pause until then."
@@ -1011,7 +1132,7 @@ export class InstanceLifecycle {
     // Only alongside an alert somebody actually saw: a button on its own, or one
     // trailing a suppressed alert, is a control with no explanation next to it. For a profile only where its login
     // runs from chat, and then the button carries the profile — the plain button signs the default login in.
-    if (dispatched && (!profileLogin || chatLogin)) {
+    if (dispatched && chatSignsIn && (!profileLogin || chatLogin)) {
       void (profile ? this.ctx.offerBackendLogin?.(notificationTarget, backend, profile) : this.ctx.offerBackendLogin?.(notificationTarget, backend))
         ?.catch(err => this.ctx.logger.warn({ err, backend, profile }, "Could not offer the re-login button"));
     }
@@ -1095,6 +1216,17 @@ export class InstanceLifecycle {
    * Daemon delivery events → the status reaction on the inbound message. The
    * emoji for each status comes from config (#1005); this only names it.
    */
+  /**
+   * M-5142: a person's message a stop kept before it was written gets a fresh receipt preparation when the next CLI
+   * sends it, so that write settles the person's receipt. No preparation: sent as before, its receipt left as it was.
+   */
+  attachHumanReceiptRedelivery(name: string, daemon: Pick<import("./daemon.js").Daemon, "humanReceiptRedelivery">): void {
+    daemon.humanReceiptRedelivery = (request) => {
+      try { return this.ctx.prepareHumanReceiptRedelivery?.(name, daemon as import("./daemon.js").Daemon, request) ?? null; }
+      catch (err) { this.ctx.logger.warn({ err, name }, "Could not prepare a kept message's receipt for the next CLI"); return null; }
+    };
+  }
+
   attachDeliveryStatusHandlers(name: string, daemon: IncidentEventSource): void {
     daemon.on("message_queued", (data: { chatId: string; messageId: string; threadId?: string }) => {
       this.ctx.reactMessageStatus(name, data.chatId, data.messageId, "queued", data.threadId);
@@ -1127,6 +1259,14 @@ export class InstanceLifecycle {
       }
       this.ctx.notifyInstanceTopic(name, t("delivery.cancelled_unsent", messages.length, name));
     }, this.ctx.logger, `daemon.human_messages_cancelled[${name}]`));
+    // #3731: an ACP turn an earlier daemon began and never finished (kill -9, OOM, a reboot): its reply may be lost. The person is told once,
+    // where the message was written; the runner removed the record first, so a second start says nothing.
+    daemon.on("human_turn_interrupted", safeHandler((data: { chatId: string; messageId: string; threadId?: string; adapterId?: string; ts?: string; startedAt: number }) => {
+      if (!data || typeof data.messageId !== "string") return;
+      this.ctx.eventLog?.insert(name, "turn_interrupted", { messageId: data.messageId });
+      this.ctx.logger.warn({ name, messageId: data.messageId }, "A message's turn was cut short by a daemon restart — telling the person");
+      this.ctx.noticeInterruptedTurn?.(name, data);
+    }, this.ctx.logger, `daemon.human_turn_interrupted[${name}]`));
     // M-4446: messages still waiting for the CLI when it stopped, that could not be carried to the next one. Each is
     // marked ❌ and the person is told once (a web-only fleet: a Notice in the web chat).
     daemon.on("human_messages_unsent", safeHandler((data: { messages: Array<{ chatId: string; messageId: string; threadId?: string }> }) => {
@@ -1230,6 +1370,12 @@ export class InstanceLifecycle {
    * `launch` is what the start captured before its first await; without it (a caller that attaches at creation) the live configuration is read now, which is the same moment.
    */
   attachIncidentHandlers(name: string, daemon: IncidentEventSource, launch?: { backend: string; profile: string | null }): void {
+    // #5737 (Prism r1): a deferred auth pause the pane reconfirmed (the token-free check had timed out) cannot land on
+    // General either: it holds for its sign-in instead. The start path's auto-pause handler leaves exactly this case here.
+    daemon.on("auto_pause_requested", safeHandler((data?: { reason?: PauseReason }) => {
+      if (data?.reason !== "auth" || !isGeneralInstance(this.ctx.fleetConfig, name)) return;
+      if (!this.holdGeneralForSignIn(name, daemon)) this.ctx.logger.warn({ name }, "General's reconfirmed auth failure could not be held (not a local Claude Code pane)");
+    }, this.ctx.logger, `autoPauseAuthGeneral[${name}]`));
     // AGEND-250 (#3771 review P2-6): the credential this daemon was LAUNCHED with, fixed at launch. An agent that keeps running after its account was changed in the configuration still runs as,
     // and hits the quota of, the account it started with. AGEND-251: and a change saved while the START was still awaiting is "after the launch" too, backend included.
     // A missing binding or a Windows runtime is not evidence of a shared host login.
@@ -1390,7 +1536,7 @@ export class InstanceLifecycle {
       this.notifyIncident(name, "muse_relay_exhausted", t("inst.muse_relay_exhausted", name));
     }, this.ctx.logger, `daemon.muse_relay_exhausted[${name}]`));
 
-    daemon.on("mcp_died", safeHandler(async (data: { name: string; pid: number; autoRestart?: boolean; authSuspected?: boolean; neverConnected?: boolean }) => {
+    daemon.on("mcp_died", safeHandler(async (data: { name: string; pid: number; autoRestart?: boolean; authSuspected?: boolean; neverConnected?: boolean; acp?: boolean }) => {
       if (daemon.staleAuthIssue?.()) return; // The instance-specific restart notice already covers this symptom.
       const stormAtDetection = this.ctx.stormWindow?.isActive() === true;
       const incident = this.mcpIncident(name);
@@ -1430,7 +1576,7 @@ export class InstanceLifecycle {
       // agent is doing. With it off, tell the operator what to run, as before.
       if (data.neverConnected) {
         incident.deathNoticeSent = this.notifyIncident(name, "mcp_died",
-          t(data.autoRestart ? "inst.mcp_never_connected_auto" : "inst.mcp_never_connected_manual", name));
+          t(data.acp ? "inst.mcp_never_connected_acp" : data.autoRestart ? "inst.mcp_never_connected_auto" : "inst.mcp_never_connected_manual", name));
         return;
       }
       incident.deathNoticeSent = this.notifyIncident(name, "mcp_died",
@@ -1567,7 +1713,7 @@ export class InstanceLifecycle {
         this.ctx.logger.error({ err, name }, "MCP auto-restart failed"));
     }, this.ctx.logger, `daemon.mcp_restart_requested[${name}]`));
 
-    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review" | "claude-mcp-signin"; screen?: string }) => {
+    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-account-owner" | "codex-hooks-review" | "claude-mcp-signin"; screen?: string }) => {
       // A CLI dialog the daemon will NOT answer on its own. No assist buttons
       // here on purpose: the General "Confirm" assist sends Enter, and Enter is
       // exactly the destructive default for Claude's resume prompt. The text
@@ -1599,10 +1745,9 @@ export class InstanceLifecycle {
         return;
       }
       const category = data.kind && data.kind !== "dialog" ? interactionCategory(data.kind, data.backend) : null;
-      // #4735: Claude's trust dialog for a whole repository is recognised and held on purpose — its own notice, not "not recognised".
-      const text = category ? t("inst.interaction_parked", label, category) : data.advice === "claude-repo-trust" ? t("inst.dialog_parked_claude_repo_trust", label)
+      const text = category ? t("inst.interaction_parked", label, category) :
         // M-4238: Claude's account dialog — what its choices mean, chosen in the pane.
-        : data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
+        data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
         // M-4272: Codex's hooks review — what to do, in the person's own Codex.
         : data.advice === "codex-hooks-review" ? t("inst.dialog_parked_codex_hooks_review", label)
         // M-4720: an MCP server's sign-in modal — what each choice does, answered in the pane (AgEnD never answers it).
@@ -1786,6 +1931,12 @@ export class InstanceLifecycle {
       let authVerdict: "valid" | "invalid" | "unknown" | undefined;
       if (data.type === "auth_error") {
         const verdict = authVerdict = await this.verifyAuthError(name);
+        // #5737 (Prism r2): General's answer belongs to the daemon that raised the error. Fenced before anything acts on it:
+        // a late "valid" for a replaced daemon must not clear its successor's pending match or login state.
+        if (isGeneralInstance(this.ctx.fleetConfig, name) && this.daemons.get(name) !== daemon) {
+          this.ctx.logger.info({ name }, "auth check answered for a General daemon that has since been replaced — dropped");
+          return;
+        }
         if (verdict === "valid") {
           this.ctx.logger.debug({ name, backend: this.backendOf(name) },
             "auth-error pattern ignored — token-free auth check passed (likely conversation text)");
@@ -1831,7 +1982,9 @@ export class InstanceLifecycle {
       if (data.type === "network" && data.fleetWide) {
         this.noteBackendOutage(name, data.message, notificationTarget);
       } else if (data.type === "auth_error") {
-        if (notificationTarget) this.notifyAuthErrorOnce(name, data.message, notificationTarget);
+        // #5737: a held General was told once for this episode; the hold, not a new 🔑, covers what follows.
+        if (this.generalHeldNow(name, daemon)) this.ctx.logger.info({ name }, "auth error on a General that already waits for its sign-in");
+        else if (notificationTarget) this.notifyAuthErrorOnce(name, data.message, notificationTarget);
       } else if (notificationTarget && !data.quotaAdvisory && data.action !== "backoff_restart" && data.action !== "nudge_continue") {
         // backoff_restart / nudge_continue notifications are handled in the action branch below
         // with per-attempt context (attempt N/max, delay).
@@ -1957,6 +2110,10 @@ export class InstanceLifecycle {
           // /quit before anything looked, and the check would never run. The
           // daemon evaluates at once, so an idle pane is decided now.
           daemon.requestPauseWhenIdle({ reconfirmAuth: true });
+        } else if (data.type === "auth_error" && isGeneralInstance(this.ctx.fleetConfig, name) && this.holdGeneralForSignIn(name, daemon)) {
+          // #5737: pause() refuses General, so the auth pause never landed and a ready prompt "recovered" it on every
+          // message. It holds instead (M-4293): deliveries wait, their senders are told once, and a token-free check
+          // that passes ends it with a restart (the CLI keeps the old login in memory).
         } else {
           // The marker must say auth (2b never auto-wakes a login failure); any
           // other pause-action error is an error pause, not an operator one.
@@ -2136,6 +2293,59 @@ export class InstanceLifecycle {
     return this.runTransition(name, () => this.startInTransition(name, config, topicMode, runtimeIdentity, execution, published, requestContextStart), transition);
   }
 
+  /**
+   * An `acp` instance's adapter: the CLI's ACP profile, this instance's own MCP server and instructions (read at each
+   * start, so a respawn sees the current decisions), and the runner that hosts it. No backend binary, no tmux.
+   */
+  private buildAcpAdapter(p: {
+    name: string; config: InstanceConfig; instanceDir: string; topicMode: boolean; backendName: string;
+    runtimeIdentity?: FleetInstructionsParams["runtimeIdentity"]; resolvedBinary: string | null;
+    capActiveDecisions: <T extends { scope?: string }>(rows: readonly T[]) => T[];
+    selectRelevantDecisions: <T extends { scope?: string; project_root?: string; team?: string | null; title: string }>(rows: T[], workDir: string, general: boolean, teams: string[]) => T[];
+  }): AcpAdapter {
+    const profile = acpProfileFor(p.backendName);
+    if (!profile) throw new Error(`cli_adapter acp has no profile for backend "${p.backendName}"`);
+    if (!p.resolvedBinary) {
+      throw new Error(`cli_adapter: acp needs the ${profile.binary} binary, and it was not found in PATH. Install ${profile.label}, or set cli_adapter to tmux for this instance.`);
+    }
+    // Only the CLI's own sign-in runs over ACP in this release: a named account (`backend_options.<cli>.credential_profile`) is refused, never run
+    // under the default sign-in instead (config validation refuses it first; this is the backstop).
+    if (p.config.backend_options?.[p.backendName]?.credential_profile !== undefined) {
+      throw new Error(`cli_adapter: acp runs ${profile.label} on its own sign-in only; backend_options.${p.backendName}.credential_profile is not supported over ACP yet. Remove it, or set cli_adapter to tmux for this instance.`);
+    }
+    const identity = p.runtimeIdentity ?? { kind: "fleet-topic" as const, backend: p.backendName, model: p.config.model ?? "default" };
+    let runner!: AcpRunner;
+    return new AcpAdapter({
+      profile,
+      command: p.resolvedBinary,
+      cwd: p.config.working_directory,
+      instanceDir: p.instanceDir,
+      model: p.config.model,
+      effort: (p.config as InstanceConfig & { effort?: string }).effort,
+      skipPermissions: p.config.skipPermissions !== false,
+      ...(this.ctx.signInHint ? { signInHint: (label: string) => this.ctx.signInHint!(p.backendName, label) } : {}),
+      mcpServers: [],
+      logger: this.ctx.logger,
+      // AGEND_ACP_TRACE=1 writes every frame to acp-trace.jsonl in the instance directory (owner-only). A debugging aid.
+      ...(process.env.AGEND_ACP_TRACE === "1" ? { trace: acpTraceSink(p.instanceDir) } : {}),
+      resolveLaunch: () => {
+        const inputs = runner.launchInputs();
+        const decisions = inputs.decisions
+          ? p.capActiveDecisions(p.selectRelevantDecisions([...inputs.decisions] as { title: string; content: string; scope?: string }[], p.config.working_directory, p.config.general_topic === true, inputs.teams))
+          : undefined;
+        decisions?.sort((a, b) => a.title.localeCompare(b.title));
+        return buildAcpLaunch({
+          name: p.name, config: inputs.config, instanceDir: p.instanceDir, runtimeIdentity: identity,
+          decisions: decisions?.map(d => ({ title: d.title, content: d.content })), statusEmojis: inputs.statusEmojis,
+        });
+      },
+      makeRunner: adapter => {
+        runner = new AcpRunner(adapter, { name: p.name, config: p.config, instanceDir: p.instanceDir, topicMode: p.topicMode, backend: p.backendName, logger: this.ctx.logger });
+        return runner;
+      },
+    });
+  }
+
   private async startInTransition(
     name: string,
     config: InstanceConfig,
@@ -2183,7 +2393,7 @@ export class InstanceLifecycle {
     // Daemon.start consumes the recovery marker after reading it. A start
     // that fails before reaching the daemon must leave that intent intact.
 
-    const { Daemon } = await import("./daemon.js");
+    const { Daemon, capActiveDecisions, selectRelevantDecisions } = await import("./daemon.js");
     const { createBackend } = await import("./backend/factory.js");
     check();
 
@@ -2204,10 +2414,12 @@ export class InstanceLifecycle {
     // (#1490 row 67). Missing still only logs; start continues. M-3302 (#4146): a definite "not installed" (null) is also
     // remembered for this instance, so a start that then fails is told apart as BackendBinaryMissingError (missingBinaryAt).
     const installation = BACKEND_INSTALLATION_INFO[backendName];
+    let resolvedBinary: string | null = null;
     // alpha: a native Windows pane's CLI is on that PC — nothing to look for on this one.
     if (!native && installation) {
       const { resolveBackendBinary } = await import("./backend-availability.js");
       const path = await resolveBackendBinary(backendName);
+      resolvedBinary = path ?? null;
       noteResolvedBinary(installation.binary, path ?? installation.binary);
       check();
       if (!path) {
@@ -2262,8 +2474,9 @@ export class InstanceLifecycle {
         );
         return { runner, backend };
       },
+      acp: () => this.buildAcpAdapter({ name, config, instanceDir, topicMode, backendName, runtimeIdentity, resolvedBinary, capActiveDecisions, selectRelevantDecisions }),
     });
-    // The runner has the whole start-up surface used below (see `LaunchSurface`).
+    // The tmux Daemon or an AcpRunner: both have the whole start-up surface used below (see `LaunchSurface`).
     const daemon = adapter.runner as Daemon;
     launched = daemon;
     if (credentialHold?.reserveProcess) daemon.reserveCodexProcess = credentialHold.reserveProcess;
@@ -2400,6 +2613,8 @@ export class InstanceLifecycle {
 
 
     daemon.on("auto_pause_requested", safeHandler(async (data?: { reason?: PauseReason }) => {
+      // #5737: a deferred auth pause on General is the incident handlers' (attachIncidentHandlers): it holds instead.
+      if (data?.reason === "auth" && isGeneralInstance(this.ctx.fleetConfig, name)) return;
       await this.pause(name, data?.reason ?? "idle");
     }, this.ctx.logger, `autoPause[${name}]`));
 
@@ -2439,6 +2654,7 @@ export class InstanceLifecycle {
     }, this.ctx.logger, `daemon.pty_recovered[${name}]`));
 
     this.attachDeliveryStatusHandlers(name, daemon);
+    this.attachHumanReceiptRedelivery(name, daemon);
 
     this.ctx.setTopicIcon(name, "green");
     // Booting the Fleet is not activity in a child chat. Keep its persisted idle clock.
@@ -2475,6 +2691,11 @@ export class InstanceLifecycle {
   }
 
   async pause(name: string, reason: PauseReason = "operator", admission?: CapacityNudgePauseGuard): Promise<void> {
+    await this.pauseOnce(name, reason, admission);
+    if (reason === "operator" && this.isPaused(name)) this.ctx.noteStoppedByPerson?.(name);
+  }
+
+  private async pauseOnce(name: string, reason: PauseReason, admission?: CapacityNudgePauseGuard): Promise<void> {
     this.cancelNativeRecovery(name);
     // Final backstop shared by slash, MCP, Settings, warm-cap, and any future
     // caller. General is the coordinator and must remain resident to route work.

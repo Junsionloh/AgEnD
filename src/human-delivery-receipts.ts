@@ -79,7 +79,9 @@ export function webHumanOrigin(action = false, authority?: HumanAuthority, ident
 }
 
 export type HumanWriteMode = "idle_submit" | "native_queue_handoff" | "steer" | "raw_paste";
-export type HumanPositiveTag = "unique-id-pane" | "composer-empty-steer" | "composer-empty-queue" | "composer-empty-idle";
+export type HumanPositiveTag = "unique-id-pane" | "composer-empty-steer" | "composer-empty-queue" | "composer-empty-idle"
+  /** #3731: an ACP agent's own word that it has the prompt (an update of the turn, or its answer to `session/prompt`) from the agent process the receipt was bound to. */
+  | "acp-turn";
 export interface HumanReceiptProof {
   receipt_id: string;
   verification_id: string;
@@ -119,6 +121,7 @@ export function isHumanPositiveProof(proof: unknown): proof is HumanReceiptProof
     || typeof p.wire_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(p.wire_sha256)
     || typeof p.owner_key !== "string" || !p.owner_key) return false;
   if (p.tag === "unique-id-pane") return p.mode === "idle_submit" || p.mode === "native_queue_handoff" || p.mode === "steer";
+  if (p.tag === "acp-turn") return p.mode === "idle_submit" || p.mode === "steer";
   return p.mode === "steer"
     && (p.tag === "composer-empty-steer" || p.tag === "composer-empty-queue" || p.tag === "composer-empty-idle");
 }
@@ -208,6 +211,39 @@ export function bindHumanReceipt(db: Database.Database, id: string, target: stri
     }
     db.prepare("UPDATE human_delivery_receipts SET owner_key=?,wire_body=?,wire_sha256=?,updated_at=? WHERE receipt_id=? AND owner_key IS NULL")
       .run(ownerKey, wire, hash, new Date().toISOString(), id);
+    return getHumanReceipt(db, id)!;
+  })();
+}
+
+/**
+ * M-5142: a person's message that was never written (a stop kept it for the next CLI, M-4446) is sent by that next CLI.
+ * Its receipt may move to that CLI's own write, so the write that really happens can settle it. The caller holds the
+ * kept record on file, and the record proves that no writer pasted the message: it goes in the paste's own tick. Any
+ * binding the receipt has is therefore an earlier writer's that never pasted it. Only a receipt for this target that
+ * this manager admitted, that is not delivered and is not a native exec owner's. Anything else is refused, and the
+ * receipt stays as it was.
+ */
+export function humanReceiptMayMove(row: HumanReceiptRow | undefined, target: string, managerBootId: string): row is HumanReceiptRow {
+  return !!row && row.target_instance === target && row.manager_boot_id === managerBootId && row.state !== "delivered"
+    && row.input_kind === "fleet_inbound" && !row.owner_key?.startsWith('["native-exec-v1",');
+}
+export function rebindUnwrittenHumanReceipt(db: Database.Database, id: string, target: string,
+  ownerKey: string, wire: string, managerBootId: string): HumanReceiptRow {
+  if (!ownerKey || Buffer.byteLength(wire, "utf8") > 256 * 1024) throw new Error("Human verification wire evidence is unavailable");
+  return db.transaction(() => {
+    const row = getHumanReceipt(db, id);
+    if (!row || row.target_instance !== target || row.manager_boot_id !== managerBootId) throw new Error("Human verification owner is unavailable");
+    const hash = humanBodyHash(wire);
+    if (row.owner_key === ownerKey) {
+      if (row.wire_sha256 !== hash) throw new Error("Human verification binding changed");
+      return row;
+    }
+    if (!humanReceiptMayMove(row, target, managerBootId)) throw new Error("Human verification binding changed");
+    // Compare-and-set on the binding read here: another move in between is refused, never overwritten.
+    const moved = db.prepare("UPDATE human_delivery_receipts SET owner_key=?,wire_body=?,wire_sha256=?,updated_at=? "
+      + "WHERE receipt_id=? AND state!='delivered' AND owner_key IS ?")
+      .run(ownerKey, wire, hash, new Date().toISOString(), id, row.owner_key);
+    if (moved.changes !== 1) throw new Error("Human verification binding changed");
     return getHumanReceipt(db, id)!;
   })();
 }

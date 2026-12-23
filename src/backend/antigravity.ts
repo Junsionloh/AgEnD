@@ -245,14 +245,17 @@ export function agyModelResolveCard(pane: string): RemoteQuestionCard | null {
 // rate-limited), so a row matches when it starts with one of those families. An unselected option is indented two
 // columns, the same as reply text, so a copy is recognised by what follows it: a composer or more transcript. A
 // copy inside a code fence is ignored. AgEnD sends no key.
-const AGY_PERMISSION_ALLOW_ROW = /^ {0,2}(?:[>❯›] )?(?:Yes, allow |Yes, and always allow |Yes, grant permission|Yes, approve)/;
+// M-5154: agy 1.6.2 adds "Yes, allow until Exit", a session-long allow. It is its own row so a once-allow
+// match cannot treat it as "Yes, allow …". The screen is still held. That row is never a key.
+const AGY_PERMISSION_SESSION_ALLOW_ROW = /^ {0,2}(?:[>❯›] )?Yes, allow until\b/;
+const AGY_PERMISSION_ALLOW_ROW = /^ {0,2}(?:[>❯›] )?(?:Yes, allow (?!until\b)|Yes, and always allow |Yes, grant permission|Yes, approve)/;
 const AGY_PERMISSION_DENY_ROW = /^ {0,2}(?:[>❯›] )?(?:No, and always deny |No, deny|No, decline)/;
 const AGY_PERMISSION_TAIL_ROWS = 12;
 function agyPermissionPromptActive(pane: string): boolean {
   const rows = pane.replace(/\r/g, "").split("\n");
   const nonBlank: number[] = [];
   for (let i = rows.length - 1; i >= 0 && nonBlank.length < AGY_PERMISSION_TAIL_ROWS; i--) if (rows[i]!.trim()) nonBlank.push(i);
-  const allow = nonBlank.find(i => AGY_PERMISSION_ALLOW_ROW.test(rows[i]!));
+  const allow = nonBlank.find(i => AGY_PERMISSION_ALLOW_ROW.test(rows[i]!) || AGY_PERMISSION_SESSION_ALLOW_ROW.test(rows[i]!));
   const deny = nonBlank.find(i => AGY_PERMISSION_DENY_ROW.test(rows[i]!));
   if (allow === undefined || deny === undefined || allow > deny || deny - allow > 8) return false;
   // A composer or more transcript under the options means this is a quote, not the live approval.
@@ -777,6 +780,9 @@ export class AntigravityBackend implements CliBackend {
     return { env: Object.entries(launch.env).map(([name, value]) => `${name}=${shellQuote(value)} `).join(""), args: launch.args.map(arg => ` ${shellQuote(arg)}`).join("") };
   }
 
+  private launchConversation: "own" | "folder" | "fresh" = "fresh";
+  launchedConversation(): "own" | "folder" | "fresh" { return this.launchConversation; }
+
   buildCommand(config: CliBackendConfig): string {
     // agy 1.1.17+ has no per-workspace MCP config and no --mcp-config flag. Its
     // global MCP child does inherit the CLI process environment, so MCP-mode
@@ -798,14 +804,17 @@ export class AntigravityBackend implements CliBackend {
     const profile = this.profileLaunch(config, ctx, launchId);
     let cmd = `${profile?.env ?? ""}${prefix}${this.binaryPath}${profile?.args ?? ""}`;
     if (config.skipPermissions !== false) cmd += " --dangerously-skip-permissions";
+    this.launchConversation = "fresh";
     if (!config.skipResume) {
       if (ctx.perAgent) {
         const pinned = config.resumeSessionId?.trim() || readRecordedAgyConversationId(this.instanceDir);
         if (pinned && agyConversationDbExists(ctx.agyHome, pinned)) {
           cmd += ` --conversation ${shellQuote(pinned)}`;
+          this.launchConversation = "own";
         }
       } else {
         cmd += " --continue";
+        this.launchConversation = "folder";
       }
     }
     if (config.model) warnIfModelMismatch("antigravity", config.model);
@@ -1393,7 +1402,7 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
   private permissionHoldDialog(): RuntimeDialog {
     return {
       // The same families as the row matchers. This is only the prefilter; agyPermissionPromptActive is the gate.
-      pattern: /Yes, allow |Yes, and always allow |Yes, grant permission|Yes, approve|No, and always deny |No, deny|No, decline/,
+      pattern: /Yes, allow |Yes, allow until |Yes, and always allow |Yes, grant permission|Yes, approve|No, and always deny |No, deny|No, decline/,
       isActive: agyPermissionPromptActive,
       keys: [],
       holdOnly: true,

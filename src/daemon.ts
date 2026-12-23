@@ -1,4 +1,6 @@
 import { activeSince, subTopicOf, SUB_TOPIC_IDLE_PAUSE_MS } from "./sub-topic.js";
+import { AutoPauseController, readLastInboundAt, writeLastInboundAt } from "./auto-pause.js";
+export { AutoPauseController, readLastInboundAt, writeLastInboundAt };
 import { HubReplyInputs, hubReplyRecoveryPrompt, type HubReplyRoute } from "./hub-reply-route.js";
 import { SceneTurnTracker, type ScenePersonTurn } from "./scene-turns.js";
 import {RequestContextPendingReplies, type PendingReplyDelivery} from "./request-context-reply-pending.js";
@@ -32,9 +34,9 @@ import { dialogScreenText } from "./dialog-screen-text.js";
 import { readActiveKiroModel } from "./backend/kiro.js";
 import { dashboardAccessOf } from "./dashboard-permissions.js";
 import { sendPackSources } from "./web-office-pack-read.js";
-import type { RecoveryLive } from "./working-recovery.js";
+import type { LaunchConversation, RecoveryLive } from "./working-recovery.js";
 import type { PaneContextSource } from "./pane-context-cache.js";
-import type { WorkingStateObservation, WorkingStateReason } from "./working-state-journal.js";
+import type { WorkingStateObservation, WorkingStateReason, WorkOrigin } from "./working-state-journal.js";
 import { agendVersion, planWhatsNew, readWhatsNewRecord, recordWhatsNew, type WhatsNewAudience, withWhatsNew } from "./agent-whats-new.js";
 import { join, dirname, basename, resolve } from "node:path";
 import { checkoutTarget, readCheckouts, releaseCandidate, reposRoot, verifyWorktree, writeCheckouts } from "./repo-worktree-guard.js";
@@ -190,6 +192,8 @@ const CROSS_INSTANCE_TOOLS = new Set(["hub_owner_note", "hub_policy", "hub_offer
 const SCHEDULE_TOOLS = new Set(["create_schedule", "list_schedules", "update_schedule", "delete_schedule"]);
 const DECISION_TOOLS = new Set(["post_decision", "list_decisions", "update_decision"]);
 const TASK_TOOL = "task";
+/** M-5063: how often a delivery still waiting for the pane to read idle says so (and why). */
+const DELIVERY_HELD_LOG_MS = 60_000;
 // Tools whose success proves the agent performed an outbound action this turn.
 // While any of these succeeded, a dead-MCP proxy reply would duplicate output.
 const TURN_OUTBOUND_TOOLS = new Set([
@@ -262,7 +266,6 @@ export const STATE_EDGE_LOG_WINDOW_MS = 60_000;
 export const UNKNOWN_LAYOUT_STABLE_MS = 10_000;
 /** A foreground server/port-forward should hand control back or be acknowledged. */
 export const DEFAULT_BLOCKING_PROCESS_GRACE_MS = 2 * 60_000;
-const LAST_INBOUND_FILE = "last-inbound-at";
 
 /** Minimum gap between "health check is failing" notifications for one instance. */
 const HEALTH_ERROR_NOTIFY_INTERVAL_MS = 10 * 60_000;
@@ -333,25 +336,6 @@ export function selectRelevantDecisions<T extends { scope?: string; project_root
   });
 }
 
-/** Read the last real channel inbound timestamp persisted across daemon restarts. */
-export function readLastInboundAt(instanceDir: string, now = Date.now()): number | null {
-  try {
-    const value = Number(readFileSync(join(instanceDir, LAST_INBOUND_FILE), "utf-8").trim());
-    return Number.isFinite(value) && value >= 0 && value <= now ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Atomically persist the last real channel inbound timestamp. */
-export function writeLastInboundAt(instanceDir: string, timestamp: number): void {
-  ensureInstanceDir(instanceDir);
-  const target = join(instanceDir, LAST_INBOUND_FILE);
-  const temp = `${target}.${process.pid}.tmp`;
-  writeFileSync(temp, String(timestamp));
-  renameSync(temp, target);
-}
-
 /**
  * Render the handoff/routing metadata that rides along with an inbound message
  * into the block actually pasted into the agent's pane.
@@ -373,54 +357,6 @@ export function writeLastInboundAt(instanceDir: string, timestamp: number): void
  */
 export function renderHandoffMetadata(meta: Record<string, string>): string {
   return renderCrossInstanceHandoffMetadata(meta);
-}
-
-/** Headless inactivity timer used by the daemon and unit tests. */
-export class AutoPauseController {
-  private pausedAt: number | null = null;
-
-  constructor(
-    private thresholdMs: number,
-    private lastActivityAt = Date.now(),
-  ) {}
-
-  recordActivity(now = Date.now()): void {
-    this.lastActivityAt = now;
-  }
-
-  /** Apply a new idle threshold and start a fresh countdown from this update. */
-  reconfigure(thresholdMs: number, now = Date.now()): void {
-    this.thresholdMs = Math.max(0, thresholdMs);
-    this.lastActivityAt = now;
-  }
-
-  observe(state: InstanceState, now = Date.now()): boolean {
-    if (this.pausedAt !== null || this.thresholdMs <= 0) return false;
-    // Inactivity is based on the last user inbound, not on how long this daemon
-    // has observed the idle pane. This preserves pause eligibility across fleet
-    // restarts while still ensuring an actively working instance is never paused.
-    return state === "idle" && now - this.lastActivityAt >= this.thresholdMs;
-  }
-
-  markPaused(now = Date.now()): void {
-    this.pausedAt = now;
-  }
-
-  markAwake(now = Date.now()): void {
-    this.pausedAt = null;
-    // A deliberate wake is activity in its own right and must provide a fresh
-    // window for the wake-before-deliver facade to enqueue its inbound message.
-    this.lastActivityAt = now;
-  }
-
-  async wakeOnDeliver(wake: () => Promise<void>): Promise<void> {
-    if (this.pausedAt === null) return;
-    await wake();
-    this.markAwake();
-  }
-
-  get isPaused(): boolean { return this.pausedAt !== null; }
-  get lastPausedAt(): number | null { return this.pausedAt; }
 }
 
 /**
@@ -1529,6 +1465,9 @@ export function isHubQuestionMeta(meta: Record<string, string>): boolean {
 
 /** M-4418: the IPC routes that put input into the pane (each numbered by the Fleet for the conclusion fence's drain proof). */
 export const INPUT_ROUTES = new Set(["fleet_inbound", "raw_paste", "steer", "btw", "fleet_schedule_trigger"]);
+/** #1209's own continuation of a cut-off turn. */
+const isTurnContinuation = (meta: Readonly<Record<string, string>> | null): boolean => !!meta?.resumedContinuationOf || meta?.user === "instance:resume";
+
 export class Daemon extends EventEmitter {
   /** #1314: fleet-directory fallbacks already reported to the topic (once per daemon, per field and path). */
   private readonly promptFileFallbackNoticed = new Set<string>();
@@ -2192,6 +2131,8 @@ export class Daemon extends EventEmitter {
   private queuedHandoffStore: QueuedHandoffStore | null = null;
   /** M-4446: people's messages in the paste queue not yet written; a stop keeps the unwritten ones for the next CLI. */
   private readonly unwrittenHumans = new Set<{ content: string; meta: Record<string, string>; verdict?: DeliveryVerdict; kept: boolean }>();
+  /** M-5142: set by the lifecycle — a fresh receipt preparation for a kept, never-written message this CLI sends. */
+  humanReceiptRedelivery?: (request: { receiptId: string; content: string; meta: Record<string, string> }) => string | null;
   private cancelledHumans: Array<{ chatId: string; messageId: string; threadId?: string }> = [];
   private cancelledHumansTimer: ReturnType<typeof setTimeout> | null = null;
   private firstDeliveryDelay = new FirstDeliveryDelay();
@@ -2830,8 +2771,11 @@ export class Daemon extends EventEmitter {
     const next: QueuedHandoff = { ...entry, holder, redeliveries: entry.redeliveries + 1 };
     try { this.handoffStore().put(next); }
     catch (err) { this.logger.warn({ err, handoff: entry.id }, "Could not update a queued hand-off record; not redelivered now"); return "skipped"; }
-    // Never a fresh receipt: the person's receipt was settled by the first write.
-    const { human_receipt_id: _r, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, ...meta } = entry.meta;
+    // Never a fresh receipt: the person's receipt was settled by the first write. #5738: nor the old CLI's one-time prepare
+    // token (a message held before its first write still carries it): this daemon has no such preparation, and the write
+    // would throw "Human delivery preparation is unavailable" and drop the message (MSG-3 in the #5738 rig).
+    const { human_receipt_id: _r, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, human_prepare_token: _t, ...meta } = entry.meta;
+    if (_t !== undefined) this.logger.info({ handoff: entry.id }, "Kept message sent again without the previous CLI's one-time prepare token (held before its first write)");
     this.pushChannelMessage(entry.content, { ...meta, handoff_redelivery: entry.id,
       handoff_redeliveries: String(next.redeliveries), handoff_holder: next.holder, signin_held_at: String(firstAt) }, undefined, epoch);
     return "redelivered";
@@ -3977,8 +3921,10 @@ export class Daemon extends EventEmitter {
       try { this.handoffStore().put(next); }
       catch (err) { this.logger.warn({ err, handoff: entry.id }, "Could not update a queued hand-off record; not redelivered now"); continue; }
       redelivered++;
-      // The person's receipt was settled by the first write: the redelivery carries its marker, not its receipt binding.
-      const { human_receipt_id: _r, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, ...meta } = entry.meta;
+      // The person's receipt was settled by the first write: the redelivery carries its marker, not its receipt binding,
+      // nor the gone CLI's one-time prepare token (#5738).
+      const { human_receipt_id: _r, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, human_prepare_token: _t, ...meta } = entry.meta;
+      if (_t !== undefined) this.logger.info({ handoff: entry.id }, "Queued hand-off sent again without the previous CLI's one-time prepare token");
       this.pushChannelMessage(entry.content, { ...meta, handoff_redelivery: entry.id,
         handoff_redeliveries: String(next.redeliveries), handoff_holder: next.holder }, undefined, epoch);
     }
@@ -4384,7 +4330,7 @@ export class Daemon extends EventEmitter {
         const acquired = await this.nativePaneLifecycle.acquire(() => {
           this.startupAdmission?.(); if (this.startupAborted) throw Error("Native launch was superseded");
         });
-        this.tmux = acquired.pane; this.nativeTranscriptSource = acquired.source; nativeDisposition = acquired.disposition;
+        this.tmux = acquired.pane; this.nativeTranscriptSource = acquired.source; nativeDisposition = acquired.disposition; this.applyComposerFaint();
         this.lastSpawnAt = Date.now(); this.setProcessStatus("running");
         this.bindInstanceStateOutputListener(this.tmux.getWindowId()); this.saveSessionId();
         // New/resumed native processes can still be painting their first frame. Keep deliveries behind the same
@@ -4423,6 +4369,7 @@ export class Daemon extends EventEmitter {
       resolveTmuxLogicalSize(this.config.terminal),
       this.controlClient,
     );
+    this.applyComposerFaint();
 
     // M-2457 §6 rule 3: a window-id 2.3 wrote names a window of the SYSTEM tmux's default server.
     // That window is proven ours, checkpointed and closed (or this instance is held) — and the id is dropped, as it
@@ -5802,7 +5749,9 @@ export class Daemon extends EventEmitter {
               const keyScreen = this.nativePaneLifecycle || proofKey ? await pollTmux.capturePane() : currentPane;
               if (stale() || !Daemon.dialogMatches(dialog, keyScreen)) return;
               let sent = false;
-              if (SPECIAL_KEYS.has(key)) {
+              if (key === "BSpace") {
+                sent = await pollTmux.deleteBackward(1);   // M-5354
+              } else if (SPECIAL_KEYS.has(key)) {
                 sent = await (this.nativePaneLifecycle ? pollTmux.sendSpecialKey(key as "Enter" | "Escape" | "Up" | "Down" | "Right" | "Left", undefined, { kind: "dialog", screen: keyScreen }) : pollTmux.sendSpecialKey(key as "Enter" | "Escape" | "Up" | "Down" | "Right" | "Left"));
               } else if (dialog.literalKeys) {
                 sent = await (this.nativePaneLifecycle ? pollTmux.sendKeys(key, { kind: "dialog", screen: keyScreen }) : pollTmux.sendKeys(key)); // typed, no Enter (#2872)
@@ -6115,6 +6064,11 @@ export class Daemon extends EventEmitter {
         // M-4293: a ready prompt is no repair for a CLI whose sign-in ended (Claude's own record): it still holds.
         if (!this.claudeSignInLostIssue()) this.authFailureUnresolved = false;
         this.clearErrorRecoveryGate();
+        // #5737: nor is it a recovery to announce. The hold ends with a new CLI (after the sign-in) or an answer.
+        if (this.claudeSignInLostIssue()) {
+          this.logger.info({ downtime_s: downtime }, "PTY prompt is back, but the sign-in hold still holds — no recovery announced");
+          return;
+        }
         this.logger.info({ downtime_s: downtime }, "PTY error recovered — agent is ready again");
         this.emit("pty_recovered", { name: this.name, downtime_s: downtime });
         return;
@@ -6711,6 +6665,7 @@ export class Daemon extends EventEmitter {
   /** Keep the IPC raw route's durable mode attached to the parsed attempt. */
   private handleRawPasteIpcMessage(msg: Record<string, unknown>): void {
     this.sceneTurns?.noteInput(null);   // #4657: a raw paste is input too; it ends any scene turn
+    this.noteWorkInput(typeof msg.delivery_id === "string" && msg.delivery_id ? { delivery_id: msg.delivery_id } : null);
     // Paste raw text directly to CLI without [user:] wrapping.
     const deliveryMeta = {
       delivery_id: typeof msg.delivery_id === "string" ? msg.delivery_id : "",
@@ -7371,7 +7326,6 @@ export class Daemon extends EventEmitter {
   }
 
   private ownedWorkingSession: string | null = null;
-  private unverifiedContinue = false;
   private recoveryBootSettled = false;
   private recoveryBootWorkPending = false;
   private recoveryLegacyCovered = false;
@@ -7379,6 +7333,24 @@ export class Daemon extends EventEmitter {
   private recoveryContinuationId: string | null = null;
   private recoveryCancelled = false;
   private workingRecoveryInputOwner: string | null = null;
+  /** M-5325: where the running work came from; null until its first input. "unknown" is kept apart: it is never open. */
+  private workOrigin: WorkOrigin | "unknown" | null = null;
+  /** The origins this launch has taken in: work that starts with no input of its own (a background job) follows them. */
+  private launchOrigins = new Set<WorkOrigin | "unknown">();
+  private lastInputId: string | null = null;
+  /** #1209: the origin of the turn its continuation goes on with. */
+  private resumedTurnOrigin: WorkOrigin | null = null;
+  /** What the launch in the pane really continued (LaunchConversation); null: no proof. */
+  private launchConversation: LaunchConversation | null = null;
+  private launchSettledAt: number | null = null;
+  /** AgEnD's own start-up text is in the CLI: the work it causes is not the agent going on by itself. */
+  private ownTextRunning = false;
+  private ownTextSinceSpawn = false;
+  private ownTextWorkLogged = false;
+  private workingSince: number | null = null;
+  private workedSinceWriter = false;
+  /** Shorter "working" spells with no other sign of a turn are screen repaints (measured: 9 in 10 last 5 s or less). */
+  private static readonly RESUMED_WORK_MS = 10_000;
 
   noteLegacyRestartReminder(): void { this.recoveryLegacyCovered = true; }
   /** M-4350: inputs received over IPC and not yet in the paste queue (waiting on the wake). */
@@ -7420,6 +7392,63 @@ export class Daemon extends EventEmitter {
     return { empty: this.admittedInputs === 0 && this.pasteQueueDepth === 0 && this.rawPastesPending === 0 && this.routedInputsPending === 0 && !this.paneWriteLock.isBusy,
       settledAt: this.inputsSettledAt };
   }
+  /** The agent has worked, and gone idle, since the last continuation's writer let go of the pane. */
+  recoveryWorkedAndIdle(): boolean { return this.workedSinceWriter && this.instanceState === "idle"; }
+
+  /**
+   * Where an input comes from, noted under the pane lock just BEFORE it is pasted: a fleet that dies between the paste
+   * and its proof must not leave a Hub question looking like the agent's own work. Restricted beats unknown beats open
+   * until the agent is idle again.
+   */
+  private noteWorkOrigin(meta: Readonly<Record<string, string>> | null, hubReply = false): void {
+    const ingress = this.requestContextTurnSnapshot()?.context.ingress;
+    const origin: WorkOrigin | "unknown" = hubReply || meta?.web_guest === "1" || meta?.from_instance === HUB_REPORT_TARGET
+      || ingress !== undefined && ingress !== "owner" ? "restricted"
+      : isTurnContinuation(meta) ? this.resumedTurnOrigin ?? "unknown" : "open";
+    const rank = { open: 0, unknown: 1, restricted: 2 } as const;
+    if (this.workOrigin === null || rank[origin] > rank[this.workOrigin]) this.workOrigin = origin;
+    this.launchOrigins.add(origin);
+    if (origin !== "open") this.publishWorkingState("execution");
+  }
+  /** An input the CLI took. AgEnD's own notices and continuations are not new work: they name no request, so a crash loop can't use them to be prompted again. */
+  private noteWorkInput(meta: Readonly<Record<string, string>> | null, hubReply = false): void {
+    this.noteWorkOrigin(meta, hubReply);
+    const continuation = isTurnContinuation(meta), system = meta?.source === "agend-system" || meta?.from_instance === "agend-system";
+    const request = meta?.delivery_id || meta?.message_id;
+    if (request && !continuation && !system) this.lastInputId = request;
+    // A notice of AgEnD's own makes the CLI work, but on the notice: the work that was cut off is still waiting.
+    this.ownTextRunning = system;
+    if (!continuation && !system) this.recoveryNativeWork = true;
+    this.publishWorkingState("execution");
+  }
+
+  /** What makes "working" real: a turn in the transcript, the CLI's own busy screen, or work that goes on. */
+  private noteWorkSeen(snapshot: InstanceStateSnapshot, pane: string | undefined): void {
+    if (snapshot.state !== "working") {
+      // Only the end of a working spell ends the work; an idle reading right after a delivery is the one from before it.
+      if (snapshot.state === "idle" && this.instanceState !== "idle") { this.workOrigin = null; this.ownTextRunning = false; }
+      if (snapshot.state === "idle") this.workingSince = null;
+      return;
+    }
+    this.workingSince ??= performance.now();
+    if (this.workingRecoveryInputOwner === JSON.stringify(this.interactionOwner())) return;
+    this.workedSinceWriter = true;
+    if (this.ownTextRunning && !this.ownTextWorkLogged) {
+      this.ownTextWorkLogged = true;
+      this.logger.info({ reason: "agend_text" }, "Work since the start came from AgEnD's own text; it does not count as the agent going on by itself");
+    }
+    if (this.ownTextRunning || this.recoveryNativeWork) return;
+    let busy = false;
+    try { busy = typeof pane === "string" && this.backend?.getBusyPattern?.()?.test(pane) === true; } catch { /* an unreadable screen proves nothing */ }
+    if (busy || this.transcriptTurnState() === "open" || performance.now() - this.workingSince >= Daemon.RESUMED_WORK_MS) this.recoveryNativeWork = true;
+  }
+
+  private observedWorkOrigin(): WorkOrigin | null {
+    if (this.classicRestriction || this.classicRestrictionFailed) return "restricted";
+    const origin = this.workOrigin ?? (this.launchOrigins.has("restricted") ? "restricted"
+      : this.launchOrigins.size === 0 || this.launchOrigins.has("unknown") ? "unknown" : "open");
+    return origin === "unknown" ? null : origin;
+  }
 
   getWorkingRecoveryState(): RecoveryLive {
     const observation = this.getWorkingStateObservation();
@@ -7428,9 +7457,9 @@ export class Daemon extends EventEmitter {
       sessionId: this.ownedWorkingSession, idle: (ownsInput || this.instanceState === "idle") && this.pasteQueueDepth === 0,
       paused: this.isPaused, stopped: this.isSessionOomStopped(), legacyPending: !this.recoveryBootSettled,
       legacyCovered: this.recoveryLegacyCovered, nativeWork: !ownsInput && this.recoveryNativeWork,
-      unverifiedContinue: this.unverifiedContinue,
       freshChoice: this.recoveryFreshChoice || this.isNewSession && !this.bootSkippedResume, crashLoopFresh: this.recoveryCrashLoopFresh,
-      cancelled: this.recoveryCancelled, background: this.workingBackgroundObservation };
+      cancelled: this.recoveryCancelled, background: this.workingBackgroundObservation, conversation: this.launchConversation,
+      settledForMs: this.launchSettledAt === null ? 0 : performance.now() - this.launchSettledAt };
   }
 
   /** Observe this host General before its approved switch. No keys, process signals or provider writes. */
@@ -7446,6 +7475,22 @@ export class Daemon extends EventEmitter {
     if (backend === "codex" && checkpoint) sessionId = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(checkpoint.path)?.[1];
     return { kind: "tmux", windowId: pane.getWindowId(), pid: status.pid,
       ...(typeof sessionId === "string" && sessionId.length > 0 && sessionId.length <= 256 && !/[\p{Cc}\p{Cf}]/u.test(sessionId) ? { pin: { backend, sessionId } } : {}) };
+  }
+
+  /**
+   * Whether a continuation may be typed on this screen. A CLI whose input box AgEnD reads must show it empty. For the
+   * others (codex, kiro, opencode) it is what every delivery to them relies on: an idle screen they vouch for, and no
+   * text AgEnD can see being typed.
+   */
+  private continuationBoxFree(pane: string): boolean {
+    const backend = this.backend;
+    if (!backend) return false;
+    if (backend.readInputRow) {
+      const input = backend.readInputRow(pane);
+      return !!input && input.text === "" && input.collapsedPastes === 0 && !input.queued;
+    }
+    return backend.isDeliveryInputReadyPane?.(pane) !== false && backend.inputBoxHoldsText?.(pane) !== true
+      && (backend.emptyRecoveryInput?.(pane, this.ownedWorkingSession) ?? true);
   }
 
   /** Local system work: no user turn, channel reply target, wake or replay of an original request. */
@@ -7465,11 +7510,7 @@ export class Daemon extends EventEmitter {
       await this.paneWriteLock.run(async () => {
         if (!tmux || !current()) return;
         const pane = await tmux.capturePane();
-        const input = this.backend?.readInputRow?.(pane);
-        const empty = this.backend?.readInputRow
-          ? input && input.text === "" && input.collapsedPastes === 0 && !input.queued
-          : this.backend?.emptyRecoveryInput?.(pane, this.ownedWorkingSession);
-        if (!current() || !empty
+        if (!current() || !this.continuationBoxFree(pane)
           || !this.paneAuthoritativelyIdle(pane) || this.inputTransientInPane(pane)
           || this.backend?.backgroundWorkRunning?.(pane) === true) return;
         if (this.nativePaneLifecycle ? !this.nativePaneLifecycle.current() || this.nativePaneLifecycle.mcpProof() !== "alive"
@@ -7478,20 +7519,34 @@ export class Daemon extends EventEmitter {
         if (!current()) return;
         const evidence = await this.durableAttemptEvidence(tmux.getWindowId(), false, false);
         if (!current()) return;
-        const signature = this.submissionSignature(content), baseline = this.paneEvidence(pane, signature);
+        // M-5325: every such prompt opens in the same words, so one still on screen from an earlier interruption hides
+        // this one's arrival when it scrolls out. The delivery's own id leads the text, as on any other delivery.
+        const marker = `[agend-delivery-id:${delivery.deliveryId}]`, text = `${marker}\n${content}`;
+        const signature: SubmissionSignature = { value: marker.slice(1, -1), unique: true };
+        const baseline = this.paneEvidence(pane, signature);
         const attempt = { ...delivery, contentSha256: deliveryContentDigest(content) };
         if (!this.beginDurableDelivery(attempt, evidence)) return;
         begun = true;
         // Own PTY input immediately produces a working observation. It must not
         // cancel this same fenced write; external queue/cancel/owner guards stay.
         this.workingRecoveryInputOwner = owner;
+        this.workedSinceWriter = false;
+        // Only open work is ever continued, so what the prompt starts is open too.
+        this.workOrigin ??= "open"; this.launchOrigins.add("open");
         // Conservatively commit possible input BEFORE paste, not merely before Enter.
         // A process death at any later boundary must never replay this continuation.
         if (!this.deliveryOutbox?.markEnterStarted(delivery.deliveryId, this.bootId, delivery.attemptNo)) return;
-        if (!current() || !await tmux.pasteBuffer(content, { guard: current }) || !current()) return;
+        if (!current() || !await tmux.pasteBuffer(text, { guard: current }) || !current()) return;
         await new Promise(resolve => setTimeout(resolve, NORMAL_ENTER_SETTLE_MS));
         if (!current() || !await this.sendDeliveryEnterAfterAvailability("working-recovery", current, attempt)) return;
-        const proof = await this.confirmSubmitted(signature, baseline);
+        // M-5325: the CLI draws a submit a moment after the Enter, so one look right after it proves nothing: ask for
+        // the usual window. Only the look repeats, never the key. An unproven prompt holds back the agent's next one.
+        const deadline = performance.now() + POST_ENTER_PROOF_WINDOW_MS;
+        let proof = await this.confirmSubmitted(signature, baseline, current);
+        while (proof !== "submitted" && current() && performance.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, POST_ENTER_PROOF_POLL_MS));
+          proof = await this.confirmSubmitted(signature, baseline, current);
+        }
         const committed = this.deliveryOutbox.complete(delivery.deliveryId, this.bootId, delivery.attemptNo,
           proof === "submitted" ? "delivered" : "uncertain", "local continuation Enter attempted once; no replay");
         if (committed && proof === "submitted" && current()) {
@@ -7525,6 +7580,8 @@ export class Daemon extends EventEmitter {
       executionState: this.processStatus === "running" ? this.isPaused ? "paused" : this.instanceState : null,
       processStatus: this.getProcessStatus(), sessionId: this.ownedWorkingSession, backendTurnId: null,
       ...(this.recoveryContinuationId ? { recoveryDeliveryId: this.recoveryContinuationId } : {}),
+      ...(this.observedWorkOrigin() ? { workOrigin: this.observedWorkOrigin()! } : {}),
+      ...(this.lastInputId ? { lastInputId: this.lastInputId } : {}),
       backgroundWork: this.workingBackgroundObservation,
       turn: turn ? { generation: turn.generation,
         deliveryId: this.workingTurnDelivery?.generation === turn.generation ? this.workingTurnDelivery.deliveryId : null,
@@ -7686,6 +7743,7 @@ export class Daemon extends EventEmitter {
         released(); abandonHub(); this.noteInputsSettled();
         this.deferDurableDelivery(meta, `target wake failed before pane submission: ${(err as Error).message}`);
         this.logger.error({ err: (err as Error).message }, "Wake failed for inbound delivery");
+        this.failUnwrittenHuman(meta, "wake-failed");
       });
     } else if (msg.type === "raw_paste") {
       this.handleRawPasteIpcMessage(msg);
@@ -7933,6 +7991,18 @@ export class Daemon extends EventEmitter {
       || !!this.pauseWakeTransition && (this.pauseWakeState === "pausing" || this.pauseWakeState === "waking");
   }
 
+  /**
+   * M-5324: paused, with no work to interrupt and no pause or wake under way. The idle checks ask this, because a pause leaves
+   * `processStatus` at "running" (it ends the CLI itself and turns the health check off, so nothing reports the exit).
+   * After a pause the CLI is proven gone. After a failed wake one may still be there, but it never became ready and was
+   * given no input. A wake waiting for a credential change to end (`wakesHeld`) is under way, though the state still says "paused".
+   */
+  get isAsleep(): boolean {
+    return this.pauseWakeState === "paused" && !this.hasPendingPauseWake && !this.wakesHeld;
+  }
+  /** Wakes waiting in wake() for claudeCredentialWakeHold. Not part of hasPendingPauseWake: waitForPauseWakeTransition has no promise of theirs to await. */
+  private wakesHeld = 0;
+
   /** Settle pane admission as well as the published pause/wake transition. */
   async waitForPauseWakeTransition(): Promise<void> {
     while (this.hasPendingPauseWake) {
@@ -7963,7 +8033,11 @@ export class Daemon extends EventEmitter {
       throw Error(t("opencode2.wake_limit"));
     }
     // M-4315: a credential change holds this paused agent's wake until it ends; the spawn then reads what it left.
-    if (this.claudeCredentialWakeHold) { await this.claudeCredentialWakeHold; return this.wake(timeoutMs, reason); }
+    if (this.claudeCredentialWakeHold) {
+      this.wakesHeld++;
+      try { await this.claudeCredentialWakeHold; } finally { this.wakesHeld--; }
+      return this.wake(timeoutMs, reason);
+    }
 
     const startedAt = performance.now();
     this.pauseWakeState = "waking";
@@ -8113,8 +8187,7 @@ export class Daemon extends EventEmitter {
       const unblockedTurn = this.turnReplyGuard.snapshot();
       if (unblockedTurn && unblockedTurn.phase === "awaiting") this.maybeProxyReplyOnTurnEnd(pane);
     }
-    if (snapshot.state === "working" && this.recoveryBootSettled
-      && this.workingRecoveryInputOwner !== JSON.stringify(this.interactionOwner())) this.recoveryNativeWork = true;
+    this.noteWorkSeen(snapshot, pane);
     if (snapshot.state !== "idle") this.instanceIdleSinceMono = null;
     else if (this.instanceState !== "idle" || this.instanceIdleSinceMono === null) this.instanceIdleSinceMono = performance.now();
     this.instanceState = snapshot.state;
@@ -8248,6 +8321,7 @@ export class Daemon extends EventEmitter {
     // #4657: every input that reaches the pane is noted, a schedule's or a peer's too: only a person's web message that
     // is still the last input can root a Test Room scene lease (no deferral into a later turn).
     this.sceneTurns?.noteInput(meta);
+    this.noteWorkInput(meta, !!hubReply);
     // New input, including a peer/system input, cannot inherit an earlier draft.
     // If its transcript was already polled before paste confirmation, prefer a generic recovery.
     this.replyDraft.reset();
@@ -8332,6 +8406,7 @@ export class Daemon extends EventEmitter {
         adapterId: meta.adapter_id || undefined,
         backend: resumeBackend ?? "unknown",
         cwd: resumeCwd,
+        ...(this.observedWorkOrigin() ? { origin: this.observedWorkOrigin()! } : {}),
         armedAt: Date.now(),
         before: readResumeFingerprint(normalizeResumeBackend(resumeBackend), this.resumeRoots(resumeCwd)),
       });
@@ -8369,7 +8444,7 @@ export class Daemon extends EventEmitter {
   private async maybeResumeInterruptedTurn(): Promise<string> {
     const marker = consumeInFlightTurnMarker(this.instanceDir);
     if (!marker) return "none";
-    this.recoveryLegacyCovered = true;
+    this.resumedTurnOrigin = marker.origin ?? null;
     // P1 fence: capture before any await. A cancel (deliveryEpoch),
     // respawn (spawnGeneration) or stop/pause (launchFenceEpoch) during the
     // grace hold must stale this gate — the push below rechecks, and the
@@ -8419,6 +8494,22 @@ export class Daemon extends EventEmitter {
       this.logger.info("Interrupted-turn continuation dropped — cancel/stop/pause/respawn during the grace hold");
       return "skipped-stale";
     }
+    // M-5325: this path speaks only for the turn it can prove. What it can't tell (no reader for this CLI, an unreadable
+    // store, a delivery still on its way, or activity that may be AgEnD's own start-up text) stays with the coordinator.
+    const ownActivity = this.ownTextSinceSpawn || this.recoveryNativeWork;
+    if (decision.action === "inject" || decision.action === "skip"
+      && (decision.reason === "session-changed" || decision.reason === "cli-reengaged" && !ownActivity)) {
+      let receipt: "settled" | "already" | "none" = "none";
+      try {
+        receipt = this.deliveryOutbox?.settleInterruptedWork?.(this.name, this.bootId,
+          decision.action === "inject" ? "turn_continued" : decision.reason === "session-changed" ? "session_changed" : "native_reengaged") ?? "none";
+      } catch (err) { this.logger.warn({ err }, "Could not record who continues the interrupted turn"); }
+      this.recoveryLegacyCovered = true;
+      if (decision.action === "inject" && receipt === "already") {
+        this.logger.info("Interrupted turn NOT resumed again — this interruption already has its one continuation");
+        return "skipped-already";
+      }
+    }
     if (decision.action === "inject") {
       const continuation = buildResumeContinuation(marker);
       try {
@@ -8433,11 +8524,13 @@ export class Daemon extends EventEmitter {
       );
       return "injected";
     }
+    // Activity AgEnD's own text may have caused has its own name: it is no sign that the CLI went on by itself.
+    const reason = decision.reason === "cli-reengaged" && this.ownTextSinceSpawn ? "agend-text" : decision.reason;
     this.logger.info(
-      { reason: decision.reason, detail: decision.detail },
+      { reason, detail: decision.detail },
       "Interrupted turn NOT resumed",
     );
-    return `skipped-${decision.reason}`;
+    return `skipped-${reason}`;
   }
 
 
@@ -10344,8 +10437,10 @@ export class Daemon extends EventEmitter {
   }
 
   /**
-   * M-4446: an unwritten record, sent once by this CLI through the ordinary queue. Never a fresh receipt (the first
-   * process settled it). Past the redelivery limit it is not sent again: its person is told.
+   * M-4446: an unwritten record, sent once by this CLI through the ordinary queue. Never a fresh receipt, and never the
+   * gone CLI's binding or one-time prepare token. M-5142: the same receipt gets a fresh preparation on this daemon
+   * (humanReceiptRedelivery), so the write that really happens settles it once; without one it goes as before. Past the
+   * redelivery limit it is not sent again: its person is told.
    */
   private redeliverUnwritten(entry: QueuedHandoff, holder: string, epoch: number): "redelivered" | "unsent" | "skipped" {
     let current: QueuedHandoff | undefined;
@@ -10360,9 +10455,18 @@ export class Daemon extends EventEmitter {
     const next: QueuedHandoff = { ...entry, holder, redeliveries: entry.redeliveries + 1 };
     try { this.handoffStore().put(next); }
     catch (err) { this.logger.warn({ err, handoff: entry.id }, "Could not update a kept message record; not sent now"); return "skipped"; }
-    const { human_receipt_id: _r, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w, human_prepare_token: _t, ...meta } = entry.meta;
-    this.pushChannelMessage(entry.content, { ...meta, handoff_redelivery: entry.id,
-      handoff_redeliveries: String(next.redeliveries), handoff_holder: holder }, undefined, epoch);
+    const { human_receipt_id: receiptId, human_owner_key: _o, human_daemon_owner: _d, human_wire_sha256: _w,
+      human_prepare_token: _t, human_wire_dialect: _x, ...meta } = entry.meta;
+    const redelivery = { ...meta, handoff_redelivery: entry.id, handoff_redeliveries: String(next.redeliveries), handoff_holder: holder };
+    // The record on file is this message's proof that no writer pasted it (it goes in the paste's own tick): its receipt
+    // may move to this CLI's write, whichever earlier writer it was bound to (rebindUnwrittenHumanReceipt).
+    let token: string | null = null;
+    if (receiptId) {
+      try { token = this.humanReceiptRedelivery?.({ receiptId, content: entry.content, meta: { ...redelivery, human_receipt_id: receiptId } }) ?? null; }
+      catch (err) { this.logger.warn({ err, handoff: entry.id }, "Could not prepare a kept message's receipt; sent without it"); }
+    }
+    this.pushChannelMessage(entry.content, token ? { ...redelivery, human_receipt_id: receiptId!, human_prepare_token: token } : redelivery,
+      undefined, epoch);
     return "redelivered";
   }
 
@@ -10379,6 +10483,21 @@ export class Daemon extends EventEmitter {
   }
 
   /** M-4446: people's messages a stop could not carry to the next CLI: marked ❌, and their person told at once. */
+  /**
+   * M-5132: a person's channel or web message this daemon ended without writing it, with no ❌ sent for it, is told
+   * failed (❌ on the platform; the web's ! with Retry), never left at ⏳ / ◷. Agents' messages and durable rows keep
+   * their own retry (#826), and a redelivery its record still owns. Logged with the exit (never the text), so the next
+   * report shows which way it ended.
+   */
+  private failUnwrittenHuman(meta: Record<string, string>, exit: string): void {
+    if (meta.from_instance || meta.delivery_id || meta.handoff_redelivery) return;
+    const status = channelStatus(meta);
+    if (!status) return;
+    this.logger.warn({ instance: this.name, kind: meta.source === "web" ? "web" : "channel", exit, messageId: status.messageId },
+      "A person's message ended without reaching the CLI — reported failed");
+    this.emit("message_failed", { ...status, phase: "not-written", proof: exit });
+  }
+
   private tellUnsentHumans(metas: Array<Record<string, string>>): void {
     const messages = metas.map(m => channelStatus(m)).filter((s): s is DeliveryStatus => !!s)
       .map(s => ({ chatId: s.chatId, messageId: s.messageId, ...(s.threadId ? { threadId: s.threadId } : {}) }));
@@ -10392,7 +10511,8 @@ export class Daemon extends EventEmitter {
    * message with no chat to mark has nowhere to say it.
    */
   private noteCancelledHuman(meta: Record<string, string>): void {
-    if (meta.from_instance || meta.delivery_id || !meta.chat_id || !meta.message_id) return;
+    // M-5132: a web message has no platform chat on a web-only fleet; it is marked by its message id (channelStatus).
+    if (meta.from_instance || meta.delivery_id || (!meta.chat_id && meta.source !== "web") || !meta.message_id) return;
     // M-4446 (Fable #5184 P2): a redelivery a stop dropped is no cancel while its record is still on file: the next CLI
     // sends it. Its record gone (a paste was attempted, or the store cannot be read), the person is told as before.
     if (meta.handoff_redelivery && this.deliveryWritesStopping && this.redeliveryOnFile(meta.handoff_redelivery)) return;
@@ -10549,6 +10669,7 @@ export class Daemon extends EventEmitter {
           steer: true,
           deliveryEpoch,
           submissionId: meta.message_id,
+          workInput: meta,
           ...(meta.verification_id ? { humanVerificationId: meta.verification_id, humanMeta: meta } : {}),
           verdict,
           durableAttempt: durableAttempt || undefined,
@@ -10625,6 +10746,7 @@ export class Daemon extends EventEmitter {
           steer: true,
           deliveryEpoch,
           submissionId: meta.message_id,
+          workInput: meta,
           ...(meta.verification_id ? { humanVerificationId: meta.verification_id, humanMeta: meta } : {}),
           verdict,
           durableAttempt: durableAttempt || undefined,
@@ -10705,6 +10827,7 @@ export class Daemon extends EventEmitter {
     if (!this.tmux) {
       this.logger.warn("Cannot push channel message: tmux not running");
       this.deferDurableDelivery(meta, "target tmux is unavailable");
+      this.failUnwrittenHuman(meta, "tmux-unavailable");
       return;
     }
     // Remember (and persist) the reply target. Only real channel messages have a
@@ -10731,6 +10854,7 @@ export class Daemon extends EventEmitter {
     // /raw prefix: paste directly without [user:] wrapping (topic mode only, protected by allowed_users upstream)
     if (!fromInstance && content.startsWith("/raw ")) {
       this.sceneTurns?.noteInput(null);   // #4657: a raw paste is input too; it ends any scene turn (as the IPC raw route does)
+      this.noteWorkInput(meta);
       const rawText = content.slice(5);
       this.logger.info({ user }, "Raw paste from topic mode user");
       this.rawPastesPending++;   // M-4350: on its way into the pane, for the conclusion fence (deliveryQueueState)
@@ -10836,6 +10960,7 @@ export class Daemon extends EventEmitter {
           sent = await this.deliverMessage(pasted, status, {
             deliveryEpoch,
             submissionId: meta.message_id,
+            workInput: meta,
             ...(requestContextInputId?{requestContextInputId}:{}),
             ...(contactAdmission ? { hubContactAdmission: contactAdmission.admit } : {}),
             ...(isHubQuestionMeta(meta) ? { hubQuestion: meta.correlation_id, hubContactLimit: meta.hub_contact_limit !== "off", hubAnswerOnly: meta.hub_sharing_policy === "answer-only" } : {}),
@@ -10874,6 +10999,12 @@ export class Daemon extends EventEmitter {
           this.finishDurableDelivery(durable, "uncertain", `${verdict.phase ?? "post-submit"}:${verdict.proof ?? "unproven"}`, verdict);
         } else {
           this.abortDurableDelivery(durable, "delivery did not reach pane submission");
+          // M-5132: a person's message that ended here was never written and no ❌ was sent for it (a fenced write, a
+          // storm stop, a pane that never took it): told failed, never left at ⏳ / ◷. A cancel (the epoch moved) is
+          // told below; one kept across a stop is sent by the next CLI (M-4446).
+          if (!durable && !unwritten?.kept && !verdict.keptAcrossStop && this.isDeliveryEpochCurrent(deliveryEpoch)) {
+            this.failUnwrittenHuman(meta, `${verdict.phase ?? "delivery"}:${verdict.proof ?? "not-written"}`);
+          }
         }
       } catch (err) {
         // The verdict goes along: a write that started and then threw is still a hand-off the CLI may consume (#1201).
@@ -10940,6 +11071,8 @@ export class Daemon extends EventEmitter {
       preserveExactBytes?: boolean;
       /** Called under the pane write lock the moment this delivery's write has begun (#1690: our switch's hold). */
       onPaneWritten?: () => void;
+      /** M-5325: the input's own meta; where it comes from is noted just before the paste. */
+      workInput?: Record<string, string>;
       /** M-3660: this delivery is a Hub question (its correlation id): it is written only into an idle pane, as a turn of its own. */
       hubQuestion?: string;
       /** M-3660: false when the share opted out of the contact limit (the fleet's meta hub_contact_limit=off). */
@@ -11233,6 +11366,7 @@ export class Daemon extends EventEmitter {
               if(humanId && verdict.pendingReply)this.requestContextHumanReplies.set(humanId,{pending:verdict.pendingReply,accepted:false});
             }
             if (!handingOffToNativeQueue && !opts?.hubReplyRecovery) this.hubAnswerTurnBegins(opts?.hubQuestion, opts?.hubContactLimit !== false, opts?.hubAnswerOnly);
+            if (opts?.workInput) this.noteWorkOrigin(opts.workInput, !!opts.hubQuestion);
             opts?.beforePaneWrite?.();
           },
           opts?.lookBeforePaneWrite,
@@ -13073,12 +13207,51 @@ export class Daemon extends EventEmitter {
   private waitForPaneIdleForDelivery(windowId: string, timeoutMs: number | undefined, stop: () => Promise<boolean>): Promise<boolean | "stopped">;
   private waitForPaneIdleForDelivery(windowId: string, timeoutMs = 30 * 60_000, stop?: () => Promise<boolean>): Promise<boolean | "stopped"> {
     if (!this.controlClient) return Promise.resolve(true);
-    if (stop) return this.waitForPaneIdleOrStop(windowId, timeoutMs, stop);
-    if (!this.canTrustRedrawIdleState()) {
-      return this.controlClient.waitUntilIdle(windowId, timeoutMs);
-    }
+    // M-5063: a delivery that waits here says why, once a minute, rather than holding every message behind it silently
+    // (gflow, 12-22: 12 minutes, nothing logged). The order of the readings is unchanged.
+    if (stop) return this.withHeldDeliveryLog(windowId, this.waitForPaneIdleOrStop(windowId, timeoutMs, stop));
+    if (!this.canTrustRedrawIdleState()) return this.withHeldDeliveryLog(windowId, this.controlClient.waitUntilIdle(windowId, timeoutMs));
     if (this.isPaneIdleForDelivery(windowId)) return Promise.resolve(true);
+    return this.withHeldDeliveryLog(windowId, this.pollPaneIdleForDelivery(windowId, timeoutMs));
+  }
 
+  /**
+   * M-5063: what the readiness wait sees, for the held-delivery log: the tmux silence reading, whether the state
+   * machine's idle is trusted (and what it says), and how old the pane's last output and that idle observation are.
+   */
+  private deliveryIdleReading(windowId: string): Record<string, unknown> {
+    const control = this.controlClient, now = Date.now();
+    const lastOutputAt = control?.getLastOutputAt(windowId);
+    const observedAt = this.instanceStateMachine?.snapshot().observedAt;
+    const resetAt = control?.getObservationResetAt();
+    return {
+      silent: control ? control.isIdle(windowId) : null,
+      trusted: this.canTrustRedrawIdleState(),
+      state: this.instanceState,
+      lastOutputAgoMs: lastOutputAt === undefined ? null : now - lastOutputAt,
+      idleObservedAgoMs: observedAt === undefined ? null : now - observedAt,
+      observationResetAgoMs: resetAt === undefined ? null : now - resetAt,
+      queued: this.pasteQueueDepth,
+    };
+  }
+
+  /** M-5063: the pane leaves this backend's faint input-box text (a prompt suggestion) out of its plain captures. */
+  private applyComposerFaint(): void {
+    this.tmux?.setComposerFaint?.(this.backend?.composerFaint?.() ?? null);
+  }
+
+  /** M-5063: log the held readiness wait every DELIVERY_HELD_LOG_MS until `wait` settles; the result passes through. */
+  private withHeldDeliveryLog<T>(windowId: string, wait: Promise<T>): Promise<T> {
+    const started = Date.now();
+    const log = setInterval(() => {
+      this.logger.warn({ waitedMs: Date.now() - started, ...this.deliveryIdleReading(windowId) },
+        "Delivery waiting for the pane to read idle");
+    }, DELIVERY_HELD_LOG_MS);
+    log.unref?.();
+    return wait.finally(() => clearInterval(log));
+  }
+
+  private pollPaneIdleForDelivery(windowId: string, timeoutMs: number): Promise<boolean> {
     return new Promise(resolve => {
       const check = setInterval(() => {
         if (!this.isPaneIdleForDelivery(windowId)) return;
@@ -13271,14 +13444,16 @@ export class Daemon extends EventEmitter {
       // paste and this Enter would take the key as its answer. Read the pane once more: such a dialog withholds the
       // Enter (the caller keeps the delivery uncertain → Needs-you; the dialog scanner parks it for a person). Nothing
       // else is judged — an unknown or unreadable screen sends: #2958's composer proof (decision f57474aa) is NOT back.
-      // Only a caller that can hold asks (onInputHeld); a native pane read its own screen above, every round.
-      if (!native && (onInputHeld || acceptsDraft) && !linuxDialogRead) {
+      // A native pane read its own screen above, every round.
+      // M-5231: every Enter asks, a recovery or defensive one too: the turn this delivery started can put up an approval
+      // before that Enter, which would approve it. A caller that cannot hold is stopped only by a dialog that blocks delivery.
+      if (!native && !linuxDialogRead) {
         linuxDialogRead = true;
         let finalPane: string | null = null;
         try { finalPane = await tmux!.capturePane(); } catch { finalPane = null; }
         if (!current()) return false;
         let dialog: string | undefined;
-        try { dialog = finalPane === null ? undefined : (this.backend?.getRuntimeDialogs?.() ?? []).find(d => Daemon.dialogMatches(d, finalPane!))?.description; } catch { dialog = undefined; }
+        try { dialog = finalPane === null ? undefined : (this.backend?.getRuntimeDialogs?.() ?? []).find(d => (onInputHeld || acceptsDraft || d.blocksDelivery || d.holdOnly) && Daemon.dialogMatches(d, finalPane!))?.description; } catch { dialog = undefined; }
         if (dialog !== undefined) {
           onInputHeld?.("dialog");
           this.logger.warn({ phase, dialog }, "A dialog is on the pane; the delivery's Enter is withheld (it would answer it)");
@@ -13914,7 +14089,7 @@ export class Daemon extends EventEmitter {
         if (verdict.handoff && !verdict.trackHandoff?.id) this.dropQueuedHandoff(verdict);
         verdict.handoff = undefined;
         verdict.roomInputQueued = false;
-        if (windowId && this.controlClient && !(await this.controlClient.waitUntilIdle(windowId))) {
+        if (windowId && this.controlClient && !(await this.withHeldDeliveryLog(windowId, this.controlClient.waitUntilIdle(windowId)))) {
           verdict.phase = "native-queue-idle-wait";
           verdict.proof = "idle-wait-failed";
           return false;
@@ -14733,6 +14908,8 @@ export class Daemon extends EventEmitter {
     const current = guard || admission || native ? () => { admission?.(); return owner() && (guard?.current() ?? true); } : undefined;
     if (current && !current()) return false;
     if (!this.tmux) return false;
+    // The capacity nudge goes on with the agent's own turn; every other text here is AgEnD's housekeeping.
+    if (label !== "capacity-continue") this.ownTextRunning = this.ownTextSinceSpawn = true;
     const signature = this.submissionSignature(text);
     let baseline: PaneEvidence | null;
     if (guard) {
@@ -14878,6 +15055,7 @@ export class Daemon extends EventEmitter {
         resolveTmuxLogicalSize(this.config.terminal),
         this.controlClient,
       );
+      this.applyComposerFaint();
       const recoveredTmux = this.tmux;
       this.writeWindowId(match.id);
       // The window we were talking to is gone; leaving it registered means the
@@ -15725,10 +15903,13 @@ export class Daemon extends EventEmitter {
     this.recoveryContinuationId = null;
     this.workingBackgroundObservation = null;
     this.ownedWorkingSession = null;
-    this.unverifiedContinue = false;
     this.recoveryBootSettled = false;
     this.recoveryNativeWork = false;
     this.recoveryCancelled = false;
+    this.recoveryLegacyCovered = false;
+    this.workOrigin = null; this.launchOrigins.clear(); this.resumedTurnOrigin = null; this.ownTextWorkLogged = false;
+    this.launchConversation = null; this.launchSettledAt = null;
+    this.ownTextRunning = this.ownTextSinceSpawn = false; this.workingSince = null; this.workedSinceWriter = false;
     this.dialogAnswers = null;
     // #2897: a relaunched CLI shows none of the old dialogs — whatever notice was out for one is out of date.
     // A dialog still tracked when the new CLI shows it again is reported afresh (its old notice is gone).
@@ -15774,6 +15955,7 @@ export class Daemon extends EventEmitter {
   private endSpawn(): void {
     this.spawnDepth = Math.max(0, this.spawnDepth - 1);
     if (this.spawnDepth > 0) return; // an enclosing spawn is still running
+    this.launchSettledAt = performance.now();
     if (!this.recoveryBootWorkPending) this.recoveryBootSettled = true;
     this.spawning = false;
     const resolve = this.resolveSpawnSettled;
@@ -16115,6 +16297,8 @@ export class Daemon extends EventEmitter {
       this.endSpawn();
     }
     if (!resumedSuccessfully) this.requestContextNewWork("fresh");
+    // "Resumed" only says a resume was tried: a CLI with nothing saved starts fresh under the same flag (M-5325).
+    this.launchConversation = resumedSuccessfully ? this.backend.launchedConversation?.() ?? null : "fresh";
     return resumedSuccessfully;
   }
 
@@ -16561,7 +16745,6 @@ export class Daemon extends EventEmitter {
     if (ready && !this.nativePaneLifecycle) {
       // Record the exact successful launch, never the requested command of a
       // failed attempt. getSessionId() may instead be a stale or cwd-wide hint.
-      this.unverifiedContinue = this.config.backend === "antigravity" && !this.skipResume;
       if (this.backend?.workingSessionId) this.recordWorkingSession(this.backend.workingSessionId());
       await this.ensureKiroSessionProof();
     }

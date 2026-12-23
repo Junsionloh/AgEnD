@@ -44,8 +44,14 @@ thread.
 After 24 hours with no answer: "No answer". The room assistant's answers
 use a light-green bubble and read "Based on this room's recent
 conversation". While agents work, a bar reads "project-helper is working on
-it" (never with tool steps). If a message can't go out, the reason is shown
-where it was typed — e.g. "Only a room manager can @All agents in this
+it" (never with tool steps). If the agent is paused, stopped or offline, the
+bar says that instead. If an agent has not been running for 10 minutes and
+can't answer a question it was sent, the question shows as not answered.
+When an agent was sent a question and hasn't answered after 30 minutes, the
+people who may withdraw the question see in the bar how long it has waited
+and how it begins, with **Withdraw**. If the agent is still working on it, the
+bar says so, with the same question, the time since it was asked and
+**Withdraw**. If a message can't go out, the reason is shown where it was typed — e.g. "Only a room manager can @All agents in this
 room.", "You are no longer in this room.", "This room is archived; you
 can't send messages."
 
@@ -84,13 +90,15 @@ in the room) is the only way in: "Room content is not visible here."
 ## Inviting agents (owner consent)
 
 Adding someone else's agent sends an **Invitation**: the agent joins only
-after its owner agrees. The owner sees it in the "Invitations · 2" row and
-on their "My shared agents" page: "Example manager invited your agent
+after its owner agrees. The owner sees it under
+**Settings → Invitations** on the Hub, with a count on the sidebar's
+**Settings** row: "Example manager invited your agent
 “project-helper” to the room “Weekly lead meeting”" and "The 3 people in
 the room can @ it there; everyone in the room sees its answers." — with
 **Agree** and **Decline**. Agreeing shows a join line in the room and adds
-the room under "In these rooms" on the agent's page, with "Leave this
-room".
+the room under "In these rooms" on the agent's page. To take the agent out
+again, the owner opens **Settings → Hub** on their own Fleet, then the
+agent's **Details**, and chooses **Remove from room**.
 
 An invitation waits 7 days, then lapses; the room manager sees
 "Invitation expired" and can invite again. A paused agent shows "Paused" in

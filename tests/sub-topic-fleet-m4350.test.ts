@@ -520,6 +520,59 @@ it.each(["outside", "link", "sibling", "inside"])("M-4458 checks the %s Git dest
   }
 });
 
+describe("#5733 the idle reminder", () => {
+  it("the reminder's own history row is not activity: real activity before it counts, and day 7 archives without input (Prism on #5735)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const h = fleet();
+      const DAY = 24 * 3_600_000, T0 = Date.parse(record.started_at);
+      h.fm.fleetConfig.instances["dev-sub1"] = { working_directory: h.parentDir, parent: "dev", sub_topic: { ...record } };
+      vi.spyOn(h.fm, "lastActivityMs").mockReturnValue(0);
+      const ctl = h.fm.subTopics();
+      Object.assign(ctl.host, { pause: vi.fn(async () => {}), paused: () => true, event: vi.fn() });
+      // Real activity on day 1, then the reminder on day 7 of that stretch (its row is recorded for real).
+      const active = T0 + DAY;
+      h.fm.emitSseEvent("message", { instance: "dev-sub1", role: "agent", sender: "dev-sub1", text: "done for now", ts: new Date(active).toISOString() });
+      vi.setSystemTime(active + 6 * DAY);
+      await ctl.sweep();
+      const rows = h.fm.webChatHistory.list("dev-sub1");
+      expect(rows.at(-1)).toMatchObject({ role: "status", subTopic: { kind: "idle_reminder", title: "Fix", child: "dev-sub1", stretch: new Date(active).toISOString() } });
+      expect(h.fm.lastSubTopicActivity("dev-sub1")).toBe(active);
+      vi.setSystemTime(active + 7 * DAY - 1);
+      await ctl.sweep();
+      expect(h.fm.fleetConfig.instances["dev-sub1"].sub_topic.state).toBe("open");
+      expect(h.fm.webChatHistory.list("dev-sub1").filter((m: any) => m.subTopic?.kind === "idle_reminder")).toHaveLength(1);
+      // After a restart the history comes back as it was saved (the stored form, through JSON, restored as at start):
+      // the reminder row still isn't activity.
+      const saved = JSON.parse(JSON.stringify(h.fm.webChatHistory.list("dev-sub1").map((m: unknown) => h.fm.webChatHistory.stored(m))));
+      const again = new FleetManager(h.dataDir) as any;
+      again.loadConfig(join(h.dataDir, "fleet.yaml"));
+      again.fleetConfig.instances["dev-sub1"] = structuredClone(h.fm.fleetConfig.instances["dev-sub1"]);
+      expect(again.webChatHistory.restore("dev-sub1", saved)).toBe(2);
+      vi.spyOn(again, "lastActivityMs").mockReturnValue(0);
+      vi.spyOn(again, "saveFleetConfig").mockImplementation(() => {});
+      expect(again.webChatHistory.list("dev-sub1").at(-1)?.subTopic?.kind).toBe("idle_reminder");
+      expect(again.lastSubTopicActivity("dev-sub1")).toBe(active);
+      const ctl2 = again.subTopics();
+      Object.assign(ctl2.host, { pause: vi.fn(async () => {}), paused: () => true, event: vi.fn() });
+      vi.setSystemTime(active + 7 * DAY);
+      await ctl2.sweep();
+      expect(again.fleetConfig.instances["dev-sub1"].sub_topic).toMatchObject({ state: "archived", archived_by: "idle" });
+      expect(again.webChatHistory.list("dev-sub1").filter((m: any) => m.subTopic?.kind === "idle_reminder")).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("posts in the child's own web chat as an idle_reminder card; with no live Discord thread, nothing is sent there", () => {
+    const { fm } = fleet();
+    const emit = vi.spyOn(fm, "emitSseEvent").mockImplementation(() => {});
+    fm.subTopics().host.idleReminder!("dev-sub1", "Watch it", new Date(0).toISOString());
+    expect(emit).toHaveBeenCalledWith("message", expect.objectContaining({
+      instance: "dev-sub1", role: "status", sender: "AgEnD", text: "Sub-topic idle for 6 days: Watch it",
+      subTopic: { kind: "idle_reminder", title: "Watch it", child: "dev-sub1", stretch: new Date(0).toISOString() },
+    }));
+  });
+});
+
 describe("Discord sub-topic proposal buttons", () => {
   const guild = "101", room = "202", message = "303";
   async function proposal(late = false) {
@@ -641,7 +694,7 @@ describe("Discord sub-topic proposal buttons", () => {
 
   it("enforces the existing open-child cap", async () => {
     const h = await proposal();
-    for (let n = 1; n <= 3; n++) h.fm.fleetConfig.instances["dev-sub" + n] = { parent: "dev", sub_topic: { ...record } };
+    for (let n = 1; n <= 6; n++) h.fm.fleetConfig.instances["dev-sub" + n] = { parent: "dev", sub_topic: { ...record } };
     expect(await h.click()).toBeTruthy();
     expect(h.create).not.toHaveBeenCalled();
     expect(h.ctl.proposal(h.id).state).toBe("pending");
@@ -684,11 +737,11 @@ it("creates a room child through handleCreate, retains requester identity both w
   expect(service.origin("room").people).toContainEqual(person("reader"));
   expect(child.sub_topic.state).toBe("archived");
   expect(await ctl.reopen("room-sub1")).toEqual({ ok: true });
-  for (let i = 2; i <= 3; i++) all["room-sub" + i] = structuredClone(child);
-  expect(await start()).toMatchObject({ code: "sub_topic_cap_agent", limit: 3 });
+  for (let i = 2; i <= 6; i++) all["room-sub" + i] = structuredClone(child);
+  expect(await start()).toMatchObject({ code: "sub_topic_cap_agent", limit: 6 });
   delete all["room-sub3"];
-  for (let i = 0; i < 8; i++) all["dev-sub" + i] = { parent: "dev", sub_topic: { ...record } };
-  expect(await start()).toMatchObject({ code: "sub_topic_cap_fleet", limit: 10 });
+  for (let i = 0; i < 25; i++) all["dev-sub" + i] = { parent: "dev", sub_topic: { ...record } };
+  expect(await start()).toMatchObject({ code: "sub_topic_cap_fleet", limit: 30 });
   child.sub_topic.state = "archived";
   room.createdAt = "replacement";
   expect(await ctl.reopen("room-sub1")).toHaveProperty("error");

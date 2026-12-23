@@ -40,7 +40,8 @@ Header: version, **Setup wizard**, **Help**.
 **Save**: a field edit (Shared agent settings, Chat & connections, Web dashboard, Access & security) is unsaved at once (a straight bar on its left); a dialog's **Done**
 adds its changes. The bar **N unsaved change(s)** shows the cost — **Immediately**, **Restart this Agent** or **Restart
 AgEnD** — then **Save** or **Discard**; an invalid field keeps Save waiting (**Fix 1 field(s) to save**). Over a public
-link an admin can change the fleet's settings too (not the dashboard's own web settings, Guests or Web authority).
+link an admin can change these too, the dashboard's own web settings, Guests and Web authority included (M-3278); what
+stays refused there: web-dashboard skill, **Local vs public link**.
 Confirmations (e.g. opening access) are asked at Apply. A change that loosens access is confirmed by a signed-in fleet
 admin's own Apply, from any device (AGEND-122): no DM step and no browser authorization ("Confirmed by your account —
 applying."; every check runs again at execution). It waits ("Waiting for confirmation", **Withdraw**) only where that
@@ -55,13 +56,12 @@ confirm. After a failure, unapplied changes are staged again
 | Control | What it does | Stored |
 |---|---|---|
 | Your name (**Save**, **Use web-user** / **Use <account>**) | the name agents see on your web messages | your profile |
-| Theme: System / Light / Dark | page theme | host prefs `theme` |
 | Language: English / 中文 | page language (not the bots' replies — that is Shared agent settings → Language). In 中文 every time on the dashboard is a 24-hour clock (00:19, 19:45; never 上午/下午) and durations say 小時/分鐘/秒; English keeps its own time format. Times keep their zone either way: chat lines in the fleet's zone, other times in the browser's | host prefs `lang` |
 | Names: Nickname first / Real name first | sidebar names | host prefs `names.primary` |
 | Allow HTML previews | the preview opt-in | host prefs `preview.optIn` |
 | Chat tour (this device) | replays the chat tour | browser |
 
-**Look** — see [Look](#look) for the cards and what they mean.
+**Look** — Theme (System / Light / Dark; host prefs `theme`) is its first card; for the others see the `web-dashboard` skill, "Look".
 
 **Connecting an AI account (#2233; S-117 wording: 連接 AI 帳號 / 已連接 / 撤銷連接, never "sign in with a device
 code")** — admin sessions only (never a guest; over the public link too since M-3278): Settings → **AI accounts & keys** → **Accounts** (one card per CLI: its default
@@ -77,9 +77,9 @@ when the browser session ends. A missing CLI is not installed here (the dialog s
 no dashboard sign-in (OpenCode 2 installs/updates its checked version into `~/.opencode/agend-v2` without changing `PATH` or OpenCode 1.x, and is host-only with no Windows Runtime row; configure providers inside OpenCode 2). Config: `web_terminal.*` (as `/login`). Default Kiro, Claude Code and Codex
 accounts sign in with named browser controls instead (#2599): Kiro's account method, Start URL and region and Claude's
 code are entered in the browser, Codex shows its link and device code. A **named** Claude Code account signs in the same
-way as its default one (alpha); named Codex and Kiro accounts keep the dialog above (the terminal stays the fallback). A
+way as its default one; named Codex and Kiro accounts keep the dialog above (the terminal stays the fallback). A
 backend skipped at first setup shows in Needs you even before an agent uses it.
-On an account (Claude Code, Codex, Kiro; alpha, #3212): **+ Add account** (a named account, then its sign-in),
+On an account (Claude Code, Codex, Kiro; #3212): **+ Add account** (a named account, then its sign-in),
 **Remove** (deletes its folder; refused while anything uses it), **Disconnect** (the CLI's own logout; conversations stay),
 **Switch account**, **Move agents here** (agents and ClassicBot rooms), and the card's **Fleet default**. **Keep
 connection alive** (Claude Code, Codex; off unless ticked, #3292): about once a day AgEnD renews an account no agent
@@ -131,7 +131,7 @@ card offers, and what it means:
   ones until the check is done. A named account's folder must be on the same drive as the CLI's home. A computer's row
   shows no usage.
 - **Keep connection alive** (per account, **off** until a person turns it on): runs `agy models` about once an hour when
-  the token is about to lapse, never while an agent uses it; the setting says so, and it is the user's consent to that
+  the token is about to lapse, also while agents use it (each agent renews only its own copy, #5741); the setting says so, and it is the user's consent to that
   background activity — never turn it on for someone.
 - **Limits today.** `/login agy` in chat is still **not** supported (it is declined; only the dashboard connects agy), and
   chat `/login <backend> <profile>` does not cover agy accounts. The first-install page is unchanged. The first start of
@@ -140,9 +140,9 @@ card offers, and what it means:
   `SUBSCRIPTION_REQUIRED` or permission denials explain subscription or permission requirements instead of asking to sign
   in again, keeping last-known usage as a stale error when available.
 
-**Agents** — **New agent** (alpha: with an **Account** field); per agent **Settings**, **Pause / Wake**, **Start / Stop** (direct), ⋯ **Delete agent**
+**Agents** — **New agent** (with an **Account** field); per agent **Settings**, **Pause / Wake**, **Start / Stop** (direct), ⋯ **Delete agent**
 (staged; "Delete agent "*name*" and its chat topic (on Discord, its channel and history)?" — on Apply the agent is stopped
-and removed with its topic, as `delete_instance` does, no restart). An agent's **Settings** page (alpha, #3624) has
+and removed with its topic, as `delete_instance` does, no restart). An agent's **Settings** page (#3624) has
 categories **Overview**, **Basic info**, **Runtime & model**, **Workspace**, **Channels**, **Advanced**; changes are staged
 and written on **Save**. Basic info holds **Agent instructions** (was System prompt) with **Export** (the agent's portable
 settings as `<role>.agend-agent.yaml`; never accounts, folders, channel ids, keys or permissions) and **Load template**
@@ -159,7 +159,6 @@ chosen) and **Reasoning effort** under the model (「推理強度」; **Model de
 | Agent mode, Tool set | `agent_mode`, `tool_set` | agent |
 | Tool progress; Bot-to-bot messages in topics (full / summary / hidden); Log level | `tool_progress`, `cross_instance_visibility`, `log_level` | now |
 | Require a delivered reply | `reply_completion_guard` | now |
-| Daily tips (an on / off switch; always posted in General, never by DM) | `tips` | now |
 | Lightweight mode, Fallback model | `lightweight`, `model_failover` | agent |
 | Read soul.md after a compaction (off by default, per agent only, never a fleet default: after the agent's conversation is compacted, AgEnD tells it to read its soul.md; only when it keeps a soul.md and has no soul.declined; Claude Code and Codex after any compaction, other AI tools only after a /compact sent from AgEnD) | `reread_soul_after_compact` | now |
 | Agent instructions (was System prompt) | `systemPrompt` | agent |
@@ -169,7 +168,7 @@ chosen) and **Reasoning effort** under the model (「推理強度」; **Model de
 
 If a Codex model or effort change needs a restart, AgEnD waits until the agent is idle.
 
-**Runtime** (alpha; Windows computers, #2936/#2953) — **Use this PC's Windows CLIs** (`runtimes.windows_cli`) is first on
+**Runtime** (Windows computers, #2936/#2953) — **Use this PC's Windows CLIs** (`runtimes.windows_cli`) is first on
 the page (all this computer's own Windows needs; then **This PC → Detect again**); **Runtime policies** hold **Allow
 other Windows PCs to pair** (`runtimes.remote_runtime`) and **Agents at once on each Windows PC** (1–16, default 4);
 **Connect a computer** (for another Windows PC; over a public or named link it says to use this computer's dashboard) shows a one-time PowerShell install command (15 minutes, one use; treat it like a password) and,
@@ -193,7 +192,7 @@ History retains up to 24 hours of raw data and 30 days of five-minute rollups, s
 **Notifications** — **Quota notices** (「用量提醒」, #3302): one reminder per account at the **Remaining percentages**
 and **Periods** you choose, shared by its agents, **Send to** General.
 
-**Chat & connections** — connections (the bots): ClassicBot rooms have an **Account** field in their **Runtime & model** (alpha, #3690); **New connection**: type, bot token (**Verify**), Discord server or Telegram group,
+**Chat & connections** — connections (the bots): ClassicBot rooms have an **Account** field in their **Runtime & model** (#3690); **New connection**: type, bot token (**Verify**), Discord server or Telegram group,
 your user ID. It starts without a restart when AgEnD already runs another connection and nothing else at fleet level
 changed; a fleet's first connection (or a change to an existing one) offers **Restart AgEnD**. Per bot: **Access mode** (locked / open / pairing) and **Allowed users** —
 `channels[i].access.*`, staged, restarts AgEnD, asks before opening access; **Guild/Group id** and General channel /
@@ -206,7 +205,8 @@ ClassicBot (in **Chat & connections**, `/settings/chat#classicbot`) — per room
 Advanced **Context lines** (these restart the room's agent); Tool progress and Require a delivered reply (now).
 
 **Shared agent settings** (two cards: *Shared agent settings*, which an individual agent can override, each with "N/M in use" and the agents that set their own; and *System & channels*, one value for the whole fleet; a note about what saving costs appears under a field only once it is edited) — **Project folders** (`project_roots`: where New agent may put an agent; empty = anywhere;
-changing it waits for a fleet admin's OK) and the fleet defaults (`defaults.*`): **Language (bot replies)** (`locale`: Auto / en / zh-TW), default
+changing it waits for a fleet admin's OK) and the fleet defaults (`defaults.*`): **Language (bot replies)** (`locale`: Auto / en / zh-TW), **Daily tips**
+(`tips`: on / off, always posted in General, never by DM; the whole fleet's, not per agent), default
 backend and model, auto-pause, tool progress, bot-to-bot visibility, reply guard, **Native replies trigger ClassicBot**
 (`reply_triggers`: a native reply triggers a ClassicBot bot; off by default, #2576); Advanced: tool set, agent mode, log
 level, **Hang detector** (on/off and its minutes) (`hang_detector.*`), **Startup concurrency** (1–20) and
@@ -224,7 +224,7 @@ Later unrelated Settings applies/reloads do not restart an agent just for that d
 normal rules, and an agent's explicit restart adopts the saved defaults. This shared-settings path does not send a CLI `/model`
 command; an individual model switch keeps its existing backend-specific behavior.
 
-**Access & security** (sessions, browser terminal, public link and fixed address, guests, web authority; web echo is in Chat & connections, the Log tab and usage over the link in **Web dashboard**) — all apply at once; loosening waits for an admin; disabled over a public link.
+**Access & security** (sessions, browser terminal, public link and fixed address, guests, web authority; web echo is in Chat & connections, the Log tab and usage over the link in **Web dashboard**) — all apply at once; loosening waits for an admin; an admin has it over a public link too (M-3278), except **Personal assistant**.
 | Label | Key |
 |---|---|
 | Session length, hours (1–720) | `web.session.local.absolute_hours` |
@@ -238,8 +238,8 @@ command; an individual model switch keeps its existing backend-specific behavior
 | Public link minutes (1–480; with a fixed hostname 0–10080, 0 = no expiry) | `web.public_link.ttl_minutes` |
 | Reopen the public link when AgEnD starts (fixed hostname only) | `web.public_link.auto_open` |
 | Tunnel protocol (http2 / quic / auto) | `web.public_link.protocol` |
-| Over the public link: Session length, hours (1–168); Sign out after unused for, minutes (5–1440) — longer than 8 h / 30 min only with a fixed hostname (alpha, #3711) | `web.session.public_link.absolute_hours`, `.idle_minutes` |
-Alpha (#3570): the section opens on an **overview** — who is signed in (sign a device out), the ways in from outside
+| Over the public link: Session length, hours (1–168); Sign out after unused for, minutes (5–1440) — longer than 8 h / 30 min only with a fixed hostname (#3711) | `web.session.public_link.absolute_hours`, `.idle_minutes` |
+The section opens (#3570) on an **overview** — who is signed in (sign a device out), the ways in from outside
 (**Close the public link now**), your **Owner verification**, and links to Hub, Windows computers and AI accounts.
 **Shared pages** lists the pages shared from a preview (**Stop sharing**).
 Shown read-only ("Set in fleet.yaml"): `web.allowed_hosts`, `view_access`, `preview`, `preview_port`,

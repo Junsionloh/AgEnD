@@ -543,10 +543,13 @@ describe("#1374 and leaks", () => {
     routes.push(r => (r.url === "/api/settings/fleet/raw" ? g.p : undefined));
     await mount(); await settle(2);
     await p.unmount();
+    const asked = [...reads()];
     g.open({ body: structuredClone(FLEET) });
     await settle(6);
     expect(p.root.childNodes.length).toBe(0);
-    expect(reads()).not.toContain("/api/settings/classic");      // the sequence stopped at the lease
+    expect(asked).toContain("/api/settings/fleet/raw");
+    expect(reads()).toEqual(asked);                              // it stopped at the lease: the second round (M-5374) never starts
+    expect(asked).not.toContain("/api/settings/provider-secrets");
   });
 });
 
@@ -870,7 +873,7 @@ describe("the other ways in: Developer YAML and the setup wizard hand over to th
     const bar = p.root.querySelector(".s-dev-bar");
     const labelled = [...bar.querySelectorAll("button")].filter(b => b.querySelector(".lbl"));
     // Below 480px .lbl is screen-reader only: the title is what a pointer sees, the label what a reader hears.
-    expect(labelled.map(b => [b.getAttribute("title"), b.querySelector(".lbl").textContent])).toEqual([["Copy", "Copy"], ["Download fleet.yaml", "Download fleet.yaml"]]);
+    expect(labelled.map(b => [b.getAttribute("title"), b.querySelector(".lbl").textContent])).toEqual([["Copy", "Copy"], ["Download these settings", "Download these settings"]]);
     btn(p.root.querySelector(".s-dev"), "Edit").click(); await settle(2);
     expect(p.root.querySelector("textarea.s-yaml").getAttribute("wrap")).toBe("off");
   });

@@ -44,11 +44,14 @@ For a Fleet agent or ClassicBot room with a linked Discord text channel, Share t
   go-ahead. A Fleet admin can also
   answer an agent’s proposal in that agent’s Discord channel. The first
   answer counts in both places.
-- Limits: at most 3 open sub-topics per agent or room and 10 across the Fleet.
+- Limits: at most 6 open sub-topics per agent or room and 30 across the Fleet.
   After 2 hours idle a sub-topic pauses but stays open. A message wakes it. After 7 days idle it archives
   without a conclusion. After 30 days since the last activity, AgEnD removes it if its folder is clean,
   or asks you first about uncommitted changes. Older archives keep their original 30 days from archive. A cap refusal
   in the web form names the sub-topic idle longest, with an Open link.
+- Keep open (#5733): a Fleet admin can turn on Keep open in a sub-topic's ⋯ menu. It is then never archived or
+  removed for being idle (it still pauses after 2 hours and counts toward the limits). Otherwise, at 6 days idle,
+  its chat (and its Discord thread when shared) gets one reminder with Keep open / Archive now.
 
 ## The branch: folder, brief, compare, close
 
