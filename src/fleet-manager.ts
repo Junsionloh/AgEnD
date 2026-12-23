@@ -38,6 +38,7 @@ import {
   SELECTION_MENU_EXPIRY,
   type SelectionMenuPrefix,
 } from "./prompts/registry.js";
+import { loweredFleetWarning } from "./agent-priority.js";
 import { SOUL_AFTER_COMPACT_NOTICE, compactionVisible, soulMemoryKept } from "./soul-after-compact.js";
 import { subTopicOf, SUB_TOPIC_CREATE_REFUSAL, SUB_TOPIC_DEPTH_REFUSAL, SUB_TOPIC_NOTES_CARRY, SUB_TOPIC_REFUSED_TOOLS } from "./sub-topic.js";
 import { answerProposal, sendProposal, settleProposal, PROPOSAL_PREFIX, type ProposalRoute } from "./sub-topic-proposal-discord.js";
@@ -454,7 +455,7 @@ import { pairedLinux, type FleetLinuxChat } from "./fleet-linux-chat.js";
 import { isWindowsInstance, isNativePaneInstance, isNativeExecInstance, WINDOWS_CONFIG_REFUSED, WINDOWS_TOOL_SET_REFUSED, nativeCredentialProfile, nativeAgentId } from "./native-instance-registry.js";
 import { createNativeWindowsInstance, updateNativeWindowsInstance } from "./native-instance-api.js";
 import { NativeInstanceConfigEdit, parseNativeInstanceCreate, type NativeInstanceCreateInput } from "./native-instance-input.js";
-import { LogService, thinkingOn, type LogAnswer, type LogQuery, type LogSource } from "./log-service.js";
+import { LogService, thinkingOn, type LiveSteps, type LogAnswer, type LogQuery, type LogSource } from "./log-service.js";
 import { viewHistory, type ViewHistoryAnswer, type ViewHistoryQuery } from "./view-history.js";
 import { WebChatHistory, WEB_CHAT_TEXT_MAX, isWebMessageId, newWebMessageId, webChatFrom, webChatReplyRef, type WebChatAttachment, type WebChatPost, type WebChatMessage } from "./web-chat-history.js";
 import { WEB_ECHO_COPIES_MAX, WEB_MIRROR_TIMEOUT_MS, webReactionEmoji, webReactionProblem, type WebEchoCopy } from "./web-reactions.js";
@@ -580,6 +581,7 @@ import { idleGateTimeoutLog } from "./idle-gate-log.js";
 import { DEFAULT_STUCK_TIMEOUT_MS, INPUT_ROUTES, readLastInboundAt, type Daemon, type OwnSwitchOutcome } from "./daemon.js";
 import type { InstanceRunner } from "./adapters/types.js";
 import { adapterOf, cancelRunner, capabilitiesOf, processStatusOf, requestContextTmuxRunner, requestContextTmuxRunnerOrSkip } from "./adapters/registry.js";
+import { adapterUiView } from "./adapters/ui-view.js";
 import { adapterRefusal, UnsupportedAdapterError } from "./adapters/select.js";
 import type { AcpRunner } from "./adapters/acp/acp-runner.js";
 import { splitAcpModel } from "./adapters/acp/model-id.js";
@@ -655,6 +657,7 @@ import { GuestLoginCodes, WebLoginCodes, LOGIN_CODE_TTL_MS } from "./web-login.j
 import { listOptions, scheduleListAnswer, taskListAnswer, taskTitle } from "./agent-list-output.js";
 import { decisionListAnswer } from "./decision-list.js";
 import { CodeRequestLimiter, ReturningDevices, type ReturningDevice } from "./web-returning-device.js";
+import { ChatCopyKeys } from "./web-chat-copy.js";
 import { hubInitializationSession } from "./authority/hub-initialization.js";
 import { companyJoinSession } from "./authority/company-join.js";
 import { allowedHostNames, applyWebSecurityHeaders, hostnameOf, isHostAllowed, LOOPBACK_HOST_NAMES, WEB_HOST_REJECTED_MESSAGE } from "./web-host-guard.js";
@@ -2798,11 +2801,14 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
         episode.snapshot.managerBootId === this.managerBootId && episode.snapshot.reason !== "before_stop" ? "unknown_interruption" : this.workingRecoveryCause, advisory), advisory),
       log: (episode, outcome, reason, sessions) => {
         const requestedAction = this.workingRecoveryCause === "unknown_interruption" ? null : this.workingRecoveryCause;
+        // A request alone does not prove how an agent ended. The record an earlier run wrote as it stopped the agent does (M-5442).
+        const observedCause = episode.snapshot.reason === "before_stop" && episode.snapshot.managerBootId !== this.managerBootId
+          ? this.workingRecoveryCause : "unknown_interruption";
         this.logger.info({ name: episode.instance, episode: episode.key, outcome, reason, ...sessions,
-          observedCause: "unknown_interruption", requestedAction }, "Interrupted work recovery decision");
+          observedCause, requestedAction }, "Interrupted work recovery decision");
         this.eventLog?.insert(episode.instance, "working_state", {
-          message: `Interrupted work: ${outcome} (${reason}); observed cause unknown_interruption${requestedAction ? `; prior requested action ${requestedAction}` : ""}.`,
-          reason, outcome, ...sessions, observedCause: "unknown_interruption", requestedAction });
+          message: `Interrupted work: ${outcome} (${reason}); observed cause ${observedCause}${requestedAction && requestedAction !== observedCause ? `; prior requested action ${requestedAction}` : ""}.`,
+          reason, outcome, ...sessions, observedCause, requestedAction });
       },
     });
     if (this.workingRecoveryTimer) clearInterval(this.workingRecoveryTimer);
@@ -8382,6 +8388,8 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   private readonly guestAccountRevokes = new Map<string, number>();
   /** #1570: browsers that may ask the sign-in page for a fresh code, and how often they may. */
   private returningDevices: ReturningDevices | null = null;
+  /** M-5444: the key of the chat copies browsers may keep (web-api). */
+  chatCopy: ChatCopyKeys | null = null;
   private readonly codeRequestLimiter = new CodeRequestLimiter();
   /** #1920 step 4b: guests' device code requests, limited apart — guests never use up the admins' fleet-wide budget. */
   private readonly guestCodeRequestLimiter = new CodeRequestLimiter();
@@ -11644,6 +11652,12 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     return this.lastActivity.get(name) ?? 0;
   }
 
+  /** The context an ACP agent reports itself, for the places that otherwise read it off a screen (/ctx, /status, the dashboard). */
+  reportedContext(name: string): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null {
+    const runner = this.daemons.get(name);
+    return runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as { contextReport?(): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null }).contextReport?.() ?? null : null;
+  }
+
   /** Capture the current daemon and delivery owner for a background context read. */
   getPaneContextSource(name: string): import("./pane-context-cache.js").PaneContextSource | null {
     const daemon = this.daemons.get(name);
@@ -11794,6 +11808,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     if (peopleBefore) { this.personRemoval?.configChanged(peopleBefore, loaded); this.testRoomSwitchesChanged(); }   // #4567: an edited fleet.yaml too
     this.warnAboutRemovedLoginMode(loaded);
     this.enforceGuestSwitch();
+    this.enforceChatCopySwitch();
     this.observeWebAuthority();                      // #2453 review: a reload's web-authority switches are seen at once
     this.observeRuntimeSwitches();                   // M-2255: so are the Windows runtimes' switches
     this.observeHubSwitches();                       // S-51: and the Hub's (no-op until the fleet has started)
@@ -12821,6 +12836,9 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   /** #1218: GET /ui/steps — an instance's steps, read on demand (null: no such instance). */
   logSteps(name: string, q: LogQuery): Promise<LogAnswer | null> { return this.log.steps(name, q); }
 
+  /** #3731: GET /ui/steps for a local fleet admin — includes ACP permission options (and thinking when web.log_thinking is on). */
+  logStepsAsAdmin(name: string, q: LogQuery): Promise<LogAnswer | null> { return this.log.steps(name, { ...q, admin: true }); }
+
   /**
    * #3731: POST /ui/permission — a fleet admin answers an ACP instance's waiting permission request, named by the step id AgEnD gave it
    * (never the agent's JSON-RPC id). Null: applied; else why it was not.
@@ -12844,7 +12862,15 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     const instances = this.fleetConfig?.instances ?? {};
     const config = Object.prototype.hasOwnProperty.call(instances, name) ? instances[name] : undefined;
     const backend = this.pendingRuntimeIdentity(name)?.backend ?? config?.backend ?? (config ? null : this.classicRoomFor(name)?.backend) ?? this.fleetConfig?.defaults?.backend ?? "claude-code";
-    const live = this.lifecycle.daemons.get(name)?.logTranscriptPath() ?? null;
+    const runner = this.lifecycle.daemons.get(name);
+    // An instance that runs over ACP has no transcript file: its steps are built live, from the agent's own updates.
+    const acpSteps = runner && adapterOf(runner)?.id === "acp" ? (runner as unknown as { liveSteps?: LiveSteps }).liveSteps : undefined;
+    if (acpSteps) return { backend, path: null, format: null, live: acpSteps };
+    // An `acp` instance that is not running (stopped, or its CLI is not signed in) has nothing to read: its steps exist only
+    // while it runs, and a transcript from an earlier terminal-mode run is not its conversation. Never "unsupported" (that text
+    // sends the reader to a View an acp instance does not have).
+    if (!runner && adapterUiView(undefined, config, this.fleetConfig?.defaults).cli_adapter === "acp") return { backend, path: null, format: null, reason: "not_running" };
+    const live = runner?.logTranscriptPath() ?? null;
     if (backend === "claude-code") {
       let path = live;
       if (!path) {
@@ -16640,6 +16666,10 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       this.returningDevices = new ReturningDevices({ dataDir: this.dataDir, onWarn: message => this.logger.warn(message) });
       this.enforceGuestSwitch();                     // #1920: guests' devices too, if guests went off while down
     }
+    if (!this.chatCopy) {
+      this.chatCopy = new ChatCopyKeys({ dataDir: this.dataDir, onWarn: message => this.logger.warn(message) });
+      this.enforceChatCopySwitch();                  // turned off while the fleet was down
+    }
     if (!this.webLoginCodes) {
       this.webLoginCodes = new WebLoginCodes({
         onEvent: event => {
@@ -17328,6 +17358,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     this.guestRevokes++;                              // and every guest /web still on its way
     // #1570: no browser may ask the sign-in page for a code any more.
     const devices = this.returningDevices!.revokeAll();
+    this.chatCopy?.renew();                           // M-5444: and no chat copy left in any of them can be read
     const sessions = this.webSessions!.revokeAll();
     // #1939 §10: and every web authority given so far (its receipts read as none).
     const authority = this.revokeWebAuthority();
@@ -18394,6 +18425,8 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     // #3009: the event-loop watch runs on the main thread; this one does not, so a stall that never ends is still named.
     this.stallReporter?.stop();
     this.stallReporter = startStallReporter({ logFile: join(this.dataDir, "daemon.log") });
+    const lowered = loweredFleetWarning();   // M-5434
+    if (lowered) this.logger.warn(lowered);
     // M-3916: opt-in (AGEND_SQLITE_SYNC_TRACE=1): label synchronous SQLite writes in the stall log's slow sync work.
     try { if (installSqliteSyncTrace()) this.logger.info({ env: SQLITE_SYNC_TRACE_ENV }, "SQLite write attribution is on for the stall log"); }
     catch (err) { this.logger.warn({ err: (err as Error).message }, "SQLite write attribution could not be installed"); }
@@ -24264,6 +24297,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       && (p.path[1] === "enabled" ? p.value !== true || p.remove : p.path.length === 1))) this.invalidateHubCompanyJoin();
     this.publicWebLink?.refresh();
     this.enforceGuestSwitch();                       // #1920: a Settings save turning guests off ends their sessions
+    this.enforceChatCopySwitch();
     this.observeWebAuthority();                      // #2453 review: so is a web-authority switch (off is always seen)
     if (!this.fleetConfig || !this.configPath) return;
     if (this.savedFleetConfigSnapshot && JSON.stringify(this.localWindowsPaneWorkspaces(this.savedFleetConfigSnapshot))
@@ -34974,6 +35008,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       const backend = inst.backend ?? fleet?.defaults?.backend ?? "claude-code";
       return JSON.stringify({ backend, options: { ...fleet?.defaults?.backend_options?.[backend], ...inst.backend_options?.[backend] } });
     };
+    const modeOf = (fleet: FleetConfig | null, name: string) => fleet?.instances[name]?.cli_adapter ?? fleet?.defaults?.cli_adapter ?? "tmux";
     for (const name of Object.keys(this.fleetConfig?.instances ?? {})) {
       if (isWindowsInstance(this.fleetConfig?.instances[name])) continue;
       const backend = this.backendNameForInstance(name);
@@ -34983,7 +35018,11 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       // though its account signature is unchanged. Keep the conservative fence and
       // re-arm the current binding, unless its answer or flight is already present.
       if (previous && signature(previous, name) === signature(this.fleetConfig, name)
-          && (!binding.scoped || this.webModelEnv(backend, name) || this.webModelRefreshes.has(binding.key))) continue;
+          && (!binding.scoped || this.webModelEnv(backend, name) || this.webModelRefreshes.has(binding.key))) {
+        // Switching how the same CLI runs (tmux ↔ ACP) keeps its account, so only refresh if the catalog is empty or stale.
+        if (modeOf(previous, name) !== modeOf(this.fleetConfig, name)) void this.ensureModelCatalog(backend, name);
+        continue;
+      }
       const work = this.discoverModels(backend, name, binding);
       void work?.catch(err => this.logger.debug({ backend, name, err }, "Background model discovery failed"));
     }
@@ -40288,6 +40327,9 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   }
   private guestRoomsPass = false;
 
+  /** M-5444: `web.chat_copy: false` makes every copy a browser has kept unreadable, at once and for good: on again, they start anew. */
+  private enforceChatCopySwitch(): void { if (this.fleetConfig?.web?.chat_copy === false || this.chatCopy?.renewPending) this.chatCopy?.renew(); }
+
   /**
    * #1920 §3.5: guest sign-in turned off ends every guest session — checked when the configuration is read or saved
    * and when the sessions are opened, so turning it back on never revives one.
@@ -40498,7 +40540,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
           const backend = this.fleetConfig?.instances[name]?.backend
             ?? this.fleetConfig?.defaults?.backend
             ?? "claude-code";
-          const { context } = resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name) });
+          const { context } = resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name), reported: this.reportedContext(name) });
           return {
             name,
             status: this.getInstanceStatus(name),
@@ -41064,7 +41106,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       // Align with /ctx: statusline for claude-code, pane scrape for kiro/grok/codex.
       const classic = classicOnly.includes(name);
       const backend = this.backendNameForInstance(name);
-      const { context } = isNativePaneInstance(nativeConfig) ? { context: null } : resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name), statusline });
+      const { context } = isNativePaneInstance(nativeConfig) ? { context: null } : resolveInstanceContext(this.dataDir, name, backend, { source: this.getPaneContextSource(name), statusline, reported: this.reportedContext(name) });
       // context_pct: null when unavailable, not 0
       const context_pct = context ?? null;
       // M-4428: the window, the tokens in use and Claude's last automatic compaction, where the CLI reports them.
@@ -41148,6 +41190,8 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
         model_source,
         ...(backend === "claude-code" ? { model_observation: this.modelObservationForInstance(name) } : {}),
         backend,
+        // How it runs: the effective cli_adapter, whether it has a terminal pane, and (acp) the approve-all switch and version state.
+        ...adapterUiView(this.daemons.get(name), classic ? undefined : this.fleetConfig?.instances[name], this.fleetConfig?.defaults),
         // M-4002: the account it signs in with, as list_instances says it (a profile, "default", "invalid", or null where the
         // backend has none): the usage panel lists each login's agents from this. A Windows agent's login is on its own
         // computer, never a row of this host's usage, so it has none here. A guest's frame never carries it.

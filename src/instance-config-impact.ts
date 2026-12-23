@@ -77,7 +77,7 @@ const FLEET_SCOPED_INSTANCE_KEYS: ReadonlySet<string> = new Set([
 
 /** Instance-scoped fields the settings page renders. */
 const INSTANCE_FIELDS = [
-  "quota_notice", "display_name", "description", "backend", "model", "working_directory",
+  "quota_notice", "display_name", "description", "backend", "cli_adapter", "skipPermissions", "model", "working_directory",
   "resume_interrupted_work", "auto_pause_after", "warm_cap", "topic_id", "channel_id", "general_topic",
   "tool_progress", "reply_completion_guard", "reply_triggers", "mcp_proxy_reply", "log_level",
   "systemPrompt", "operations", "tags", "hang_detector", "agent_mode", "tool_set",
@@ -125,6 +125,7 @@ const FLEET_FIELD_IMPACTS: Readonly<Record<string, ConfigImpact>> = {
   "web.experimental.canvas_worker": "now",
   "web.echo_to_channel": "now",
   "web.log_tab": "now",
+  "web.chat_copy": "now",
   // M-2255: applied when saved (the fleet's observeRuntimeSwitches), no restart.
   "runtimes.windows_cli": "now",
   "runtimes.remote_runtime": "now",
