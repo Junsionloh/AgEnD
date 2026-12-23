@@ -16,7 +16,7 @@ import {
   toolRefusedMessage,
   TOOL_PROFILES,
 } from "../src/tool-permissions.js";
-import { dispatchAgentOperation, toolForAgentOp, ToolNotPermittedError } from "../src/agent-endpoint.js";
+import { agentEndpointOps, dispatchAgentOperation, toolForAgentOp, ToolNotPermittedError } from "../src/agent-endpoint.js";
 import { removeFleetDir } from "./helpers/fleet-scratch-dir.js";
 
 const dirs: string[] = [];
@@ -91,7 +91,7 @@ const BEFORE: Record<string, string[]> = {
     "update_fleet_defaults", "update_instance_config",
     // M-3694 S-265: asks only; a fleet admin's Confirm in General makes the update.
     "propose_update",
-    "get_web_settings", "set_web_settings",
+    "get_web_settings", "set_web_settings", "quick_replies",
     "migrate_kiro_instance", "reconcile_kiro_instance", "propose_contact_change", "contact_state",
     "update_decision",
     "task", "list_decisions", "post_decision",
@@ -127,7 +127,7 @@ describe("tool profiles include durable delivery lookup", () => {
       const scene = name === "minimal" ? [] : ["scene_actions", "scene_act"];
       // M-4350 PR 2: an agent proposes a sub-topic of itself (a card; a person's click starts it), in every profile but minimal.
       const subTopic = name === "minimal" ? [] : ["propose_sub_topic"];
-      expect([...toolsFor(name as never)].sort(), name).toEqual([...tools, "hub_owner_note", ...hubAnswer, ...scene, ...subTopic, ...(name === "minimal" ? [] : ["hub_policy","hub_offer_policy","hub_set_intro", "hub_room_list", "hub_room_post", "hub_room_history", "hub_room_members", "hub_people_search"])].sort());
+      expect([...toolsFor(name as never)].sort(), name).toEqual([...tools, "send_to_assistant", "hub_owner_note", ...hubAnswer, ...scene, ...subTopic, ...(name === "minimal" ? [] : ["hub_policy","hub_offer_policy","hub_set_intro", "hub_room_list", "hub_room_post", "hub_room_history", "hub_room_members", "hub_people_search"])].sort());
     }
   });
 
@@ -244,18 +244,17 @@ describe("the worker profile", () => {
 
 describe("no entry path is missing from the table", () => {
   it("names a tool for every agent-endpoint op", () => {
-    const source = readFileSync(new URL("../src/agent-endpoint.ts", import.meta.url), "utf8");
-    const opMap = source.slice(source.indexOf("const OP_MAP"), source.indexOf("/** Schedule/decision"));
-    const ops = [...opMap.matchAll(/^\s*"?([a-z-]+)"?:\s*"([a-z_]+)"/gm)].map(m => m[1]!);
-
-    expect(ops.length).toBeGreaterThan(15);
-    for (const op of ops) {
+    expect(agentEndpointOps.length).toBeGreaterThan(15);
+    for (const op of agentEndpointOps) {
       expect(toolForAgentOp(op), `op ${op} resolves to no tool`).toBeTruthy();
     }
-    // And the six that never reach OP_MAP.
-    for (const op of Object.keys(EARLY_AGENT_OP_TOOLS)) {
-      expect(toolForAgentOp(op), `early op ${op} resolves to no tool`).toBeTruthy();
-    }
+  });
+
+  it("has a CLI command for every endpoint op, including early routes", () => {
+    const cli = readFileSync(new URL("../src/agent-cli.ts", import.meta.url), "utf8");
+    const body = cli.slice(cli.indexOf("switch (op)"), cli.indexOf("Unknown op:"));
+    const cases = new Set([...body.matchAll(/\bcase "([a-z-]+)":/g)].map(m => m[1]));
+    expect(agentEndpointOps.filter(op => !cases.has(op))).toEqual([]);
   });
 
   it("names a tool for every typed IPC message", () => {
@@ -807,6 +806,21 @@ describe("general administrator orchestration tools (decision 9e3bea6c, #3043)",
     expect(source).not.toContain("a dispatcher has no business deleting instances");
     // No duplicate tool names in general profile array
     expect(new Set(TOOL_PROFILES.general).size).toBe(TOOL_PROFILES.general.length);
+  });
+
+  it("checks ordinary agents and restricted Classic rooms without a child policy resolver", () => {
+    const check = (fleetManagerModule.FleetManager.prototype as unknown as {
+      checkToolPermission(sink: string, instance: string, tool: string): { allowed: boolean; message: string };
+    }).checkToolPermission;
+    const context = {
+      fleetConfig: { defaults: {}, instances: { worker: {} } },
+      classicChannels: { getAll: () => [{ instanceName: "room", restrictedMode: true }] },
+      logger: { warn: vi.fn(), debug: vi.fn() },
+    };
+    expect(check.call(context, "ipc-outbound", "worker", "reply").allowed).toBe(true);
+    expect(check.call(context, "ipc-outbound", "room", "create_instance")).toMatchObject({
+      allowed: false, message: expect.stringContaining("Classic room is restricted"),
+    });
   });
 
   it("allows General to call delete_instance, stop_instance, pause_instance, update_instance_config, update_fleet_defaults and create_team through the real permission check, while refusing a worker", async () => {

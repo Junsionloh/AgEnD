@@ -1,3 +1,4 @@
+import { QuickSettings } from "./quick-replies.js";
 // one agent's "Details & settings" page — the Details tab with its settings beside the read-only facts.
 // Categories on the left (a tab row in the middle, a list on a phone), each one a group of the agent's settings, with the
 // read-only Overview first. The fields are the ones the Settings dialogs always had (settings-dialogs.js: useAgentForm /
@@ -146,7 +147,8 @@ export function useAgentSettings({ name, lease, enabled, navKey }) {
       return false;
     }
     const mine = ++gen.current;
-    const next = await m.loadAll(lease);
+    let next;
+    try { next = await m.loadAll(lease); } catch { next = { error: true }; }   // a dropped connection: said below, never a wait without end
     if (!next || mine !== gen.current || !lease.current()) return;
     setMod(m);
     // A read that fails after a failed Save keeps what was read before: the forms (and the draft in them) stay.
@@ -311,6 +313,7 @@ function AgentForms({ name, kind, cat, sess, inst, room, onDirty, onDelete, dele
   const cats = categoriesOf(kind).slice(1).filter((c) => c !== "permissions" && c !== "access");
   const Fields = kind === "classic" ? ClassicFields : kind === "native" ? NativeFields : AgentFields;
   return cats.map((c) => html`<div key=${c} class="ap-panel" id=${pane ? `pane-${pane.id}-ap-panel-${c}` : `ap-panel-${c}`} hidden=${c !== cat}>
+    ${c === cats[0] ? html`<${QuickSettings} scope=${"agent:" + name} />` : null}
     <${Fields} m=${form} cat=${c} idPrefix=${pane ? `pane-${pane.id}-` : ""} onDelete=${kind === "fleet" && c === "adv" ? onDelete : undefined} /></div>`);
 }
 

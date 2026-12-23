@@ -9,6 +9,7 @@ import { existsSync, symlinkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FleetManager } from "../src/fleet-manager.js";
+import { nativeHumanOrigin } from "../src/human-delivery-receipts.js";
 import { SUB_TOPIC_CREATE_REFUSAL, SUB_TOPIC_DEPTH_REFUSAL, type SubTopicRecord } from "../src/sub-topic.js";
 
 const dirs: string[] = [];
@@ -517,4 +518,231 @@ it.each(["outside", "link", "sibling", "inside"])("M-4458 checks the %s Git dest
     expect(error).toContain("not under project_roots");
     expect(execFileSync("git", ["-C", repo, "branch", "--list", "topic"], { encoding: "utf8" })).toBe("");
   }
+});
+
+describe("#5733 the idle reminder", () => {
+  it("the reminder's own history row is not activity: real activity before it counts, and day 7 archives without input (Prism on #5735)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const h = fleet();
+      const DAY = 24 * 3_600_000, T0 = Date.parse(record.started_at);
+      h.fm.fleetConfig.instances["dev-sub1"] = { working_directory: h.parentDir, parent: "dev", sub_topic: { ...record } };
+      vi.spyOn(h.fm, "lastActivityMs").mockReturnValue(0);
+      const ctl = h.fm.subTopics();
+      Object.assign(ctl.host, { pause: vi.fn(async () => {}), paused: () => true, event: vi.fn() });
+      // Real activity on day 1, then the reminder on day 7 of that stretch (its row is recorded for real).
+      const active = T0 + DAY;
+      h.fm.emitSseEvent("message", { instance: "dev-sub1", role: "agent", sender: "dev-sub1", text: "done for now", ts: new Date(active).toISOString() });
+      vi.setSystemTime(active + 6 * DAY);
+      await ctl.sweep();
+      const rows = h.fm.webChatHistory.list("dev-sub1");
+      expect(rows.at(-1)).toMatchObject({ role: "status", subTopic: { kind: "idle_reminder", title: "Fix", child: "dev-sub1", stretch: new Date(active).toISOString() } });
+      expect(h.fm.lastSubTopicActivity("dev-sub1")).toBe(active);
+      vi.setSystemTime(active + 7 * DAY - 1);
+      await ctl.sweep();
+      expect(h.fm.fleetConfig.instances["dev-sub1"].sub_topic.state).toBe("open");
+      expect(h.fm.webChatHistory.list("dev-sub1").filter((m: any) => m.subTopic?.kind === "idle_reminder")).toHaveLength(1);
+      // After a restart the history comes back as it was saved (the stored form, through JSON, restored as at start):
+      // the reminder row still isn't activity.
+      const saved = JSON.parse(JSON.stringify(h.fm.webChatHistory.list("dev-sub1").map((m: unknown) => h.fm.webChatHistory.stored(m))));
+      const again = new FleetManager(h.dataDir) as any;
+      again.loadConfig(join(h.dataDir, "fleet.yaml"));
+      again.fleetConfig.instances["dev-sub1"] = structuredClone(h.fm.fleetConfig.instances["dev-sub1"]);
+      expect(again.webChatHistory.restore("dev-sub1", saved)).toBe(2);
+      vi.spyOn(again, "lastActivityMs").mockReturnValue(0);
+      vi.spyOn(again, "saveFleetConfig").mockImplementation(() => {});
+      expect(again.webChatHistory.list("dev-sub1").at(-1)?.subTopic?.kind).toBe("idle_reminder");
+      expect(again.lastSubTopicActivity("dev-sub1")).toBe(active);
+      const ctl2 = again.subTopics();
+      Object.assign(ctl2.host, { pause: vi.fn(async () => {}), paused: () => true, event: vi.fn() });
+      vi.setSystemTime(active + 7 * DAY);
+      await ctl2.sweep();
+      expect(again.fleetConfig.instances["dev-sub1"].sub_topic).toMatchObject({ state: "archived", archived_by: "idle" });
+      expect(again.webChatHistory.list("dev-sub1").filter((m: any) => m.subTopic?.kind === "idle_reminder")).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("posts in the child's own web chat as an idle_reminder card; with no live Discord thread, nothing is sent there", () => {
+    const { fm } = fleet();
+    const emit = vi.spyOn(fm, "emitSseEvent").mockImplementation(() => {});
+    fm.subTopics().host.idleReminder!("dev-sub1", "Watch it", new Date(0).toISOString());
+    expect(emit).toHaveBeenCalledWith("message", expect.objectContaining({
+      instance: "dev-sub1", role: "status", sender: "AgEnD", text: "Sub-topic idle for 6 days: Watch it",
+      subTopic: { kind: "idle_reminder", title: "Watch it", child: "dev-sub1", stretch: new Date(0).toISOString() },
+    }));
+  });
+});
+
+describe("Discord sub-topic proposal buttons", () => {
+  const guild = "101", room = "202", message = "303";
+  async function proposal(late = false) {
+    const { fm } = fleet();
+    const config = { type: "discord", id: "primary", group_id: guild, access: { allowed_users: ["1"] } };
+    fm.fleetConfig.channels = [config];
+    fm.fleetConfig.channel = config;
+    const dev = fm.fleetConfig.instances.dev;
+    dev.channel_id = "primary";
+    dev.topic_id = room;
+    const sent = { chatId: guild, threadId: room, messageId: message };
+    let release!: () => void;
+    const wait = new Promise<void>(r => { release = r; });
+    const adapter = { id: "primary", type: "discord", sendText: vi.fn(async (_chat: string, _text: string, _opts: any) => {
+      if (late) await wait;
+      return sent;
+    }), editMessageRemoveButtons: vi.fn(async () => {}) };
+    fm.worlds.set("primary", { groupId: guild, adapter, channelConfig: config });
+    fm.adapters.set("primary", adapter);
+    vi.spyOn(fm, "markStatusDirty").mockImplementation(() => {});
+    vi.spyOn(fm, "emitSseEvent").mockImplementation(() => {});
+    const ctl = fm.subTopics();
+    const create = vi.fn(async (_args: unknown, sub: any) => {
+      const error = sub.admit();
+      return error ? { error } : { name: sub.name };
+    });
+    Object.assign(ctl.host, { create, tell: vi.fn(async () => true), event: vi.fn() });
+    const { id } = ctl.propose("dev", { title: "Check", summary: "private summary", brief: "private brief" });
+    await Promise.resolve();
+    const click = async (action = "start", user = "1", more = {}, source = adapter) => {
+      const ack = vi.fn();
+      const humanOrigin = nativeHumanOrigin("discord", "primary", user, "Operator", false, null,
+        { anchor: message, event: "event" }, { kind: "guild", id: guild, roomId: room });
+      await fm.receiveAdapterCallback({ ...sent, callbackData: "subtopic:" + id + ":" + action, userId: user,
+        humanOrigin, clickedButtonPresent: true, ack, ...more }, "primary", source, () => true);
+      return ack.mock.calls[0]?.[0];
+    };
+    return { fm, dev, adapter, ctl, id, click, config, create, release };
+  }
+
+  it("uses the web controller once, with the summary, and retires both views", async () => {
+    const h = await proposal();
+    const [where, text, opts] = h.adapter.sendText.mock.calls[0]!;
+    expect(where).toBe(guild);
+    expect(text).not.toContain("private");
+    expect(opts).toMatchObject({ threadId: room, allowedMentions: { parse: [] },
+      replyButtons: ["start", "decline"].map(a => ({ id: "subtopic:" + h.id + ":" + a })) });
+    const rev = h.fm.subTopicProposalsRev;
+    const starting = h.click();
+    expect(await h.ctl.answer(h.id, "dev", "decline", "Web")).toHaveProperty("error");
+    await starting;
+    expect(h.ctl.proposal(h.id)).toMatchObject({ state: "started", by: "Operator" });
+    expect(h.ctl.host.tell.mock.calls[0][1]).toContain("private summary");
+    expect(h.fm.subTopicProposalsRev).toBeGreaterThan(rev);
+    expect(h.adapter.editMessageRemoveButtons).toHaveBeenCalledWith(guild, message, expect.stringContaining("Check"), room);
+    expect(await h.click()).toBeTruthy();
+    expect(h.create).toHaveBeenCalledOnce();
+  });
+
+  it("a web answer while the Discord post is in flight settles the late message", async () => {
+    const h = await proposal(true);
+    await h.ctl.answer(h.id, "dev", "decline", "Web");
+    h.release();
+    await vi.waitFor(() => expect(h.adapter.editMessageRemoveButtons).toHaveBeenCalledOnce());
+    expect(await h.click()).toBeTruthy();
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
+  it("privately refuses non-admin, missing origin, copied and stale clicks without consuming the proposal", async () => {
+    const h = await proposal();
+    expect(await h.click("decline", "2")).toBeTruthy();
+    for (const bad of [{ humanOrigin: undefined }, { clickedButtonPresent: false }, { messageId: "other" },
+      { threadId: "other" }, { chatId: "other" }, { userId: "2" }]) expect(await h.click("start", "1", bad)).toBeTruthy();
+    expect(await h.click("start", "1", {}, { ...h.adapter })).toBeTruthy();
+    h.dev.topic_id = "another";
+    expect(await h.click()).toBeTruthy();
+    h.dev.topic_id = room;
+    expect(h.ctl.proposal(h.id).state).toBe("pending");
+    expect(h.adapter.sendText).toHaveBeenCalledOnce();
+    expect(h.adapter.editMessageRemoveButtons).not.toHaveBeenCalled();
+    await h.click("decline");
+    expect(h.ctl.proposal(h.id).state).toBe("declined");
+    expect(h.adapter.editMessageRemoveButtons).toHaveBeenCalledOnce();
+    expect(await h.ctl.answer(h.id, "dev", "start", "Web")).toHaveProperty("error");
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
+  it("checks the native guild even when the adapter normalized chatId, and rejects a replacement parent", async () => {
+    const h = await proposal();
+    const humanOrigin = nativeHumanOrigin("discord", "primary", "1", "Operator", false, null,
+      { anchor: message, event: "event" }, { kind: "guild", id: "other", roomId: room });
+    expect(await h.click("start", "1", { humanOrigin })).toBeTruthy();
+    expect(h.ctl.proposal(h.id).state).toBe("pending");
+    h.dev.agent_nonce = "replacement";
+    expect(await h.click()).toBeTruthy();
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.adapter.editMessageRemoveButtons).not.toHaveBeenCalled();
+  });
+
+  it("persists the bound message and the first answer across controller restarts", async () => {
+    const h = await proposal();
+    h.fm.subTopicsCtl = null;
+    await h.click("decline");
+    expect(h.adapter.editMessageRemoveButtons).toHaveBeenCalledOnce();
+    h.fm.subTopicsCtl = null;
+    expect(h.fm.subTopics().proposal(h.id).state).toBe("declined");
+    expect(await h.click()).toBeTruthy();
+  });
+
+  it("rechecks admin at commit, and leaves a refused start pending", async () => {
+    const h = await proposal();
+    const original = h.create.getMockImplementation()!;
+    h.create.mockImplementationOnce((args, sub) => { h.config.access.allowed_users = []; return original(args, sub); });
+    expect(await h.click()).toBeTruthy();
+    expect(h.create).toHaveBeenCalledOnce();
+    expect(h.ctl.proposal(h.id).state).toBe("pending");
+    expect(h.adapter.editMessageRemoveButtons).not.toHaveBeenCalled();
+  });
+
+  it("enforces the existing open-child cap", async () => {
+    const h = await proposal();
+    for (let n = 1; n <= 6; n++) h.fm.fleetConfig.instances["dev-sub" + n] = { parent: "dev", sub_topic: { ...record } };
+    expect(await h.click()).toBeTruthy();
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.ctl.proposal(h.id).state).toBe("pending");
+  });
+});
+
+it("creates a room child through handleCreate, retains requester identity both ways and shares both caps", async () => {
+  const { fm, dataDir, topic } = fleet();
+  const channel = { type: "discord", id: "primary", group_id: "1", access: { allowed_users: ["admin"] } };
+  fm.fleetConfig.channels = [channel];
+  fm.fleetConfig.channel = channel;
+  const room = { instanceName: "room", channelId: "2", adapterId: "primary", createdAt: "first", restrictedMode: true };
+  fm.classicChannels = {
+    getAll: () => [room], getBackendByInstance: () => "codex", getModel: () => "room-model", isAdmin: () => false,
+    getInstanceByChannel: () => "room", getChannelIdByInstance: (n: string) => n === "room" ? "2" : undefined,
+    getAdapterIdByInstance: () => "primary", getDefaults: () => ({}),
+  };
+  mkdirSync(join(dataDir, "workspaces", "room"), { recursive: true });
+  const ctl = fm.subTopics();
+  Object.assign(ctl.host, { verifyRoom: async () => true, history: () => [], tell: async () => true,
+    paused: () => true, wake: async () => {}, chatLine: vi.fn(), event: vi.fn() });
+  const service = fm.contactService();
+  const person = (userId: string) => ({ platform: "discord", adapterId: "primary", userId, label: userId });
+  service.host.store.inheritOrigin("room", { kind: "human", people: [person("visitor")], receiptIds: [], chain: ["room"] });
+  const start = () => ctl.start({ parent: "room", startedBy: "admin", title: "Plan", discord: false });
+  expect(await start()).toEqual({ child: "room-sub1" });
+  const all = fm.fleetConfig.instances, child = all["room-sub1"];
+  expect(all.room).toBeUndefined();
+  expect(child).toMatchObject({ parent: "room", channel_id: "primary", backend: "codex", model: "room-model",
+    sub_topic: { room: fm.classicSubTopicParent("room").agent_nonce, discord: false } });
+  expect(topic).not.toHaveBeenCalled();
+  expect(service.origin("room-sub1").people).toEqual([person("visitor")]);
+  expect(service.needsApplication("room-sub1")).toBe(true);
+  room.restrictedMode = false;
+  expect(service.needsApplication("room-sub1")).toBe(false);
+  room.restrictedMode = true;
+  service.host.store.inheritOrigin("room-sub1", { kind: "human", people: [person("reader")], receiptIds: [], chain: ["room-sub1"] });
+  child.sub_topic.state = "closing";
+  await ctl.finishClose("room-sub1", "Done");
+  expect(service.origin("room").people).toContainEqual(person("reader"));
+  expect(child.sub_topic.state).toBe("archived");
+  expect(await ctl.reopen("room-sub1")).toEqual({ ok: true });
+  for (let i = 2; i <= 6; i++) all["room-sub" + i] = structuredClone(child);
+  expect(await start()).toMatchObject({ code: "sub_topic_cap_agent", limit: 6 });
+  delete all["room-sub3"];
+  for (let i = 0; i < 25; i++) all["dev-sub" + i] = { parent: "dev", sub_topic: { ...record } };
+  expect(await start()).toMatchObject({ code: "sub_topic_cap_fleet", limit: 30 });
+  child.sub_topic.state = "archived";
+  room.createdAt = "replacement";
+  expect(await ctl.reopen("room-sub1")).toHaveProperty("error");
 });

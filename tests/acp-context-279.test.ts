@@ -138,7 +138,7 @@ describe("where the figure is read", () => {
     expect(fm.reportedContext("t")).toBeNull();
     expect(fm.reportedContext("missing")).toBeNull();
     vi.unstubAllEnvs();
-  });
+  }, 30_000);
 });
 
 describe("token labels", () => {

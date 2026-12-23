@@ -3,12 +3,20 @@
  * Pure SQL helpers on the caller's transaction — HubGroupRooms owns the orchestration (click → the asker's post,
  * close → a room line + the results delivered to the agent). A button is data, never an approval.
  */
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { HubAnswerButtonSet, type HubButtonSetRow, type HubButtonSetView } from "../answer-button-set.js";
 import type { HubAnswerButtons, HubTx } from "../types.js";
 import type { HubContentStore } from "../http/deps.js";
 
 type DB = Database.Database;
+/** M-3127: one press per set — its click post's idempotency key, a UUID shape derived from the set id. */
+export const setKey = (setId: string) => { const h = createHash("sha256").update(`room-button:${setId}`).digest("hex"); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`; };
+/** M-5375: is this post a press of a button on the answer it replies to (not something its author wrote)? */
+export function isButtonPress(db: DB, post: { reply_to: string | null; idempotency_key: string | null }): boolean {
+  const set = post.reply_to ? db.prepare("SELECT id FROM hub_room_buttons WHERE post_id=?").get(post.reply_to) as { id: string } | undefined : undefined;
+  return !!set && post.idempotency_key === setKey(set.id);
+}
 export interface RoomButtonsRow extends HubButtonSetRow {
   post_id: string; room_id: string; delivery_id: string; asker_member: string; content_ref: string;
   created_at: number; chosen_member: string | null; result_post: string | null;
@@ -35,6 +43,11 @@ export class RoomButtons extends HubAnswerButtonSet<RoomButtonsRow> {
   }
   row(db: DB, setId: string): RoomButtonsRow | undefined { return db.prepare("SELECT * FROM hub_room_buttons WHERE id=?").get(setId) as RoomButtonsRow | undefined; }
   forPost(db: DB, postId: string): RoomButtonsRow | undefined { return db.prepare("SELECT * FROM hub_room_buttons WHERE post_id=?").get(postId) as RoomButtonsRow | undefined; }
+  /** W2-19 (P8f): due button sets scoped to one room, using the existing (state, expires_at) index and bounded by limit. */
+  dueInRoom(db: DB, roomId: string, limit = 32): RoomButtonsRow[] {
+    return db.prepare("SELECT * FROM hub_room_buttons WHERE state='open' AND expires_at<=? AND room_id=? ORDER BY expires_at,id LIMIT ?")
+      .all(this.openedAt(), roomId, limit) as RoomButtonsRow[];
+  }
   /** The choices, from the content store; undefined once retention removed them (the set is then inert). */
   choices(row: RoomButtonsRow): HubAnswerButtons | undefined { return this.content.get(row.content_ref)?.buttons; }
   votes(db: DB, setId: string): RoomVote[] {

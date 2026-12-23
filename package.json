@@ -2,7 +2,12 @@
   "name": "@songsid/agend",
   "agendLocalPaneLayout": 2,
   "agend": {
-    "updateTx": 1
+    "updateTx": 1,
+    "forcedUpdates": {
+      "schema": 1,
+      "claudeSerious": [],
+      "codexMinimum": []
+    }
   },
   "version": "1.22.0",
   "description": "Multi-agent fleet daemon \u2014 run coding CLIs (Claude, Muse, Codex, OpenCode) from Discord or Telegram",
@@ -74,6 +79,7 @@
     "discord.js": "^14.27.0",
     "ejs": "^5.0.1",
     "grammy": "^1.44.0",
+    "https-proxy-agent": "7.0.6",
     "js-yaml": "^4.3.2",
     "ldapts": "9.2.0",
     "libavoid-js": "0.4.5",
@@ -84,7 +90,7 @@
     "undici": "6.29.1",
     "yaml": "^2.9.0",
     "zod": "^4.6.6",
-    "ws": "8.22.0"
+    "ws": "8.23.4"
   },
   "optionalDependencies": {
     "@songsid/agend-node-darwin-arm64": "22.23.4",

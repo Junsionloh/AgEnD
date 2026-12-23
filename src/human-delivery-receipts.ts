@@ -215,6 +215,39 @@ export function bindHumanReceipt(db: Database.Database, id: string, target: stri
   })();
 }
 
+/**
+ * M-5142: a person's message that was never written (a stop kept it for the next CLI, M-4446) is sent by that next CLI.
+ * Its receipt may move to that CLI's own write, so the write that really happens can settle it. The caller holds the
+ * kept record on file, and the record proves that no writer pasted the message: it goes in the paste's own tick. Any
+ * binding the receipt has is therefore an earlier writer's that never pasted it. Only a receipt for this target that
+ * this manager admitted, that is not delivered and is not a native exec owner's. Anything else is refused, and the
+ * receipt stays as it was.
+ */
+export function humanReceiptMayMove(row: HumanReceiptRow | undefined, target: string, managerBootId: string): row is HumanReceiptRow {
+  return !!row && row.target_instance === target && row.manager_boot_id === managerBootId && row.state !== "delivered"
+    && row.input_kind === "fleet_inbound" && !row.owner_key?.startsWith('["native-exec-v1",');
+}
+export function rebindUnwrittenHumanReceipt(db: Database.Database, id: string, target: string,
+  ownerKey: string, wire: string, managerBootId: string): HumanReceiptRow {
+  if (!ownerKey || Buffer.byteLength(wire, "utf8") > 256 * 1024) throw new Error("Human verification wire evidence is unavailable");
+  return db.transaction(() => {
+    const row = getHumanReceipt(db, id);
+    if (!row || row.target_instance !== target || row.manager_boot_id !== managerBootId) throw new Error("Human verification owner is unavailable");
+    const hash = humanBodyHash(wire);
+    if (row.owner_key === ownerKey) {
+      if (row.wire_sha256 !== hash) throw new Error("Human verification binding changed");
+      return row;
+    }
+    if (!humanReceiptMayMove(row, target, managerBootId)) throw new Error("Human verification binding changed");
+    // Compare-and-set on the binding read here: another move in between is refused, never overwritten.
+    const moved = db.prepare("UPDATE human_delivery_receipts SET owner_key=?,wire_body=?,wire_sha256=?,updated_at=? "
+      + "WHERE receipt_id=? AND state!='delivered' AND owner_key IS ?")
+      .run(ownerKey, wire, hash, new Date().toISOString(), id, row.owner_key);
+    if (moved.changes !== 1) throw new Error("Human verification binding changed");
+    return getHumanReceipt(db, id)!;
+  })();
+}
+
 /** An owned unknown result may close pending evidence; it never grants or overwrites a positive proof. */
 export function settleHumanReceipt(db: Database.Database, id: string, target: string, ownerKey: string,
   proof: unknown, currentOwnerKey: string | null): boolean {
@@ -356,13 +389,18 @@ export function formatHumanInboundMessage(content: string, meta: Record<string, 
   const compact = presentation.dialect !== "legacy";
   const safe = compact || presentation.escape === true;
   // M-4320: the Fleet's Muse door — the same compact origin as app traffic, but the
-  // header names the bound owner ("{name} (via Muse)"), not the fixed Local app label.
+  // header names the bound owner’s assistant, not the fixed Local app label.
   if (meta.source === "app" || meta.source === "muse-door") {
     const who = meta.source === "app" ? "Local app@app#local-connector"
       : `${safe ? escapeInboundField(meta.user || "unknown") : meta.user || "unknown"}@muse-door#${safe ? escapeInboundField(meta.user_id || "") : meta.user_id || ""}`;
     const rule = meta.source === "app" ? APP_MESSAGE_RULE : MUSE_DOOR_MESSAGE_RULE;
-    return `[user:${who}]\n[App origin: ` + rule + "]\n"
-      + escapeInboundBody(content) + renderCrossInstanceHandoffMetadata({ message_id: meta.message_id ?? "" }, "")
+    const body = `[user:${who}]\n[App origin: ` + rule + "]\n"
+      + escapeInboundBody(content) + renderCrossInstanceHandoffMetadata({ message_id: meta.message_id ?? "" }, "");
+    if (meta.source === "muse-door") {
+      const target = mode === "cli" ? 'agend-agent send-to-assistant "…"' : "the send_to_assistant tool";
+      return body + `\n(Answer Muse with ${target}. Muse's [自動回覆] acknowledgments need no answer.)`;
+    }
+    return body
       + (mode === "cli" ? '\n(Answer with agend-agent reply "…"; terminal text does not reach them.)'
         : "\n(Answer with the reply tool; terminal text does not reach them.)");
   }
@@ -380,9 +418,14 @@ export function formatHumanInboundMessage(content: string, meta: Record<string, 
   if (meta.pending_reactions) body = "[Recent reactions: " + (safe ? escapeInboundField(meta.pending_reactions) : meta.pending_reactions) + "]\n" + body;
   // Reaction/reply addressing keeps the actual platform ID. Only verification uses hmsg.
   body += renderCrossInstanceHandoffMetadata(meta, "", { omitVerification: compact && !!meta.verification_id, legacy: !safe });
-  if (presentation.replyHint !== false || !compact) body += mode === "cli"
+  if (presentation.replyHint !== false) body += mode === "cli"
     ? '\n(Answer with agend-agent reply "…"; terminal text does not reach them.)'
     : "\n(Answer with the reply tool; terminal text does not reach them.)";
+  if (presentation.quickReplyHint && web && meta.web_guest !== "1") {
+    body += presentation.quickReplyTool
+      ? "\n(This web chat has no quick replies. You can offer to set them up with quick_replies. Show the list and wait for agreement before saving.)"
+      : "\n(This web chat has no quick replies. You can tell the person they can save some with + above the message box, or in the agent's or team's settings.)";
+  }
   if (meta.reply_to_text) body += '\n(reply_to: "' + (safe ? escapeInboundField(meta.reply_to_text) : meta.reply_to_text) + '")';
   // M-4350 PR 2 (§9): the sub-topic notes held for this agent, after the message in its own block. The Fleet builds the
   // block with every value already quoted as data (sub-topic.ts notesBlock).

@@ -87,6 +87,85 @@ describe("the sidebar", () => {
   const rowOf = (pg: AppPage, name: string) => ([...pg.root.querySelectorAll("#instanceList a.inst")] as any[]).find((a) => a.querySelector(".inst-name").textContent === name);
   const groups = (pg: AppPage) => [...pg.root.querySelectorAll("#instanceList .v-group")].map((g: any) =>
     [g.querySelector(".v-group-head .grow").textContent, [...g.querySelectorAll(".inst-name")].map((n: any) => n.textContent)]);
+  describe("#5495 / M-4927 sub-topic families", () => {
+    const topic = (name: string, mins: number | null, extra = {}) => I(name, mins, {
+      parent: "atlas", sub_topic: { title: name + " project", state: "open" }, ...extra,
+    });
+    const rows = (pg: AppPage) => [...pg.root.querySelectorAll("[data-agent-row]")].map((el: any) => el.getAttribute("data-agent-row"));
+    const toggleTopicsViaMenu = async (pg: AppPage, parent = "atlas") => {
+      const btn = pg.root.querySelector(`[data-agent-row="${parent}"] .inst-row-menu > button`) as any;
+      fire(btn, "click"); await settle(4);
+      const item = [...pg.root.querySelectorAll('.menu-list[role="menu"] [role="menuitem"]')].find((b: any) =>
+        /^(Collapse|Expand) sub-topics$/.test(b.textContent.trim())) as any;
+      expect(item, "parent ⋯ menu has sub-topics collapse/expand item").toBeTruthy();
+      fire(item, "click"); await settle(4);
+      return item;
+    };
+    it.each([false, true])("repeats the CLI on both children and keeps one mark when folded via the parent menu (phone=%s)", async narrow => {
+      const { pg, nav } = await sidebar([I("atlas", 10), topic("first", 1), topic("second", 2)], { narrow });
+      const { appStore } = await import("/assets/app-store.js");
+      const { CliProductMark } = await import("/ui/js/cli-picker.js");
+      appStore.set({ cliProductMark: CliProductMark });
+      nav.sidebarDensityStore.set({ value: narrow ? "detailed" : "compact", layout: narrow ? "phone" : "desk" });
+      await settle();
+      expect(pg.root.querySelector(".topic-toggle")).toBeNull();
+      const marked = () => rows(pg).filter(name =>
+        pg.root.querySelector(`[data-agent-row="${name}"] .cli-product-mark`)?.getAttribute("data-cli") === "claude-code");
+      expect(marked()).toEqual(["atlas", "first", "second"]);
+      await toggleTopicsViaMenu(pg);
+      expect(marked()).toEqual(["atlas"]);
+      await toggleTopicsViaMenu(pg);
+      expect(marked()).toEqual(["atlas", "first", "second"]);
+    });
+    it("sorts parents independently and keeps a starred child under its parent, excluding archived stars", async () => {
+      const { pg } = await sidebar([topic("old", 9), I("atlas", 30), topic("fresh", 1), I("other", 5),
+        topic("busy", null, { last_agent_turn: ago(0) }), topic("gone", 0, { sub_topic: { state: "archived" } })],
+        { favorites: ["old", "gone"], sort: { mode: "recent", favs: "recent" } });
+      expect(rows(pg)).toEqual(["other", "atlas", "busy", "fresh", "old"]);
+      expect(pg.root.querySelector('[data-agent-row="old"] .inst-favorite')).toBeTruthy();
+      expect(pg.root.querySelector('[data-agent-row="old"]')?.getAttribute("data-reporting-depth")).toBe("1");
+    });
+    it.each([false, true])("remembers collapse, keeps unread mark and opens matching children when filtering (phone=%s)", async narrow => {
+      const { pg, nav } = await sidebar([I("atlas", 30), topic("first", 1, { state: "working" }),
+        topic("second", 4, { state: "awaiting_input" })], { narrow });
+      expect(pg.root.querySelector('[data-agent-row="first"] .inst-unread')).toBeTruthy();
+      await toggleTopicsViaMenu(pg);
+      expect(rows(pg)).toEqual(["atlas"]);
+      expect(JSON.parse(localStorage.getItem("agend_closed_topics")!)).toEqual(["atlas"]);
+      expect(pg.root.querySelector('[data-agent-row="atlas"] .inst-unread')).toBeTruthy();
+      nav.setNavFilter({ q: "second project" }); await settle();
+      expect(rows(pg)).toEqual(["atlas", "second"]);
+      nav.setNavFilter({ q: "", status: ["working"] }); await settle();
+      expect(rows(pg)).toEqual(["atlas", "first"]);
+      nav.setNavFilter({ status: [] }); await settle();
+      expect(rows(pg)).toEqual(["atlas"]);
+    });
+    it("skips child slots when moving starred parents", async () => {
+      const { pg, nav } = await sidebar([I("atlas", 30), topic("one", null), I("other", 4)], { favorites: ["atlas", "one", "other"] });
+      await toggleTopicsViaMenu(pg);
+      nav.moveFavorite("atlas", 1, new Set(["atlas", "one", "other"]), ["atlas", "other"]); await settle();
+      expect(rows(pg)).toEqual(["other", "atlas"]);
+      expect(nav.navStore.get().favorites).toEqual(["other", "one", "atlas"]);
+    });
+    it("opens the selected child, pins its family only once and clears unread until the next reply", async () => {
+      const { pg, nav, applyStatus } = await sidebar([I("atlas", 30), topic("one", 1), topic("two", null)], { favorites: ["atlas"] });
+      const { navigate } = await import("/assets/app-nav.js");
+      const { chatPath } = await import("/assets/app-route.js");
+      await toggleTopicsViaMenu(pg);
+      navigate(chatPath("one")); await settle();
+      expect(rows(pg)).toEqual(["atlas", "one", "two"]);
+      expect(pg.root.querySelector('[data-agent-row="one"] a.active')).toBeTruthy();
+      expect(pg.root.querySelector('[data-agent-row="one"] .inst-unread')).toBeFalsy();
+      nav.setNavFilter({ q: "two" }); await settle();
+      expect(rows(pg)).toEqual(["atlas", "one", "two"]);
+      nav.setNavFilter({ q: "" }); navigate(chatPath("atlas")); await settle();
+      expect(rows(pg)).toEqual(["atlas"]);
+      expect(pg.root.querySelector('[data-agent-row="atlas"] .inst-unread')).toBeFalsy();
+      applyStatus({ instances: [I("atlas", 30), topic("one", 0)] }); await settle();
+      expect(pg.root.querySelector('[data-agent-row="atlas"] .inst-unread')).toBeTruthy();
+    });
+  });
+
   const sortBtn = (pg: AppPage) => pg.root.querySelector("#instanceList .nav-sort-btn") as any;
 
   it("M-4428: a compact row shows its context share after the time, in one left-aligned column; a share alone when there is no reply yet; none for a Windows agent", async () => {

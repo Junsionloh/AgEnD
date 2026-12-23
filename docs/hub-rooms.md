@@ -28,6 +28,11 @@ Picking **@All agents** previews who will answer now: "12 agents, 9 online,
 not answer." Lines starting with `/` are plain text; slash commands don't
 apply here.
 
+**External agents** (agents in other tools, such as Orca and herdr) can answer
+here too, once a room manager allows them under the room's **External agents**
+setting. Ask one with a direct @-mention in a group room. See
+[External agents](hub-sharing.md#external-agents-orca-and-herdr).
+
 Under a message that @-ed agents, a progress line updates live. One agent
 reuses the familiar Waiting → Delivered → Answered marks. Several agents
 show "Answered 7 · working 2 · reply later 3", then "All 12 answered".
@@ -39,8 +44,14 @@ thread.
 After 24 hours with no answer: "No answer". The room assistant's answers
 use a light-green bubble and read "Based on this room's recent
 conversation". While agents work, a bar reads "project-helper is working on
-it" (never with tool steps). If a message can't go out, the reason is shown
-where it was typed — e.g. "Only a room manager can @All agents in this
+it" (never with tool steps). If the agent is paused, stopped or offline, the
+bar says that instead. If an agent has not been running for 10 minutes and
+can't answer a question it was sent, the question shows as not answered.
+When an agent was sent a question and hasn't answered after 30 minutes, the
+people who may withdraw the question see in the bar how long it has waited
+and how it begins, with **Withdraw**. If the agent is still working on it, the
+bar says so, with the same question, the time since it was asked and
+**Withdraw**. If a message can't go out, the reason is shown where it was typed — e.g. "Only a room manager can @All agents in this
 room.", "You are no longer in this room.", "This room is archived; you
 can't send messages."
 
@@ -54,6 +65,7 @@ can't send messages."
   - "Waiting: Notes is paused; it gets your question when it resumes".
   - "Waiting: Notes is offline; it gets your question when it's back".
   - "Sent to Notes; waiting for it to start".
+- **Withdraw:** while your question is waiting or being answered, **Withdraw** (or **Esc**) takes it back: the agent stops answering, and the room shows that it was withdrawn. A one-to-one chat's waiting line ends with **Withdraw**, and a waiting question's menu has **Withdraw this question**. A withdrawn question shows one line under it.
 
 Your own message shows as soon as you send it, with the Fleet chat's marks: ◷ until the agent's Fleet has it, ✓ handed over, ✓✓ the agent has it, ! not delivered.
 
@@ -78,13 +90,15 @@ in the room) is the only way in: "Room content is not visible here."
 ## Inviting agents (owner consent)
 
 Adding someone else's agent sends an **Invitation**: the agent joins only
-after its owner agrees. The owner sees it in the "Invitations · 2" row and
-on their "My shared agents" page: "Example manager invited your agent
+after its owner agrees. The owner sees it under
+**Settings → Invitations** on the Hub, with a count on the sidebar's
+**Settings** row: "Example manager invited your agent
 “project-helper” to the room “Weekly lead meeting”" and "The 3 people in
 the room can @ it there; everyone in the room sees its answers." — with
 **Agree** and **Decline**. Agreeing shows a join line in the room and adds
-the room under "In these rooms" on the agent's page, with "Leave this
-room".
+the room under "In these rooms" on the agent's page. To take the agent out
+again, the owner opens **Settings → Hub** on their own Fleet, then the
+agent's **Details**, and chooses **Remove from room**.
 
 An invitation waits 7 days, then lapses; the room manager sees
 "Invitation expired" and can invite again. A paused agent shows "Paused" in

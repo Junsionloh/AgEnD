@@ -1,11 +1,26 @@
 import { agyOnboardingDialogs } from "./agy-onboarding.js";
 import { ensureAgendHome } from "../agend-home.js";
 import { seedFirstRun } from "../antigravity-first-run.js";
+import {
+  AGY_LAUNCH_ID_ENV,
+  agyConversationDbExists,
+  clearAgyStatusLineData,
+  ensureAntigravityAgentHome,
+  linkAntigravityAuthFile,
+  replacedLoginText,
+  migrateLegacyAntigravityConversation,
+  agyMigrationMismatch,
+  markAgyMigrationMismatchNoticeShown,
+  readRecordedAgyConversationId,
+  shouldUsePerAgentAntigravityHome,
+  writeAgyStatusLineScript,
+} from "./antigravity-home.js";
 import { credentialHomeSpec, credentialProfileHome, credentialProfileLaunch, credentialProfileLaunchAt, prepareCredentialProfileHome, resolveCredentialProfile } from "./credential-profile.js";
 import { antigravityStoreHasLogin } from "../antigravity-store.js";
 import { CANONICAL_EFFORT, EFFORT_CAPABILITIES, agyEffortLevels, readAgyCliEnv } from "./effort-metadata.js";
 import { flagEffort, readHelpText, resolveAgyLaunch } from "./launch-effort.js";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
 import { ensureInstanceDir } from "../private-dir.js";
 import { LAUNCH_TOKEN_ENV, LAUNCH_TOKEN_FILE_ENV, writeLaunchTokenFile } from "../channel/launch-token.js";
 import { homedir } from "node:os";
@@ -30,6 +45,8 @@ import {
   type CliBackendConfig,
   type ErrorPattern,
   type InputBox,
+  type InputDraft,
+  type RemoteQuestionCard,
   type RuntimeDialog,
   type StartupDialog,
   cliBinaryIdentity,
@@ -37,11 +54,12 @@ import {
   shellQuote,
   warnIfModelMismatch,
 } from "./types.js";
-import { appendWithMarker, removeMarker } from "./marker-utils.js";
+import { appendWithMarker, listMarkerIds, removeMarker } from "./marker-utils.js";
+import { AGY_RULE_FILE_MAX_BYTES } from "../instruction-file-sizes.js";
 import { getAgendHome } from "../paths.js";
 import { PIE_CLASS } from "../tui-glyphs.js";
 import { t } from "../locale.js";
-import { quotaLine } from "../quota-notice.js";
+import { quotaLine, quotaPausedLine, type QuotaReset } from "../quota-notice.js";
 
 /**
  * Board 0340ec89: the instructions file agy reads, relative to the workspace. agy (verified 1.3.6) loads
@@ -51,6 +69,24 @@ import { quotaLine } from "../quota-notice.js";
  */
 export const AGY_AGENTS_FILE = join(".agents", "AGENTS.md");
 const AGY_LEGACY_AGENTS_FILE = join(".agents", "agents.md");
+
+/**
+ * M-4841: core fleet messaging tools marked eager in agy's `mcp_config.json`
+ * (`mcpServers["agend-fleet"].tools.<name>.eager: true`, verified against agy 1.6.1's
+ * `McpServerToolsValue` schema and `mcp.isActiveEagerTool`). All other tools stay lazy
+ * so agy avoids loading ~54+ non-core schemas on every turn.
+ */
+export const AGY_EAGER_TOOLS = [
+  "reply",
+  "react",
+  "send_to_instance",
+  "report_result",
+  "delivery_status",
+] as const;
+
+export function agyEagerToolsConfig(): Record<string, { eager: true }> {
+  return Object.fromEntries(AGY_EAGER_TOOLS.map(name => [name, { eager: true as const }]));
+}
 
 /** Whether two paths are one file (same device and inode): on a case-insensitive filesystem the two names are. */
 function sameFile(a: string, b: string): boolean {
@@ -113,9 +149,18 @@ const AGY_LEGACY_BUSY_ROW = /^[ \t]*[·✢✶✻✽][ \t]+\p{L}[^\n]*(?:…|\.\.
 /**
  * #1328, agy 1.3.1's live working row (see getBusyPattern): a braille frame at column 0 + verb + ellipsis, directly
  * above the live composer box (separator, 1–8 input rows, separator), then at most 3 footer rows and the pane's end.
+ * M-4782: agy (1.5.32 and 1.6.0 alike, captured in the 1.6.0 audit rig) may paint, between that row and the box, one
+ * rotating tip (`└ Tip: …`) and the rows of messages queued behind the turn (`▸ <message> (alt+m to send immediately)`).
+ * Without them, a working agy with a tip on screen read as idle and ready.
+ * M-4813: the row's elapsed time is agy's own format (%ds, %.1fs, then "%dm %ds" and "%dh %dm" past a minute and an
+ * hour), alone or inside the cancel hint as "(%s · esc to cancel)" (the /compact row). Only "Ns" and a bare
+ * "(esc to cancel)" were read, so a step running past a minute, and every /compact, read as not working.
  */
+const AGY_ELAPSED = "\\d+(?:\\.\\d+)?s|\\d+m(?: \\d+s)?|\\d+h(?: \\d+m)?";
 const AGY_WORKING_ROW_ABOVE_COMPOSER = new RegExp(
-  "^[\\u2800-\\u28FF][ \\t]+\\p{L}[^\\n]*?(?:…|\\.\\.\\.)[ \\t]*(?:\\(esc to cancel\\)|\\d+(?:\\.\\d+)?s)?[ \\t]*\\r?\\n"
+  "^[\\u2800-\\u28FF][ \\t]+\\p{L}[^\\n]*?(?:…|\\.\\.\\.)[ \\t]*"
+  + `(?:\\((?:(?:${AGY_ELAPSED}) · )?esc to cancel\\)|${AGY_ELAPSED})?[ \\t]*\\r?\\n`
+  + "(?:└ Tip: [^\\n]*\\r?\\n)?(?:▸ [^\\n]*\\r?\\n){0,8}"
   + "(?:[ \\t]*\\r?\\n)*─{20,}[ \\t]*\\r?\\n(?:[^\\n]*\\r?\\n){1,8}?─{20,}[ \\t]*(?:\\r?\\n[^\\n]*){0,3}?\\s*(?![\\s\\S])",
   "mu",
 );
@@ -135,6 +180,92 @@ function agyRetryPromptActive(pane: string): boolean {
   if (at === undefined) return false;
   let fence: string | null = null;
   for (const row of rows.slice(0, at)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(row)?.[1];
+    if (!marker) continue;
+    if (fence === null) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+  }
+  return fence === null;
+}
+
+/**
+ * M-4782: agy 1.6.0's model-resolution failure. Its binary holds "Failed to resolve model selection %q." beside
+ * "Current override: %s (not in catalog)" and "Press Enter to retry or Esc to close.". The isolated 1.6.0 rig never showed
+ * it (a --model the catalog does not list, and a --model launch while the catalog request fails, both only warn and fall
+ * back), so its layout is not captured and the reader is narrow, as M-3933's: the exact footer line on its own row among
+ * the last rows of the screen, outside a code fence, with the "Failed to resolve model selection "<model>"." row a few rows
+ * above it. AgEnD never answers it: deliveries are held, and Needs you names the model, with Retry (Enter) and Close (Esc)
+ * for the person to choose.
+ * Prism on #5492: a queued message is painted `▸ <text>`, so the optional leading glyph never takes `▸` (a person's queued
+ * text that reads like the screen is not it); and a working row (or "esc to cancel") anywhere below the pair means agy is
+ * busy (so is a "Press up to edit queued messages" footer), so the pair is stale or quoted and is not the live
+ * screen (a Close there would interrupt the turn).
+ */
+const AGY_MODEL_RESOLVE_FOOTER = "Press Enter to retry or Esc to close.";
+const AGY_MODEL_RESOLVE_FOOTER_ROW = new RegExp(`^ ?(?:[^\\p{L}\\p{N}\\s>▸]\\s+)?${AGY_MODEL_RESOLVE_FOOTER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "u");
+const AGY_MODEL_RESOLVE_HEAD_ROW = /^ ?(?:[^\p{L}\p{N}\s>▸]\s+)?Failed to resolve model selection "([^"\n]{1,120})"\.[ \t]*$/u;
+const AGY_MODEL_RESOLVE_GAP_ROWS = 6;
+const AGY_MODEL_RESOLVE_ACTIVE_ROW = /^(?:[\u2800-\u28FF][ \t]+\p{L}[^\n]*?(?:…|\.\.\.)|[ \t]*[·✢✶✻✽][ \t]+\p{L}[^\n]*(?:…|\.\.\.)|esc to cancel\b| {0,2}Press up to edit queued messages\b)/u;
+export function agyModelResolvePrompt(pane: string): { model: string; line: string } | null {
+  const rows = pane.replace(/\r/g, "").split("\n");
+  const nonBlank: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && nonBlank.length < AGY_RETRY_PROMPT_TAIL_ROWS; i--) if (rows[i]!.trim()) nonBlank.push(i);
+  const at = nonBlank.find(i => AGY_MODEL_RESOLVE_FOOTER_ROW.test(rows[i]!));
+  if (at === undefined) return null;
+  let head: RegExpExecArray | null = null, headRow = -1;
+  for (let i = at - 1; i >= Math.max(0, at - AGY_MODEL_RESOLVE_GAP_ROWS); i--) { head = AGY_MODEL_RESOLVE_HEAD_ROW.exec(rows[i]!); if (head) { headRow = i; break; } }
+  if (!head) return null;
+  // Active work below the pair: agy's working row (a spinner frame + verb + ellipsis) or its busy footer.
+  if (rows.slice(headRow + 1).some(row => AGY_MODEL_RESOLVE_ACTIVE_ROW.test(row))) return null;
+  let fence: string | null = null;
+  for (const row of rows.slice(0, headRow)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(row)?.[1];
+    if (!marker) continue;
+    if (fence === null) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+  }
+  return fence === null ? { model: head[1]!, line: rows[headRow]!.trim() } : null;
+}
+/** The person's choice on Needs you: Retry (Enter) or Close (Esc). The question is agy's own line, which names the model. */
+export function agyModelResolveCard(pane: string): RemoteQuestionCard | null {
+  const m = agyModelResolvePrompt(pane);
+  if (!m || /[\x00-\x08\x0b-\x1f\x7f\x1b]/.test(m.line)) return null;
+  return {
+    kind: "question", identity: `agy-model-resolve\n${m.model}`, title: "Antigravity", question: m.line, page: "options",
+    options: [
+      { n: 1, title: t("agy.model_resolve.retry"), recommended: false, description: null, submitKey: "Enter" },
+      { n: 2, title: t("agy.model_resolve.close"), recommended: false, description: null, submitKey: "Escape" },
+    ],
+    freeText: false, cursor: null, typed: null, rowWidth: 0, noSkip: true, webOnly: true, humanOnly: true,
+  };
+}
+
+// M-4646: agy 1.5.32's approval. The binary's string table has several allow and deny families (a tool call, a
+// command, a URL, and the always-allow / always-deny rows). Its changelog resets the selection and waits before
+// accepting a key when a pending approval rotates in. The live rows have not been captured (the account is
+// rate-limited), so a row matches when it starts with one of those families. An unselected option is indented two
+// columns, the same as reply text, so a copy is recognised by what follows it: a composer or more transcript. A
+// copy inside a code fence is ignored. AgEnD sends no key.
+// M-5154: agy 1.6.2 adds "Yes, allow until Exit", a session-long allow. It is its own row so a once-allow
+// match cannot treat it as "Yes, allow …". The screen is still held. That row is never a key.
+const AGY_PERMISSION_SESSION_ALLOW_ROW = /^ {0,2}(?:[>❯›] )?Yes, allow until\b/;
+const AGY_PERMISSION_ALLOW_ROW = /^ {0,2}(?:[>❯›] )?(?:Yes, allow (?!until\b)|Yes, and always allow |Yes, grant permission|Yes, approve)/;
+const AGY_PERMISSION_DENY_ROW = /^ {0,2}(?:[>❯›] )?(?:No, and always deny |No, deny|No, decline)/;
+const AGY_PERMISSION_TAIL_ROWS = 12;
+function agyPermissionPromptActive(pane: string): boolean {
+  const rows = pane.replace(/\r/g, "").split("\n");
+  const nonBlank: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && nonBlank.length < AGY_PERMISSION_TAIL_ROWS; i--) if (rows[i]!.trim()) nonBlank.push(i);
+  const allow = nonBlank.find(i => AGY_PERMISSION_ALLOW_ROW.test(rows[i]!) || AGY_PERMISSION_SESSION_ALLOW_ROW.test(rows[i]!));
+  const deny = nonBlank.find(i => AGY_PERMISSION_DENY_ROW.test(rows[i]!));
+  if (allow === undefined || deny === undefined || allow > deny || deny - allow > 8) return false;
+  // A composer or more transcript under the options means this is a quote, not the live approval.
+  const after = rows.slice(deny + 1).filter(row => row.trim() !== "");
+  const hint = (row: string) => /Navigate|Confirm|·/.test(row);
+  const footer = (row: string) => hint(row) || /^\? for shortcuts/.test(row.trim()) || /^Context \d+% used/.test(row.trim());
+  if (after.length > 2 || !after.every((row, i) => (i === after.length - 1 ? footer(row) : hint(row)))) return false;
+  let fence: string | null = null;
+  for (const row of rows.slice(0, allow)) {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(row)?.[1];
     if (!marker) continue;
     if (fence === null) fence = marker;
@@ -201,11 +332,12 @@ const AGY_AUTO_MODE_COMPOSER = /^─{20,}[ \t]*\r?\n> Auto mode: edits & safe co
  *   ──────────────────────────────          the bottom rule, as wide as the top one
  *   ? for shortcuts            rig-model     at most one footer row, then only blank rows to the pane's end
  *
- * The transcript above also has rules (an echoed message opens with one), so the box is the LAST pair, with nothing but
- * the one footer row below it. Anything else at the bottom — a picker, a survey, the retry prompt, an unknown row — is no
+ * An echoed message also opens with a rule. Only known running-status panels (#5345) and the optional footer
+ * may follow the live box. Anything else at the bottom — a picker, a survey, the retry prompt, an unknown row — is no
  * box this reader can vouch for: null, and the daemon treats the screen as unreadable (never as proof).
  */
 const AGY_RULE_ROW = /^─{20,}$/;
+const AGY_RUNNING_ROW = /^  ● \[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\] \S.* running$/;
 /** The footer row under the box: agy's own hints (idle, busy, a held queue) or AgEnD's statusLine, with the model label
  *  right-aligned after them, or the label alone. */
 const AGY_FOOTER_ROW = /^(?:(?:\? for shortcuts|esc to cancel| {0,2}Press up to edit queued messages|Context \d+% used)(?: {2,}\S.*)?| {20,}\S.*)$/;
@@ -223,21 +355,94 @@ const AGY_COMPOSER_PLACEHOLDERS = new Set([
 const AGY_COLLAPSED_PASTE = /\[Pasted text #\d+ (?:\+\d+ lines?|\d+ chars)\]/g;
 const AGY_BOX_MAX_ROWS = 40;
 
-function locateAgyInputBox(pane: string): { box: InputBox; rows: string[]; top: number } | null {
-  if (agyFeedbackSurveyActive(pane) || agyRetryPromptActive(pane)) return null;
-  const rows = pane.replace(/\r/g, "").split("\n").map(row => row.trimEnd());
-  let bottom = -1, footer: string | null = null;
+/**
+ * M-4946: agy 1.6.1's interactive quota-limit menu, painted directly below the empty composer box
+ * (captured live from agy-opus-開發-t590960, 2026-12-21):
+ *
+ *   Antigravity CLI  quota limit reached
+ *   Quota limit reached  (Google AI Ultra)
+ *
+ *   > Upgrade your plan
+ *     Higher rate limits and faster quota refreshes
+ *     Use AI credits          (or: Add AI credits)
+ *     ...
+ *     Switch model
+ *     Continue with another available model (/model)
+ *     Not now
+ *     Wait until quota resets Dec 28 at 1:07 AM
+ *
+ *   Keyboard: ↑/↓ Navigate  enter Select  esc Close
+ *   Context 30% used
+ *
+ * Because the empty `>` composer stays above this menu, bare `^>\s*$` matched getReadyPattern() and
+ * an idle delivery's Enter selected `> Upgrade your plan` (`/upgrade`). Bottom-anchored and fenced so
+ * quoted prose in replies never matches.
+ */
+const AGY_QUOTA_MENU_LEGEND = /^Keyboard:\s*↑\/↓\s*Navigate\s+enter\s+Select\s+esc\s+Close$/;
+const AGY_QUOTA_MENU_TITLE = /^ ?Quota limit reached(?:\s+\([^)\n]+\))?$/;
+const AGY_QUOTA_MENU_ACTION_OPTION = /^ {0,2}(?:[>❯›] )?(?:Upgrade your plan|Use AI credits|Add AI credits|Switch model)$/;
+const AGY_QUOTA_MENU_NOT_NOW = /^ {0,2}(?:[>❯›] )?Not now$/;
+const AGY_QUOTA_MENU_MAX_ROWS = 18;
+const AGY_QUOTA_MENU_FOOTER = /^(?:Context \d+% used|\? for shortcuts.*| {20,}\S.*)$/;
+
+export function agyQuotaLimitDialogActive(pane: string): boolean {
+  const rows = pane.replace(/\r/g, "").split("\n").map(r => r.trimEnd());
+  // Walk from bottom: skip blank lines and at most one optional status footer row to reach the keyboard legend.
+  let legend = -1;
+  let sawFooter = false;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
     if (row === "") continue;
-    if (AGY_RULE_ROW.test(row)) { bottom = i; break; }
-    if (footer !== null || !AGY_FOOTER_ROW.test(row)) return null;
-    footer = row;
+    if (AGY_QUOTA_MENU_LEGEND.test(row)) { legend = i; break; }
+    if (sawFooter || !AGY_QUOTA_MENU_FOOTER.test(row)) return false;
+    sawFooter = true;
   }
-  if (bottom < 2) return null;
-  let top = -1;
-  for (let i = bottom - 1; i >= 0 && bottom - i <= AGY_BOX_MAX_ROWS + 1; i--) if (AGY_RULE_ROW.test(rows[i]!)) { top = i; break; }
-  if (top < 0 || bottom - top < 2 || rows[top]!.length !== rows[bottom]!.length) return null;
+  if (legend < 3) return false;
+  // Find the Quota limit reached title within AGY_QUOTA_MENU_MAX_ROWS rows above the legend, with no composer rule below it.
+  let title = -1;
+  for (let i = legend - 1; i >= Math.max(0, legend - AGY_QUOTA_MENU_MAX_ROWS); i--) {
+    if (AGY_RULE_ROW.test(rows[i]!)) return false;
+    if (AGY_QUOTA_MENU_TITLE.test(rows[i]!)) { title = i; break; }
+  }
+  if (title < 0) return false;
+  const body = rows.slice(title + 1, legend);
+  const hasAction = body.some(r => AGY_QUOTA_MENU_ACTION_OPTION.test(r));
+  const hasNotNow = body.some(r => AGY_QUOTA_MENU_NOT_NOW.test(r));
+  if (!hasAction || !hasNotNow) return false;
+  // Reject quoted menus inside markdown code fences.
+  let fence: string | null = null;
+  for (const row of rows.slice(0, title)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(row)?.[1];
+    if (!marker) continue;
+    if (fence === null) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+  }
+  return fence === null;
+}
+
+/** Extract the reset phrase from agy 1.6.1's quota-limit menu or warning line, if present. */
+export function agyQuotaLimitReset(pane: string): QuotaReset | undefined {
+  const clean = pane.replace(/\r/g, "");
+  const menuMatches = [...clean.matchAll(/Wait until quota resets[ \t]+([^\n]+)/gi)];
+  const warnMatches = [...clean.matchAll(/^ ?⚠ You've reached your (?:[^\n]{1,80}? )?quota limit\.\s*Resets[ \t]+([^.\n]+)/gmi)];
+  const raw = (menuMatches.at(-1)?.[1] ?? warnMatches.at(-1)?.[1])?.trim().replace(/\.$/, "");
+  if (!raw) return undefined;
+  return /^in\s+/i.test(raw) ? { in: raw.replace(/^in\s+/i, "") } : { at: raw };
+}
+
+function isOutsideCodeFence(rows: readonly string[], limit: number): boolean {
+  let fence: string | null = null;
+  for (let i = 0; i < limit; i++) {
+    const m = rows[i]!.match(/^\s*(`{3,}|~{3,})/);
+    if (!m) continue;
+    const marker = m[1]!;
+    if (fence === null) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+  }
+  return fence === null;
+}
+
+function parseAgyComposerBox(rows: readonly string[], top: number, bottom: number): InputBox | null {
   const lines: string[] = [];
   for (let i = top + 1; i < bottom; i++) {
     const row = rows[i]!;
@@ -251,14 +456,121 @@ function locateAgyInputBox(pane: string): { box: InputBox; rows: string[]; top: 
   }
   let text = lines.join("\n").trimEnd();
   if (lines.length === 1 && AGY_COMPOSER_PLACEHOLDERS.has(text)) text = "";
-  const box: InputBox = { text, collapsedPastes: text.match(AGY_COLLAPSED_PASTE)?.length ?? 0 };
+  return { text, collapsedPastes: text.match(AGY_COLLAPSED_PASTE)?.length ?? 0 };
+}
+
+/**
+ * M-4946: fallback reader for agyInputDraft when an overlay (such as agy 1.6.1's slash-command autocomplete dropdown
+ * painted below `/upgrade`) sits below the composer so locateAgyInputBox returns null. Scans bottom-up near the end of
+ * the pane for an occupied composer frame (matching rule pair, `>` prompt row, non-placeholder text) outside a code
+ * fence so Daemon.clearRestoredInputDraft explicitly classifies it as `foreign-draft` while idleComposerReady stays false.
+ */
+function locateAgyOccupiedComposerAboveOverlay(pane: string): InputDraft | null {
+  const rows = pane.replace(/\r/g, "").split("\n").map(row => row.trimEnd());
+  let end = rows.length - 1;
+  while (end >= 0 && rows[end] === "") end--;
+  if (end < 2) return null;
+  const nonEmptyFloor = Math.max(0, end - 24);
+  for (let bottom = end; bottom >= nonEmptyFloor + 2; bottom--) {
+    if (!AGY_RULE_ROW.test(rows[bottom]!)) continue;
+    let top = bottom - 1;
+    while (top >= 0 && !AGY_RULE_ROW.test(rows[top]!)) {
+      if (bottom - top > AGY_BOX_MAX_ROWS) { top = -1; break; }
+      top--;
+    }
+    if (top < 0 || bottom - top < 2 || rows[top] !== rows[bottom]) continue;
+    if (!isOutsideCodeFence(rows, top)) continue;
+    const box = parseAgyComposerBox(rows, top, bottom);
+    if (!box) continue;
+    if (box.text === "" && box.collapsedPastes === 0) return null;
+    return { rows: box.text.split("\n"), width: rows[top]!.length };
+  }
+  return null;
+}
+
+function locateAgyInputBox(pane: string): { box: InputBox; rows: string[]; top: number; width: number } | null {
+  if (agyFeedbackSurveyActive(pane) || agyRetryPromptActive(pane) || agyPermissionPromptActive(pane)
+    || agyModelResolvePrompt(pane) !== null || agyQuotaLimitDialogActive(pane)) return null;
+  const rows = pane.replace(/\r/g, "").split("\n").map(row => row.trimEnd());
+  let bottom = -1, footer: string | null = null;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row === "") continue;
+    if (AGY_RULE_ROW.test(row)) { bottom = i; break; }
+    if (footer !== null || !AGY_FOOTER_ROW.test(row)) return null;
+    footer = row;
+  }
+  // agy 1.5.31 shares a running panel's top rule with the block above it.
+  // Skip a complete panel only. A draft can itself end in a status-shaped line.
+  let top: number;
+  for (;;) {
+    if (bottom < 2) return null;
+    top = bottom - 1;
+    while (top >= 0 && !AGY_RULE_ROW.test(rows[top]!)) {
+      if (bottom - top > AGY_BOX_MAX_ROWS) return null;
+      top--;
+    }
+    if (top < 0 || bottom - top < 2 || rows[top] !== rows[bottom]) return null;
+    if (rows[top + 1]!.startsWith(">")) break;
+    for (let i = top + 1; i < bottom; i++) if (!AGY_RUNNING_ROW.test(rows[i]!)) return null;
+    bottom = top;
+  }
+  const box = parseAgyComposerBox(rows, top, bottom);
+  if (!box) return null;
   if (footer !== null && AGY_QUEUED_FOOTER_ROW.test(footer)) box.queued = true;
-  return { box, rows, top };
+  return { box, rows, top, width: rows[top]!.length };
 }
 
 /** #4948: what agy's live input box holds, or null when the bottom of the screen is not that box. */
 export function readAgyInputBox(pane: string): InputBox | null {
   return locateAgyInputBox(pane)?.box ?? null;
+}
+
+/**
+ * M-4946: agy's live composer draft for Daemon.clearRestoredInputDraft (#829). Returns `{ rows: [], width }` when
+ * empty at the bottom of the screen, `{ rows, width }` when occupied (including prefilled text or `/upgrade` with
+ * agy's slash-command suggestion dropdown open below the composer), and null when no occupied composer box is present.
+ */
+export function agyInputDraft(pane: string): InputDraft | null {
+  const found = locateAgyInputBox(pane);
+  if (!found) return locateAgyOccupiedComposerAboveOverlay(pane);
+  if (found.box.text === "" && found.box.collapsedPastes === 0) return { rows: [], width: found.width };
+  return { rows: found.box.text.split("\n"), width: found.width };
+}
+
+/**
+ * M-4946: whether `draft` shows `text` (one of AgEnD's own pastes in this spawn generation), allowing agy's 2-column
+ * prefix wrapping (`width - 2` usable columns). A collapsed paste or foreign text (e.g. `/upgrade` or a human draft)
+ * returns false so delivery never clears or submits text AgEnD did not type.
+ */
+export function agyDraftShows(draft: InputDraft, text: string): boolean {
+  const full = Math.max(1, draft.width - 2);
+  let i = 0;
+  for (const line of text.replace(/\r/g, "").split("\n").map(l => l.replace(/ +$/, ""))) {
+    let rest = line;
+    for (;;) {
+      const row = draft.rows[i];
+      if (row === undefined) return false;
+      i++;
+      if (rest === "") {
+        if (row !== "") return false;
+        break;
+      }
+      if (row === "" || !rest.startsWith(row)) return false;
+      rest = rest.slice(row.length);
+      if (rest === "") break;
+      if (!/^[\x20-\x7e]*$/.test(row + rest)) return false;
+      const gap = /^ */.exec(rest)![0].length;
+      if (gap > 0) {
+        const word = rest.slice(gap).split(" ")[0];
+        if (word === "" || row.length + gap + word.length <= full - 1) return false;
+        rest = rest.slice(gap);
+      } else if (row.length !== full) {
+        return false;
+      }
+    }
+  }
+  return i === draft.rows.length;
 }
 
 /**
@@ -361,6 +673,8 @@ export class AntigravityBackend implements CliBackend {
   private readonly launchTokenPath: string;
   /** Recorded by writeConfig, handed to the operator after the launch is built (consumeLaunchWarning). */
   private pendingLaunchWarning: string | null = null;
+  /** #5669: launch ID stamped into AGEND_AGY_LAUNCH_ID so stale statusline JSON from an earlier run is ignored. */
+  private currentLaunchId: string | null = null;
 
   constructor(
     private instanceDir: string,
@@ -374,6 +688,8 @@ export class AntigravityBackend implements CliBackend {
 
   /** #1811: what the last launch left out and why — the Log tab and daemon.log, never a channel. */
   private quietLaunchNotes: string[] = [];
+  /** M-5372: this launch's note about agy's renewed login (preparePerAgentHome), until buildCommand hands it on. */
+  private loginNote: string | null = null;
   consumeQuietLaunchNotes(): string[] { const notes = this.quietLaunchNotes; this.quietLaunchNotes = []; return notes; }
 
   consumeLaunchWarning(): string | null {
@@ -383,17 +699,95 @@ export class AntigravityBackend implements CliBackend {
   }
 
   /**
-   * AGEND-119: the named account this instance runs as (`backend_options.antigravity.credential_profile`), or null for the default sign-in (nothing added, nothing created: the command is exactly what it was).
-   * A named account's folder is made here as a sign-in makes it (a real directory, no link, seeded from the default's first run), and agy is told where it is.
+   * Resolve the account folder (credential source of truth) and whether this
+   * instance uses its own per-agent `<instanceDir>/agy-home` (#5669).
+   *
+   * Keyring-only safety: if the agent has not adopted `agy-home` yet and its
+   * account folder has no real `antigravity-oauth-token` file, keep the legacy
+   * launch so keyring-only default sign-ins never start signed out.
    */
-  private profileLaunch(config: CliBackendConfig): { env: string; args: string } | null {
+  private resolveLaunchContext(config: CliBackendConfig): {
+    profile: string | null;
+    accountFolder: string;
+    perAgent: boolean;
+    agyHome: string;
+  } {
     const profile = resolveCredentialProfile(config.backendOptions);
-    if (!profile) return null;
-    this.preparedAccountFolder(config, profile);
-    const launch = credentialProfileLaunch(this.agendHome, "antigravity", profile);
+    const accountFolder = profile
+      ? credentialProfileHome(this.agendHome, "antigravity", profile)
+      : (this.userHome === homedir() && process.env.GEMINI_HOME?.trim()
+          ? resolve(process.env.GEMINI_HOME.trim(), "antigravity-cli")
+          : join(this.userHome, ".gemini", "antigravity-cli"));
+    if (profile) {
+      prepareCredentialProfileHome(credentialHomeSpec("antigravity")!, accountFolder);
+    }
+    const perAgent = shouldUsePerAgentAntigravityHome(this.instanceDir, accountFolder);
+    if (perAgent) {
+      const agyHome = ensureAntigravityAgentHome(this.instanceDir);
+      return { profile, accountFolder, perAgent: true, agyHome };
+    }
+    if (profile) {
+      seedFirstRun(accountFolder, config.workingDirectory, join(this.agendHome, "agy-statusline.sh"));
+    }
+    return { profile, accountFolder, perAgent: false, agyHome: accountFolder };
+  }
+
+  private preparePerAgentHome(config: CliBackendConfig, ctx: { profile: string | null; accountFolder: string; agyHome: string }): void {
+    migrateLegacyAntigravityConversation({
+      instanceDir: this.instanceDir,
+      agyHome: ctx.agyHome,
+      sourceAccountFolder: ctx.accountFolder,
+      sourceProfile: ctx.profile,
+      workingDirectory: config.workingDirectory,
+      peerWorkingDirectories: config.peerWorkingDirectories,
+    });
+    const link = linkAntigravityAuthFile(ctx.agyHome, ctx.accountFolder);
+    // M-5372: agy's own renewal of the same account's login is routine: the Log tab and daemon.log only. Another account,
+    // or one AgEnD can't confirm, is told to the person, beside any warning this launch already carries: the link is
+    // restored now, so no later launch would say it.
+    const said = replacedLoginText(link.replaced, config.displayName || config.instanceName);
+    if (said?.tell) this.pendingLaunchWarning = this.pendingLaunchWarning ? `${this.pendingLaunchWarning}\n${said.text}` : said.text;
+    else if (said) this.loginNote = said.text;
+    // M-5051: an agent the pre-#5722 scan may have moved into an older conversation gets one notice with the way back.
+    // Marked shown only once it takes the slot, so a launch that already carries another warning does not lose it.
+    if (!this.pendingLaunchWarning) {
+      const recorded = agyMigrationMismatch({ agyHome: ctx.agyHome, sourceAccountFolder: ctx.accountFolder, sourceProfile: ctx.profile, workingDirectory: config.workingDirectory, peerWorkingDirectories: config.peerWorkingDirectories });
+      if (recorded) {
+        this.pendingLaunchWarning = t("agy.migration_mismatch", config.displayName || config.instanceName, recorded, config.instanceName);
+        markAgyMigrationMismatchNoticeShown(ctx.agyHome);
+      }
+    }
+  }
+
+  /**
+   * AGEND-119 / #5669: environment + `--app_data_dir` args for this launch.
+   * For per-agent homes, always points `--app_data_dir` at `<instanceDir>/agy-home`
+   * with the `pin` and per-launch ID. For legacy fallback (no token file yet),
+   * matches the prior behavior (named profile folder + pin, or bare default).
+   */
+  private profileLaunch(
+    config: CliBackendConfig,
+    ctx: { profile: string | null; accountFolder: string; perAgent: boolean; agyHome: string },
+    launchId: string | null,
+  ): { env: string; args: string } | null {
+    if (ctx.perAgent) {
+      const launch = credentialProfileLaunchAt("antigravity", ctx.agyHome);
+      if (!launch) return null;
+      const envEntries: Array<[string, string]> = Object.entries(launch.env);
+      if (launchId) envEntries.push([AGY_LAUNCH_ID_ENV, launchId]);
+      return {
+        env: envEntries.map(([name, value]) => `${name}=${shellQuote(value)} `).join(""),
+        args: launch.args.map(arg => ` ${shellQuote(arg)}`).join(""),
+      };
+    }
+    if (!ctx.profile) return null;
+    const launch = credentialProfileLaunch(this.agendHome, "antigravity", ctx.profile);
     if (!launch) return null;
     return { env: Object.entries(launch.env).map(([name, value]) => `${name}=${shellQuote(value)} `).join(""), args: launch.args.map(arg => ` ${shellQuote(arg)}`).join("") };
   }
+
+  private launchConversation: "own" | "folder" | "fresh" = "fresh";
+  launchedConversation(): "own" | "folder" | "fresh" { return this.launchConversation; }
 
   buildCommand(config: CliBackendConfig): string {
     // agy 1.1.17+ has no per-workspace MCP config and no --mcp-config flag. Its
@@ -403,11 +797,32 @@ export class AntigravityBackend implements CliBackend {
     const prefix = config.agentMode === "mcp" && existsSync(this.mcpWrapperPath)
       ? `${shellQuote(this.mcpWrapperPath)} `
       : "";
-    // A named account: its variables come before the wrapper (which is `exec "$@"`, so it takes a command, not an assignment) and its folder right after the binary.
-    const profile = this.profileLaunch(config);
+    const ctx = this.resolveLaunchContext(config);
+    if (ctx.perAgent) {
+      this.preparePerAgentHome(config, ctx);
+    }
+    if (config.skipResume) {
+      clearAgyStatusLineData(this.instanceDir);
+    }
+    const launchId = ctx.perAgent ? randomUUID() : null;
+    this.currentLaunchId = launchId;
+    // Variables come before the wrapper (which is `exec "$@"`, so it takes a command, not an assignment) and `--app_data_dir` right after the binary.
+    const profile = this.profileLaunch(config, ctx, launchId);
     let cmd = `${profile?.env ?? ""}${prefix}${this.binaryPath}${profile?.args ?? ""}`;
     if (config.skipPermissions !== false) cmd += " --dangerously-skip-permissions";
-    if (!config.skipResume) cmd += " --continue";
+    this.launchConversation = "fresh";
+    if (!config.skipResume) {
+      if (ctx.perAgent) {
+        const pinned = config.resumeSessionId?.trim() || readRecordedAgyConversationId(this.instanceDir);
+        if (pinned && agyConversationDbExists(ctx.agyHome, pinned)) {
+          cmd += ` --conversation ${shellQuote(pinned)}`;
+          this.launchConversation = "own";
+        }
+      } else {
+        cmd += " --continue";
+        this.launchConversation = "folder";
+      }
+    }
     if (config.model) warnIfModelMismatch("antigravity", config.model);
     // #1811: the configured effort, where this agy takes it (1.0.x has no --effort; launch-effort.ts); else a quiet note.
     const effort = flagEffort("antigravity", config.effort, this.binaryPath);
@@ -417,7 +832,8 @@ export class AntigravityBackend implements CliBackend {
     // agy may expose human-readable model names containing spaces/parens.
     if (launch.model) cmd += ` --model ${shellQuote(launch.model)}`;
     if (launch.effort) cmd += ` --effort ${launch.effort}`;
-    this.quietLaunchNotes = [effort.note, launch.note].filter((note): note is string => !!note);
+    this.quietLaunchNotes = [this.loginNote, effort.note, launch.note].filter((note): note is string => !!note);
+    this.loginNote = null;
     return cmd;
   }
 
@@ -432,6 +848,7 @@ export class AntigravityBackend implements CliBackend {
     // Write .agents/AGENTS.md in the persistent configured workspace (board 0340ec89: the name agy reads).
     const cwd = this.resolveWorkingDirectory(config.workingDirectory, config.instanceName);
     this.pendingLaunchWarning = null;
+    this.loginNote = null;
     const agentsDir = join(cwd, ".agents");
     mkdirSync(agentsDir, { recursive: true });
     migrateAgyAgentsFile(cwd);
@@ -444,7 +861,10 @@ export class AntigravityBackend implements CliBackend {
       // A person's symlink there is theirs: a live one is written through (its file is what agy reads), a dangling one is
       // kept and not followed — nothing is created where it points — and the launch says so.
       if (danglingSymlink(target)) this.pendingLaunchWarning = t("agy.instructions_link_dangling", target);
-      else appendWithMarker(target, config.instanceName, config.instructions);
+      else {
+        appendWithMarker(target, config.instanceName, config.instructions);
+        this.warnIfInstructionsOverBudgetOrShared(target, config.instanceName);
+      }
     }
 
     if (config.agentMode === "mcp" && Object.keys(config.mcpServers).length > 0) {
@@ -457,7 +877,45 @@ export class AntigravityBackend implements CliBackend {
       writeLaunchTokenFile(this.launchTokenPath, undefined);
     }
 
-    this.enableStatusLine(this.accountFolder(config));
+    if (config.skipResume) {
+      clearAgyStatusLineData(this.instanceDir);
+    }
+    const ctx = this.resolveLaunchContext(config);
+    if (ctx.perAgent) {
+      this.preparePerAgentHome(config, ctx);
+      const statusLineScript = writeAgyStatusLineScript(this.instanceDir);
+      seedFirstRun(ctx.agyHome, config.workingDirectory, statusLineScript);
+      this.enableStatusLine(ctx.agyHome, statusLineScript);
+    } else {
+      this.enableStatusLine(ctx.agyHome);
+    }
+  }
+
+  /**
+   * M-4841: agy 1.6.1 silently truncates each rule file past 24,000 bytes on line boundaries.
+   * Warn when `.agents/AGENTS.md` exceeds that cap or when multiple AgEnD instances append blocks
+   * into the same workspace file (which typically exceeds 24,000 bytes together).
+   */
+  private warnIfInstructionsOverBudgetOrShared(target: string, instanceName: string): void {
+    try {
+      const content = readFileSync(target, "utf-8");
+      const size = Buffer.byteLength(content, "utf-8");
+      const others = listMarkerIds(content).filter(id => id !== instanceName);
+      const over = size > AGY_RULE_FILE_MAX_BYTES;
+      if (!over && others.length === 0) return;
+      const sizeFmt = size.toLocaleString("en-US");
+      const limitFmt = AGY_RULE_FILE_MAX_BYTES.toLocaleString("en-US");
+      if (over && others.length > 0) {
+        console.warn(`[agend] ${target} is ${size} bytes (exceeds agy's ${AGY_RULE_FILE_MAX_BYTES}-byte per-file limit) and shared with other AgEnD instance(s): ${others.join(", ")} — tail instructions will be truncated`);
+        this.pendingLaunchWarning = t("agy.instructions_truncated_shared", target, sizeFmt, limitFmt, others.join(", "));
+      } else if (over) {
+        console.warn(`[agend] ${target} is ${size} bytes, exceeds agy's ${AGY_RULE_FILE_MAX_BYTES}-byte per-file limit — tail instructions will be truncated`);
+        this.pendingLaunchWarning = t("agy.instructions_truncated", target, sizeFmt, limitFmt);
+      } else {
+        console.warn(`[agend] ${target} contains AgEnD instruction blocks for multiple instances (${[instanceName, ...others].join(", ")}) — combined size (${size} bytes) risks exceeding agy's ${AGY_RULE_FILE_MAX_BYTES}-byte per-file limit`);
+        this.pendingLaunchWarning = t("agy.instructions_shared", target, others.join(", "), sizeFmt, limitFmt);
+      }
+    } catch { /* best effort — never block launch */ }
   }
 
   /**
@@ -560,6 +1018,7 @@ export class AntigravityBackend implements CliBackend {
       servers["agend-fleet"] = {
         command: entry.command,
         args: [join(dirname(serverPath), "agy-mcp-launcher.js")],
+        tools: agyEagerToolsConfig(),
       };
       root.mcpServers = servers;
 
@@ -596,23 +1055,29 @@ export class AntigravityBackend implements CliBackend {
    * ~/.gemini/antigravity-cli/settings.json. A user's OWN statusLine.command is
    * never overwritten. Best-effort — never blocks launch.
    */
-  private enableStatusLine(agyDir: string): void {
+  private enableStatusLine(agyDir?: string, perInstanceScriptPath?: string): void {
     try {
-      // (Re)write our statusline script each launch so it stays current. agy
-      // pipes JSON telemetry on stdin; we emit "Context N% used" (matches
-      // parseContextPercent). Uses AgEnD's own Node (process.execPath, #1450 C5) rather than jq (not guaranteed) or a
-      // `node` from PATH (maybe absent, maybe too old for `?.`); a parse error prints nothing (empty footer).
-      const scriptPath = join(this.agendHome, "agy-statusline.sh");
-      const js = "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{const j=JSON.parse(d);console.log('Context '+(Math.round(j.context_window?.used_percentage||0))+'% used')}catch{}})";
-      const script = `#!/bin/bash
+      const globalScriptPath = join(this.agendHome, "agy-statusline.sh");
+      let scriptPath: string;
+      if (perInstanceScriptPath) {
+        scriptPath = perInstanceScriptPath;
+      } else {
+        // (Re)write our legacy global statusline script. agy pipes JSON telemetry on stdin;
+        // we emit "Context N% used" (matches parseContextPercent). Uses AgEnD's own Node
+        // (process.execPath, #1450 C5) rather than jq or a `node` from PATH.
+        scriptPath = globalScriptPath;
+        const js = "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{const j=JSON.parse(d);console.log('Context '+(Math.round(j.context_window?.used_percentage||0))+'% used')}catch{}})";
+        const script = `#!/bin/bash
 # AgEnD-generated agy statusline — prints "Context N% used" for /ctx to scrape.
 exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
 `;
-      try {
-        ensureAgendHome(this.agendHome);
-        writeFileSync(scriptPath, script, { mode: 0o755 });
-        chmodSync(scriptPath, 0o755);  // writeFileSync mode only applies on create
-      } catch { /* best effort — a bad script write shouldn't block settings */ }
+        try {
+          ensureAgendHome(this.agendHome);
+          writeFileSync(scriptPath, script, { mode: 0o755 });
+          chmodSync(scriptPath, 0o755);  // writeFileSync mode only applies on create
+        } catch { /* best effort — a bad script write shouldn't block settings */ }
+      }
+      if (!agyDir) return;
 
       const settingsPath = join(agyDir, "settings.json");
       let settings: Record<string, unknown> = {};
@@ -624,8 +1089,10 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
 
       let changed = false;
       if (statusLine.enabled !== true) { statusLine.enabled = true; changed = true; }
-      // Only install our script if the user hasn't set their own command.
-      const hasUserCommand = typeof statusLine.command === "string" && statusLine.command.trim() !== "";
+      // Only install our script if the user hasn't set their own command (upgrade from
+      // AgEnD's own global script to the per-instance script is allowed).
+      const existingCmd = typeof statusLine.command === "string" ? statusLine.command.trim() : "";
+      const hasUserCommand = existingCmd !== "" && existingCmd !== globalScriptPath && existingCmd !== scriptPath;
       if (!hasUserCommand && statusLine.command !== scriptPath) { statusLine.command = scriptPath; changed = true; }
 
       if (!changed) return;  // nothing to update — don't rewrite the user's file
@@ -704,15 +1171,32 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
     return readAgyTakenMarkers(pane);
   }
 
+  /**
+   * M-4946: idle delivery requires agy's real composer box at the bottom of the screen (fail closed on the quota-limit
+   * menu or any future unrecognized overlay painted below the composer).
+   */
+  idleComposerReady(pane: string): boolean {
+    return locateAgyInputBox(pane) !== null;
+  }
+
+  /** M-4946: live composer draft so Daemon.clearRestoredInputDraft never pastes onto or submits unknown text. */
+  inputDraft(pane: string): InputDraft | null {
+    return agyInputDraft(pane);
+  }
+
+  inputDraftShows(draft: InputDraft, text: string): boolean {
+    return agyDraftShows(draft, text);
+  }
+
+  /** Readline/Bubble Tea clear sequence for clearing a provably AgEnD-owned restored draft (verified on agy 1.6.1). */
+  getClearInputKeys(): readonly string[] { return ["C-u", "C-k", "BSpace", "DC"]; }
+
   getContextUsage(): number | null {
     return null;
   }
 
   getSessionId(): string | null {
-    try {
-      const f = join(this.instanceDir, "session-id");
-      return readFileSync(f, "utf-8").trim() || null;
-    } catch { return null; }
+    return readRecordedAgyConversationId(this.instanceDir, this.currentLaunchId ?? undefined);
   }
 
   // agy does not implement /quit — it treats it as a normal chat message.
@@ -808,8 +1292,9 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
       // and this cap line must not be reported again on the next scan (#4506).
       // The quota summary API cannot see this cap — its buckets read 0% used
       // while the CLI is blocked — so this pane line is the only source of truth.
+      // 1.5.32's second "quota reached" phrase is "third-party quota reached".
       {
-        pattern: /(?:Individual|Organization) quota reached[^\n]*/i,
+        pattern: /(?:Individual|Organization|third-party) quota reached[^\n]*/i,
         type: "quota",
         action: "notify",
         message: "Antigravity quota reached",
@@ -818,6 +1303,19 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
           const resets = m ? /\bResets in ([0-9][0-9hms]*)/i.exec(m[0]) : null;
           return quotaLine("Antigravity", "quota", resets ? { reset: { in: resets[1]! } } : {});
         },
+        skipRecoveryWait: true,
+      },
+      // M-4946: agy 1.6.1 per-plan/pool quota limit ("⚠ You've reached your [plan] quota limit.[ Resets <time>.]").
+      // Anchored to the warning glyph so quoted prose never matches. Pauses ONLY this instance (reason: "quota" → Needs you
+      // "AI account limit") and sets accountCap: false so other pools on the same profile (e.g. Gemini) stay visible in Usage.
+      {
+        pattern: /^ ?⚠ You've reached your (?:[^\n]{1,80}? )?quota limit\.[^\n]*/m,
+        type: "quota",
+        action: "pause",
+        accountCap: false,
+        message: "Antigravity quota limit reached",
+        formatMessage: m => m[0].replace(/^ ?⚠\s*/, "").trim(),
+        notice: (m) => quotaPausedLine("Antigravity", "quota", m ? agyQuotaLimitReset(m[0]) : undefined),
         skipRecoveryWait: true,
       },
       { pattern: /\bRESOURCE_EXHAUSTED\b/i, type: "quota", action: "notify", message: "Quota exhausted", notice: () => quotaLine("Antigravity", "quota") },
@@ -848,7 +1346,51 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
         autoResolutionKey: "antigravity-folder-trust",
       },
       this.trustHoldDialog(),
+      this.permissionHoldDialog(),
+      this.modelResolveHoldDialog(),
+      // M-4946: if a resumed pane already shows the quota-limit menu at startup, hold it so ready-check never passes.
+      { ...this.quotaLimitDialog(), keys: [], holdOnly: true, verifyAfterKeys: false, answeredByAgend: false, dismissIncident: undefined },
     ];
+  }
+
+  /**
+   * M-4946: agy 1.6.1's Quota limit reached menu (Rules 4 & 11). Default cursor sits on `Upgrade your plan` (paid).
+   * Escape closes the menu without selecting any paid or model-switch option, then dismissIncident pauses only this
+   * instance with reason "quota" (Needs you "AI account limit") without overwriting Usage's other pools on the profile.
+   */
+  private quotaLimitDialog(): RuntimeDialog {
+    return {
+      pattern: /Quota limit reached/,
+      isActive: agyQuotaLimitDialogActive,
+      keys: ["Escape"],
+      description: "Antigravity quota limit menu — Escape closes it without selecting Upgrade or AI credits",
+      blocksDelivery: true,
+      inputBlocked: true,
+      verifyAfterKeys: true,
+      autoResolutionKey: "antigravity-quota-limit",
+      answeredByAgend: true,
+      dismissIncident: {
+        type: "quota",
+        action: "pause",
+        accountCap: false,
+        message: "Antigravity quota limit reached — paused",
+        notice: pane => quotaPausedLine("Antigravity", "quota", agyQuotaLimitReset(pane)),
+      },
+    };
+  }
+
+  /** M-4782: agy 1.6.0's "Failed to resolve model selection" screen, at start-up and at runtime: never keyed by AgEnD. */
+  private modelResolveHoldDialog(): RuntimeDialog {
+    return {
+      pattern: new RegExp(AGY_MODEL_RESOLVE_FOOTER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      isActive: pane => agyModelResolvePrompt(pane) !== null,
+      keys: [],
+      holdOnly: true,
+      blocksDelivery: true,
+      inputBlocked: true,
+      remoteCard: agyModelResolveCard,
+      description: "Antigravity could not resolve its model (\u201cFailed to resolve model selection\u201d) — waiting for a person",
+    };
   }
 
   /** Any live agy trust prompt that is not being answered: never keyed, deliveries held (startup and runtime). */
@@ -861,6 +1403,20 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
       blocksDelivery: true,
       inputBlocked: true,
       description: "Antigravity folder trust needs human confirmation",
+    };
+  }
+
+  /** agy 1.5.32's approval families. Never keyed: the person chooses in the pane. */
+  private permissionHoldDialog(): RuntimeDialog {
+    return {
+      // The same families as the row matchers. This is only the prefilter; agyPermissionPromptActive is the gate.
+      pattern: /Yes, allow |Yes, allow until |Yes, and always allow |Yes, grant permission|Yes, approve|No, and always deny |No, deny|No, decline/,
+      isActive: agyPermissionPromptActive,
+      keys: [],
+      holdOnly: true,
+      blocksDelivery: true,
+      inputBlocked: true,
+      description: "Antigravity is asking for permission — waiting for a person",
     };
   }
 
@@ -880,6 +1436,8 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
       },
       ...agyOnboardingDialogs(),
       this.trustHoldDialog(),
+      this.permissionHoldDialog(),
+      this.quotaLimitDialog(),
       {
         // M-3933: agy 1.5.20's error-retry prompt. Enter would resend the failed message (a pasted message would be lost
         // or the old one duplicated), so AgEnD never answers it: deliveries are held and, if it stays, a person is asked.
@@ -891,6 +1449,7 @@ exec ${shellQuote(process.execPath)} -e ${shellQuote(js)}
         inputBlocked: true,
         description: `Antigravity is asking to retry its last message ("${AGY_RETRY_PROMPT}") — waiting for a person`,
       },
+      this.modelResolveHoldDialog(),
     ];
   }
 }

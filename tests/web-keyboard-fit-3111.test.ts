@@ -416,7 +416,8 @@ describe("M-4054: a home-screen app turned to landscape and back — the keyboar
     const stood = vars()[0];
     vv.height = 470; vv.emit("resize"); await wait(400); vv.emit("resize"); await settle();   // a settled change holds DOWN_HOLD_MS
     const real = [kb(), vars()[0]];
-    await blur(); vv.height = 844; vv.emit("resize"); await wait(1000); await settle();          // past the follow window
+    await blur(); vv.height = 844; vv.emit("resize");
+    await vi.waitFor(() => expect(vars()[0]).toBeNull(), { timeout: 5000, interval: 20 });
     expect([stood, real, kb(), vars()[0]]).toEqual(["490px", [true, "470px"], false, null]);
   });
   it("home-screen app, nothing seen yet on this phone: an estimate of the keyboard, never the whole screen", async () => {
@@ -533,8 +534,166 @@ describe("M-4055: the composer's box keeps to the view the shell is", () => {
     const { vv, focus, blur, pg } = await phone();
     const shell = () => pg.root.querySelector(".shell") as any;
     await focus(); vv.height = 480; vv.emit("resize"); await settle();
-    const up = shell().style["--view-h"] ?? null;
-    await blur(); vv.height = 844; vv.emit("resize"); await new Promise((r) => setTimeout(r, 1000)); await settle();
-    expect([up, shell().style["--view-h"] ?? null]).toEqual(["480px", null]);
+    expect(shell().style["--view-h"]).toBe("480px");
+    await blur(); vv.height = 844; vv.emit("resize");
+    // The shell holds 844px until the last frame after the 800 ms follow window.
+    await vi.waitFor(() => expect(shell().style["--view-h"] ?? null).toBeNull(), { timeout: 5000, interval: 20 });
+  });
+
+  // M-4937: deterministic regression for the TOCTOU race in follow()'s rAF step().
+  // When fit() reads now() < followUntil and step()'s trailing now() check crosses followUntil,
+  // step() must still schedule one final frame so unfit(el) runs and clears height / --view-h.
+  it.each(["app-shell", "hub-shell"] as const)("M-4937 (%s): a frame straddling followUntil still schedules the cleanup frame and clears height / --view-h", async (which) => {
+    let clock = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const rafQueue = new Map<number, () => void>();
+    let rafId = 0;
+    try {
+      const pg = page({ url: which === "hub-shell" ? "http://127.0.0.1:19280/ui/hub" : "http://127.0.0.1:19280/ui/chat/web-dev", storage: { agend_tour_done: "1" }, matchNarrow: true });
+      mounted.push(pg);
+      (globalThis as any).matchMedia = (q: string) => ({ matches: /max-width/.test(q) || /pointer:\s*coarse/.test(q), addEventListener() {}, removeEventListener() {} });
+      (globalThis as any).navigator.userAgent = IPHONE_UA;
+      (globalThis as any).requestAnimationFrame = (fn: () => void) => { const id = ++rafId; rafQueue.set(id, fn); return id; };
+      (globalThis as any).cancelAnimationFrame = (id: number) => { rafQueue.delete(id); };
+      const vv = fakeViewport(390, 844);
+      pg.window.visualViewport = vv; pg.window.innerHeight = 844;
+      pg.window.scrollTo = () => {};
+      (globalThis as any).fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+      const { startRouter } = await import("/assets/app-nav.js");
+      startRouter(pg.window);
+      if (which === "hub-shell") {
+        const { HubShell, shellStore } = await import("/assets/hub-shell.js");
+        shellStore.set({ keyboard: false });
+        await pg.mount(h(HubShell, { panels: new Map([["hub", Stub("hub")]]) }));
+      } else {
+        const { applyStatus } = await import("/assets/app-store.js");
+        const { Shell, shellStore } = await import("/assets/app-shell.js");
+        shellStore.set({ keyboard: false });
+        applyStatus({ instances: [{ name: "web-dev", status: "running", backend: "claude-code" }] });
+        await pg.mount(h(Shell, { panels: PANELS, onNewInstance() {} }));
+      }
+      await settle(3);
+
+      const shell = pg.root.querySelector(".shell") as any;
+      const box = pg.root.querySelector("#box") as any;
+      box.focus(); fire(box, "focusin"); await settle();
+      vv.height = 480; vv.emit("resize"); await settle();
+      expect(shell.style["--view-h"]).toBe("480px");
+
+      // Leave the field at t = 2000 -> followUntil = 2800.
+      clock = 2_000;
+      box.blur(); fire(box, "focusout"); await settle();
+      vv.height = 844; vv.emit("resize"); await settle();
+      expect(shell.style["--view-h"]).toBe("844px");
+      expect(rafQueue.size).toBe(1);
+
+      // Simulate the exact race: step() begins at 2799.5 (< 2800) so fit() keeps 844px,
+      // then the clock crosses 2800.5 (>= 2800) before step() finishes.
+      const origSetProp = shell.style.setProperty.bind(shell.style);
+      let crossed = false;
+      shell.style.setProperty = (k: string, v: string) => {
+        origSetProp(k, v);
+        if (k === "--view-h" && clock === 2_799.5) { clock = 2_800.5; crossed = true; }
+      };
+      clock = 2_799.5;
+      const runOneFrame = () => {
+        const next = rafQueue.entries().next();
+        if (next.done) return false;
+        const [id, fn] = next.value;
+        rafQueue.delete(id);
+        fn();
+        return true;
+      };
+      expect(runOneFrame()).toBe(true);
+      expect(crossed).toBe(true);
+      // Bounded drain: at most a handful of follow-up frames should clear inline height and --view-h, then stop.
+      let drained = 0;
+      while (drained < 5 && runOneFrame()) drained++;
+      expect(shell.style["--view-h"] ?? null).toBeNull();
+      expect(shell.style.height || null).toBeNull();
+      expect(shell.hasAttribute("data-kb-closing")).toBe(false);
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});
+
+// M-5152 (the user, iPhone home-screen app, beta.4: in the app switcher, a keyboard's height of blank under the composer
+// with no keyboard open; not reproducible): coming back iOS shows no keyboard — even with a field still focused — and the
+// view may report nothing new. Every keyboard state from before is dropped and the view measured afresh on the way back
+// (visibilitychange, pageshow, the window's focus); a window resize is measured like the view's own. A gap set with no
+// text field focused, or found on the way back, is noted with numbers only (agend_kb_diag), never the text.
+describe("M-5152: a keyboard's gap never outlives the keyboard (back from the app switcher or another app)", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const turn = async (vv: any, pg: any, w: number, h: number) => { vv.width = w; vv.height = h; pg.window.innerHeight = h; vv.emit("resize"); await settle(); };
+  const setVisible = async (pg: any, on: boolean) => {
+    Object.defineProperty(pg.document, "visibilityState", { configurable: true, get: () => (on ? "visible" : "hidden") });
+    fire(pg.document as any, "visibilitychange"); await settle();
+  };
+  const fireWin = async (pg: any, type: string) => { pg.window.dispatchEvent(new (pg.window.Event ?? Event)(type)); await settle(); };
+  const diag = () => JSON.parse((globalThis as any).localStorage.getItem("agend_kb_diag") || "[]");
+
+  it("home-screen app, turned, field focused (the stand-in's gap), then away and back with the field still focused: the whole screen", async () => {
+    const t = await phone({ standalone: true });
+    await t.focus(); t.vv.height = 490; t.vv.emit("resize"); await wait(400); await settle();   // a keyboard seen and learned
+    await t.blur(); t.vv.height = 844; t.vv.emit("resize"); await wait(400); await settle();
+    await turn(t.vv, t.pg, 844, 390); await turn(t.vv, t.pg, 390, 844);
+    await t.focus(); await wait(800); await settle();
+    const stood = t.vars()[0];                               // M-4054's stand-in: the keyboard iOS did not report
+    await setVisible(t.pg, false);                           // the app switcher / another app: iOS takes the keyboard away
+    await setVisible(t.pg, true);                            // back: no keyboard, the field still focused, the view unchanged
+    await wait(400); await settle();
+    expect([stood, t.kb(), t.vars()[0]]).toEqual(["490px", false, "844px"]);
+  });
+
+  it("the field lost while away with no focusout, the view unchanged: pageshow gives the screen back, noted without text", async () => {
+    const t = await phone({ standalone: true });
+    const box = t.pg.root.querySelector("#box") as any; box.value = "a private draft";
+    // Past the focus's follow window (800 ms), so only the way back can refit (Prism #5749: not the follow frames).
+    await t.focus(); t.vv.height = 490; t.vv.emit("resize"); await wait(1100); await settle();
+    const up = [t.kb(), t.vars()[0]];
+    box.blur(); t.vv.height = 844;                           // gone while hidden: no focusout, no resize reached the page
+    await fireWin(t.pg, "pageshow");
+    await vi.waitFor(() => expect(t.vars()[0]).toBeNull(), { timeout: 3000, interval: 20 });
+    const notes = diag();
+    expect([up, t.kb()]).toEqual([[true, "490px"], false]);
+    expect(notes.at(-1)).toMatchObject({ why: "back-with-gap:pageshow", field: false, viewH: 844 });
+    expect(JSON.stringify(notes)).not.toContain("private");
+  });
+
+  // Prism #5749: an IME composition open when the app was left (注音: compositionstart, never its end) — on the way back,
+  // with the box still focused and the view grown back silently, the composition holds nothing: the whole screen.
+  it("a composition open when the app was left, never ended: back with the box focused, the whole screen", async () => {
+    const t = await phone({ standalone: true });
+    const box = t.pg.root.querySelector("#box") as any;
+    await t.focus(); t.vv.height = 490; t.vv.emit("resize"); await wait(400); await settle();
+    fire(box, "compositionstart"); await wait(1000); await settle();
+    const up = [t.kb(), t.vars()[0]];
+    await setVisible(t.pg, false); t.vv.height = 844; await setVisible(t.pg, true);
+    await wait(1100); await settle();
+    expect([up, t.kb(), t.vars()[0]]).toEqual([[true, "490px"], false, "844px"]);
+  });
+
+  it("composing while visible is unchanged: the view growing back by a bar mid-composition keeps the shell (M-3244)", async () => {
+    const t = await phone({ standalone: true });
+    const box = t.pg.root.querySelector("#box") as any;
+    await t.focus(); t.vv.height = 490; t.vv.emit("resize"); await wait(400); await settle();
+    fire(box, "compositionstart"); t.vv.height = 446; t.vv.emit("resize"); await wait(400); await settle();   // the candidate bar
+    t.vv.height = 490; t.vv.emit("resize"); await wait(400); await settle();                                 // still composing
+    expect([t.kb(), t.vars()[0]]).toEqual([true, "446px"]);
+  });
+
+  it("the window's focus with a field focused and its keyboard really up: measured, never reset (the box stays above it)", async () => {
+    const t = await phone({ standalone: true });
+    await t.focus(); t.vv.height = 490; t.vv.emit("resize"); await wait(400); await settle();
+    await fireWin(t.pg, "focus"); await wait(400); await settle();
+    expect([t.kb(), t.vars()[0]]).toEqual([true, "490px"]);
+  });
+
+  it("a window resize is measured like the view's own", async () => {
+    const t = await phone({ standalone: true });
+    await t.focus(); t.vv.height = 490; await fireWin(t.pg, "resize"); await wait(50); await settle();
+    expect([t.kb(), t.vars()[0]]).toEqual([true, "490px"]);
   });
 });

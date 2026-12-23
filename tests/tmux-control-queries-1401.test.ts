@@ -22,7 +22,7 @@ import { Daemon } from "../src/daemon.js";
 import { TmuxControlClient } from "../src/tmux-control.js";
 import { TmuxManager } from "../src/tmux-manager.js";
 import { tmuxSocket } from "../src/tmux-binary.js";
-import { TMUX_READ_MAX_BYTES, TMUX_READ_QUEUE_LIMIT, TmuxReadLane, tmuxReadArgs, tmuxCommandToken } from "../src/tmux-read.js";
+import { TMUX_READ_MAX_BYTES, TMUX_READ_QUEUE_LIMIT, TmuxReadError, TmuxReadLane, tmuxReadArgs, tmuxCommandToken } from "../src/tmux-read.js";
 
 function processFixture() {
   return Object.assign(new EventEmitter(), {
@@ -99,6 +99,46 @@ function daemonFixture(manager: TmuxManager, control?: TmuxControlClient, name =
 }
 
 describe("#1401 control read protocol and manager wiring", () => {
+  it("shares a burst of 32 captures, but a new turn gets a new read even while the first is held", async () => {
+    const { proc, manager } = opened();
+    const burst = Array.from({ length: 32 }, () => manager.capturePane());
+    await Promise.resolve();
+    const next = manager.capturePane();
+    answer(proc, "first\n");
+    await tick();
+    expect(proc.stdin.write).toHaveBeenCalledTimes(2);
+    answer(proc, "second\n");
+    expect(await Promise.all(burst)).toEqual(Array(32).fill("first\n"));
+    expect(await next).toBe("second\n");
+  });
+
+  it("separates owners, deadlines, output, read shape and window registration epochs", async () => {
+    const { client, proc, manager } = opened();
+    const other = new TmuxManager("s", "@1", undefined, client);
+    const reads = [manager.capturePane(), other.capturePane(), other.capturePane(1000),
+      other.capturePaneWithHistory(20), other.capturePaneJoined(20), other.capturePaneJoined(30)];
+    client["observeOutput"]("%output %1 changed");
+    reads.push(other.capturePaneJoined(30));
+    client.unregisterWindow("@1");
+    reads.push(other.capturePaneJoined(30));
+    for (let i = 0; i < reads.length; i++) {
+      expect(proc.stdin.write).toHaveBeenCalledTimes(i + 1);
+      answer(proc, String(i) + "\n");
+      await tick();
+    }
+    expect(await Promise.all(reads)).toEqual(Array.from({ length: 8 }, (_, i) => String(i) + "\n"));
+  });
+
+  it("shares failure only with the original readers and never after stop", async () => {
+    const { client, proc, manager } = opened();
+    const first = manager.capturePane(), second = manager.capturePane();
+    client.stop();
+    const third = manager.capturePane();
+    const results = await Promise.allSettled([first, second, third]);
+    expect(results.map(r => r.status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(proc.stdin.write).toHaveBeenCalledTimes(1);
+  });
+
   it("moves capture/window liveness/pane status to the real port without read children", async () => {
     fallback("unexpected fallback\n");
     const { proc, manager } = opened();
@@ -430,10 +470,10 @@ describe("#1401 real daemon handlers and registration fences", () => {
   it("registration ABA cannot apply the first mapping to a re-registered window", async () => {
     const { client, proc } = opened(); const first = client.registerWindow("@1");
     client.unregisterWindow("@1"); const second = client.registerWindow("@1");
-    answer(proc, "%old\n"); await first; await tick();
-    expect((client as any).paneToWindow.has("%old")).toBe(false);
-    answer(proc, "%new\n"); await second;
-    expect((client as any).paneToWindow.get("%new")).toBe("@1");
+    answer(proc, "%11\n"); await first; await tick();
+    expect((client as any).paneToWindow.has("%11")).toBe(false);
+    answer(proc, "%12\n"); await second;
+    expect((client as any).paneToWindow.get("%12")).toBe("@1");
   });
 
   it("registration transport uncertainty does not count as a missing window", async () => {
@@ -477,6 +517,115 @@ describe("#1401 real daemon handlers and registration fences", () => {
     answer(proc, "%2\n"); expect(await recover).toBe("@2");
     const capture = d.tmux.capturePane(); answer(proc, "recovered\n"); expect(await capture).toBe("recovered\n");
     expect(mocks.execFile).not.toHaveBeenCalled(); expect(dir).toContain("agend-control-query-");
+  });
+});
+
+describe("M-5413: the 5-second poll asks tmux one question, not two", () => {
+  const polling = (manager: TmuxManager, client: TmuxControlClient) => {
+    const { d } = daemonFixture(manager, client);
+    const seen = vi.spyOn(d, "updateInputBlockedState"), unverified = vi.spyOn(d, "unverifyInteraction");
+    d.startErrorMonitor();
+    return { d, seen, unverified };
+  };
+  const commands = (proc: Proc) => proc.stdin.write.mock.calls.map(call => String(call[0]));
+
+  it("reads the screen without asking for the window list, and looks at what it read", async () => {
+    const { client, proc, manager } = opened(); const { seen, unverified } = polling(manager, client);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(commands(proc)).toHaveLength(1); expect(commands(proc)[0]).toContain("'capture-pane'");
+    answer(proc, "READY\n"); await tick();
+    expect(seen).toHaveBeenCalledWith("READY\n", expect.anything()); expect(unverified).not.toHaveBeenCalled();
+  });
+
+  it("a window that is gone is noticed by that read: nothing is looked at, and nothing is called unconfirmed", async () => {
+    const { client, proc, manager } = opened(); const { seen, unverified } = polling(manager, client);
+    for (let i = 1; i <= 3; i++) {
+      await vi.advanceTimersByTimeAsync(5_000); expect(commands(proc)).toHaveLength(i);
+      answer(proc, "can't find window: @1\n", true); await tick();
+    }
+    expect(seen).not.toHaveBeenCalled(); expect(unverified).not.toHaveBeenCalled();
+  });
+
+  it.each(["timeout", "transport", "limit", "stopped"] as const)("a read that failed otherwise (%s) is not a gone window: what is on screen is unconfirmed", async kind => {
+    const { client, manager } = opened(); const { seen, unverified } = polling(manager, client);
+    vi.spyOn(manager, "capturePane").mockRejectedValue(new TmuxReadError(kind, "stub"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(seen).not.toHaveBeenCalled(); expect(unverified).toHaveBeenCalledTimes(1);
+  });
+
+  // tmux's own words (3.3a answers with them, exit 1 and %error alike; 3.8 holds the same), and refusals that end the same way.
+  const GONE = ["can't find window: @1", "can't find session: s", "can't find pane: %3", "no server running on /tmp/tmux-0/t"];
+  const REFUSED = ["permission denied", "parse error: command capture-pane: unknown flag -Z", "error connecting to /tmp/tmux-0/t (Permission denied)", "access not allowed", ""];
+  describe.each([["over the control connection", true], ["by a tmux process of its own", false]] as const)("asked %s", (_way, control) => {
+    const read = async (said: string) => {
+      const client = new TmuxControlClient("s"); clients.push(client); client.start();
+      const proc = processes.at(-1)!, manager = new TmuxManager("s", "@1", undefined, client);
+      if (control) proc.stdout.emit("data", Buffer.from("%begin 1 1 0\n%end 1 1 0\n"));
+      else mocks.execFile.mockImplementation((_file, _args, _options, callback) => {
+        const child = processFixture();
+        queueMicrotask(() => { child.emit("exit", 1); callback(Object.assign(new Error("Command failed"), { code: 1, killed: false, signal: null }), "", `${said}\n`); child.emit("close", 1); });
+        return child;
+      });
+      const { seen, unverified } = polling(manager, client);
+      await vi.advanceTimersByTimeAsync(5_000);
+      if (control) answer(proc, said ? `${said}\n` : "", true); else expect(mocks.execFile).toHaveBeenCalledTimes(1);
+      await tick();
+      return { seen, unverified };
+    };
+    it.each(GONE)("%s: gone, so the poll ends quietly", async said => {
+      const { seen, unverified } = await read(said);
+      expect(seen).not.toHaveBeenCalled(); expect(unverified).not.toHaveBeenCalled();
+    });
+    it.each(REFUSED)("a refusal (%s) is not a gone window: what is on screen is unconfirmed", async said => {
+      const { seen, unverified } = await read(said);
+      expect(seen).not.toHaveBeenCalled(); expect(unverified).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("reads the same words out of an ordinary failed command, and nothing out of any other failure", () => {
+    const { manager } = opened(), failed = (more: object) => Object.assign(new Error("Command failed: can't find window: @1"), more);
+    expect(manager.windowGone(failed({ code: 1, stderr: "can't find window: @1\n" }))).toBe(true);
+    for (const err of [failed({ code: 1, stderr: "permission denied\n" }), failed({ code: 1 }), failed({ code: null, killed: true, signal: "SIGTERM", stderr: "can't find window: @1\n" }),
+      failed({ code: "ENOENT" }), new Error("?"), null]) expect(manager.windowGone(err)).toBe(false);
+    expect(new TmuxManager("s", "").windowGone(null), "no window yet").toBe(true);
+  });
+
+  it("a pane that can't tell is asked first whether it is alive, as before", async () => {
+    const { client, manager } = opened(); const capturePane = vi.fn(async () => "READY\n"), isWindowAlive = vi.fn(async () => false);
+    const { d, seen } = polling(manager, client); d.tmux = { capturePane, isWindowAlive };
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(isWindowAlive).toHaveBeenCalledTimes(1); expect(capturePane).not.toHaveBeenCalled(); expect(seen).not.toHaveBeenCalled();
+    isWindowAlive.mockResolvedValue(true); await vi.advanceTimersByTimeAsync(5_000);
+    expect(capturePane).toHaveBeenCalledTimes(1); expect(seen).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("M-5388: the pane of a window AgEnD just created", () => {
+  const answering = (newWindow: string, windows = "") => mocks.execFile.mockImplementation((_file, args, _options, callback) => {
+    const argv = args as string[];
+    queueMicrotask(() => callback(null, argv.includes("new-window") ? newWindow : argv.includes("list-windows") ? windows : "", ""));
+    return processFixture();
+  });
+  const formats = () => mocks.execFile.mock.calls.map(call => call[1] as string[]).filter(argv => argv.includes("new-window")).map(argv => argv[argv.indexOf("-F") + 1]);
+
+  it("comes with the window, in the same command", async () => {
+    answering("@12 %34\n");
+    const manager = new TmuxManager("s", "");
+    expect(await manager.createWindow("cat", "/tmp", "dev")).toBe("@12");
+    expect([manager.getWindowId(), manager.getCreatedPaneId(), formats()]).toEqual(["@12", "%34", ["#{window_id} #{pane_id}"]]);
+    await manager.respawnWindow("cat", "/tmp");
+    expect(manager.getCreatedPaneId(), "restarted in place: looked up again").toBeNull();
+  });
+
+  it("is unknown for a window that was already there, or when tmux names none", async () => {
+    answering("@12 %34\n", "@5|||dev\n");
+    const found = new TmuxManager("s", "");
+    expect(await found.createWindow("cat", "/tmp", "dev")).toBe("@5");
+    expect([found.getCreatedPaneId(), formats()]).toEqual([null, []]);
+    answering("@13\n");
+    const bare = new TmuxManager("s", "");
+    expect(await bare.createWindow("cat", "/tmp", "new")).toBe("@13");
+    expect(bare.getCreatedPaneId()).toBeNull();
   });
 });
 
@@ -536,7 +685,7 @@ describe("#1401 deterministic 60s monitor benchmark", () => {
       for (const d of group) { d.stopInstanceStateMonitor(); clearInterval(d.errorMonitorTimer); clearTimeout(d.healthCheckTimer); }
       client.stop();
     }
-    expect(results[0].readSpawns).toBe(n * (24 + 2 + 1 + 6));
+    expect(results[0].readSpawns).toBe(n * (12 + 2 + 1 + 6));   // M-5413: 12 polls read the screen only; they asked for the window list too
     expect(results[1].readSpawns).toBe(0);
     if (process.env.AGEND_1401_BENCHMARK_PATH) writeFileSync(process.env.AGEND_1401_BENCHMARK_PATH, JSON.stringify({
       fixtureNativeStartMs: 1, phase: "(30.001s,90.001s]; sweep60–89.25s included", results,

@@ -62,6 +62,7 @@ export interface HubAnswer {
 export interface HubRoomContextRow { author: string; text: string; at: Millis; repliedTo?: true; fileCount?: number }
 export interface HubRoomAsk { askerIdentity?: import('./room-asker-identity-model.js').HubRoomAskerIdentity; messageId: MessageId; roomId: RoomId; roomName: string; exposureId: ExposureId;
   asker: { name: string }; text: string; context: readonly HubRoomContextRow[]; attachments?: HubAttachmentRef[];
+  repliedFiles?: import("./room-replied-files-model.js").HubRoomRepliedFiles;
   contextState?: import("./room-context-model.js").HubRoomContextState;brief?:import("./room-brief-model.js").RoomBrief }
 export interface HubRoomAnswer { notAnswered?:"finished-without-answer";messageId: MessageId; roomId: RoomId; exposureId: ExposureId; answerId: string; text: string;
   /** M-3127: room-answer-buttons-v1 links only; bound into the answer digest like its text. */
@@ -77,7 +78,7 @@ export type HubRoomListResult = { ok: true; exposureId: ExposureId; rooms: reado
   | { ok: false; exposureId: ExposureId; code: HubRoomPostRefusalCode; retryAt?: Millis };
 export interface HubRoomPost { direct?:true; attachments?:HubAttachmentRef[]; exposureId: ExposureId; room: string; text: string; idempotencyKey: string; onBehalfOf?: { receiptId: string }; mentionFeedback?: true }
 export type HubRoomMembersRequest = { exposureId: ExposureId; room: string;v2?:true } & import("./room-members-model.js").RoomMemberOptions;
-export type HubRoomMembersResult = import("zod").z.infer<typeof import("./room-members-model.js").boundedRoomMembersSchema> | { ok: true; roomId: RoomId; members: readonly { id: string; kind: "person" | "agent" | "assistant"; name: string; presence: string; owner?: { name: string }; presenceReason?: string; presenceNote?: string }[] }
+export type HubRoomMembersResult = import("zod").z.infer<typeof import("./room-members-model.js").boundedRoomMembersSchema> | { ok: true; roomId: RoomId; members: readonly { id: string; kind: "person" | "agent" | "assistant" | "external"; name: string; presence: string; owner?: { name: string }; presenceReason?: string; presenceNote?: string }[] }
   | { ok: false; code: HubRoomPostRefusalCode; retryAt?: Millis;message?:string; rooms?: readonly { id: RoomId; name: string }[] };
 export interface HubPeopleSearch { exposureId: ExposureId; q: string }
 export type HubPeopleSearchResult = { ok: true; people: readonly { id: string; name: string; login: string }[]; truncated: boolean }
@@ -210,6 +211,7 @@ export type HubServerFrame =
   | HubFrame<"pairing.notice-v2", Exclude<HubPairingNotice, { source: "code" }>>
   | HubFrame<"pairing.notice-v3", HubPairingNotice>
   | HubFrame<"pairing.notice-reviewed", { id: string }>
+  | HubFrame<"access.pending", { first: { id: string; since: number } | null }>
   | HubFrame<"hub.restarting", { version: string; expectedBy: number }>
   | HubFrame<"question.withdraw", import("./question-withdraw-model.js").HubQuestionWithdraw>
   | HubFrame<"relocate", HubRelocation>
@@ -359,7 +361,7 @@ export interface HubLocalProposal {
 
 export interface HubTx { readonly id: string } // opaque, issued only by the store
 export interface HubUnitOfWork {
-  atomic<T>(work: (tx: HubTx) => T): T; // synchronous DB changes only; no network awaits
+  atomic<T>(work: (tx: HubTx) => T, mode?: "deferred"): T; // synchronous DB changes only; no network awaits
 }
 export interface HubAuditContent {
   recordId: string; question?: string; answer?: string; audience: readonly PersonKey[];

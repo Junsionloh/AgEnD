@@ -9,6 +9,7 @@ import { formatHumanInboundMessage, humanBodyHash, humanOwnerObjectId } from "..
 import { formatCrossInstanceInboundMessage } from "../../cross-instance-envelope.js";
 import { AutoPauseController, readLastInboundAt, writeLastInboundAt } from "../../auto-pause.js";
 import { generalByName } from "../../general-instance.js";
+import { activeSince, subTopicOf, SUB_TOPIC_IDLE_PAUSE_MS } from "../../sub-topic.js";
 import { HangDetector } from "../../hang-detector.js";
 import { clearPausedMarker, readPausedAt, writePausedMarker, type PauseReason } from "../../pause-marker.js";
 import { turnExpectsPersonReply } from "../../turn-reply-guard.js";
@@ -23,6 +24,8 @@ import { AcpLeftoverError } from "./child-record.js";
 import type { RemoteCardAction, RemoteCardOutcome } from "../../remote-card-answer.js";
 import type { RemoteCardOption, RemoteQuestionCard } from "../../backend/types.js";
 import { cliList, cliText, ownToolName } from "./profiles.js";
+import { clampContextPercent, type TokenContextRatio } from "../../context-percent.js";
+import { maskSecrets } from "../../log-steps.js";
 import { splitAcpModel } from "./model-id.js";
 import type { AdapterEvent } from "../types.js";
 import type { RequestContextAdmissionPort } from "../../request-context-admission.js";
@@ -50,6 +53,8 @@ export interface AcpRunnerOptions {
   readonly hangCheckEveryMs?: number;
   /** How long after the session opens the instance's own MCP server may take to connect before it is reported missing (default 45 s). */
   readonly mcpGraceMs?: number;
+  /** Default timeout for `wake()` (default 30 s; scaled in tests). */
+  readonly wakeTimeoutMs?: number;
   readonly now?: () => number;
 }
 
@@ -125,6 +130,13 @@ const PROXY_TEXT_MAX = 12_000;
 
 /** The identity of a permission card: the request's own step id (JSON-RPC ids restart with every agent process; the step id does not repeat). */
 export const permissionCardIdentity = (p: { stepId: string }): string => `acp-permission:${p.stepId}`;
+
+/** A token count as grok's own screen writes it: `850`, `14.9K`, `256K`, `1.2M`. */
+export function tokenLabel(n: number): string {
+  if (n < 1000) return String(Math.round(n));
+  const fmt = (v: number, unit: string): string => `${(Math.round(v * 10) / 10).toString().replace(/\.0$/, "")}${unit}`;
+  return Math.round(n / 100) < 10_000 ? fmt(n / 1000, "K") : fmt(n / 1_000_000, "M");
+}
 
 /**
  * What a permission card asks, in one line: the request's title and the one argument that says what it would touch, both as its step
@@ -202,7 +214,7 @@ export class AcpRunner extends EventEmitter {
   private readonly autoPause: AutoPauseController;
   private autoPauseRequested = false;
   private workLease: (() => boolean) | null = null;
-  private turn: { item: InboundItem; startedAt: number; text: string; outbound: boolean; consumed: boolean; deliveryId: string | null; attemptNo: number; cancelled: boolean;
+  private turn: { item: InboundItem; route: { chatId: string; threadId?: string; adapterId?: string }; startedAt: number; text: string; outbound: boolean; consumed: boolean; deliveryId: string | null; attemptNo: number; cancelled: boolean;
     /** How the turn ended (its stop reason, or `error`), once it has. */ ended: string | null } | null = null;
   /** Messages waiting for their turn, in the order they came in. `queued` counts these and the one running. */
   private readonly inbox: InboundItem[] = [];
@@ -225,18 +237,25 @@ export class AcpRunner extends EventEmitter {
     this.config = opts.config;
     this.now = opts.now ?? Date.now;
     this.stateChangedAt = this.now();
-    this.autoPause = new AutoPauseController(this.autoPauseMs(this.config), readLastInboundAt(opts.instanceDir) ?? this.now());
+    // A sub-topic child counts from its own last activity (or its start / reopening), as the terminal daemon does (#5654).
+    const child = subTopicOf(this.config), inbound = readLastInboundAt(opts.instanceDir);
+    this.autoPause = new AutoPauseController(this.autoPauseMs(this.config), child ? activeSince(child, inbound ?? 0) || this.now() : inbound ?? this.now());
     this.steps = new AcpStepStore(opts.instanceDir, this.now, () => this.config.skipPermissions !== false);
     this.steps.onChange(() => { this.emit("steps_changed"); this.syncPermissionCards(); });
     this.restoreLastChat();
     adapter.onEvent(e => this.onAdapterEvent(e));
     adapter.onExit(info => this.onAdapterExit(info));
+    adapter.onCancel?.(() => this.steps.cancelAllPermissions("cancelled"));
     const stored = readPausedAt(opts.instanceDir);
     if (stored !== null) { this.pausedAt = stored; this.autoPause.markPaused(stored); }
   }
 
-  /** The idle threshold in ms (`auto_pause_after` minutes; unset or 0: never). General is the dispatcher and is never auto-paused, as in a terminal. */
+  /**
+   * The idle threshold in ms (`auto_pause_after` minutes; unset or 0: never). General is the dispatcher and is never auto-paused, as in a terminal.
+   * A sub-topic child pauses after two idle hours whatever it inherited (#5654), as in a terminal.
+   */
   private autoPauseMs(config: InstanceConfig): number {
+    if (subTopicOf(config)) return SUB_TOPIC_IDLE_PAUSE_MS;
     const general = config.general_topic === true || generalByName(this.opts.name, config);
     const minutes = typeof config.auto_pause_after === "number" && Number.isFinite(config.auto_pause_after) ? config.auto_pause_after : 0;
     return general ? 0 : Math.max(0, minutes) * 60_000;
@@ -364,6 +383,8 @@ export class AcpRunner extends EventEmitter {
   noteLegacyRestartReminder(): void { /* no legacy continuation */ }
   async kiroMigrationIdle(): Promise<boolean> { return false; }
   async kiroMigrationObservation(): Promise<null> { return null; }
+  /** Not a Codex instance: a Codex model switch never restarts it. */
+  async codexSwitchRestartIdle(): Promise<null> { return null; }
   getPaneContextSource(): null { return null; }
   compactPaneUi(): null { return null; }
   confirmAuthFailure(): boolean { return false; }
@@ -476,6 +497,7 @@ export class AcpRunner extends EventEmitter {
     return { owner: JSON.stringify(o.owner), configuration: o.configuration, sessionId: o.sessionId, idle: false, paused: this.isPaused, stopped: false,
       legacyPending: false, legacyCovered: true, nativeWork: false, cancelled: true, background: null };
   }
+  recoveryWorkedAndIdle(): boolean { return false; }
   async deliverWorkingRecovery(_content: string, delivery: { deliveryId: string; attemptNo: number }): Promise<void> {
     this.outbox?.retryBeforeBegin(delivery.deliveryId, this.bootId, delivery.attemptNo, "acp instances do not continue interrupted work", 60_000);
   }
@@ -526,24 +548,52 @@ export class AcpRunner extends EventEmitter {
     await this.pauseTransition;
   }
 
-  async wake(timeoutMs = 30_000): Promise<void> {
-    if (this.pauseWake === "waking" && this.pauseTransition) { await this.pauseTransition; return; }
-    if (this.pauseWake === "pausing") await this.waitForPauseWakeTransition();
-    if (this.pauseWake !== "paused") return;
+  async wake(timeoutMs = this.opts.wakeTimeoutMs ?? 30_000): Promise<void> {
+    while (true) {
+      if (this.pauseWake === "active") return;
+      if (this.pauseWake === "waking" && this.pauseTransition) { await this.pauseTransition; return; }
+      if (this.pauseWake === "pausing" && this.pauseTransition) { await this.waitForPauseWakeTransition(); continue; }
+      if (this.pauseWake !== "paused") return;
+      break;
+    }
     this.pauseWake = "waking";
-    this.pauseTransition = (async () => {
-      await Promise.race([
-        this.launch(),
-        new Promise<never>((_, rej) => { const t = setTimeout(() => rej(new Error("wake timed out")), timeoutMs); t.unref?.(); }),
-      ]);
+    let timedOut = false;
+    let timer: NodeJS.Timeout | null = null;
+    const admission = () => {
+      if (this.stopping) throw new Error("the instance is stopping");
+      if (timedOut) throw new Error("wake timed out");
+    };
+    const transition = (async () => {
+      const launchPromise = this.launch(admission);
+      try {
+        await Promise.race([
+          launchPromise,
+          new Promise<never>((_, rej) => {
+            timer = setTimeout(() => { timedOut = true; rej(new Error("wake timed out")); }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (this.stopping || timedOut) throw new Error(this.stopping ? "the instance is stopping" : "wake timed out");
+      } catch (err) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        // Retire and drain the in-flight launch completely before releasing wake ownership, so a slow session/load
+        // cannot finish afterwards and leave the adapter "already started" while paused.
+        await this.adapter.stop().catch(() => undefined);
+        await launchPromise.catch(() => undefined);
+        this.pauseWake = "paused";
+        throw err;
+      } finally {
+        if (timer) { clearTimeout(timer); timer = null; }
+      }
       clearPausedMarker(this.opts.instanceDir);
       this.pausedAt = null;
       this.pauseWake = "active";
       this.autoPauseRequested = false;
       this.autoPause.markAwake(this.now());
       this.emit("auto_woke");
-    })().catch(err => { this.pauseWake = "paused"; throw err; }).finally(() => { this.pauseTransition = null; });
-    await this.pauseTransition;
+    })().finally(() => { if (this.pauseTransition === transition) this.pauseTransition = null; });
+    this.pauseTransition = transition;
+    await transition;
   }
 
   fenceDeliveryWritesForStop(): void { this.writesFenced = true; }
@@ -559,7 +609,10 @@ export class AcpRunner extends EventEmitter {
   }
 
   /** The cancel key for a tmux pane is a cancel request here (`cancelRunner` normally goes through the adapter). */
-  async sendEscape(): Promise<void> { await this.adapter.cancel(); }
+  async sendEscape(): Promise<void> {
+    this.steps.cancelAllPermissions("cancelled");
+    await this.adapter.cancel();
+  }
 
   // ───────────────────────────────────────────────────────────────── the agent process
 
@@ -598,10 +651,17 @@ export class AcpRunner extends EventEmitter {
     this.steps.dropPermissionsOtherThan(-1);
     this.steps.error("The agent process ended unexpectedly.");
     this.setBusy(false);
+    this.recordCrashAndRespawn();
+  }
+
+  /** Apply the bounded crash-loop policy to both unexpected exits and failed respawn handshakes. */
+  private recordCrashAndRespawn(): void {
+    if (this.stopping || this.pausedAt !== null || this.crashLoop) return;
     const at = this.now();
     const loop = this.opts.crashLoop ?? { count: 5, windowMs: 5 * 60_000 };
     this.crashTimes = [...this.crashTimes.filter(t => at - t < loop.windowMs), at];
     if (this.crashTimes.length >= loop.count) {
+      this.clearRespawn();
       this.crashLoop = true;
       this.errorCause = "error_detected";
       this.emit("crash_loop");
@@ -611,21 +671,20 @@ export class AcpRunner extends EventEmitter {
   }
 
   private scheduleRespawn(attempt: number): void {
-    if (this.stopping || this.pausedAt !== null) return;
+    if (this.stopping || this.pausedAt !== null || this.crashLoop) return;
     const delays = this.opts.respawnDelaysMs ?? DEFAULT_DELAYS;
     const wait = delays[Math.min(attempt - 1, delays.length - 1)] ?? 1000;
     this.clearRespawn();
     this.respawnTimer = setTimeout(() => {
       this.respawnTimer = null;
-      if (this.stopping || this.pausedAt !== null) return;
+      if (this.stopping || this.pausedAt !== null || this.crashLoop) return;
       void this.launch().then(() => {
         this.log.info({ name: this.name }, "acp: respawned");
         this.emit("crash_respawn");
       }).catch(err => {
         // A refusal (version, sign-in) does not get better by trying again: stay down and say why.
         if (err instanceof AcpVersionRefusedError || err instanceof AcpAuthRequiredError || err instanceof AcpLeftoverError) return;
-        this.crashTimes.push(this.now());
-        this.scheduleRespawn(this.crashTimes.length);
+        this.recordCrashAndRespawn();
       });
     }, wait);
     this.respawnTimer.unref?.();
@@ -785,7 +844,7 @@ export class AcpRunner extends EventEmitter {
       this.pushChannelMessage(content, meta, undefined, this.captureEpoch(msg.delivery_epoch), true);
       return;
     }
-    this.log.warn({ name: this.name, preview: content.slice(0, 60), type: msg.type }, "acp: terminal input was not sent — an ACP instance has no terminal; it is not a prompt");
+    this.log.warn({ name: this.name, preview: maskSecrets(content).slice(0, 60), type: msg.type }, "acp: terminal input was not sent — an ACP instance has no terminal; it is not a prompt");
     if (typeof msg.notify_written === "string") this.ipc?.broadcast({ type: "raw_paste_written", id: msg.notify_written, outcome: "not_written" });
   }
 
@@ -850,7 +909,6 @@ export class AcpRunner extends EventEmitter {
       return;
     }
     if (!this.started && !this.adapter.health().process) { this.failHuman({ content, meta, kind }, "the instance is not started"); return; }
-    this.updateLastChat(meta.chat_id, meta.thread_id, meta.adapter_id);
     if (meta.chat_id) this.noteWorkActivity();
     const item: InboundItem = { content, meta, epoch: deliveryEpoch, kind, turnId: `${this.bootId.slice(0, 8)}-${++this.turnSeq}`, ...(raw ? { raw: true } : {}) };
     this.queued++;
@@ -906,7 +964,12 @@ export class AcpRunner extends EventEmitter {
     // Wake a paused instance (an agent that was stopped to pause starts again, resuming its conversation).
     if (this.isPaused) {
       try { await this.wake(); } catch (err) { this.deferDurable(meta, `target wake failed: ${(err as Error).message}`); this.failHuman(item, "the agent could not be woken"); return; }
+      if (this.stopping || this.writesFenced) { this.deferDurable(meta, "the instance is stopping"); this.failHuman(item, "the instance stopped before it was sent"); return; }
+      if (item.epoch !== this.deliveryEpoch) { this.deferDurable(meta, "delivery epoch changed during wake"); this.noteCancelledHuman(meta); this.finishHumanReceipt(item, false); return; }
+      if (this.isPaused) { this.deferDurable(meta, "the instance is paused"); this.failHuman(item, "the agent is paused"); return; }
     }
+    if (this.stopping || this.writesFenced) { this.deferDurable(meta, "the instance is stopping"); this.failHuman(item, "the instance stopped before it was sent"); return; }
+    if (item.epoch !== this.deliveryEpoch) { this.deferDurable(meta, "delivery epoch changed before submission"); this.noteCancelledHuman(meta); this.finishHumanReceipt(item, false); return; }
     if (this.adapter.health().process !== "running") { this.deferDurable(meta, "the agent is not running"); this.failHuman(item, "the agent is not running"); return; }
 
     const attempt = this.durableAttempt(meta);
@@ -915,8 +978,10 @@ export class AcpRunner extends EventEmitter {
       if (!this.outbox) { this.emit("durable_delivery_deferred", { ...attempt, targetBootId: this.bootId, reason: "outbox port unavailable before submission" }); return; }
       if (this.outbox.begin(attempt.deliveryId, this.bootId, attempt.attemptNo) !== "begun") return;
     }
+    this.updateLastChat(meta.chat_id, meta.thread_id, meta.adapter_id);
+    const route = { chatId: this.lastChatId, ...(this.lastThreadId ? { threadId: this.lastThreadId } : {}), ...(this.lastAdapterId ? { adapterId: this.lastAdapterId } : {}) };
     const wire = item.raw ? content : this.format(content, meta);
-    const t: NonNullable<AcpRunner["turn"]> = { item, startedAt: this.now(), text: "", outbound: false, consumed: false, deliveryId: attempt ? attempt.deliveryId : null, attemptNo: attempt ? attempt.attemptNo : 0, cancelled: false, ended: null };
+    const t: NonNullable<AcpRunner["turn"]> = { item, route, startedAt: this.now(), text: "", outbound: false, consumed: false, deliveryId: attempt ? attempt.deliveryId : null, attemptNo: attempt ? attempt.attemptNo : 0, cancelled: false, ended: null };
     this.turn = t;
     this.recordTurn(t);
     this.noteWorkActivity();
@@ -980,13 +1045,35 @@ export class AcpRunner extends EventEmitter {
     const text = t.text.trim();
     if (!text) return;
     const args: Record<string, unknown> = { text: text.slice(0, PROXY_TEXT_MAX) };
-    if (this.lastChatId) { args.chat_id = this.lastChatId; if (this.lastThreadId) args.thread_id = this.lastThreadId; }
-    const ok = await this.fleetRequest("proxyreply", { type: "fleet_outbound", tool: "reply", args, adapterId: this.lastAdapterId }, "reply");
+    if (t.route.chatId) { args.chat_id = t.route.chatId; if (t.route.threadId) args.thread_id = t.route.threadId; }
+    const ok = await this.fleetRequest("proxyreply", { type: "fleet_outbound", tool: "reply", args, adapterId: t.route.adapterId }, "reply");
     if (!ok.ok) this.log.warn({ name: this.name, error: ok.error }, "acp: the proxy reply did not go out");
     else {
       this.log.info({ name: this.name }, "acp: the agent's text was sent as the reply (it used no reply tool)");
       this.steps.addProxyReply(String(args.text), sentMessageId(ok.result));
     }
+  }
+
+  /** The latest context reading the agent reported (tokens in use, and the window when it is known). */
+  private contextReading: { used: number; size: number | null } | null = null;
+  private noteUsage(e: { used?: number; size?: number }): void {
+    const prev = this.contextReading;
+    const used = e.used ?? prev?.used;
+    if (used === undefined) return;
+    this.contextReading = { used, size: e.size ?? prev?.size ?? null };
+  }
+
+  /**
+   * What the dashboard's context figure and `/ctx` show for this agent (an ACP agent has no screen to read it from): tokens in use over the
+   * window, as a percentage (and, for grok, as the used / total pair its screen shows). Null until the agent has reported one, and for a CLI
+   * that reports none; the figure never comes from a guess.
+   */
+  contextReport(): { context: number; tokenRatio: TokenContextRatio | null } | null {
+    const r = this.contextReading;
+    if (!this.adapter.capabilities.contextUsage || !r || !r.size || r.size <= 0) return null;
+    const context = clampContextPercent(r.used / r.size * 100);
+    if (context === null) return null;
+    return { context, tokenRatio: this.opts.backend === "grok" ? { usedLabel: tokenLabel(r.used), totalLabel: tokenLabel(r.size), percentage: context } : null };
   }
 
   private onAdapterEvent(e: AdapterEvent): void {
@@ -999,7 +1086,7 @@ export class AcpRunner extends EventEmitter {
     }
     if (e.kind === "permission") { this.onPermission(e); return; }
     if (e.kind === "auth_required") { this.lastError = "auth"; this.errorCause = "error_detected"; return; }
-    if (e.kind === "usage") return;   // the context figure is not shown for ACP agents yet
+    if (e.kind === "usage") { this.noteUsage(e); return; }
     if (e.kind === "user" || e.kind === "turn_end") return;
     this.steps.apply(e);
   }
@@ -1077,8 +1164,8 @@ export class AcpRunner extends EventEmitter {
     if (pending.generation !== this.spawnGeneration || this.adapter.health().process !== "running") return "the agent process that asked has ended; the request is no longer waiting";
     const requestId = pending.requestId;
     if (decision === "cancel") {
+      this.steps.cancelAllPermissions("cancelled");
       void this.adapter.cancel();
-      this.steps.resolvePermission(pending.stepId, "cancelled");
       return null;
     }
     const option = pending.options.find(o => o.kind === (decision === "allow" ? "allow_once" : "reject_once"));
@@ -1134,8 +1221,7 @@ export class AcpRunner extends EventEmitter {
       case "fleet_inbound": {
         const meta = (msg.meta ?? {}) as Record<string, string>;
         const epoch = this.captureEpoch(msg.delivery_epoch);
-        void this.wake().then(() => this.pushChannelMessage(String(msg.content ?? ""), meta, msg.targetSession as string | undefined, epoch))
-          .catch(err => { this.deferDurable(meta, `target wake failed: ${(err as Error).message}`); });
+        this.pushChannelMessage(String(msg.content ?? ""), meta, msg.targetSession as string | undefined, epoch);
         return;
       }
       case "steer": {
@@ -1220,9 +1306,10 @@ export class AcpRunner extends EventEmitter {
         r.ok ? respond(r.result) : respond(null, r.error);
       });
     };
+    const route = this.activeRoute();
     if (typed) {
       const meta = tool.endsWith("schedule") || tool.includes("_schedule")
-        ? { chat_id: this.lastChatId, thread_id: this.lastThreadId, adapter_id: this.lastAdapterId, instance_name: this.name }
+        ? { chat_id: route.chatId, thread_id: route.threadId, adapter_id: route.adapterId, instance_name: this.name }
         : { instance_name: this.name, working_directory: this.config.working_directory };
       via({ type: typed.type, payload: args, meta });
       return;
@@ -1232,16 +1319,20 @@ export class AcpRunner extends EventEmitter {
       via({ type: "fleet_outbound", tool, args, ...(operationId ? { operationId, sourceDaemonBootId: this.bootId } : {}), senderSessionName: this.sessionNames.get(socket) });
       return;
     }
-    // reply / react / edit_message and the rest of the channel tools: routed by the fleet with this chat's context.
+    // reply / react / edit_message and the rest of the channel tools: routed by the fleet with the active turn's chat context.
     const routed = { ...args };
-    if (["reply", "react", "edit_message"].includes(tool) && this.lastChatId) {
-      routed.chat_id = this.lastChatId;
-      if (this.lastThreadId) routed.thread_id = this.lastThreadId;
+    if (["reply", "react", "edit_message"].includes(tool) && route.chatId) {
+      routed.chat_id = route.chatId;
+      if (route.threadId) routed.thread_id = route.threadId;
     }
     // The fleet's answer to a `reply` names the message it made: the timeline's reply step is anchored to that row exactly.
     const noteSent = tool === "reply" && fromOwn && typeof routed.text === "string"
       ? (result: unknown) => { const id = sentMessageId(result); if (id) this.steps.anchorReply(routed.text as string, id); } : undefined;
-    via({ type: "fleet_outbound", tool, args: routed, ...(operationId ? { operationId, sourceDaemonBootId: this.bootId } : {}), adapterId: this.lastAdapterId }, noteSent);
+    via({ type: "fleet_outbound", tool, args: routed, ...(operationId ? { operationId, sourceDaemonBootId: this.bootId } : {}), adapterId: route.adapterId }, noteSent);
+  }
+
+  private activeRoute(): { chatId: string; threadId?: string; adapterId?: string } {
+    return this.turn ? this.turn.route : { chatId: this.lastChatId, threadId: this.lastThreadId, adapterId: this.lastAdapterId };
   }
 
   // ───────────────────────────────────────────────────────────────── a person's message: its visible end and its receipt

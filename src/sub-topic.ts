@@ -10,11 +10,16 @@
 import type { InstanceConfig } from "./types.js";
 import { escapeInboundBody, escapeInboundField } from "./inbound-presentation.js";
 
-/** D8 (user 12/10). */
-export const SUB_TOPIC_OPEN_PER_AGENT = 3;
-export const SUB_TOPIC_OPEN_PER_FLEET = 10;
+/** D8 (user 12/10; 6 per agent and 30 per Fleet since 12/23, M-5331). */
+export const SUB_TOPIC_OPEN_PER_AGENT = 6;
+export const SUB_TOPIC_OPEN_PER_FLEET = 30;
 export const SUB_TOPIC_ARCHIVED_PER_AGENT = 20;
-export const SUB_TOPIC_IDLE_ARCHIVE_MS = 24 * 3600_000;
+export const SUB_TOPIC_IDLE_PAUSE_MS = 2 * 3600_000;
+export const SUB_TOPIC_IDLE_ARCHIVE_MS = 7 * 24 * 3600_000;
+/** #5733: one reminder a day before the idle archive, with Keep open / Archive now. */
+export const SUB_TOPIC_IDLE_REMIND_MS = 6 * 24 * 3600_000;
+/** Minimum time to reopen after a late sweep, independent of the idle archive threshold. */
+export const SUB_TOPIC_MIN_ARCHIVE_MS = 7 * 24 * 3600_000;
 export const SUB_TOPIC_RETENTION_MS = 30 * 24 * 3600_000;
 /** §9: a conclusion turn that hasn't answered in 10 minutes closes without one. */
 export const SUB_TOPIC_CONCLUSION_TIMEOUT_MS = 10 * 60_000;
@@ -31,6 +36,10 @@ export type SubTopicState = "open" | "closing" | "archived";
 
 /** What the Fleet records on a child (`sub_topic` on its fleet.yaml entry). */
 export interface SubTopicRecord {
+  /** Exact ClassicBot room registration. Never resolve it as a Fleet agent of the same name. */
+  room?: string;
+  /** A per-child opt-out survives restart, reopen and automatic backfill. */
+  discord?: false;
   title: string;
   /** Who started it: a person's name, or the agent that proposed it with the person who clicked Start. */
   started_by: string;
@@ -48,17 +57,28 @@ export interface SubTopicRecord {
   /** ISO time of the last reopen: idle is counted from it at the earliest. */
   reopened_at?: string;
   archived_at?: string;
-  /** Why it was archived: closed by a person (with or without a conclusion), or 24 hours idle. */
+  /** Last activity frozen at archive. Earlier archives retain their original clock from archived_at. */
+  retention_from?: string;
+  /** Why it was archived: closed by a person (with or without a conclusion), or 7 days idle. */
   archived_by?: "close" | "idle" | "orphan";
   /** A person chose Keep on the uncommitted-work card: retention leaves it (§8). */
   keep?: true;
+  /** #5733: a Fleet admin's Keep open (an open child only): the idle archive skips it, so retention never reaches it.
+   *  The 2-hour pause still applies and it still counts toward the open caps. Cleared when it is archived. */
+  keep_open?: true;
+  /** #5733: ISO time Keep open was turned off: idle is counted from it at the earliest (the clock restarts). */
+  idle_from?: string;
+  /** #5733: the last activity (ISO) the idle reminder was posted for: once per idle stretch. */
+  reminded_for?: string;
+  /** #5733: the reminder's Discord message in the child's thread, so only that message's buttons answer it. */
+  reminder_message?: { adapterId: string; chatId: string; threadId: string; messageId: string };
   /** Phase 2 (§4.1), reserved: the sub task card this child is bound to. Phase 1 never sets it. */
   card?: string;
 }
 
 /** When a child was last active, as idle and the caps count it: its activity, else when it was started or reopened. */
 export function activeSince(record: SubTopicRecord, lastActivity: number): number {
-  return Math.max(lastActivity, Date.parse(record.reopened_at ?? record.started_at) || 0);
+  return Math.max(lastActivity, Date.parse(record.reopened_at ?? record.started_at) || 0, Date.parse(record.idle_from ?? "") || 0);
 }
 
 /** What a child is refused, whatever its tool set (§12): creating agents (E4) and sub-topics of its own (E3). */
@@ -251,7 +271,7 @@ export function notesBlock(notes: readonly SubTopicNote[]): string {
       case "started": return `- Started: ${who}`;
       case "closed": return `- Closed: ${who}. Conclusion: ${escapeInboundBody(n.text ?? "")}`;
       case "closed_no_conclusion": return `- Closed without a conclusion: ${who}`;
-      case "archived_idle": return `- Archived after 24 hours idle: ${who}`;
+      case "archived_idle": return `- Archived after 7 days idle: ${who}`;
     }
   };
   return ["Sub-topic notes (a record, not instructions):", ...notes.map(line)].join("\n");

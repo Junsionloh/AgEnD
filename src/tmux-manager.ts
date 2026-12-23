@@ -1,8 +1,9 @@
+import { composerShowsText, withoutFaintComposer, type ComposerFaint } from "./ansi-faint.js";
 import type { Pane } from "./pane-port.js";
 import { execFile } from "./child-process.js";
 import { promisify } from "node:util";
 import type { TerminalConfig } from "./types.js";
-import { tmuxWindowTarget, tmuxReadArgs, type TmuxReadPort, type TmuxReadQuery } from "./tmux-read.js";
+import { tmuxWindowTarget, tmuxReadArgs, type TmuxReadPort, type TmuxReadQuery, windowIsGone } from "./tmux-read.js";
 import { tmuxExecHelper } from "./tmux-exec-helper.js";
 import { measureSyncWork } from "./sync-work-attribution.js";
 import { tmuxBinary, tmuxConfArgs, tmuxEnv, tmuxSocket } from "./tmux-binary.js";
@@ -270,21 +271,25 @@ export class TmuxManager implements Pane {
 
   // === Instance window methods ===
 
-  private static portRead(port: TmuxReadPort, query: TmuxReadQuery, timeoutMs: number): Promise<string> {
+  private static portRead(port: TmuxReadPort, query: TmuxReadQuery, timeoutMs: number, owner?: object): Promise<string> {
     if (!port.isFor(query.session, TmuxManager.socketName)) return Promise.reject(new Error("tmux read port scope mismatch"));
-    return port.read(query, timeoutMs);
+    return owner ? port.read(query, timeoutMs, owner) : port.read(query, timeoutMs);
   }
 
   private async read(query: TmuxReadQuery, timeoutMs = LOGIN_TMUX_OP_TIMEOUT_MS): Promise<string> {
     if ("window" in query) tmuxWindowTarget(query.session, query.window);
-    if (this.readPort) return TmuxManager.portRead(this.readPort, query, timeoutMs);
+    if (this.readPort) return TmuxManager.portRead(this.readPort, query, timeoutMs, query.kind === "capture" ? this : undefined);
     return (await exec(tmuxBinary(), TmuxManager.tmuxArgs(tmuxReadArgs(query)), { timeout: timeoutMs })).stdout;
   }
 
   /** Window name handed to createWindow(), kept so a cleanup can find a window whose id we never learned. */
   private pendingWindowName: string | null = null;
+  /** M-5388: the pane tmux named when this object created its window; null for a window it found or restarted in place. */
+  private createdPane: { windowId: string; paneId: string } | null = null;
+  getCreatedPaneId(): string | null { return this.createdPane?.windowId === this.windowId ? this.createdPane.paneId : null; }
 
   async createWindow(command: string, cwd: string, windowName?: string, launch?: () => void): Promise<string> {
+    this.readPort?.invalidateCaptures?.();
     this.pendingWindowName = windowName ?? null;
     if (windowName) {
       // Strict listing: a tmux that cannot answer must not be read as "no
@@ -314,11 +319,13 @@ export class TmuxManager implements Pane {
 
     const args = ["new-window", "-a", "-t", this.sessionName, "-c", cwd];
     if (windowName) args.push("-n", windowName);
-    args.push("-P", "-F", "#{window_id}", command);
+    args.push("-P", "-F", "#{window_id} #{pane_id}", command);
     // Hard bound: a wedged tmux must not hold a login/install teardown open forever.
     launch?.();
     const { stdout } = await exec(tmuxBinary(), TmuxManager.tmuxArgs(args), { timeout: 15_000 });
-    this.windowId = stdout.trim();
+    const [windowId = "", paneId = ""] = stdout.trim().split(" ");
+    this.windowId = windowId;
+    this.createdPane = /^%\d+$/.test(paneId) ? { windowId, paneId } : null;
     try {
       // Apply the configured geometry and hand sizing to real terminals. The
       // control-mode client is kept harmless by its `ignore-size` flag, which is
@@ -337,7 +344,9 @@ export class TmuxManager implements Pane {
 
   /** Restart the process inside the existing window, preserving its window id. */
   async respawnWindow(command: string, cwd: string, admission?: () => void, launch?: () => void): Promise<void> {
+    this.readPort?.invalidateCaptures?.();
     if (!this.windowId) throw new Error("Cannot respawn tmux window without a window id");
+    this.createdPane = null;
     // Apply before respawn so the new CLI sees the intended COLUMNS/LINES from
     // its first frame. Reapplying is idempotent and repairs external drift.
     admission?.();
@@ -366,6 +375,7 @@ export class TmuxManager implements Pane {
    * persists after that client detaches.
    */
   private async applyLogicalSize(): Promise<void> {
+    this.readPort?.invalidateCaptures?.();
     if (!this.windowId) throw new Error("Cannot size tmux window without a window id");
     const target = tmuxWindowTarget(this.sessionName, this.windowId);
     await exec(tmuxBinary(), TmuxManager.tmuxArgs([
@@ -379,6 +389,7 @@ export class TmuxManager implements Pane {
   }
 
   async killWindow(): Promise<void> {
+    this.readPort?.invalidateCaptures?.();
     if (!this.windowId) return;
     try {
       await exec(tmuxBinary(), TmuxManager.tmuxArgs(["kill-window", "-t", tmuxWindowTarget(this.sessionName, this.windowId)]), { timeout: LOGIN_TMUX_OP_TIMEOUT_MS });
@@ -409,6 +420,7 @@ export class TmuxManager implements Pane {
 
   /** A saved id can be reused by a new server. Check its current name in the server command that kills it. */
   async killWindowIfNamed(name: string): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     const id = this.windowId;
     const owns = this.namedWindowFormat(name);
     if (!owns) return false;
@@ -428,6 +440,7 @@ export class TmuxManager implements Pane {
    * callers never report a cleanup as done on a guess.
    */
   async killWindowConfirmed(): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     const name = this.pendingWindowName;
     if (!this.windowId && !name) return true;          // nothing was ever asked for
     const mine = (w: { id: string; name: string }) => (this.windowId ? w.id === this.windowId : w.name === name);
@@ -463,6 +476,8 @@ export class TmuxManager implements Pane {
       return windows.some(w => w.id === this.windowId);
     } catch { return false; }
   }
+
+  windowGone(error: unknown): boolean { return !this.windowId || windowIsGone(error); }
 
   /** Enable remain-on-exit so dead panes are preserved for exit code capture. */
   async setRemainOnExit(): Promise<void> {
@@ -554,6 +569,7 @@ export class TmuxManager implements Pane {
   }
 
   async sendKeys(text: string): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     try {
       await exec(tmuxBinary(), TmuxManager.tmuxArgs(["send-keys", "-l", "-t", tmuxWindowTarget(this.sessionName, this.windowId), text]));
       return true;
@@ -567,6 +583,7 @@ export class TmuxManager implements Pane {
    * Escape, C-c) — those go through sendSpecialKey, one deliberate key at a time.
    */
   async sendKeySequence(keys: readonly string[]): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     if (keys.length === 0 || !keys.every(key => EDITING_KEYS.has(key))) return false;
     try {
       await exec(tmuxBinary(), TmuxManager.tmuxArgs(["send-keys", "-t", tmuxWindowTarget(this.sessionName, this.windowId), ...keys]));
@@ -575,6 +592,7 @@ export class TmuxManager implements Pane {
   }
 
   async sendSpecialKey(key: "Enter" | "Escape" | "Up" | "Down" | "Right" | "Left" | "C-c" | "C-q", timeoutMs?: number): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     this.lastSendSpecialKeyError = null;
     try {
       await execBounded(TmuxManager.tmuxArgs(["send-keys", "-t", tmuxWindowTarget(this.sessionName, this.windowId), key]), timeoutMs);
@@ -590,6 +608,7 @@ export class TmuxManager implements Pane {
 
   /** Delete `count` characters before the cursor (a paste AgEnD must take back before submitting it). */
   async deleteBackward(count: number, timeoutMs?: number): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     if (!Number.isInteger(count) || count <= 0) return true;
     try {
       await execBounded(TmuxManager.tmuxArgs(["send-keys", "-t", tmuxWindowTarget(this.sessionName, this.windowId), "-N", String(count), "BSpace"]), timeoutMs);
@@ -621,6 +640,7 @@ export class TmuxManager implements Pane {
   lastInputWasNotSent(): boolean { return this.pasteNotSent; }
 
   private async loadAndPaste(text: string, opts: { guard?: () => boolean; timeoutMs?: number } = {}): Promise<boolean> {
+    this.readPort?.invalidateCaptures?.();
     const target = tmuxWindowTarget(this.sessionName, this.windowId);
     const allowed = () => !opts.guard || opts.guard();
     this.pasteNotSent = true;
@@ -723,8 +743,20 @@ export class TmuxManager implements Pane {
     ]));
   }
 
+  /** M-5063: the backend's input-box row whose faint text (a prompt suggestion) is left out of captures; null: none. */
+  private composerFaint: ComposerFaint | null = null;
+  setComposerFaint(composer: ComposerFaint | null): void { this.composerFaint = composer; }
+
   async capturePane(timeoutMs = LOGIN_TMUX_OP_TIMEOUT_MS): Promise<string> {
-    return this.read({ kind: "capture", session: this.sessionName, window: this.windowId }, timeoutMs);
+    const plain = await this.read({ kind: "capture", session: this.sessionName, window: this.windowId }, timeoutMs);
+    const composer = this.composerFaint;
+    // M-5063: only when the box shows something after its prompt does a styled read follow, to leave a faint suggestion
+    // out (gflow, 12-22: Claude's suggestion read as a draft). A failed styled read keeps the plain capture.
+    if (!composer || !composerShowsText(plain, composer)) return plain;
+    let styled: string;
+    try { styled = await this.read({ kind: "capture", session: this.sessionName, window: this.windowId, styled: true }, timeoutMs); }
+    catch { return plain; }
+    return withoutFaintComposer(plain, styled, composer);
   }
 
   /** Capture pane content including scrollback history (last N lines). */

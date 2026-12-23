@@ -8,7 +8,7 @@
  *   Administration and no fleet list;
  * - Settings → Connect to a Hub through each state; the Hub's placeholder pages; en and zh-TW.
  */
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { page, h, settle, type AppPage } from "./helpers/app-harness.js";
 import { fire } from "./helpers/mini-dom.js";
 
@@ -156,10 +156,10 @@ describe("the shell", () => {
       client.setHubClient(client.createHubWebClient());
       hubPanel.resetHubSession();
       const pg = await app("hub", "/ui/hub", "Team Hub");
-      // M-3092: the Fleet roster's row (today's chat: waiting marked by the Fleet's working dot and its second line).
+      // M-3092: the Fleet roster's row (today's chat: waiting marked by the Fleet's working dot and its accessible description).
       await until(() => pg.root.querySelector(".hub-side-rooms .v-inst"));
       const row = pg.root.querySelector(".hub-side-rooms .v-inst")!;
-      expect([row.getAttribute("href"), row.querySelector(".inst-name")!.textContent, row.querySelector(".inst-alt")!.textContent, !!row.querySelector(".av-dot.busy")])
+      expect([row.getAttribute("href"), row.querySelector(".inst-name")!.textContent, row.querySelector(".inst-alt")!.textContent, !!row.querySelector(".inst-status.busy")])
         .toEqual(["/ui/hub?room=11111111-2222-4333-8444-555555555555", "Sales numbers", "Waiting for an answer", true]);
       expect([...pg.root.querySelectorAll(".side-nav .side-row .grow")].map((x: any) => x.textContent)).toEqual(["Chats", "My agents", "Search"]);
       expect([pg.root.querySelector(".side-nav .side-new"), pg.root.querySelector("#sidebar .hub-side-rooms .side-new")!.textContent]).toEqual([null, "New chat"]);   // M-3190: it heads the list
@@ -445,6 +445,97 @@ describe("the Hub workspace's pages (S3b: the real client over /hub/v1/*)", () =
     expect(rows[1]!.querySelector("small")).not.toBeNull();
     expect(pointer.querySelector("a")).toBeNull();
     expect(calls.some(call => call.path === "/hub/v1/me/agents")).toBe(false);
+  });
+
+  describe("M-5221: a member revokes their own Fleet from My agents", () => {
+    const FEATURES = { ...SIGNED, features: ["quick-pairing-v1"] };
+    afterEach(() => { vi.unstubAllGlobals(); });
+    async function mounted(revoke: () => [number, unknown], session: unknown = FEATURES) {
+      i18n.setLang("en", { store: false });
+      let rows = [{ id: "a", label: "Desk Fleet", generation: 3, connected: true, ownerManage: true }, { id: "b", label: "Lab Fleet", generation: 1, connected: false, ownerManage: true }];
+      const { calls } = hubApi({
+        "GET /hub/v1/session": () => [200, session],
+        "GET /hub/v1/me/fleets": () => [200, { fleets: rows }],
+        "POST /hub/v1/fleets/a/revoke": () => { const out = revoke(); if (out[0] === 200) rows = rows.filter(row => row.id !== "a"); return out; },
+      });
+      const pg = await mountTab("exposures");
+      const list = () => Array.from(pg.root.querySelectorAll(".hub-owner-fleet-list .hub-row")) as any[];
+      await until(() => list().length === 2);
+      const revokes = () => calls.filter(call => call.path === "/hub/v1/fleets/a/revoke");
+      const choose = async (confirm: boolean) => {
+        // The harness answers confirmDialog through the page's confirm (tests/helpers/app-harness.ts).
+        const asked: string[] = []; vi.stubGlobal("confirm", (m: string) => { asked.push(m); return confirm; });
+        list()[0].querySelector(".icon-btn").click();
+        await until(() => pg.document.querySelector('[role="menuitem"]'));
+        const item = pg.document.querySelector('[role="menuitem"]') as any; expect(item.textContent).toContain("Revoke this fleet"); item.click();
+        await settle(20);
+        expect(asked).toHaveLength(1); expect(asked[0]).toContain("Revoke Desk Fleet?");
+      };
+      return { list, revokes, choose };
+    }
+    it("asks first, sends the listed generation, and the Fleet leaves the list", async () => {
+      const w = await mounted(() => [200, { ok: true }]);
+      await w.choose(false); expect(w.revokes()).toHaveLength(0); expect(w.list()).toHaveLength(2);
+      await w.choose(true); await until(() => w.list().length === 1);
+      expect(w.revokes().map(call => call.body)).toEqual([{ generation: 3 }]);
+      expect(w.list()[0].querySelector("strong").textContent).toBe("Lab Fleet");
+    });
+    it("a refusal is said on the row, and the Fleet stays", async () => {
+      const w = await mounted(() => [404, { code: "not-found" }]);
+      await w.choose(true); await until(() => w.list()[0].querySelector('[role="alert"]'));
+      expect(w.list()[0].querySelector('[role="alert"]').textContent).toContain("could not be revoked"); expect(w.list()).toHaveLength(2);
+    });
+    it("is not offered by a Hub without the member's revoke route", async () => {
+      const w = await mounted(() => [200, { ok: true }], SIGNED);
+      expect(w.list().every(row => !row.querySelector("button"))).toBe(true);
+    });
+  });
+
+  describe("M-5221: a member stops their own pending pairing from My agents", () => {
+    afterEach(() => { vi.unstubAllGlobals(); });
+    const WAITING = { id: "p1", fingerprint: "ab".repeat(32), expiresAt: Date.now() + 300_000, ownerConfirmed: false, adminApproved: false, kind: "manual" };
+    const UNUSED = { id: "u1", expiresAt: Date.now() + 300_000 };
+    async function mounted(list: Record<string, unknown>, cancel: () => [number, unknown] = () => [200, { ok: true }]) {
+      i18n.setLang("en", { store: false });
+      let now = list;
+      const { calls } = hubApi({
+        "GET /hub/v1/session": () => [200, SIGNED],
+        "GET /hub/v1/me/fleets": () => [200, { fleets: [] }],
+        "GET /hub/v1/pairings": () => [200, now],
+        "POST /hub/v1/pairings/p1/cancel": () => { now = { pairings: [], unused: [] }; return cancel(); },
+        "POST /hub/v1/pairings/u1/cancel": () => { now = { pairings: [], unused: [] }; return cancel(); },
+      });
+      const pg = await mountTab("exposures"), cards = () => Array.from(pg.root.querySelectorAll(".hub-pending-pairing")) as any[];
+      await until(() => cards().length > 0);
+      const stop = async (confirm: boolean) => {
+        const asked: string[] = []; vi.stubGlobal("confirm", (m: string) => { asked.push(m); return confirm; });
+        const buttons = Array.from(cards()[0].querySelectorAll("button")) as any[]; buttons.find(b => b.textContent === "Stop").click(); await settle(20);
+        expect(asked).toHaveLength(1); expect(asked[0]).toContain("Stop this connection?");
+      };
+      return { pg, cards, stop, cancels: () => calls.filter(call => call.path.endsWith("/cancel")).map(call => call.path), reads: () => calls.filter(call => call.path === "/hub/v1/me/fleets").length };
+    }
+    it("Stop is beside Confirm; it asks first, and the pairing leaves the page", async () => {
+      const w = await mounted({ pairings: [WAITING], unused: [] });
+      expect((Array.from(w.cards()[0].querySelectorAll("button")) as any[]).map(b => b.textContent)).toEqual(["Confirm", "Stop"]);
+      expect((Array.from(w.cards()[0].querySelector(".hub-pairing-buttons").children) as any[]).map(b => b.textContent)).toEqual(["Confirm", "Stop"]);   // they wrap together
+      await w.stop(false); expect(w.cancels()).toEqual([]); expect(w.cards()).toHaveLength(1);
+      await w.stop(true); await until(() => w.cards().length === 0);
+      expect(w.cancels()).toEqual(["/hub/v1/pairings/p1/cancel"]); expect(w.pg.root.querySelector(".hub-pairings")).toBeNull();
+    });
+    it("a code nobody has used is listed with Stop alone", async () => {
+      const w = await mounted({ pairings: [], unused: [UNUSED] });
+      expect(w.cards()[0].textContent).toContain("A pairing code for you hasn't been used yet."); expect(w.cards()[0].querySelector("code")).toBeNull();
+      expect((Array.from(w.cards()[0].querySelectorAll("button")) as any[]).map(b => b.textContent)).toEqual(["Stop"]);
+      await w.stop(true); expect(w.cancels()).toEqual(["/hub/v1/pairings/u1/cancel"]);
+    });
+    it("a Hub that lists no unused codes draws as before", async () => {
+      expect((await mounted({ pairings: [WAITING] })).cards()).toHaveLength(1);
+    });
+    it("one that connected first is said, and the Fleets are read again", async () => {
+      const w = await mounted({ pairings: [{ ...WAITING, ownerConfirmed: true }], unused: [] }, () => [404, { code: "not-found" }]);
+      const before = w.reads(); await w.stop(true); await until(() => w.cards().length === 0);
+      expect(w.pg.root.querySelector('.hub-pairings [role="alert"]').textContent).toContain("had already finished or ended"); expect(w.reads()).toBe(before + 1);
+    });
   });
 
   it("the pointer tells someone without a Fleet where to connect one, and Administration remains admin-only", async () => {

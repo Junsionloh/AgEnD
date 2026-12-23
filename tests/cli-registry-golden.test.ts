@@ -111,7 +111,7 @@ describe("host lists, as they were", () => {
       // AGEND-119: no variable moves agy's home; its account's folder is an argument, and its launch carries `pin` so the sign-in is kept in that folder's file.
       "antigravity": { env: "", kind: "launch-argument" },
     });
-    expect(hostFacts("antigravity", "namedAccounts")).toEqual({ support: "yes", home: "launch-argument", arg: "--app_data_dir", store: "antigravity-oauth-token", pin: { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" }, carry: "handover" });
+    expect(hostFacts("antigravity", "namedAccounts")).toEqual({ support: "yes", home: "launch-argument", arg: "--app_data_dir", store: "antigravity-oauth-token", pin: { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" }, carry: "keeps" });
   });
 
   it("the install table: binary, command and the unattended form", () => {
@@ -120,7 +120,7 @@ describe("host lists, as they were", () => {
       "kiro-cli": { binary: "kiro-cli", install: "curl -fsSL https://cli.kiro.dev/install | bash" },
       "codex": { binary: "codex", install: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", unattended: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh" },
       "opencode": { binary: "opencode", install: "curl -fsSL https://opencode.ai/install | bash" },
-      "opencode2": { binary: "opencode2", install: 'OPENCODE_DISABLE_AUTOUPDATE=1 npm install --global=false --prefix "$HOME/.opencode/agend-v2" --no-save --no-audit --no-fund @opencode/cli@2.5.1' },
+      "opencode2": { binary: "opencode2", install: 'OPENCODE_DISABLE_AUTOUPDATE=1 npm install --global=false --prefix "$HOME/.opencode/agend-v2" --no-save --no-audit --no-fund @opencode/cli@2.6.7' },
       "antigravity": { binary: "agy", install: "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
       "grok": { binary: "grok", install: "curl -fsSL https://x.ai/cli/install.sh | bash" },
       "muse": { binary: "muse", install: 'mkdir -p "$HOME/.local/bin" && curl -fsSL https://api.meta.ai/muse-launcher.sh -o "$HOME/.local/bin/muse" && chmod +x "$HOME/.local/bin/muse" && MUSE_LAUNCHER_INSTALL=1 "$HOME/.local/bin/muse"' },
@@ -245,7 +245,7 @@ describe("the dashboard scripts' lists, as they were", () => {
   });
 
   it("what a Move between accounts says about the conversation, per CLI", () => {
-    expect(Object.fromEntries(CLI_IDS.map(id => [id, capsOf(id)!.carry]))).toEqual({ "claude-code": "carries", "codex": "keeps", "kiro-cli": "handover", "antigravity": "handover", "grok": null, "muse": null, "opencode": null, "opencode2": null });
+    expect(Object.fromEntries(CLI_IDS.map(id => [id, capsOf(id)!.carry]))).toEqual({ "claude-code": "carries", "codex": "keeps", "kiro-cli": "handover", "antigravity": "keeps", "grok": null, "muse": null, "opencode": null, "opencode2": null });
     expect(Object.fromEntries(CLI_IDS.map(id => [id, capsOf(id)!.carry]))).toEqual(Object.fromEntries(CLI_IDS.map(id => [id, hostFacts(id, "namedAccounts")?.carry ?? null])));
   });
 

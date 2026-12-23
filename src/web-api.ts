@@ -1,3 +1,4 @@
+import { isDefaultUsageTarget } from "./usage/default-usage-target.js";
 import { webPromptCompletion, webPromptDelivery, type WebPrompt, type WebPromptCompletion, type WebPromptViewer } from "./prompts/web.js";
 import { subTopicOf } from "./sub-topic.js";
 import type { NonceButtonEntry } from "./prompts/spec.js";
@@ -54,7 +55,7 @@ import { SKIN_WIRE_BYTES, skinPictureType, type OfficeSkinStore } from "./web-of
 import type { OfficeActs } from "./web-office-acts.js";
 import type { OfficePackTools } from "./web-office-pack-tools.js";
 import type { WebAppearance } from "./web-appearance.js";
-import { gatewayRequestContext } from "./web-request-context.js";
+import { gatewayRequestContext, idleAccountsInScope } from "./web-request-context.js";
 import type { WebUpdateHost } from "./web-update.js";
 import { crossInstanceVisibility } from "./cross-instance-notice.js";
 import { UPDATE_TRIAL_RETRY_SECONDS } from "./update-quiescence.js";
@@ -78,9 +79,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createReadStream, createWriteStream, existsSync, readFileSync, closeSync, constants as fsConstants } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { servedAssets } from "./auth-api.js";
+import { statusFrameFor, statusRevision, streamTakesChanges } from "./web-status-changes.js";
 import { assetIntact, assetsUnchanged, assetVersion, assetVersionMark, answerStaleAsset, buildModuleGraph, staticClosure, versionShell, IMMUTABLE_PRIVATE, type ModuleGraph } from "./web-asset-version.js";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { needsReads, needsReadPatch } from "./needs-read.js";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { LifecycleCreateArgs } from "./instance-lifecycle.js";
 import { CreateInstanceArgs, CreateScheduleArgs, UpdateScheduleArgs, validateArgs } from "./outbound-schemas.js";
@@ -114,7 +117,7 @@ import { resolveFollowSteps, type FollowStep } from "./workspace-follow.js";
 import { isGeneralInstance } from "./general-instance.js";
 import { resolveToolSet } from "./tool-permissions.js";
 import type { WebSessionStore, SessionRecord, WebDeviceRow } from "./web-session.js";
-import { OPERATOR, isOwnerEffectKey, type WebPrefsStore } from "./web-prefs.js";
+import { OPERATOR, QUICK_REPLIES, QUICK_REPLIES_LIMIT, isOwnerEffectKey, type WebPrefsStore } from "./web-prefs.js";
 import { WEB_NAME_FALLBACK, type WebAccount, webPersonKey } from "./web-profile.js";
 import { updateAnswerLabel } from "./update-card.js";
 import { isUpdateFix, SERVICE_FIX_CONFIRM } from "./update-fix.js";
@@ -304,7 +307,7 @@ const SendMessageSchema = z.object({
   instance: z.string().min(1).max(128),
   message: z.string().max(MAX_TEXT),
   /** Ids from POST /ui/upload, for this instance, not yet sent. */
-  attachments: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(UPLOAD_LIMITS.maxFiles).optional(),
+  attachments: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(UPLOAD_LIMITS.maxFiles, `at most ${UPLOAD_LIMITS.maxFiles} files per message`).optional(),
   /** #2272: the message of this chat this one replies to — its row only; the server reads what it quotes. */
   replyTo: z.object({ boot: z.string().regex(/^[0-9a-f]{1,32}$/), id: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER) }).strict().optional(),
   /** The sending page's own id for its pending bubble: echoed on the live event only (never recorded), so that page
@@ -394,7 +397,7 @@ function contactNeedsFor(req: IncomingMessage, url: URL, ctx: WebApiContext, bas
   // person behind it is told how many requests wait and to authorize this browser — the count only, never which.
   const waiting = admin ? ctx.contactPendingCount?.() : undefined;
   const verify = waiting && waiting.count > 0 ? [{ id: "contact-verify", type: "contact", reason: "contact_verify_needed", instance: "",
-    since: waiting.since, detail: "", contactVerify: { count: waiting.count } }] : [];
+    since: waiting.since, detail: "", contactVerify: { count: waiting.count, ...(waiting.revision ? { revision: waiting.revision } : {}) } }] : [];
   return [...ordinary, ...verify, ...suggestions];
 }
 
@@ -511,7 +514,9 @@ export function broadcastSseEvent(
       }
       const project = streamContactProjection.get(client);
       const shown = project ? project(event, data) : webPromptDelivery(data) ? undefined : data;
-      if (shown !== undefined) client.write(shown === data ? payload : sseFrame(event, shown, id));
+      // M-5149: a stream that takes the status as changes gets what moved since its last frame.
+      const status = event === "status" && shown === data ? statusFrameFor(client, data) : null;
+      if (shown !== undefined) client.write(status ?? (shown === data ? payload : sseFrame(event, shown, id)));
     } catch (err) {
       dead.push(client);
       onError?.(err);
@@ -571,13 +576,14 @@ export interface WebApiContext extends ClaudeCredentialApi {
   contactActor?(req: IncomingMessage, url: URL): import("./contact-auth-types.js").ContactPerson | null;
   contactNeeds?(actor: import("./contact-auth-types.js").ContactPerson): unknown[];
   /** M-3710: the pending contact requests' count and the oldest one's time — nothing that names them. */
-  contactPendingCount?(): { count: number; since: number };
+  contactPendingCount?(): { count: number; since: number; revision?: string };
   acknowledgeContactSuggestion?(instance: string, actor: import("./contact-auth-types.js").ContactPerson): void;
   acknowledgeContactSuggestionFromWeb?(instance: string, req: IncomingMessage, url: URL): void;
   contactSuggestionActor?(req: IncomingMessage, url: URL): import("./contact-auth-types.js").ContactPerson | null;
   recoverNativePane?(name:string,launchId:string,authorized:()=>boolean,consent?:"stopped"|"close"):Promise<void>;
   startFreshNativePane?(name:string,launchId:string,sessionId:string|null,authorized:()=>boolean):Promise<void>;
   nativeInstanceRuntime?(): import("./fleet-windows-runtime.js").FleetWindowsRuntime;
+  linuxDashboard?: import("./linux-runtime-dashboard.js").LinuxDashboard;
   agentRuntimeChanges?(): import("./agent-runtime-change.js").AgentRuntimeChanges;
   createNativePaneInstance?(profile:Record<string,unknown>,channelId:string|undefined,authorized:()=>boolean,execution:import("./settings-transaction.js").SettingsExecution):Promise<unknown>;
   updateNativePaneConfig?(name:string,patch:Partial<import("./fleet-windows-runtime.js").NativeRuntimePatch>,authorized:()=>boolean,execution?:import("./settings-transaction.js").SettingsExecution):Promise<unknown>;
@@ -620,7 +626,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
     health_port?: number;
     web?: { echo_to_channel?: boolean; usage_panel?: boolean; usage_report_on_public_link?: boolean; office_levels?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { enabled?: boolean; public_link?: boolean } };
     defaults?: { backend?: string; effort?: string; task_board?: { archive_after_days?: number } };
-    instances: Record<string, { topic_id?: number | string; working_directory: string; description?: string; display_name?: string; backend?: string; model?:string; backend_options?:Record<string,Record<string,unknown>>; runtime?: "wsl" | "windows"; machine_id?: string; native_agent_id?: string; native_sandbox?: "read-only" | "workspace-write" }>;
+    instances: Record<string, { topic_id?: number | string; working_directory: string; description?: string; display_name?: string; backend?: string; model?:string; backend_options?:Record<string,Record<string,unknown>>; runtime?: import("./types.js").InstanceConfig["runtime"]; machine_id?: string; native_agent_id?: string; native_sandbox?: "read-only" | "workspace-write" }>;
     teams?: Record<string, { members: string[]; description?: string }>;
   } | null;
   readonly instanceIpcClients: Map<string, { send(msg: unknown): void }>;
@@ -646,7 +652,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
   setUsageSigninKeepAlive?(profile: string, enabled: boolean, by: string): boolean;
   /** Manual renewal must recheck the same admin before the optional model call. */
   usageRefreshContext?(id: string): { profile: string; source: "token" | "statusline" | "unknown" } | null;
-  refreshAccountUsage?(id: string, generation: number, current: () => boolean, renewIfDue: boolean): Promise<{
+  refreshAccountUsage?(id: string, generation: number, current: () => boolean, explicitRenewal: boolean, includeIdle: boolean): Promise<{
     providers: import("./usage/providers.js").ProviderUsage[]; result: "renewed" | "pending" | "ended" | null;
     retryAfterSec?: number; inProgress?: true; updated?: true;
   } | null>;
@@ -792,7 +798,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
   /** A fleet.yaml instance (own key) or a ClassicBot room, now. */
   isKnownInstance?(name: string): boolean;
   startInstance(name: string, config: unknown, topicMode: boolean, kind?: "fleet-topic" | "classic", resumePaused?: boolean): Promise<void>;
-  stopInstance(name: string): Promise<{ backgroundWorkEnded: boolean }>;
+  stopInstanceByPerson(name: string): Promise<{ backgroundWorkEnded: boolean }>;
   /** The fleet prompts open on the dashboard (web track C4); absent: none are offered. */
   projectWebPrompts?(viewer: WebPromptViewer): WebPrompt[];
   projectWebPrompt?(entry: NonceButtonEntry, viewer: WebPromptViewer, ending?: boolean): WebPrompt | undefined;
@@ -1818,8 +1824,8 @@ function handleOfficeSkins(req: IncomingMessage, res: ServerResponse, url: URL, 
 }
 
 /**
- * #2692: the agents' skin-pack changes, for the Office page (Edit offices → Skin packs) — an admin session only, never
- * the CLI token, a guest or the public link (as uploading a pack by hand). GET { approval, agents, pending, log };
+ * #2692: the agents' skin-pack changes, for the Office page (Edit offices → Skin packs) — an admin session only, over
+ * the public link too (M-3278), never the CLI token or a guest (as uploading a pack by hand). GET { approval, agents, pending, log };
  * POST { approval: "apply" | "approve" } sets the fleet's approval mode; POST /<id> { decision: "approve" | "reject" }
  * decides a pending change (judged again on a yes). Every change is `office_pack_changes` on the stream.
  */
@@ -2002,7 +2008,7 @@ function handleBrowserBackendSignIns(req: IncomingMessage, res: ServerResponse, 
     else if (keys.length === 3 && new Set(keys).size === 3 && computer && profile && validCredentialProfileName(profile) && isRuntimeDefaultLoginCli(backend) && MACHINE_ACCOUNT_CLIS.has(backend)) target = { machine: machine!, backend, profile };
     else if (shape && backend !== null && STRUCTURED_PROFILE_BACKENDS.has(backend) && !machine) account = { backend, profile };
     // M-4464: `?backend=claude-code&profile=<name>&usage=1` is that account's usage-only sign-in (its own folder; the account's own login is not touched): exactly these three keys.
-    else if (keys.length === 3 && new Set(keys).size === 3 && backend === "claude-code" && profile && validCredentialProfileName(profile) && url.searchParams.get("usage") === "1" && !machine) account = { backend, profile, usage: true };   // a CLI whose named account is signed in with these controls (registry: `host.structuredSignIn.named`)
+    else if (keys.length === 3 && new Set(keys).size === 3 && backend === "claude-code" && profile && (validCredentialProfileName(profile) || isDefaultUsageTarget(profile)) && url.searchParams.get("usage") === "1" && !machine) account = { backend, profile, usage: true };   // a CLI whose named account is signed in with these controls (registry: `host.structuredSignIn.named`)
     else { json(res, 404, { error: "not_found" }); return true; }
   }
   // Only the one that is asked for is looked up: the host's creates its checklist state, a computer's or a named account's does not need it.
@@ -2384,7 +2390,12 @@ function handleAccountUsageSignin(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     if (url.pathname === "/ui/accounts/usage-refresh") {
-      const target = z.strictObject({ id: z.string().min(1).max(192), renewIfDue: z.literal(true).optional() }).safeParse(body);
+      // A cached panel sent renewIfDue on an ordinary refresh. It cannot authorize a model request.
+      const target = z.strictObject({
+        id: z.string().min(1).max(192),
+        renewIfDue: z.literal(true).optional(),
+        action: z.literal("renew-usage-signin").optional(),
+      }).refine(input => !(input.action && input.renewIfDue)).safeParse(body);
       if (!target.success) { json(res, 400, { error: "accounts_args" }); return; }
       // Capture the pre-press source. A peer disconnect can precede the provider result.
       const reading = ctx.usageRefreshContext?.(target.data.id);
@@ -2394,7 +2405,8 @@ function handleAccountUsageSignin(req: IncomingMessage, res: ServerResponse, url
         const failure = res.writableFinished ? { status: res.statusCode } : { transport: "client_disconnected" };
         ctx.logger.info({ profile, source: reading?.source ?? "unknown", ...failure }, "Account usage refresh failed");
       });
-      const result = await ctx.refreshAccountUsage?.(target.data.id, usageKeysGeneration(url), current, target.data.renewIfDue === true);
+      const result = await ctx.refreshAccountUsage?.(target.data.id, usageKeysGeneration(url), current,
+        target.data.action === "renew-usage-signin", idleAccountsInScope(req));   // M-4753: local or the fixed link
       if (!current()) { json(res, 409, { error: "accounts_session_changed" }); return; }
       json(res, result ? 200 : 409, result ?? { error: "usage_unavailable" });
       return;
@@ -2992,6 +3004,8 @@ interface StatusTickStream {
   alive(): boolean;
   /** A guest's scope, read at the tick; null for an admin's stream (the whole status). */
   scope: (() => ReadonlySet<string>) | null;
+  /** M-5149: this stream's own frame for the status (changes since its last one); null: the frame every other gets. */
+  own(status: unknown): string | null;
   write(frame: string): void;
 }
 const statusTicks = new WeakMap<WebApiContext, { streams: Set<StatusTickStream>; timer: ReturnType<typeof setInterval> | null }>();
@@ -3022,7 +3036,7 @@ function statusTick(ctx: WebApiContext, t: { streams: Set<StatusTickStream> }): 
   };
   for (const s of live) {
     let frame: string;
-    try { frame = frameFor(s); } catch { continue; }
+    try { frame = (s.scope ? null : s.own(status)) ?? frameFor(s); } catch { continue; }
     s.write(frame);
   }
 }
@@ -3446,7 +3460,7 @@ export function handleWebRequest(
     }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-store",   // it carries chat messages: never kept, by a browser or a proxy (M-5190)
       Connection: "keep-alive",
     });
     // #1823 (#1830 review): with the status, the server's clock — now and with every heartbeat — that the page counts a
@@ -3508,12 +3522,17 @@ export function handleWebRequest(
       }
       return value;
     });
-    const statusFrame = () => { const status = recentUiStatus(ctx); return `event: status\ndata: ${JSON.stringify(guest ? guestStatus(status, guest.scope()) : status)}\n\n`; };
+    // M-5149: `status=changes` — an admin's page that puts the status together itself; `rev`: the one it already has.
+    if (!guest && url.searchParams.get("status") === "changes") streamTakesChanges(res, url.searchParams.get("rev"));
+    const statusFrame = () => { const status = recentUiStatus(ctx); return (guest ? null : statusFrameFor(res, status)) ?? `event: status\ndata: ${JSON.stringify(guest ? guestStatus(status, guest.scope()) : status)}\n\n`; };
     res.write(`${statusFrame()}${sseClock()}`);
     // An EventSource that reconnects says what it last saw: send what it missed, before anything new.
     // M-4381: within a poll's catch-up budget (CATCH_UP_MAX), the newest; when older ones were left out, `gap` follows
     // them — the page reads its chats' newest history again, as after a truncated poll (M-2260), never a silent hole.
-    const lastSeen = parseLastEventId(req.headers["last-event-id"]);
+    // M-5149: a page that read its chat before this stream says where that read ended (`after`, as a poll's; `ticks`: its
+    // tick cursor), so what was said in between comes now, on the stream itself.
+    const read = guest ? null : url.searchParams.get("after");
+    const lastSeen = parseLastEventId(req.headers["last-event-id"] ?? read ?? undefined);
     // #5157 review: one `gap` for the connect, after the replay and the deliveries, whichever of them was cut (each gap
     // makes every shown chat read its history again).
     let cut = false;
@@ -3539,6 +3558,13 @@ export function handleWebRequest(
       const ticks = guest ? guestRecentDeliveries(ctx.webChatHistory, guest, guest.scope()) : ctx.webChatHistory.recentDeliveries();
       res.write(`event: deliveries\ndata: ${JSON.stringify(ticks.deliveries)}\n\n`);
       cut ||= ticks.truncated;
+      if (read && !req.headers["last-event-id"] && url.searchParams.has("ticks")) {
+        const since = ctx.webChatHistory.ticksSince(url.searchParams.get("ticks"));
+        const moved = tickWindow({ reply_buttons: ctx.webChatHistory.buttonStates(since), reactions: ctx.webChatHistory.reactionStates(since) });
+        for (const u of moved.ticks.reply_buttons) res.write(sseFrame("reply_buttons", u));
+        for (const u of moved.ticks.reactions) res.write(sseFrame("reactions", u));
+        cut ||= moved.truncated;
+      }
     }
     if (cut) res.write(sseFrame("gap", {}));
     // The same for the fleet prompts (C4): one posted, answered or expired during a gap is caught up here.
@@ -3567,6 +3593,7 @@ export function handleWebRequest(
         return false;
       },
       scope: guest ? () => guest.scope() : null,
+      own: (status) => statusFrameFor(res, status),
       write: (frame) => {
         try {
           const currentPrompts = !guest && ctx.projectWebPrompts ? promptsSnapshot() : lastPromptsFrame;
@@ -3614,7 +3641,12 @@ export function handleWebRequest(
     // #2848: the chat has messages, none of them a guest's to see (all between agents, or kept before they were marked):
     // said, so its empty chat is explained rather than blank. Only that there are some — never how many, or what.
     const allHidden = !!guest && messages.length === 0 && (ctx.webChatHistory?.list(instance, 1).length ?? 0) > 0;
-    json(res, 200, { messages, resendOwner: webPersonOf(req, url, ctx)?.voterKey ?? null, boot: ctx.webChatHistory?.boot ?? null, lastId: ctx.webChatHistory?.lastId ?? 0, ...(allHidden ? { allHidden: true } : {}) });
+    // M-5149: `status=1` — a page's first read (early-reads.js): with the chat, the status it is drawn with and where both
+    // end (a poll's cursors), all of this one instant; its stream then starts from there. Never a guest's: those cursors
+    // are not its to hold.
+    const status = !guest && url.searchParams.get("status") === "1" ? recentUiStatus(ctx) : null;
+    const first = status ? { status, statusRev: statusRevision(status), cursor: ctx.webChatHistory?.pollCursor() ?? null, tickCursor: ctx.webChatHistory?.tickCursor() ?? null } : {};
+    json(res, 200, { messages, resendOwner: webPersonOf(req, url, ctx)?.voterKey ?? null, boot: ctx.webChatHistory?.boot ?? null, lastId: ctx.webChatHistory?.lastId ?? 0, ...first, ...(allHidden ? { allHidden: true } : {}) });
     return true;
   }
 
@@ -3979,7 +4011,7 @@ export function handleWebRequest(
     });
     return true;
   }
-  const subTopicAction = /^\/ui\/sub-topics\/(start|close|reopen|proposal|pending)$/.exec(path);
+  const subTopicAction = /^\/ui\/sub-topics\/(start|close|reopen|proposal|pending|keep|reminder)$/.exec(path);
   if (method === "POST" && subTopicAction) {
     const admission = adminAdmissionOf(req, url, ctx);
     if (!admission || guestRequestOf(req)) { req.resume(); json(res, 403, { error: "admin_only" }); return true; }
@@ -4013,15 +4045,24 @@ export function handleWebRequest(
             const parent = name("parent");
             if (!parent || !registeredChatInstance(ctx, parent)) { json(res, 404, { error: "Instance not found" }); return; }
             const branchMessage = typeof b.branch_message === "string" && /^[\w-]{1,80}$/.test(b.branch_message) ? b.branch_message : undefined;
-            done(await ctl.start({ parent, title: b.title, brief: b.brief, startedBy: person.name, ...(branchMessage ? { branchMessage } : {}), stillAdmitted }));
+            done(await ctl.start({ parent, ...(b.discord === false ? { discord: false } : {}), title: b.title, brief: b.brief, startedBy: person.name, ...(branchMessage ? { branchMessage } : {}), stillAdmitted }));
             return;
           }
           case "close": { const child = name("child"); if (!child) { json(res, 400, { error: "child required" }); return; } done(ctl.close(child)); return; }
           case "reopen": { const child = name("child"); if (!child) { json(res, 400, { error: "child required" }); return; } done(await ctl.reopen(child)); return; }
+          // #5733: Keep open on or off (an open child, Fleet admins only, as for archive).
+          case "keep": { const child = name("child"); if (!child || typeof b.keep !== "boolean") { json(res, 400, { error: "child and keep (true or false) required" }); return; } done(ctl.setKeepOpen(child, b.keep)); return; }
+          // #5733 (Prism on #5735): the idle reminder card's own buttons, with the stretch the card was for.
+          case "reminder": {
+            const child = name("child"), action = b.action, stretch = typeof b.stretch === "string" && b.stretch.length <= 40 ? b.stretch : "";
+            if (!child || !stretch || (action !== "keep" && action !== "archive")) { json(res, 400, { error: "child, stretch and action (keep or archive) required" }); return; }
+            done(ctl.answerIdleReminder(child, stretch, action));
+            return;
+          }
           case "proposal": {
             const parent = name("parent"), id = typeof b.id === "string" ? b.id : "", action = b.action;
             if (!parent || !id || (action !== "start" && action !== "decline")) { json(res, 400, { error: "parent, id and action (start or decline) required" }); return; }
-            done(await ctl.answer(id, parent, action, person.name, stillAdmitted));
+            done(await ctl.answer(id, parent, action, person.name, stillAdmitted, b.discord === false ? false : undefined));
             return;
           }
           case "pending": {
@@ -4493,6 +4534,22 @@ export function handleWebRequest(
       const now = prefsViewer(req, url, ctx);
       if (!now?.canWrite) { refuse(now); return; }
       if (now.person !== first.person || now.epoch !== first.epoch || now.via !== first.via) { json(res, 409, { error: "prefs_person_changed" }); return; }
+      // #5444 / M-4755: a temporary (unnamed) link may use quick replies but never change them: neither a list nor the
+      // fleet-wide limit, alone or inside a mixed patch. One check for both keys.
+      if (parsed.patch.has(QUICK_REPLIES) || parsed.patch.has(QUICK_REPLIES_LIMIT)) {
+        const link = gatewayRequestContext(req);
+        if (link && !link.named) { refuse(now); return; }
+      }
+      if (parsed.patch.has(QUICK_REPLIES)) {
+        const entries = Object.entries(parsed.patch.get(QUICK_REPLIES) ?? {});
+        if (parsed.patch.size !== 1 || entries.length !== 1) { json(res, 400, { error: "invalid_scope" }); return; }
+        const [key, replies] = entries[0]!;
+        const result = prefs.updateReplies(key, replies);
+        if (!result.ok) { json(res, result.status, { error: result.error }); return; }
+        if (result.changed.length) statusChanged(ctx);
+        json(res, 200, { ...prefs.readForViewer(now.person), ...prefsScope(now), changed: result.changed });
+        return;
+      }
       const personal = [...parsed.patch.keys()].some(isOwnerEffectKey);
       // #2799: a person's own effect selections were Canvas Worker effects' (removed): refused, as before.
       if (personal) { json(res, 403, { error: "canvas_worker_experimental", message: CANVAS_WORKER_EXPERIMENTAL_MESSAGE }); return; }
@@ -4812,6 +4869,28 @@ export function handleWebRequest(
     })().catch(() => { if (!res.headersSent) json(res, 500, { error: "failed" }); });
     return true;
   }
+  if ((method === "GET" || method === "POST") && path === "/ui/needs/read") {
+    res.setHeader("Cache-Control", "private, no-store");
+    const first = prefsViewer(req, url, ctx);
+    if (!first?.epoch || !first.person || first.guest || first.via !== "session") { json(res, 403, {}); return true; }
+    const epoch = first.epoch;
+    const viewer = first.person === OPERATOR ? "session:" + epoch : "person:" + first.person;
+    (async () => {
+      let patch;
+      if (method === "POST") {
+        try { patch = needsReadPatch(await parseBody(req)); } catch { /* malformed */ }
+        if (!permitWebContinuation(req, res, ctx)) return;
+        if (!patch) { json(res, 400, {}); return; }
+        const current = prefsViewer(req, url, ctx);
+        if (patch.epoch !== epoch || current?.epoch !== epoch || current.person !== first.person || current.guest || !current.canWrite) {
+          json(res, 403, {}); return;
+        }
+      }
+      try { json(res, 200, { epoch, writable: first.canWrite, reads: needsReads(ctx.dataDir, viewer, patch) }); }
+      catch { json(res, 500, {}); }
+    })();
+    return true;
+  }
   if (method === "POST" && path === "/ui/needs/ack") {
     if (!ctx.acknowledgeNeedsItem) { json(res, 404, { error: "Nothing to acknowledge here" }); return true; }
     const acknowledge = ctx.acknowledgeNeedsItem.bind(ctx);
@@ -4985,7 +5064,7 @@ export function handleWebRequest(
     }
     (async () => {
       try {
-        await ctx.stopInstance(name);
+        await ctx.stopInstanceByPerson(name);
         statusChanged(ctx);
         json(res, 200, { stopped: name });
       } catch (err) {
@@ -5875,6 +5954,7 @@ export function handleWebRequest(
     if (!ctx.fleetConfig?.teams || !Object.hasOwn(ctx.fleetConfig.teams, name)) { json(res, 404, { error: `Team not found: ${name}` }); return true; }
     delete (ctx.fleetConfig.teams as Record<string, unknown>)[name];
     ctx.saveFleetConfig();
+    ctx.webPrefs?.forgetReplies("team:" + name);
     json(res, 200, { deleted: name });
     return true;
   }
@@ -6343,7 +6423,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       const linux = pairedLinux(assigned);
       const native = isWindowsInstance(assigned);
       if (linux) {
-        if (!nativeCliAuthorization(req, new URL(req.url ?? "/", "http://localhost"), ctx) || guestRequestOf(req)) {
+        if (gatewayRequestContext(req) || !nativeCliAuthorization(req, new URL(req.url ?? "/", "http://localhost"), ctx) || guestRequestOf(req)) {
           json(res, 403, { error: "admin_required" }); return;
         }
         if (attachments.length || room || replyTo || /^\s*\//.test(typed)) {
@@ -6452,7 +6532,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // finished response marks destroyed (S-30: every web-chat turn to a Windows agent was refused).
       const authorityCurrent = () => admission !== null && admissionOf(req, requestUrl, ctx) === admission
         && (!guest || (guest.current() && !guestChatRefusal(guest, instance)))
-        && (linux ? ctx.fleetConfig?.instances[instance] === assigned && pairedLinux(assigned) && nativeCliAuthorization(req, requestUrl, ctx)
+        && (linux ? !gatewayRequestContext(req) && ctx.fleetConfig?.instances[instance] === assigned && pairedLinux(assigned) && nativeCliAuthorization(req, requestUrl, ctx)
           : native ? isWindowsInstance(ctx.fleetConfig?.instances[instance]) && nativeCliAuthorization(req, requestUrl, ctx)
           : registered ? registeredChatInstance(ctx, instance) : ctx.instanceIpcClients.has(instance));
       const stillCurrent = () => !res.destroyed && authorityCurrent();
@@ -6478,9 +6558,11 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // enabling reply tool even when first message comes from Web UI.
       // Pure Web UI mode (no channel config) leaves these empty; the agent's reply then comes back to the
       // web chat alone (FleetManager's web-only reply sink).
-      const syncAdapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
-      const groupId = ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? "");
-      const topicId = ctx.fleetConfig?.instances[instance]?.topic_id;
+      // A legacy child may have acquired an ordinary topic_id at restart. Never mirror to it.
+      const child = subTopicOf(ctx.fleetConfig?.instances[instance]);
+      const syncAdapter = child ? null : ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
+      const groupId = child ? "" : ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? "");
+      const topicId = child ? undefined : ctx.fleetConfig?.instances[instance]?.topic_id;
       const canEcho = ctx.fleetConfig?.web?.echo_to_channel !== false
         && !ctx.isClassicInstance?.(instance) && syncAdapter && groupId && topicId != null;
       // Add no runtime credentials or local attachment paths to the display copy. A reply opens with the line it
@@ -6738,7 +6820,7 @@ export interface AppShellContext {
   previewForUi?(hostHeader: string | undefined, secure: boolean): (PreviewAvailability & { boot: string | null }) | null;
   publicPreviewForUi?(exposureId: string, dashboardOrigin: string): PublicPreviewForUi;
   /** #1523 N3: `web.usage_panel` — the header's ◔ is offered unless it is false (the page needs no probe read for it). */
-  readonly fleetConfig?: { web?: { usage_panel?: boolean; log_tab?: boolean; log_thinking?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { public_link?: boolean } } } | null;
+  readonly fleetConfig?: { web?: { usage_panel?: boolean; log_tab?: boolean; log_thinking?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { public_link?: boolean }; guests?: { chat?: boolean } } } | null;
   /** #1665: the host's theme and language go into the page itself, so a device paints them before any script reads. */
   readonly webPrefs?: WebPrefsStore;
   /** #1629 r4 §3: which owner CSS this load's person has in force (data-owner-css), for a signed-in human session only. */
@@ -6982,7 +7064,8 @@ export function hubBodyAttrs(req: IncomingMessage, ctx: AppShellContext): string
 function guestBodyAttrs(ctx: AppShellContext, owner: WebAccount, attr: (v: string | null | undefined) => string): string {
   const badge = ctx.guestBadge?.(owner);
   const trusted = ctx.guestTrusted?.(owner) ? ' data-guest-level="trusted"' : "";
-  return ` data-tier="guest"${trusted}${badge ? ` data-guest-name="${attr(badge.name)}" data-guest-platform="${attr(badge.platform)}"` : ""}`;
+  const readOnly = ctx.fleetConfig?.web?.guests?.chat === false ? ' data-guest-chat="0"' : "";
+  return ` data-tier="guest"${trusted}${readOnly}${badge ? ` data-guest-name="${attr(badge.name)}" data-guest-platform="${attr(badge.platform)}"` : ""}`;
 }
 function shellBodyTag(req: IncomingMessage, ctx: AppShellContext, mode: AppShellMode, viewer: PrefsViewer | null): string {
   const p = shellPreview(req, ctx, mode);
@@ -7037,16 +7120,32 @@ function shellBodyTag(req: IncomingMessage, ctx: AppShellContext, mode: AppShell
     + `${mode === "full" && viewer?.guest && viewer.owner ? guestBodyAttrs(ctx, viewer.owner, attr) : ""}>`;
 }
 /**
+ * M-5149: a chat page's first read (ui/shared/early-reads.js), in the page itself: as a file it waited behind the couple of
+ * hundred modules the page preloads. Its comments stay here. sendPanelHtml gives it the page's nonce, as every script.
+ */
+let earlyReads: string | null = null;
+export function withEarlyReads(page: string): string {
+  try { earlyReads ??= readFileSync(join(__dirname, "ui", "shared", "early-reads.js"), "utf-8").replace(/^\s*\/\/.*\n/gm, "").trim(); }
+  catch { return page; }                                       // the page then reads as it does without it
+  return page.replace("<title>", () => `<script>${earlyReads}</script>\n<title>`);
+}
+
+/**
  * AgEnD Hub P1, slice 3: the app shell as a Hub's own workspace (served only by the Hub's listener, at its own origin).
  * It boots Hub-only (app.js: no fleet stream, chat, Needs you, preferences or themes). Nothing of the request is read
  * — no cookie (the fleet's or the Hub's), no session, no Host: who is signed in is the page's own /hub/v1/session.
  */
 export const HUB_SHELL_DROPS = '<script src="/assets/agend-auth.js"></script>';
-export function serveHubWorkspaceShell(res: ServerResponse, hub: { name: string; preview?: Readonly<import("./hub/preview.js").HubPreviewView>; loginWithEmail?: boolean }): void {
+export const HUB_SHELL_ENTRY_FROM = '<script type="module" src="/assets/app.js"></script>';
+export const HUB_SHELL_ENTRY_TO = '<script type="module" src="/assets/hub-app.js"></script>';
+export function serveHubWorkspaceShell(res: ServerResponse, hub: { name: string; preview?: Readonly<import("./hub/preview.js").HubPreviewView>; loginWithEmail?: boolean; modules?: readonly string[] }): void {
   try {
     // Without the fleet's fetch wrapper (agend-auth.js): it reads the fleet's /auth/session for a CSRF value and answers
     // a 401 with the fleet's "session ended" banner. The Hub's pages carry the Hub's own CSRF (hub-client.js).
-    const html = readFileSync(join(__dirname, "ui", "app.html"), "utf-8").replace(HUB_SHELL_DROPS, "");
+    // M-4849 W2-9: swap app.js for the dedicated Hub-only entry hub-app.js so Fleet-only modules stay off the Hub path.
+    const html = readFileSync(join(__dirname, "ui", "app.html"), "utf-8")
+      .replace(HUB_SHELL_DROPS, "")
+      .replace(HUB_SHELL_ENTRY_FROM, HUB_SHELL_ENTRY_TO);
     const attr = (v: string) => v.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
     const name = hubNameOf(hub.name);
     // The Hub has not checked this browser's session yet. Its pre-module frame
@@ -7058,7 +7157,13 @@ export function serveHubWorkspaceShell(res: ServerResponse, hub: { name: string;
       + (preview.previewOrigin && preview.bootId ? ` data-preview-origin="${attr(preview.previewOrigin)}" data-preview-boot="${attr(preview.bootId)}"`
         : ` data-preview-reason-code="${attr(preview.reasonCode ?? "notOffered")}" data-preview-reason="${attr(preview.reason ?? "")}"`) : "";
     const body = `<body data-mode="full" data-web-transport="none" data-usage-panel="0" data-log-tab="0" data-hub="hub"${name ? ` data-hub-name="${attr(name)}"` : ""}${hub.loginWithEmail ? ` data-hub-login="email-or-account"` : ""}${previewAttrs}>`;
-    sendPanelHtml(res, withAppIconLinks(page, "hub").replace("<body>", body), 200, { "Cache-Control": "no-store" }, { mediaSrc: "'none'", ...(preview?.previewOrigin ? { frameSrc: `${preview.previewOrigin}/frame` } : {}) });
+    const rawShell = withAppIconLinks(page, "hub").replace("<body>", body);
+    const graph = appModuleGraph();
+    const allowedUi = hub.modules ? new Set(hub.modules.map(f => `/ui/js/${f}`)) : null;
+    const hubGraph = new Map([...graph].filter(([k]) => k !== "/assets/agend-auth.js" && (!allowedUi || !k.startsWith("/ui/js/") || allowedUi.has(k))));
+    const preload = staticClosure(hubGraph, ["/assets/hub-app.js", "/ui/js/panel-hub.js"]);
+    const shell = assetsUnchanged() ? versionShell(rawShell, assetVersion(), preload, hubGraph) : rawShell;
+    sendPanelHtml(res, shell, 200, { "Cache-Control": "no-store" }, { mediaSrc: "'none'", ...(preview?.previewOrigin ? { frameSrc: `${preview.previewOrigin}/frame` } : {}) });
   } catch {
     json(res, 500, { error: "app.html not found" });
   }
@@ -7128,14 +7233,17 @@ export function serveAppShell(req: IncomingMessage, res: ServerResponse, ctx: Ap
     const fileFrame = own && fileViewer?.kind === "allow" && fileViewer.via === "session" && fileViewer.session.tier === "admin" ? `${own}/ui/reply-preview` : null;
     const frameSrc = [previewFrames, fileFrame].filter(Boolean).join(" ");
     const bodyTag = shellBodyTag(req, ctx, mode, viewer);
+    const guest = mode === "full" && !!viewer?.guest;
+    // M-5149: on a chat's page, its first read goes out before the styles and the modules.
+    const route = shellRoute("GET", new URL(req.url ?? "/", "http://localhost").pathname);
+    const chatPage = mode === "full" && !guest && route?.kind === "shell" && route.route.panel === "chat";
     const page = withAppIconLinks(html).replace('<html lang="en">', shellHtmlTag(ctx, mode, viewer)).replace("<body>", bodyTag);
     // M-3314: the shell's files under this version, and the modules this load will import preloaded at once.
-    const guest = mode === "full" && !!viewer?.guest;
     const preload = shellPreload(mode, guest, new URL(req.url ?? "/", "http://localhost").pathname, bodyTag.includes('data-chat-workspace="1"'));
     // Only while the files are still the ones <V> names: between an update's install and its restart the shell is the
     // plain one (no-store files, as before this change), never one that names <V> over files it does not describe.
     const shell = assetsUnchanged() ? versionShell(page, assetVersion(), preload, mode === "full" && !guest ? appModuleGraph() : undefined) : page;
-    sendPanelHtml(res, shell, 200, {},
+    sendPanelHtml(res, chatPage ? withEarlyReads(shell) : shell, 200, {},
       { ...(frameSrc ? { frameSrc } : {}), mediaSrc });
   } catch {
     json(res, 500, { error: "app.html not found" });

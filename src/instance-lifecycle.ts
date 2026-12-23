@@ -23,7 +23,11 @@ import { buildAcpLaunch, acpTraceSink } from "./adapters/acp/launch.js";
 import { adapterOf, requestContextTmuxRunner } from "./adapters/registry.js";
 import { adapterConfigOf, selectAdapter } from "./adapters/select.js";
 import { REMOVED_BACKENDS, isRemovedBackend, removedBackendMessage } from "./backend/removed.js";
-import { subTopicOf } from "./sub-topic.js";
+import { activeSince, subTopicOf } from "./sub-topic.js";
+
+/** M-4759: a sub-topic's tool_set is its parent's as the start read it; anything else (a named one, a parent changed since)
+ *  creates nothing. */
+export const SUB_TOPIC_TOOL_SET_REFUSAL = "The sub-topic takes its parent's tool_set, and the parent's changed since it was started.";
 import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync, statSync, lstatSync, renameSync, mkdtempSync } from "node:fs";
 import { ensureInstanceDir } from "./private-dir.js";
 import { assertNoSessionOomStop } from "./session-oom-stop.js";
@@ -31,6 +35,7 @@ import { execFileSync } from "node:child_process";
 import { execFile } from "./child-process.js";
 import { join, basename, dirname, resolve, sep as pathSep } from "node:path";
 import { access, unlink, rm } from "node:fs/promises";
+import { ownWorkspace, checkWorkspace, WORKSPACE_REFUSAL } from "./sub-topic-workspace.js";
 import { getAgendHome, ensureWorkspaceGit } from "./paths.js";
 import type { InstanceConfig, FleetConfig } from "./types.js";
 import type { TopicDeleteOutcome } from "./instance-topic-delete.js";
@@ -56,13 +61,14 @@ import type { TmuxControlClient } from "./tmux-control.js";
 import type { FleetInstructionsParams } from "./instructions.js";
 import type { DeliveryStatus } from "./status-emojis.js";
 import { clearPausedMarker, hasPausedMarker, isOpenCodeLimit, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
-import { antigravityCapKey, reportProviderRateLimit } from "./usage/provider-alerts.js";
+import { antigravityCapKey, bindAntigravityLogin, reportProviderRateLimit } from "./usage/provider-alerts.js";
 import { isFleetStartCommandLine } from "./fleet-lock.js";
 import { GENERAL_PAUSE_ERROR, isGeneralInstance, GENERAL_NAME } from "./general-instance.js";
 import { resolveToolSet, toolSetGrantRefusal } from "./tool-permissions.js";
 import { BACKEND_AUTH_CHECKS, checkAuthStatus, LOGIN_FLOWS } from "./login-flows.js";
-import { CHAT_PROFILE_LOGIN_BACKENDS, credentialHomeSpec, credentialProfileLaunch, credentialProfileLoginCommand, instanceCredentialProfile } from "./backend/credential-profile.js";
-import { managedClaudeAuthVerdict } from "./claude-credential-launch.js";
+import { CHAT_PROFILE_LOGIN_BACKENDS, credentialHomeSpec, credentialProfileStoreHome, credentialProfileLaunch, credentialProfileLoginCommand, instanceCredentialProfile } from "./backend/credential-profile.js";
+import { managedClaudeAuthVerdict, claudeSubscriptionSuppressed } from "./claude-credential-launch.js";
+import { currentReading } from "./usage/codex-generation.js";
 import { fetchClaudeUsage, fetchCodexUsage, type ProviderUsage } from "./usage/providers.js";
 import type { CapacityNudgePauseGuard } from "./daemon.js";
 import type { SpawnGate } from "./spawn-gate.js";
@@ -256,7 +262,13 @@ export function getUnsafeInstanceDaemonPidReason(pid: number, dataDir: string): 
  * before the Daemon clones the config). `unknownEnd(ended)`: the start failed and its CLI was not proven gone — the
  * sign-in stays held until `ended()` says so.
  */
-export interface CredentialHold { published(): void; release(): void; current(config: InstanceConfig): boolean; unknownEnd(ended: () => Promise<boolean>): void }
+export interface CredentialHold {
+  reserveProcess?: () => { started(pid: number | null | undefined): void };
+  published(): void;
+  release(): void;
+  current(config: InstanceConfig): boolean;
+  unknownEnd(ended: () => Promise<boolean>): void;
+}
 
 export interface LifecycleContext {
   resetHubReception?(name: string, config: InstanceConfig): void;
@@ -265,6 +277,9 @@ export interface LifecycleContext {
    *  Asked before anything is stopped or discarded, so a refusal leaves the agent as it was. */
   assertInstanceRemovable?(name: string): void;
   assertGeneralBindingStart?(name: string, config: InstanceConfig): void;
+  /** M-5142: a fresh receipt preparation for a kept, never-written message the next CLI sends (FleetManager). */
+  prepareHumanReceiptRedelivery?(name: string, daemon: import("./daemon.js").Daemon,
+    request: { receiptId: string; content: string; meta: Record<string, string> }): string | null;
   /**
    * #3292 (review P1): the credential this start will launch on, held against Keep sign-in alive from before the CLI reads
    * it — waits while a renewal of that same sign-in runs (a Codex refresh token is single-use). `published()` once the
@@ -281,6 +296,8 @@ export interface LifecycleContext {
   onNativePaneRecoverySettled?(name:string):void;
   holdNativePaneRecovery?(name:string,error:unknown):boolean;
   setNativePanePaused?(name: string, paused: boolean): void;
+  /** M-5325: a person paused this agent: what it was on before is not something to continue later. */
+  noteStoppedByPerson?(name: string): void;
   invalidateNativeMcp?(name: string): void;
   readonly agentCredentials?: Pick<import("./agent-credentials.js").AgentCredentials, "issue" | "invalidate">;
   readonly fleetConfig: FleetConfig | null;
@@ -333,6 +350,7 @@ export interface LifecycleContext {
   /** Remove instance with full cleanup (scheduler, IPC, routing, config). */
   removeInstance(name: string, authorization: ExplicitInstanceRemoval): Promise<void>;
   touchActivity(name: string): void;
+  lastSubTopicActivity?(name: string): number;
   sendHangNotification(name: string, unchangedForMs?: number): Promise<void>;
   /**
    * Returns whether the notice was dispatched. Production (FleetManager) says
@@ -360,6 +378,8 @@ export interface LifecycleContext {
    */
   /** `profile` (#1699 part 2): the button signs that credential profile in, not the backend's default login. */
   offerBackendLogin?(targetInstance: string, backend: string, profile?: string): Promise<void>;
+  /** Whether the dashboard has a sign-in button for this account now: an older CLI, or one whose version is not known, may have none. */
+  signInFromDashboard?(backend: string, profile: string | null): boolean;
   /**
    * The credential profile an instance's CLI signs in with on `backend` (#1699 follow-up), or null for that backend's
    * default login. Absent: every instance is on the default login (as before profiles).
@@ -404,11 +424,12 @@ export interface LifecycleContext {
   configureClassicRestriction?(name: string, daemon: Daemon): void;
   /** L supplies C/D while preparing a replacement, before native binding or any startup. */
   configureRequestContextBeforeStart?(name: string, daemon: Daemon, config: InstanceConfig, preparation?: RequestContextStartPreparation): void;
+  classicSubTopicParent?(name: string): InstanceConfig | undefined;
   inheritContactOrigin?(source: string, target: string): void;
   /** Test/integration seam for the non-LLM Codex quota second opinion. */
-  verifyCodexQuota?(): Promise<CodexQuotaVerdict>;
+  verifyCodexQuota?(profile: string | null): Promise<CodexQuotaVerdict>;
   /** Test/integration seam for the non-LLM Claude quota second opinion. */
-  verifyClaudeQuota?(): Promise<ClaudeQuotaVerdict>;
+  verifyClaudeQuota?(profile: string | null): Promise<ClaudeQuotaVerdict>;
   startStatuslineWatcher(name: string): void;
   stopStatuslineWatcher(name: string): void;
   reactMessageStatus(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
@@ -565,6 +586,8 @@ const AUTH_ALERT_COOLDOWN_MS = 5 * 60_000;
  * token-free check answers for all of them.
  */
 const AUTH_VERIFY_CACHE_MS = 60_000;
+/** #5737: a held General's sign-in recheck: one daemon, one hold episode (its `since`). */
+interface GeneralSignInWatch { daemon: unknown; since: number; startedAt: number; checking: boolean; timer: ReturnType<typeof setInterval> }
 
 /**
  * #2872: a one-line notice ("⚠️ Grok weekly limit used up — paused") where it is posted. In the instance's own topic
@@ -602,7 +625,7 @@ type ClaudeUsageResult = Omit<ProviderUsage, "id" | "name">;
  * window prove nothing.
  */
 export function codexQuotaVerdictFromUsage(usage: CodexUsageResult): CodexQuotaVerdict {
-  if (usage.status !== "ok") return "unknown";
+  if (!currentReading(usage) || usage.status !== "ok") return "unknown";
   const windows = usage.metrics.filter(metric =>
     metric.type === "percent"
     && typeof metric.used === "number"
@@ -724,10 +747,10 @@ export class InstanceLifecycle {
    * one in-flight check instead of each spawning their own.
    */
   private authVerifyCache = new Map<string, { at: number; promise: Promise<"valid" | "invalid" | "unknown"> }>();
-  /** Same-tick Codex quota alerts join one live usage probe. */
-  private codexQuotaVerifyInFlight: Promise<CodexQuotaVerdict> | null = null;
-  /** Same-tick Claude quota alerts join one live usage probe. */
-  private claudeQuotaVerifyInFlight: Promise<ClaudeQuotaVerdict> | null = null;
+  /** Only alerts for the same Codex launch account can share a live reading. */
+  private readonly codexQuotaVerifyInFlight = new Map<string | null, Promise<CodexQuotaVerdict>>();
+  /** Only alerts for the same Claude launch account can share a live reading. */
+  private readonly claudeQuotaVerifyInFlight = new Map<string | null, Promise<ClaudeQuotaVerdict>>();
   /**
    * Minimum gap between MCP-revival auto-restarts of one instance. Kept here —
    * not in the daemon — because each restart replaces the daemon object, which
@@ -880,26 +903,32 @@ export class InstanceLifecycle {
     return profile ? `${backend}:${profile}` : backend;
   }
 
-  private verifyCodexQuota(): Promise<CodexQuotaVerdict> {
-    if (this.codexQuotaVerifyInFlight) return this.codexQuotaVerifyInFlight;
-    const verify = this.ctx.verifyCodexQuota ?? (() => verifyCodexQuotaStatus());
-    const promise = verify().catch(() => "unknown" as const);
-    this.codexQuotaVerifyInFlight = promise;
-    void promise.finally(() => {
-      if (this.codexQuotaVerifyInFlight === promise) this.codexQuotaVerifyInFlight = null;
-    });
+  private accountQuota<T extends string>(pending: Map<string | null, Promise<T>>, profile: string | null,
+    probe: () => Promise<T>, fallback: T): Promise<T> {
+    const running = pending.get(profile);
+    if (running) return running;
+    const promise = probe().catch(() => fallback).finally(() => pending.delete(profile));
+    pending.set(profile, promise);
     return promise;
   }
 
-  private verifyClaudeQuota(): Promise<ClaudeQuotaVerdict> {
-    if (this.claudeQuotaVerifyInFlight) return this.claudeQuotaVerifyInFlight;
-    const verify = this.ctx.verifyClaudeQuota ?? (() => verifyClaudeQuotaStatus());
-    const promise = verify().catch(() => "unknown" as const);
-    this.claudeQuotaVerifyInFlight = promise;
-    void promise.finally(() => {
-      if (this.claudeQuotaVerifyInFlight === promise) this.claudeQuotaVerifyInFlight = null;
-    });
-    return promise;
+  private verifyCodexQuota(profile: string | null): Promise<CodexQuotaVerdict> {
+    return this.accountQuota(this.codexQuotaVerifyInFlight, profile, async () => {
+      if (this.ctx.verifyCodexQuota) return this.ctx.verifyCodexQuota(profile);
+      const home = profile === null ? undefined : credentialProfileStoreHome(getAgendHome(), "codex", profile);
+      return verifyCodexQuotaStatus(() => fetchCodexUsage(home));
+    }, "unknown");
+  }
+
+  private verifyClaudeQuota(profile: string | null): Promise<ClaudeQuotaVerdict> {
+    return this.accountQuota(this.claudeQuotaVerifyInFlight, profile, async () => {
+      if (this.ctx.verifyClaudeQuota) return this.ctx.verifyClaudeQuota(profile);
+      // A separate usage-only login cannot disprove a managed credential's CLI alert.
+      const dir = getAgendHome();
+      if (claudeSubscriptionSuppressed(dir, profile)) return "unknown";
+      const home = profile === null ? undefined : credentialProfileStoreHome(dir, "claude-code", profile);
+      return verifyClaudeQuotaStatus(() => fetchClaudeUsage(home, profile === null ? { besideProfiles: true } : { profile }));
+    }, "unknown");
   }
 
   /**
@@ -953,6 +982,95 @@ export class InstanceLifecycle {
    * (re-login once). The per-instance daemon cooldown can't dedupe across
    * instances, so the fleet-level map does it here.
    */
+  /**
+   * #5737: Generals held for an expired sign-in (they cannot pause), each with its token-free recheck. A watch belongs to
+   * one daemon and one hold episode (the hold's `since`): a replaced daemon, or a hold that ended and began again, is a
+   * new episode with a watch of its own.
+   */
+  private generalSignInWatch = new Map<string, GeneralSignInWatch>();
+  /** How often a held General's sign-in is checked (token-free: the CLI's own status, no model call). */
+  private static get GENERAL_SIGNIN_RECHECK_MS(): number { return 60_000; }
+
+  /** The episode `daemon` holds now, or null when it holds none. */
+  private static signInHoldSince(daemon: unknown): number | null {
+    return (daemon as { claudeSignInLostIssue?(): { since: number } | null }).claudeSignInLostIssue?.()?.since ?? null;
+  }
+
+  /** Whether `watch` is still this General's: the same daemon, still live, still in the same hold episode. */
+  private generalWatchCurrent(name: string, watch: GeneralSignInWatch | undefined): watch is GeneralSignInWatch {
+    return !!watch && this.daemons.get(name) === watch.daemon && InstanceLifecycle.signInHoldSince(watch.daemon) === watch.since;
+  }
+
+  /** Retire `name`'s watch when it is no longer current (or `watch` exactly, when given). */
+  private retireGeneralWatch(name: string, watch?: GeneralSignInWatch): void {
+    const current = this.generalSignInWatch.get(name);
+    if (!current || (watch && current !== watch)) return;
+    clearInterval(current.timer);
+    this.generalSignInWatch.delete(name);
+  }
+
+  /** #5737: whether `daemon` (General) already holds for its sign-in under a current watch: it was told once this episode. */
+  private generalHeldNow(name: string, daemon: unknown): boolean {
+    const watch = this.generalSignInWatch.get(name);
+    if (watch && !this.generalWatchCurrent(name, watch)) this.retireGeneralWatch(name, watch);
+    const live = this.generalSignInWatch.get(name);
+    return !!live && live.daemon === daemon;
+  }
+
+  /**
+   * #5737: hold General (`daemon`) for its sign-in and recheck it until a token-free check passes, then restart it (its
+   * CLI holds the old login in memory) and say so once. False when it cannot hold (not a local Claude Code pane, or no
+   * longer this name's daemon): the caller keeps its old path.
+   */
+  private holdGeneralForSignIn(name: string, daemon: unknown): boolean {
+    if (this.daemons.get(name) !== daemon) return false;
+    if (this.generalHeldNow(name, daemon)) return true;
+    if (InstanceLifecycle.signInHoldSince(daemon) === null && !(daemon as { holdForEndedSignIn?(): boolean }).holdForEndedSignIn?.()) return false;
+    const since = InstanceLifecycle.signInHoldSince(daemon);
+    if (since === null) return false;
+    this.retireGeneralWatch(name);
+    this.ctx.logger.warn({ name }, "General's sign-in expired and General cannot pause: its deliveries wait until it signs in again");
+    const watch: GeneralSignInWatch = { daemon, since, startedAt: Date.now(), checking: false, timer: setInterval(() => this.recheckGeneralSignIn(name, watch), InstanceLifecycle.GENERAL_SIGNIN_RECHECK_MS) };
+    watch.timer.unref?.();
+    this.generalSignInWatch.set(name, watch);
+    return true;
+  }
+
+  /**
+   * One recheck, single-flight per watch. Each step re-proves the watch is current (same daemon, same hold episode), so
+   * a hold that ended meanwhile (an answer from the model, a new CLI) is never restarted or announced. The watch stays
+   * through the restart; a restart that fails leaves it to retry on the next tick while the same hold is current.
+   */
+  private recheckGeneralSignIn(name: string, watch: GeneralSignInWatch): void {
+    if (watch.checking) return;
+    if (!this.generalWatchCurrent(name, watch)) { this.retireGeneralWatch(name, watch); return; }
+    watch.checking = true;
+    // A fresh answer each time: the cached "invalid" from the error itself would otherwise outlive the sign-in.
+    const backend = this.backendOf(name);
+    this.authVerifyCache.delete(InstanceLifecycle.loginKey(backend, this.profileOf(name, backend)));
+    void this.verifyAuthError(name).then(async verdict => {
+      if (verdict !== "valid") return;
+      if (!this.generalWatchCurrent(name, watch)) { this.retireGeneralWatch(name, watch); return; }
+      const secs = Math.round((Date.now() - watch.startedAt) / 1000), mins = Math.floor(secs / 60);
+      this.ctx.logger.info({ name, downtime_s: secs }, "General's sign-in works again — restarting it to pick the sign-in up");
+      try { await this.ctx.restartSingleInstance(name); }
+      catch (err) { this.ctx.logger.warn({ err, name }, "General's restart after its sign-in failed; retrying on the next check"); return; }
+      // Prism r2: announce only while this is still the watch on record and the agent that now runs is not held again
+      // (a newer hold took over during the restart: its own watch says when that one ends).
+      const owned = this.generalSignInWatch.get(name) === watch;
+      this.retireGeneralWatch(name, watch);
+      const successor = this.daemons.get(name);
+      const successorHold = successor ? InstanceLifecycle.signInHoldSince(successor) : null;
+      const newerHold = successorHold !== null && !(successor === watch.daemon && successorHold === watch.since);
+      if (!owned || newerHold) {
+        this.ctx.logger.info({ name }, "General restarted after its sign-in, but a newer hold took over — no recovery announced");
+        return;
+      }
+      this.ctx.notifyInstanceTopic(name, t("inst.recovered", name, mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`));
+    }).catch(err => this.ctx.logger.warn({ err, name }, "General sign-in recheck failed"))
+      .finally(() => { watch.checking = false; });
+  }
+
   private notifyAuthErrorOnce(name: string, message: string, notificationTarget = name): void {
     const backend = this.backendOf(name);
     // #1699 follow-up: a credential profile is a login of its own — its own alert, its own instances, its own fix.
@@ -985,13 +1103,28 @@ export class InstanceLifecycle {
       this.notifyIncident(notificationTarget, "auth_error", `🔑 ${t("inst.auth_saved_credential_refused")}\n\nAffects ${scope}. ${t("inst.auth_saved_credential_replace")}`);
       return;
     }
-    const remedy = chatLogin
+    // M-5230: name only a sign-in that works. Chat's /login declines Antigravity (its account is connected on the dashboard,
+    // which wakes its agents) and has no flow for Muse or OpenCode.
+    const flow = LOGIN_FLOWS[backend];
+    const chatSignsIn = !!flow && flow.remoteLogin !== "unsupported";
+    const structured = chatSignsIn ? null : hostFacts(backend, "structuredSignIn");
+    let hasButton = false;
+    if (structured) try { hasButton = this.ctx.signInFromDashboard?.(backend, profile ?? null) === true; } catch { /* not known: say what to do without the button too */ }
+    const remedy = structured && hasButton
+      ? `Press Connect or Reconnect on its account in Settings → AI accounts & keys on the dashboard; \`/login\` does not work for ${backend}.`
+      : structured
+      ? `If its account in Settings → AI accounts & keys on the dashboard has a Connect or Reconnect button, press it. If not, update ${hostFacts(backend, "install")?.binary ?? backend}${structured.minVersion ? ` to ${structured.minVersion} or newer` : ""}, or sign in on the host with \`${profileLogin ?? flow?.command ?? backend}\` and wake the affected instance(s). \`/login\` does not work for ${backend}.`
+      : chatLogin
       // 721ca0c3: never guide a person to type a host command — the chat sign-in is the way.
       ? `Use \`/login ${backend} ${profile}\` to sign that profile in remotely.`
       : profileLogin
       ? `Run \`${profileLogin}\` on the host, then wake the affected instance(s).`
       : backend === "opencode"
         ? "Run `opencode auth login` in a terminal, then wake the affected instance(s)."
+      : backend === "muse"
+        ? "AgEnD has no sign-in for Muse: run `muse login` on the host, then wake the affected instance(s)."
+      : !chatSignsIn
+        ? `AgEnD has no sign-in for ${backend}: sign in to it on the host, then wake the affected instance(s).`
         : `Use \`/login ${backend}\` to re-login remotely.`;
     const shared = profile
       ? "Credentials are shared per profile — one sign-in restores all of them; affected instances pause until then."
@@ -1001,7 +1134,7 @@ export class InstanceLifecycle {
     // Only alongside an alert somebody actually saw: a button on its own, or one
     // trailing a suppressed alert, is a control with no explanation next to it. For a profile only where its login
     // runs from chat, and then the button carries the profile — the plain button signs the default login in.
-    if (dispatched && (!profileLogin || chatLogin)) {
+    if (dispatched && chatSignsIn && (!profileLogin || chatLogin)) {
       void (profile ? this.ctx.offerBackendLogin?.(notificationTarget, backend, profile) : this.ctx.offerBackendLogin?.(notificationTarget, backend))
         ?.catch(err => this.ctx.logger.warn({ err, backend, profile }, "Could not offer the re-login button"));
     }
@@ -1085,6 +1218,17 @@ export class InstanceLifecycle {
    * Daemon delivery events → the status reaction on the inbound message. The
    * emoji for each status comes from config (#1005); this only names it.
    */
+  /**
+   * M-5142: a person's message a stop kept before it was written gets a fresh receipt preparation when the next CLI
+   * sends it, so that write settles the person's receipt. No preparation: sent as before, its receipt left as it was.
+   */
+  attachHumanReceiptRedelivery(name: string, daemon: Pick<import("./daemon.js").Daemon, "humanReceiptRedelivery">): void {
+    daemon.humanReceiptRedelivery = (request) => {
+      try { return this.ctx.prepareHumanReceiptRedelivery?.(name, daemon as import("./daemon.js").Daemon, request) ?? null; }
+      catch (err) { this.ctx.logger.warn({ err, name }, "Could not prepare a kept message's receipt for the next CLI"); return null; }
+    };
+  }
+
   attachDeliveryStatusHandlers(name: string, daemon: IncidentEventSource): void {
     daemon.on("message_queued", (data: { chatId: string; messageId: string; threadId?: string }) => {
       this.ctx.reactMessageStatus(name, data.chatId, data.messageId, "queued", data.threadId);
@@ -1232,10 +1376,21 @@ export class InstanceLifecycle {
    * `launch` is what the start captured before its first await; without it (a caller that attaches at creation) the live configuration is read now, which is the same moment.
    */
   attachIncidentHandlers(name: string, daemon: IncidentEventSource, launch?: { backend: string; profile: string | null }): void {
+    // #5737 (Prism r1): a deferred auth pause the pane reconfirmed (the token-free check had timed out) cannot land on
+    // General either: it holds for its sign-in instead. The start path's auto-pause handler leaves exactly this case here.
+    daemon.on("auto_pause_requested", safeHandler((data?: { reason?: PauseReason }) => {
+      if (data?.reason !== "auth" || !isGeneralInstance(this.ctx.fleetConfig, name)) return;
+      if (!this.holdGeneralForSignIn(name, daemon)) this.ctx.logger.warn({ name }, "General's reconfirmed auth failure could not be held (not a local Claude Code pane)");
+    }, this.ctx.logger, `autoPauseAuthGeneral[${name}]`));
     // AGEND-250 (#3771 review P2-6): the credential this daemon was LAUNCHED with, fixed at launch. An agent that keeps running after its account was changed in the configuration still runs as,
     // and hits the quota of, the account it started with. AGEND-251: and a change saved while the START was still awaiting is "after the launch" too, backend included.
+    // A missing binding or a Windows runtime is not evidence of a shared host login.
+    const instance = this.ctx.fleetConfig?.instances?.[name];
+    const hostBound = instance ? instance.runtime !== "linux" && !isWindowsInstance(instance) : launch !== undefined;
     const launchedBackend = launch?.backend ?? this.backendOf(name);
     const launchedProfile = launch ? launch.profile : this.profileOf(name, launchedBackend);
+    const agySlot = launchedBackend === "antigravity" ? antigravityCapKey(launchedProfile) : null;
+    const sameAgyLogin = agySlot ? bindAntigravityLogin(agySlot) : undefined;
     if(daemon.usesNativePane?.())daemon.on("native_pane_exited",safeHandler((data:{name:string;snapshot:RuntimePaneSnapshot;owner:InteractionOwner})=>this.nativePaneExited(name,daemon as Daemon,data),this.ctx.logger,`daemon.native_pane_exited[${name}]`));
     daemon.on("capacity_nudge_cancelled", safeHandler((data: { reason: string; target: string }) => {
       const reason = data.reason === "the user cancelled" ? t("inst.codex_retry_cancel_reason_user")
@@ -1564,7 +1719,7 @@ export class InstanceLifecycle {
         this.ctx.logger.error({ err, name }, "MCP auto-restart failed"));
     }, this.ctx.logger, `daemon.mcp_restart_requested[${name}]`));
 
-    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review"; screen?: string }) => {
+    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-account-owner" | "codex-hooks-review" | "claude-mcp-signin"; screen?: string }) => {
       // A CLI dialog the daemon will NOT answer on its own. No assist buttons
       // here on purpose: the General "Confirm" assist sends Enter, and Enter is
       // exactly the destructive default for Claude's resume prompt. The text
@@ -1596,12 +1751,13 @@ export class InstanceLifecycle {
         return;
       }
       const category = data.kind && data.kind !== "dialog" ? interactionCategory(data.kind, data.backend) : null;
-      // #4735: Claude's trust dialog for a whole repository is recognised and held on purpose — its own notice, not "not recognised".
-      const text = category ? t("inst.interaction_parked", label, category) : data.advice === "claude-repo-trust" ? t("inst.dialog_parked_claude_repo_trust", label)
+      const text = category ? t("inst.interaction_parked", label, category) :
         // M-4238: Claude's account dialog — what its choices mean, chosen in the pane.
-        : data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
+        data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
         // M-4272: Codex's hooks review — what to do, in the person's own Codex.
-        : data.advice === "codex-hooks-review" ? t("inst.dialog_parked_codex_hooks_review", label) : data.holdOnly
+        : data.advice === "codex-hooks-review" ? t("inst.dialog_parked_codex_hooks_review", label)
+        // M-4720: an MCP server's sign-in modal — what each choice does, answered in the pane (AgEnD never answers it).
+        : data.advice === "claude-mcp-signin" ? t("inst.dialog_parked_claude_mcp_signin", label) : data.holdOnly
         // #2872: the Claude session-resume advice only for that prompt (it read as nonsense under a grok or kiro dialog).
         ? t("inst.dialog_parked_hold", label, data.description) + (data.advice === "claude-resume" ? " " + t("inst.dialog_parked_hold_claude_resume") : "")
         : t("inst.dialog_parked_stuck", label, data.description) + (data.advice === "claude-resume" ? " " + t("inst.dialog_parked_stuck_claude_resume") : "");
@@ -1641,6 +1797,10 @@ export class InstanceLifecycle {
     // #2822: a usage-limit hold began or ended — Needs you lists it while it lasts.
     daemon.on("model_observation", () => this.ctx.onAttentionChanged?.(name));
     daemon.on("usage_hold", () => this.ctx.onAttentionChanged?.(name));
+    // M-4600 (#5372): a claude.ai connector sign-in held for the person began or ended — Needs you lists it while it lasts.
+    daemon.on("connector_signin", () => this.ctx.onAttentionChanged?.(name));
+    // M-5386: an idle agent's messages began to be held (or go through again) — Needs you lists it while it lasts.
+    daemon.on("deliveries_held", () => this.ctx.onAttentionChanged?.(name));
     // M-4293: Claude's sign-in ended (or works again) — Needs you offers Connect account while it holds.
     daemon.on("signin_lost", () => this.ctx.onAttentionChanged?.(name));
     daemon.on("signin_held", safeHandler((data: { first: boolean; swallowed: boolean; fromInstance?: string; deliveryId?: string; status?: { chatId: string; messageId: string; threadId?: string } }) => {
@@ -1676,6 +1836,7 @@ export class InstanceLifecycle {
       message: string;
       fleetWide?: boolean;
       verifyQuota?: boolean;
+      accountCap?: boolean;
       quotaAdvisory?: true;
       openCodeLimit?: import("./opencode2-quota.js").OpenCodeLimit;
       skipUsageVerify?: boolean;
@@ -1708,8 +1869,11 @@ export class InstanceLifecycle {
       // API keeps reporting its buckets as barely used while the CLI is blocked
       // (verified live — 0% used and "Individual quota reached" in the same
       // minute). Remember it so /usage can overlay the truth on that row.
-      if (data.type === "quota" && launchedBackend === "antigravity") {
-        reportProviderRateLimit(antigravityCapKey(launchedProfile), data.message);
+      // M-4946: per-pool/plan limits (accountCap === false, e.g. Claude & others
+      // on Google AI Ultra while Gemini is still usable) already show 100% in
+      // their own bucket and must not overwrite the whole account's Usage row.
+      if (data.type === "quota" && data.accountCap !== false && agySlot && sameAgyLogin?.()) {
+        reportProviderRateLimit(agySlot, data.message);
       }
 
       // Codex keeps old errors in pane scrollback. After a restart, the new
@@ -1727,8 +1891,8 @@ export class InstanceLifecycle {
       // ChatGPT-plan feature, so an account that cannot be asked is almost
       // always a plain one, and a wrongly paused reserve wakes with /wake while
       // a missed pause fails silently forever.
-      if (data.type === "quota" && data.action === "pause" && !data.skipUsageVerify && this.backendOf(name) === "codex") {
-        const verdict = await this.verifyCodexQuota();
+      if (data.type === "quota" && data.action === "pause" && !data.skipUsageVerify && launchedBackend === "codex") {
+        const verdict = hostBound ? await this.verifyCodexQuota(launchedProfile) : "unknown";
         this.ctx.logger.info({ name, backend: "codex", decision: verdict === "available" || verdict === "reserve" ? "ignore" : "pause", evidence: `usage-${verdict}` },
           `codex usage-limit decision: decision=${verdict === "available" || verdict === "reserve" ? "ignore" : "pause"} evidence=usage-${verdict}`);
         if (verdict === "available") {
@@ -1752,9 +1916,9 @@ export class InstanceLifecycle {
       // fallback to a local statusline, timeout, or missing credentials remains
       // fail-closed. `verifyQuota` lets a notify-only pattern request the same
       // second opinion without entering the destructive pause action below.
-      if (data.type === "quota" && this.backendOf(name) === "claude-code"
+      if (data.type === "quota" && launchedBackend === "claude-code"
         && (data.action === "pause" || data.verifyQuota)) {
-        const verdict = await this.verifyClaudeQuota();
+        const verdict = hostBound ? await this.verifyClaudeQuota(launchedProfile) : "unknown";
         if (verdict === "available") {
           this.ctx.logger.debug({ name, backend: "claude-code" },
             "quota pattern ignored — live usage has capacity (stale pane history)");
@@ -1775,6 +1939,12 @@ export class InstanceLifecycle {
       let authVerdict: "valid" | "invalid" | "unknown" | undefined;
       if (data.type === "auth_error") {
         const verdict = authVerdict = await this.verifyAuthError(name);
+        // #5737 (Prism r2): General's answer belongs to the daemon that raised the error. Fenced before anything acts on it:
+        // a late "valid" for a replaced daemon must not clear its successor's pending match or login state.
+        if (isGeneralInstance(this.ctx.fleetConfig, name) && this.daemons.get(name) !== daemon) {
+          this.ctx.logger.info({ name }, "auth check answered for a General daemon that has since been replaced — dropped");
+          return;
+        }
         if (verdict === "valid") {
           this.ctx.logger.debug({ name, backend: this.backendOf(name) },
             "auth-error pattern ignored — token-free auth check passed (likely conversation text)");
@@ -1820,7 +1990,9 @@ export class InstanceLifecycle {
       if (data.type === "network" && data.fleetWide) {
         this.noteBackendOutage(name, data.message, notificationTarget);
       } else if (data.type === "auth_error") {
-        if (notificationTarget) this.notifyAuthErrorOnce(name, data.message, notificationTarget);
+        // #5737: a held General was told once for this episode; the hold, not a new 🔑, covers what follows.
+        if (this.generalHeldNow(name, daemon)) this.ctx.logger.info({ name }, "auth error on a General that already waits for its sign-in");
+        else if (notificationTarget) this.notifyAuthErrorOnce(name, data.message, notificationTarget);
       } else if (notificationTarget && !data.quotaAdvisory && data.action !== "backoff_restart" && data.action !== "nudge_continue") {
         // backoff_restart / nudge_continue notifications are handled in the action branch below
         // with per-attempt context (attempt N/max, delay).
@@ -1946,6 +2118,10 @@ export class InstanceLifecycle {
           // /quit before anything looked, and the check would never run. The
           // daemon evaluates at once, so an idle pane is decided now.
           daemon.requestPauseWhenIdle({ reconfirmAuth: true });
+        } else if (data.type === "auth_error" && isGeneralInstance(this.ctx.fleetConfig, name) && this.holdGeneralForSignIn(name, daemon)) {
+          // #5737: pause() refuses General, so the auth pause never landed and a ready prompt "recovered" it on every
+          // message. It holds instead (M-4293): deliveries wait, their senders are told once, and a token-free check
+          // that passes ends it with a restart (the CLI keeps the old login in memory).
         } else {
           // The marker must say auth (2b never auto-wakes a login failure); any
           // other pause-action error is an error pause, not an operator one.
@@ -2187,6 +2363,7 @@ export class InstanceLifecycle {
     published?: (daemon: InstanceRunner) => void,
     requestContextStart?: RequestContextStartPreparation,
   ): Promise<void> {
+    if (config.runtime === "linux" || this.ctx.fleetConfig?.instances[name]?.runtime === "linux") throw Error("Invalid paired Linux assignment");
     const epoch = this.epochOf(name);
     // M-3302 (Fable F1 on #4149): only THIS start's own binary check is evidence. An earlier start's record must never turn a
     // failure before this start's check (General binding, mkdir, instance dir, imports) into "binary missing".
@@ -2310,6 +2487,7 @@ export class InstanceLifecycle {
     // The tmux Daemon or an AcpRunner: both have the whole start-up surface used below (see `LaunchSurface`).
     const daemon = adapter.runner as Daemon;
     launched = daemon;
+    if (credentialHold?.reserveProcess) daemon.reserveCodexProcess = credentialHold.reserveProcess;
     if (this.ctx.configureRequestContextBeforeStart) {
       this.ctx.configureRequestContextBeforeStart(name, daemon, config, requestContextStart);
       check();
@@ -2329,7 +2507,12 @@ export class InstanceLifecycle {
     });
     daemon.setDeliveryOutboxPort(this.ctx.deliveryOutbox ?? undefined);
     daemon.setWorkLeaseCheck(() => this.hasWorkLease(name));
+    const child = subTopicOf(config);
     if (seedNow) daemon.seedActivityNow();
+    else if (child && this.ctx.lastSubTopicActivity) {
+      const last = activeSince(child, this.ctx.lastSubTopicActivity(name));
+      if (last > 0) daemon.seedActivityNow(last);
+    }
     // Read at each spawn, like the peers below: joining or leaving a team changes the next launch's Active Decisions.
     daemon.setDecisionTeams(() => instanceTeams(this.ctx.fleetConfig?.teams, name));
     daemon.setDecisionSource(this.ctx.activeDecisions ? () => this.ctx.activeDecisions!() : undefined);
@@ -2438,6 +2621,8 @@ export class InstanceLifecycle {
 
 
     daemon.on("auto_pause_requested", safeHandler(async (data?: { reason?: PauseReason }) => {
+      // #5737: a deferred auth pause on General is the incident handlers' (attachIncidentHandlers): it holds instead.
+      if (data?.reason === "auth" && isGeneralInstance(this.ctx.fleetConfig, name)) return;
       await this.pause(name, data?.reason ?? "idle");
     }, this.ctx.logger, `autoPause[${name}]`));
 
@@ -2477,9 +2662,11 @@ export class InstanceLifecycle {
     }, this.ctx.logger, `daemon.pty_recovered[${name}]`));
 
     this.attachDeliveryStatusHandlers(name, daemon);
+    this.attachHumanReceiptRedelivery(name, daemon);
 
     this.ctx.setTopicIcon(name, "green");
-    this.ctx.touchActivity(name);
+    // Booting the Fleet is not activity in a child chat. Keep its persisted idle clock.
+    if (seedNow || !child) this.ctx.touchActivity(name);
     // Last: handlers attached and daemon registered, so a held startup incident
     // (pause, notify) finds both.
     (daemon as IncidentEventSource).releaseStartupIncidents?.();
@@ -2512,6 +2699,11 @@ export class InstanceLifecycle {
   }
 
   async pause(name: string, reason: PauseReason = "operator", admission?: CapacityNudgePauseGuard): Promise<void> {
+    await this.pauseOnce(name, reason, admission);
+    if (reason === "operator" && this.isPaused(name)) this.ctx.noteStoppedByPerson?.(name);
+  }
+
+  private async pauseOnce(name: string, reason: PauseReason, admission?: CapacityNudgePauseGuard): Promise<void> {
     this.cancelNativeRecovery(name);
     // Final backstop shared by slash, MCP, Settings, warm-cap, and any future
     // caller. General is the coordinator and must remain resident to route work.
@@ -3267,7 +3459,22 @@ export class InstanceLifecycle {
     // credited at the commit only while it is still the same agent: one replaced or re-created meanwhile gets nothing.
     const creatorPin = deploymentCreator !== undefined ? deploymentCreator
       : originCaller ? pinCreator(this.ctx.fleetConfig?.instances, originCaller) : null;
-    if (grantCaller && this.ctx.fleetConfig) {
+    // M-4759 (the leader's ruling, 12-18): a sub-topic is started only by a person (Start, or accepting a proposal: the
+    // web's admin routes), and it is its parent's copy — the parent's own tool_set, never above it. So the agent grant
+    // cap (#804/#814, for an agent's own create_instance) doesn't apply to it; nothing else may name its tool_set.
+    const resolveParent = () => {
+      if (!subTopic) return;
+      if (subTopic.record.room !== undefined) {
+        const room = this.ctx.classicSubTopicParent?.(subTopic.parent);
+        return room && room.agent_nonce === subTopic.record.room ? room : undefined;
+      }
+      return this.ctx.fleetConfig?.instances && Object.hasOwn(this.ctx.fleetConfig.instances, subTopic.parent) ? this.ctx.fleetConfig.instances[subTopic.parent] : undefined;
+    };
+    if (subTopic) {
+      const parentNow = resolveParent();
+      if (args.tool_set !== undefined || !parentNow || parentNow.tool_set !== subTopic.inherited.tool_set) { respond(null, SUB_TOPIC_TOOL_SET_REFUSAL); return; }
+    }
+    if (grantCaller && this.ctx.fleetConfig && !subTopic) {
       const instances = this.ctx.fleetConfig.instances;
       const creatorConfig = instances && Object.hasOwn(instances, grantCaller) ? instances[grantCaller] : undefined;
       const grantError = toolSetGrantRefusal({
@@ -3333,8 +3540,23 @@ export class InstanceLifecycle {
       if (!allowed) respond(null, `Directory "${path}" is not under project_roots. Allowed: ${roots.join(", ")}`);
       return allowed;
     };
+    // Only the internal sub-topic call may use its own managed Git source and derived destination.
+    const managed = subTopic?.record.folder === "worktree" && directory && ownWorkspace(getAgendHome(), subTopic.parent, directory);
+    const validManaged = (destination?: string): boolean => {
+      try {
+        if (subTopic && branch && !detach && branch === subTopic.record.branch && args.start_point
+          && directory === resolveParent()?.working_directory
+          && destination === join(getAgendHome(), "sub-topics", subTopic.name)) {
+          checkWorkspace(getAgendHome(), subTopic.parent, subTopic.name, true);
+          return true;
+        }
+      } catch { /* refuse on any inaccessible or redirected component */ }
+      respond(null, WORKSPACE_REFUSAL);
+      return false;
+    };
+    if (managed && !validManaged(args.worktree_path)) return;
     // Folder-kind sub-topics use AgEnD's own empty folder.
-    if (directory && subTopic?.record.folder !== "folder" && !allowedDirectory(directory)) return;
+    if (directory && subTopic?.record.folder !== "folder" && !managed && !allowedDirectory(directory)) return;
 
     // Check for duplicate early (before worktree creation) — only when directory is known and no branch
     if (directory && !branch) {
@@ -3430,7 +3652,10 @@ export class InstanceLifecycle {
           return;
         }
 
-        if (!allowedDirectory(worktreePath, true)) return;
+        if (managed) {
+          if (branchExists) { respond(null, WORKSPACE_REFUSAL); return; }
+          if (!validManaged(worktreePath)) return;
+        } else if (!allowedDirectory(worktreePath, true)) return;
         const acquired = (): void => { acquiredWorktree = true; workDir = worktreePath!; acquiredDirectory = statSync(workDir); };
         if (detach) {
           await execFileAsync("git", ["worktree", "add", "--detach", worktreePath, branch], { cwd: directory }, acquired);

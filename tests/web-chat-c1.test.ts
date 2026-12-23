@@ -565,10 +565,10 @@ describe("FleetManager.emitSseEvent", () => {
   it("the places the fleet pushes chat text no longer cut it at 2000 characters", () => {
     const src = readFileSync(join(process.cwd(), "src", "fleet-manager.ts"), "utf8");
     expect(src).not.toMatch(/\.slice\(0, 2000\)/);
-    // A person's platform message (inbound General, inbound instance and ClassicBot inbound #1592 — one helper since
-    // #1920 step 2a), a routed reply, a web-only fleet's daemon status line (C4).
+    // All four inbound paths use the same text limit, including receiveChildText for Discord sub-topics.
+    // The other two cuts are a routed reply and a web-only fleet's daemon status line (C4).
     expect(src.match(/slice\(0, WEB_CHAT_TEXT_MAX\)/g)).toHaveLength(3);
-    expect(src.match(/this\.emitPlatformInbound\(/g), "General, an instance's topic, a ClassicBot room").toHaveLength(3);
+    expect(src.match(/this\.emitPlatformInbound\(/g), "General, an instance's topic, a ClassicBot room, a Discord sub-topic").toHaveLength(4);
   });
 });
 
@@ -632,7 +632,11 @@ describe("chat-thread.js renders message text only through the renderer", () => 
     // #1630: the same rule, written as a flag; the emoji lookup is the page's own (never message text).
     // #2053: through the memo, with the same arguments (cards from the role; the page's own emoji and mention lookups).
     // M-3092: + a Hub room's mention labels. + the task cards a person's message or an agent's reply names (role "user" or "agent" only; HTML cards stay the agent's alone).
-    expect(thread).toContain('renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, opts.mentionLabels?.(), x.role === "user" || x.role === "agent" ? opts.taskRefs : undefined)');
+    // M-4849 W2-10: opts.mentionLabels?.() is hoisted once per render pass and threaded into msgHtml/outgoingHtml.
+    expect(thread).toContain("const mentionLabels = opts.mentionLabels?.();");
+    expect(thread).toContain("const html = msgHtml(x, mentionLabels);");
+    expect(thread).toContain("if (x.outgoing) return outgoingHtml(x, mentionLabels);");
+    expect(thread).toContain('renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, mentionLabels, x.role === "user" || x.role === "agent" ? opts.taskRefs : undefined)');
     expect(thread).toContain("R().renderMarkdown(src, { htmlCards: cards, emojis, mentions })");
     for (const file of [join("shared", "chat-thread.js"), "chat-store.js", "panel-chat.js", join("shared", "chat-composer.js")]) {
       const src = readFileSync(join(process.cwd(), "src", "ui", file), "utf8");

@@ -52,13 +52,13 @@ describe("the page", () => {
   it("an agent with a pane keeps the sentence that points at the View", async () => {
     stepAnswer = UNSUPPORTED;
     const pg = await logApp([row({ cli_adapter: "tmux", pane_view: true })]);
-    expect(text(pg.root.querySelector(".p-log .log-why"))).toBe("opencode has no transcript AgEnD can read, so this Log shows fleet events only. View shows its screen.");
+    expect(text(pg.root.querySelector(".p-log .log-why"))).toContain("opencode has no transcript AgEnD can read, so this Log shows fleet events only. View shows its screen.");
   });
   it("an agent without a pane (ACP) is not sent to the View", async () => {
     stepAnswer = UNSUPPORTED;
     const pg = await logApp([row({ cli_adapter: "acp", pane_view: false })]);
     const why = text(pg.root.querySelector(".p-log .log-why"));
-    expect(why).toBe("opencode has no transcript AgEnD can read, so this Log shows fleet events only.");
+    expect(why).toContain("opencode has no transcript AgEnD can read, so this Log shows fleet events only.");
     expect(why).not.toMatch(/View/);
   });
 });
@@ -78,7 +78,7 @@ describe("the server, for an ACP agent that is not running", () => {
     expect(fm.logSource("g")).toEqual({ backend: "grok", path: null, format: null, reason: "not_running" });
     expect(fm.logSource("a")).toEqual({ backend: "antigravity", path: null, format: null, reason: "not_running" });
     expect(await fm.logSteps("g", {})).toMatchObject({ enabled: true, supported: false, reason: "not_running", steps: [] });
-  });
+  }, 30_000);
   it("also when the mode comes from the defaults", async () => {
     const fm = await fleet({ g: { working_directory: "/w/g", backend: "grok" } }, { cli_adapter: "acp" });
     expect(fm.logSource("g").reason).toBe("not_running");

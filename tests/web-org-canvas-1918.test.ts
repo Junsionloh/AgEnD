@@ -31,6 +31,8 @@ beforeAll(async () => {
   p = page({ url: "http://127.0.0.1:19280/ui/fleet/org" });
   (globalThis as any).fetch = async (url: string) => ({ ok: true, status: 200, json: async () => (url === "/ui/org" ? orgAnswer : {}) });
   app = await import("/assets/app-store.js");
+  // Mirror the authenticated chat boot without loading it on the public Office page.
+  app.appStore.set({ cliProductMark: (await import("/ui/js/cli-picker.js")).CliProductMark });
   nav = await import("/assets/app-nav.js");
   nav.startRouter(p.window);
   fleet = await import("/ui/js/panel-fleet.js");
@@ -90,7 +92,7 @@ describe("layout: fixed slots", () => {
     const states = ["needs", "crashed", "stuck", "working", "idle", "paused", "stopped", "missing"];
     const counts = states.map((st, i) => [st, i + 1]);
     const en = { needs: "Needs you", crashed: "Crashed", stuck: "Looks stuck", working: "Working", idle: "Idle", paused: "Paused", stopped: "Stopped", missing: "Not in the fleet" } as Record<string, string>;
-    const zh = { needs: "等你回應", crashed: "已當掉", stuck: "似乎卡住", working: "工作中", idle: "閒置", paused: "已暫停", stopped: "已停止", missing: "不在 fleet 中" } as Record<string, string>;
+    const zh = { needs: "等你回應", crashed: "已當掉", stuck: "似乎卡住", working: "工作中", idle: "閒置", paused: "已暫停", stopped: "已停止", missing: "不在 Fleet 中" } as Record<string, string>;
     for (const [w, labels] of [[434, en], [636, en], [434, zh], [232, en]] as const) {
       const rows = C.summaryRows(counts, w, (st: string, n: number) => `${n} ${labels[st]}`);
       expect(rows.flat().map((it: any) => it.s), `${w}`).toEqual(states);
@@ -179,6 +181,7 @@ describe("the canvas on the page", () => {
     expect(svg().getAttribute("aria-label")).toContain("Enter opens a chat");
     expect(card("atlas").getAttribute("class")).toContain("lead");
     expect(card("quill").getAttribute("aria-label")).toBe("quill — Working · Codex. Open chat");
+    expect(card("quill").querySelector(".oc-cli .cli-product-mark").getAttribute("data-cli")).toBe("codex");
     expect(card("quill").getAttribute("class")).toContain("st-working");
     expect(card("tide").getAttribute("class")).toContain("st-crashed");
     expect(p.root.querySelectorAll(".oc-team").map((g: any) => g.getAttribute("data-team"))).toEqual(["Platform", "Web", "Research", "Empty", C.REST_KEY]);

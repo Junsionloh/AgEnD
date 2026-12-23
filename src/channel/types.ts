@@ -77,9 +77,20 @@ export type TopicPresence =
   | { status: "missing"; generation?: number; evidence: TopicMissingEvidence }
   | { status: "unknown"; generation?: number; reason: string; detail?: string };
 
+export interface DiscordGuildMemberMatch {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+}
+
 export interface ChannelAdapter extends EventEmitter {
+  subTopicChannel?(): import("./adapters/discord-sub-topic.js").DiscordSubTopic;
   readonly type: string;
   readonly id: string;
+  /** Fleet-owned lookups, scoped to this adapter. Undefined means this is not a Fleet topic. */
+  topicReplies?: (chatId: string, threadId: string) => string[] | undefined;
+  suggestReplies?: (guildId: string, channelId: string, userId: string) => { name: string; value: string }[];
   /** Authenticated platform identity, cache-only; absent until login/init. */
   getBotUserId?(): string | undefined;
   /** #1682: names for Discord mention ids from this adapter's own caches (never a request). */
@@ -114,6 +125,11 @@ export interface ChannelAdapter extends EventEmitter {
    */
   isGroupMember?(groupId: string, userId: string): Promise<boolean>;
   /**
+   * #5582: look up a non-bot member strictly within this adapter's configured guild by snowflake ID or @username,
+   * using Discord REST endpoints that require no GuildMembers privileged intent.
+   */
+  resolveGuildMember?(query: string): Promise<DiscordGuildMemberMatch[]>;
+  /**
    * #1920 §3.2: whether a user can see this channel (a Discord ClassicBot room): a member of its guild with View
    * Channel there. False when they are not (left the guild, or no view permission); rejects on any other platform
    * error (the caller then has no answer).
@@ -128,6 +144,8 @@ export interface ChannelAdapter extends EventEmitter {
    * user never talked to the bot) — callers must not fall back to the channel.
    */
   sendDirect?(userId: string, text: string, opts?: SendOpts): Promise<SentMessage>;
+  /** Already bounded and sniffed, with a visible assistant origin on each attachment. */
+  sendAssistantFile?(chatId: string, threadId: string | undefined, caption: string, data: Buffer, name: string): Promise<SentMessage>;
   sendFile(chatId: string, filePath: string, opts?: SendOpts): Promise<SentMessage>;
   /** threadId locates the message when it lives in a topic/thread (Discord forum
    * topics are their own channel and won't be found by a guild text-channel scan). */
@@ -288,6 +306,11 @@ export interface SendOpts {
    * never the text without the reply. Telegram and Discord honour it.
    */
   replyStrict?: boolean;
+  /**
+   * M-5189: this message will be edited later (a progress line). Telegram refuses to edit a message that carries a
+   * reply keyboard or removes one, so it goes without a topic's quick-reply keyboard; the next other message has it.
+   */
+  editable?: boolean;
   /** "html": the caller's own platform HTML. "markdown": an agent's markdown (#1658 — Telegram converts it escape-first). */
   format?: "text" | "html" | "markdown";
   chunkLimit?: number;
@@ -331,6 +354,8 @@ export interface OutboundMessage {
 }
 
 export interface InboundMessage {
+  /** Only a native Discord post or reply, never a forwarded snapshot, system event or webhook. */
+  discordThreadText?: boolean;
   /** Trusted adapter facts, absent for bots and unknown actor identity. */
   humanOrigin?: import("../human-delivery-receipts.js").HumanOrigin;
   humanOriginalBody?: string;

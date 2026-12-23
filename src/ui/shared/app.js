@@ -1,3 +1,4 @@
+import { installNeedsReads } from "./needs-read.js";
 // #1408: the web app's entry. One page for every route of the app (/ui, /ui/chat/<name>, /ui/fleet[/<tab>], /view,
 // /view/<name>, /settings[/<section>], /ui/needs); the server says on <body> which mode this load is in and how live updates travel (app-stream.js).
 //
@@ -8,7 +9,7 @@
 // #1665 first: the host's preferences go into this browser's cache before any module below reads its key.
 import { bootPrefs } from "./app-prefs.js";
 import { html, render } from "./app-html.js";
-import { Shell, Outlet, handleKey, handleSearchKey, showDialog, closeDrawer, openDrawer, shellStore, retryable, setNewInstanceOpener, isMacLike } from "./app-shell.js";
+import { Shell, Outlet, needsCount, handleKey, handleSearchKey, showDialog, closeDrawer, openDrawer, shellStore, retryable, setNewInstanceOpener, isMacLike } from "./app-shell.js";
 import { installSwipe } from "./app-swipe.js";
 import { installTextUndo } from "./text-undo.js";
 import { startRouter, navStore, navigate } from "./app-nav.js";
@@ -17,7 +18,7 @@ import { createStream } from "./app-stream.js";
 import { appStore, applyStatus, applyActivity, guestPage, guestTrusted, addNotice, createNoticesSync } from "./app-store.js";
 import { chatPath } from "./app-route.js";
 import { startNeedsNotifier } from "./app-needs.js";
-import { startInstall } from "./app-install.js";
+import * as install from "./app-install.js";
 import { toast } from "./ui-toast.js";
 import { showPromptResult } from "./prompt-words.js";
 import { t } from "./app-i18n.js";
@@ -27,7 +28,11 @@ import { installOwnerCss } from "./owner-css.js";
 import { startThemes } from "./app-themes.js";
 import { warmModules } from "./module-warm.js";
 
+// M-5149: a signed-in member's page is served at `/` too (the installed app's start address): it is /ui from here on.
+if (location.pathname === "/") history.replaceState(history.state, "", `/ui${location.search}${location.hash}`);
 const boot = document.body.dataset;
+// The chat's first read, already on its way (early-reads.js); an older shell has none.
+const firstRead = globalThis.AgendFirstRead ?? null;
 const workspaceLanding = location.pathname === "/ui";
 const previewRequested = new URLSearchParams(location.search).get("presentation") === "preview";
 const popoutRequested = new URLSearchParams(location.search).get("presentation") === "popout";
@@ -46,7 +51,7 @@ const guest = guestPage();
 // who is signed in is the Hub's own session (/hub/v1/session), read by its pages.
 const hubPage = mode === "full" && !guest && String(boot.hub || "").split(/\s+/).includes("hub");
 // S-255: install as an app (the dashboard and the Hub, signed in; never a guest's or a reader's page).
-if (mode === "full" && !guest) startInstall();
+if (mode === "full" && !guest) install.startInstall();
 
 // A failed load can be retried (the panel's Retry): each retry asks for a fresh URL, since a browser may keep a failed
 // module import cached under the first one. boot() runs once, whichever attempt succeeds.
@@ -85,6 +90,14 @@ if (hubPage) {
   stream.on("hydration", (hydration) => appStore.set({ hydration }));
   appStore.set({ retryHydration: () => stream.catchUp() });
   appStore.set({ needsLoaded: false });
+  if (!guest) {
+    installNeedsReads(appStore);
+    const endAppBadge = install.watchAppBadge?.(appStore, s => s.needsLoaded && !s.loadingNeedsReads ? needsCount(s) : null);
+    if (endAppBadge) {
+      appStore.set({ endAppBadge });
+      window.AgendAuth?.onSessionEnd?.(endAppBadge);
+    }
+  }
   const endedPrompts = new Set();
   stream.on("needs", d => appStore.set({ needsLoaded: true,
     needs: Array.isArray(d?.items) ? d.items.filter(item => !endedPrompts.has(item.nonce)) : [],
@@ -108,7 +121,9 @@ if (hubPage) {
   const loadChat = retryable((a) => import(retryUrl("/ui/js/panel-chat.js", a)).then((m) => {
     // The chat store this page booted — whichever import succeeded (a Retry loads ?retry=<n>) — is the page's one owner
     // of its prompts; Needs you finds it here and never imports the chat itself (#1463 review).
-    appStore.set({ chatOwner: m.boot({ stream, boot }) });
+    // The first read is for a chat that listens before the stream opens. Booted later (a Retry), it reads its history anew:
+    // what the stream said meanwhile reached no chat, and the stream's cursor is already past it.
+    appStore.set({ chatOwner: m.boot({ stream, boot, firstRead: stream.started() ? null : firstRead }) });
     appStore.set({ sidebarChatMenu: !guestPage() && m.SidebarChatMenu?.contextVersion === 1 ? m.SidebarChatMenu : null });
     // Loaded only after the stream opened (a Retry): the frames sent on connect never reached it — catch up once.
     if (stream.started()) stream.catchUp();
@@ -122,7 +137,7 @@ if (hubPage) {
   // The stream opens once the chat listens, so the frames sent on connect (status, open prompts, ticks) reach it too.
   // If the chat cannot load (a session that just ended), the stream still opens for the sidebar.
   const chatBoot = loadChat();
-  chatBoot.catch(() => {}).finally(() => stream.start());
+  chatBoot.catch(() => {}).finally(() => stream.start(firstRead?.done));
   // The Outlet's first load of the chat is that same boot attempt, failed or not; only Retry starts another. (Otherwise
   // a boot import that failed before the Outlet first asked would be retried at once, depending on timing.)
   let chatLoads = 0;
@@ -154,7 +169,7 @@ if (hubPage) {
     stream.on("notice", (d) => {
       const cur = appStore.get().notices;
       if (!cur || !cur.enabled) { readNotices(); return; }
-      const next = addNotice(cur, d && d.notice);
+      const next = addNotice(cur, d && d.notice, d);
       if (next !== cur) appStore.set({ notices: next });
     });
     // #1523 N2: one instance's Details (/ui/fleet/agent/<name>).

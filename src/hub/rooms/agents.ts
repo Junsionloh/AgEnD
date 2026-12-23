@@ -12,14 +12,16 @@ import {roomRoster,previousRoster,buildRoomBrief,confirmRoomBrief} from "./brief
 import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { exposureOf, readExposure } from "../catalog.js";
-import { personFromString, type HubCore } from "../http/core.js";
+import { withHubCallback, withHubOperation, personFromString, type HubCore } from "../http/core.js";
 import { personKeyString } from "../identity.js";
 import { HUB_LIMITS, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_BUTTONS_CAPABILITY, roomAskBaseSchema, roomAskSchema, roomFilesNegotiated, roomAnswerSchema, agentStateSchema } from "../protocol.js";
 import type { HubLinkContext } from "../server.js";
 import type { HubAgentState, HubAnswerButtons, HubAttachmentChunk, HubAttachmentRef, HubRoomAsk, HubRoomAnswer, HubRoomAnswerAck, HubTx } from "../types.js";
 import { HubProtocolError, validated } from "../validation.js";
-import { boundedRoomText as trim, roomContext } from "./context.js";
+import { boundedRoomText as trim, roomContext, visibleReplyTarget } from "./context.js";
+import { isButtonPress } from "./buttons.js";
 import { HUB_ROOM_FILE_COUNT_CAPABILITY } from "../room-file-count-model.js";
+import { HUB_ROOM_REPLIED_FILES_CAPABILITY, type HubRoomRepliedFiles } from "../room-replied-files-model.js";
 import { RoomAutomation } from "./automation.js";
 import { RoomContextCursor } from "./context-cursor.js";
 import { HUB_ROOM_CONTEXT_CAPABILITY, roomContextRequestSchema, roomContextInputSchema,
@@ -46,6 +48,11 @@ interface Delivery {
 }
 interface Member { id: string; subject: string; joined_sequence: number; owner_at_join: string | null }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+/** One file read tries at most this many refused askers before it gives up. */
+const MAX_REFUSED_CHECKS = 5;
+/** M-5127: a delivery the live link already took is sent again only when due: after as long as it had waited when last
+ * sent, at least 30 s and at most 10 min (30 s, 30 s, 60 s, 2 min, 4 min … 10 min), not every 30 s until its expiry. */
+const RESEND_MIN_MS = 30_000, RESEND_MAX_MS = 10 * 60_000;
 const pending = (d: Delivery) => d.state === "queued" || d.state === "sent";
 const reactionAnswered = (d: Delivery) => d.state === "answered" && d.reason_code === "acknowledged-by-reaction" && !d.answer_id;
 /**
@@ -192,13 +199,15 @@ export class HubRoomAgents {
     if (!rows.length) return undefined;
     const n = (state: Delivery["state"]) => rows.find(r => r.state === state)?.n ?? 0;
     // M-4399: retired because the asker withdrew the question: its own count, not "blocked".
-    const withdrawn = (db.prepare("SELECT COUNT(*) n FROM hub_room_deliveries WHERE parent_id=? AND state='retired' AND reason_code='asker-withdrawn'").get(parentId) as { n: number }).n;
+    const withdrawn = (db.prepare("SELECT COUNT(*) n FROM hub_room_deliveries WHERE parent_id=? AND state='retired' AND reason_code IN ('asker-withdrawn','withdrawn-by-other')").get(parentId) as { n: number }).n;
+    // M-5127: someone other than its asker withdrew it (an agent's owner, a room manager): the page says it neutrally.
+    const byOther = withdrawn > 0 && !!db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND state='retired' AND reason_code='withdrawn-by-other'").get(parentId);
     const total = rows.reduce((v, r) => v + r.n, 0), failed = n("expired"), blocked = n("retired") - withdrawn;
     const missing=total===1&&failed===1&&db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND reason_code='finished-without-answer'").get(parentId);
     const stopped = total === 1 && blocked === 1 && db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND reason_code='owner-stopped-sharing'").get(parentId);
     const lapsed = total === 1 && blocked === 1 && db.prepare("SELECT 1 FROM hub_room_deliveries WHERE parent_id=? AND reason_code='share-needs-reshare'").get(parentId);
     return { total, answered: n("answered"), working: n("sent"), later: n("queued"),
-      ...(failed ? { failed } : {}), ...(blocked ? { blocked } : {}), ...(withdrawn ? { withdrawn } : {}),
+      ...(failed ? { failed } : {}), ...(blocked ? { blocked } : {}), ...(withdrawn ? { withdrawn } : {}), ...(byOther ? { withdrawnBy: "other" as const } : {}),
       ...(total === 1 && failed === 1 ? { reason: missing?"finished-without-answer" as const:"expired" as const } : total === 1 && blocked === 1 ? { reason: lapsed ? "share-needs-reshare" as const : stopped ? "owner-stopped-sharing" as const : "retired" as const }
         : total === 1 && withdrawn === 1 ? { reason: "withdrawn" as const } : {}) };
   }
@@ -286,6 +295,28 @@ export class HubRoomAgents {
     const legacy = visible.map(({ fileCount, ...row }) => row);
     return JSON.stringify(legacy) === JSON.stringify(ask.context) ? visible : ask.context;
   }
+  /**
+   * M-5375 (#5824): the files of the one message a person's own question replies to, as they stand now. Only while the asker and
+   * the agent may both see that message, and within one question's limits after its own files. Never for an agent's or an AI
+   * app's post, or one made on someone's behalf; nor for a button press, which would send the agent its own answer's files back.
+   */
+  private repliedFiles(db: DB, d: Delivery): HubRoomRepliedFiles | undefined {
+    const store = this.core.deps.attachments; if (!store || d.on_behalf || d.source_exposure_id) return;
+    const parent = db.prepare("SELECT * FROM hub_room_posts WHERE id=? AND room_id=? AND deleted_at IS NULL").get(d.parent_id, d.room_id) as RoomPostRow | undefined;
+    if (!parent?.reply_to || parent.author_kind !== "person" || roomDeliveryAsker(db, parent, d)?.kind !== "person" || isButtonPress(db, parent)) return;
+    const members = db.prepare("SELECT joined_sequence FROM hub_room_members WHERE room_id=? AND id IN (?,?)")
+      .all(d.room_id, d.asker_member, d.agent_member) as { joined_sequence: number }[];
+    if (members.length !== 2) return;
+    const target = visibleReplyTarget(db, parent, Math.max(...members.map(m => m.joined_sequence)));
+    if (!target) return { unavailable: true };
+    const own = this.postFiles(db, parent.id), files: HubAttachmentRef[] = [], omitted: string[] = [];
+    let count = own.length, bytes = own.reduce((n, f) => n + f.size, 0);
+    for (const f of this.postFiles(db, target.id)) {
+      if (count >= store.limits.files || f.size > store.limits.fileBytes || bytes + f.size > store.limits.messageBytes) { omitted.push(f.name); continue; }
+      files.push(f); count++; bytes += f.size;
+    }
+    return files.length || omitted.length ? { ...(files.length ? { files } : {}), ...(omitted.length ? { omitted } : {}) } : undefined;
+  }
   private sourceValid(db: DB, d: Delivery): boolean {
     if (!d.source_exposure_id) return !!db.prepare("SELECT 1 FROM hub_room_members WHERE id=? AND room_id=? AND kind='person' AND subject=?").get(d.asker_member, d.room_id, d.asker);
     const e = readExposure(db, d.source_exposure_id);
@@ -313,24 +344,49 @@ export class HubRoomAgents {
   async attachmentGet(input: { id: string; offset: number }, link: HubLinkContext): Promise<HubAttachmentChunk> {
     if (!roomFilesNegotiated(link.features)) throw new HubProtocolError("incompatible");
     const store = this.core.deps.attachments; if (!store) throw new HubProtocolError("incompatible");
-    const find = (db: DB) => { const row = store.row(db, input.id);
-      const d = row?.state === "bound" && row.message_id ? db.prepare("SELECT * FROM hub_room_deliveries WHERE parent_id=? AND fleet_id=? AND state IN ('queued','sent') ORDER BY created_at DESC LIMIT 1")
-        .get(row.message_id, link.fleetId) as Delivery | undefined : undefined; return { row, d }; };
-    const found = this.core.atomic(find);
-    if (!found.row || !found.d || found.row.room_id !== found.d.room_id) throw new HubProtocolError("not-found");
-    const permit = await this.permission(found.d, link);
-    if (!link.current()) throw new HubProtocolError("stale");
-    return this.core.atomic((db, tx) => {
-      const { row, d } = find(db);
-      if (!row || !d || d.id !== found.d!.id || !this.valid(db, d) || this.core.now() >= d.expires_at) throw new HubProtocolError("not-found");
-      const chunk = store.chunk(db, row.sha256, input.offset);
-      if (input.offset === 0) this.core.audit(tx, { requestId: randomUUID(), actor: { kind: "member", fleetId: link.fleetId }, action: "file.transfer", result: "allowed",
-        reasonCode: `${row.direction}:${row.size}:${row.mime}:${row.sha256}`, messageId: d.parent_id, roomId: d.room_id, fleetId: link.fleetId, exposureId: d.exposure_id });
-      return { id: row.id, offset: input.offset, total: chunk.total, sha256: row.sha256, data: chunk.data.toString("base64") };
-    }, permit);
+    // The read names a file, not a question, and several open questions may pass on the same one. Each is held to its own permission and
+    // re-checked by its own id after that wait: one that came, went or was refused meanwhile never costs another its file.
+    const asked = this.core.atomic(db => { const row = store.row(db, input.id); return row ? this.passing(db, row, link) : []; });
+    // Each refusal costs a directory check and an audit record: the same people and agents are asked about once, and only so many in all.
+    const denied = new Set<string>(); let refused: unknown;
+    for (const d of asked) {
+      const who = JSON.stringify([d.exposure_id, d.source_exposure_id, d.on_behalf, d.asker]);
+      if (denied.has(who)) continue;
+      if (denied.size >= MAX_REFUSED_CHECKS) break;
+      try {
+        const permit = await this.permission(d, link).catch(error => { denied.add(who); throw error; });
+        if (!link.current()) throw new HubProtocolError("stale");
+        return this.core.atomic((db, tx) => {
+          const row = store.row(db, input.id);
+          if (!row || !this.passing(db, row, link, d.id).length) throw new HubProtocolError("not-found");
+          const chunk = store.chunk(db, row.sha256, input.offset);
+          // The record names the message the file is on; its request id is the question it was passed on for.
+          if (input.offset === 0) this.core.audit(tx, { requestId: d.id, actor: { kind: "member", fleetId: link.fleetId }, action: "file.transfer", result: "allowed",
+            reasonCode: `${row.direction}:${row.size}:${row.mime}:${row.sha256}`, messageId: row.message_id!, roomId: d.room_id, fleetId: link.fleetId, exposureId: d.exposure_id });
+          return { id: row.id, offset: input.offset, total: chunk.total, sha256: row.sha256, data: chunk.data.toString("base64") };
+        }, permit);
+      } catch (error) { if (!link.current()) throw error; refused ??= error; }
+    }
+    throw refused ?? new HubProtocolError("not-found");
   }
-  private async permission(d: Delivery, link: HubLinkContext) {
-    const ctx = { requestId: d.id, current: () => this.live() && link.current() && this.links.get(link.fleetId) === link };
+  /**
+   * The open questions to this Fleet that pass this file on, as things stand now: those on the post it is attached to, then
+   * (M-5375) those whose post replies to that one, under every rule of `repliedFiles`. With `only`: just that question.
+   */
+  private passing(db: DB, row: { id: string; state: string; room_id: string | null; message_id: string | null }, link: HubLinkContext, only?: string): Delivery[] {
+    if (row.state !== "bound" || !row.message_id) return [];
+    const open = db.prepare(`SELECT d.* FROM hub_room_deliveries d JOIN hub_room_posts p ON p.id=d.parent_id
+      WHERE d.room_id=? AND d.fleet_id=? AND d.state IN ('queued','sent') AND (d.parent_id=? OR p.reply_to=?) AND (? IS NULL OR d.id=?)
+      ORDER BY d.parent_id=? DESC, d.created_at DESC`).all(row.room_id, link.fleetId, row.message_id, row.message_id, only ?? null, only ?? null, row.message_id) as Delivery[];
+    return open.filter(d => this.core.now() < d.expires_at && this.valid(db, d) && (d.parent_id === row.message_id
+      || link.features.has(HUB_ROOM_REPLIED_FILES_CAPABILITY) && this.repliedFiles(db, d)?.files?.some(f => f.id === row.id)));
+  }
+  private async permission(d: Delivery, link: HubLinkContext, resend = false) {
+    // M-5127: a re-send of a delivery this link already took re-checks every permission, but an unchanged "allowed" is not
+    // recorded again (each re-send wrote one audit and one group-event row per check: 81% of them). A denial, a held
+    // decision or a changed resource is still recorded, and the first dispatch on a link records as before.
+    const ctx = { requestId: d.id, current: () => this.live() && link.current() && this.links.get(link.fleetId) === link,
+      ...(resend ? { listingRead: true as const } : {}) };
     const target = await this.core.groupExposure(d.exposure_id, d.source_exposure_id && !d.on_behalf ? null : personFromString(d.asker), ctx);
     const source = d.source_exposure_id ? await this.core.groupExposure(d.source_exposure_id, null, ctx) : undefined;
     return { assertCurrent: () => { target.assertCurrent(); source?.assertCurrent(); } };
@@ -402,12 +458,12 @@ export class HubRoomAgents {
     const at = Math.min(targets.deadline ?? Infinity, retry ? this.core.now() + 30_000 : Infinity);
     if (at < this.timerAt) {
       if (this.timer) clearTimeout(this.timer);
-      this.timerAt = at; this.timer = setTimeout(() => { this.timer = null; this.timerAt = Infinity; this.wake(); }, Math.max(1, at - this.core.now())); this.timer.unref();
+      this.timerAt = at; this.timer = setTimeout(() => { this.timer = null; this.timerAt = Infinity; withHubCallback("hub.queue.retry", () => this.wake()); }, Math.max(1, at - this.core.now())); this.timer.unref();
     }
   }
   flush(fleetId: string): Promise<boolean> {
     const prior = this.flights.get(fleetId); if (prior) return prior;
-    const flight = this.flushFleet(fleetId).finally(() => { if (this.flights.get(fleetId) === flight) this.flights.delete(fleetId); });
+    const flight = withHubOperation("hub.queue.group", () => this.flushFleet(fleetId)).finally(() => { if (this.flights.get(fleetId) === flight) this.flights.delete(fleetId); });
     this.flights.set(fleetId, flight); return flight;
   }
   private async flushFleet(fleetId: string): Promise<boolean> {
@@ -415,15 +471,16 @@ export class HubRoomAgents {
     const link = this.links.get(fleetId), transport = this.core.deps.transport();
     if (!link || !this.supports(link) || !transport) return false;
     const rows = this.core.atomic(db => link.features.has(HUB_ROOM_CONTEXT_CAPABILITY)
-      ? db.prepare(`SELECT d.* FROM hub_room_deliveries d WHERE fleet_id=? AND state IN ('queued','sent') AND payload_redacted=0 AND COALESCE(reason_code,'')<>'finished-without-answer' AND (sent_epoch<>? OR last_sent_at<=?)
+      ? db.prepare(`SELECT d.* FROM hub_room_deliveries d WHERE fleet_id=? AND state IN ('queued','sent') AND payload_redacted=0 AND COALESCE(reason_code,'')<>'finished-without-answer' AND (sent_epoch<>? OR last_sent_at<=?-MIN(?,MAX(?,last_sent_at-created_at)))
           AND (context_generation IS NULL OR EXISTS(SELECT 1 FROM hub_room_context_generations g WHERE g.exposure_id=d.exposure_id AND g.generation=d.context_generation AND g.link_epoch=?))
-          ORDER BY created_at,d.rowid LIMIT 64`).all(fleetId,link.linkEpoch,this.core.now()-30_000,link.linkEpoch) as Delivery[]
-      : db.prepare("SELECT * FROM hub_room_deliveries WHERE fleet_id=? AND state IN ('queued','sent') AND payload_redacted=0 AND COALESCE(reason_code,'')<>'finished-without-answer' AND (sent_epoch<>? OR last_sent_at<=?) ORDER BY created_at,rowid LIMIT 64").all(fleetId,link.linkEpoch,this.core.now()-30_000) as Delivery[]);
+          ORDER BY created_at,d.rowid LIMIT 64`).all(fleetId,link.linkEpoch,this.core.now(),RESEND_MAX_MS,RESEND_MIN_MS,link.linkEpoch) as Delivery[]
+      : db.prepare("SELECT * FROM hub_room_deliveries WHERE fleet_id=? AND state IN ('queued','sent') AND payload_redacted=0 AND COALESCE(reason_code,'')<>'finished-without-answer' AND (sent_epoch<>? OR last_sent_at<=?-MIN(?,MAX(?,last_sent_at-created_at))) ORDER BY created_at,rowid LIMIT 64").all(fleetId,link.linkEpoch,this.core.now(),RESEND_MAX_MS,RESEND_MIN_MS) as Delivery[]);
     for (const d of rows) {
       if (!this.live() || !this.supports(link) || this.links.get(fleetId) !== link) return false;
       try {
         if (!await this.core.eligible(personFromString(d.asker)) || !await this.core.eligible(personFromString(d.owner))) continue;
-        const permit = await this.permission(d, link);
+        const resend = d.state === "sent" && d.sent_epoch === link.linkEpoch;
+        const permit = await this.permission(d, link, resend);
         const payload = this.core.atomic(db => {
           const current = db.prepare("SELECT * FROM hub_room_deliveries WHERE id=?").get(d.id) as Delivery;
           const e = readExposure(db, d.exposure_id);
@@ -450,6 +507,11 @@ export class HubRoomAgents {
           if (link.features.has(HUB_ROOM_FILE_COUNT_CAPABILITY) && ask.context.length && this.core.deps.attachments) {
             ask.context = this.contextFileCounts(db, current, ask);
           }
+          if (link.features.has(HUB_ROOM_REPLIED_FILES_CAPABILITY) && roomFilesNegotiated(link.features)) {
+            const replied = this.repliedFiles(db, current);
+            // Never at the cost of the question itself: a frame that is already full goes as before.
+            if (replied && Buffer.byteLength(JSON.stringify({ ...ask, repliedFiles: replied })) + 512 <= HUB_LIMITS.frame) ask.repliedFiles = replied;
+          }
           return ask;
         }, permit);
         if (!payload || !link.current()) continue;
@@ -458,16 +520,16 @@ export class HubRoomAgents {
           if (!this.valid(db, d) || !this.sourcePublished(db, d) || this.core.now() >= d.expires_at) throw new HubProtocolError("stale");
           if (!settleDelivery(db, d.id, { kind: "dispatch", epoch: link.linkEpoch, at: this.core.now() })) throw new HubProtocolError("stale");
         }, permit);
+        let retried = false;
         try {
           permit.assertCurrent();
           await transport.send(fleetId, { v: 1, type: "room.ask", requestId: d.id, linkEpoch: link.linkEpoch, payload });
         } catch {
-          if (this.live()) this.core.atomic(db => {
-            settleDelivery(db, d.id, { kind: "retry", epoch: link.linkEpoch });
-          });
+          if (this.live()) retried = this.core.atomic(db => settleDelivery(db, d.id, { kind: "retry", epoch: link.linkEpoch }));
         }
         if (!this.live()) return false;
-        this.update(d);
+        // M-5127: an unchanged re-send changes nothing a tab shows; a failed one put the row back to queued (Prism #5753).
+        if (!resend || retried) this.update(d);
       } catch { /* A failed/unknown operational read holds this exact target until its deadline or a fresh retry. */ }
     }
     return true;

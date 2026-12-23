@@ -23,7 +23,7 @@ import { deliveryContentDigest, deliveryStatusSelector, type DeliveryStatusPage,
 import type { z } from "zod";
 import { GENERAL_PAUSE_ERROR, isGeneralInstance } from "./general-instance.js";
 import { resolveToolSet, toolSetGrantRefusal } from "./tool-permissions.js";
-import { DEFAULT_MAX_CROSS_INSTANCE_MESSAGE_BYTES, DEFAULT_LIST_INSTANCES_OUTPUT_BUDGET, MAX_INSTANCE_LOG_LINES, getEffectiveInstanceDefaults } from "./config.js";
+import { DEFAULT_MAX_CROSS_INSTANCE_MESSAGE_BYTES, DEFAULT_LIST_INSTANCES_OUTPUT_BUDGET, MAX_INSTANCE_LOG_LINES, getEffectiveInstanceDefaults, primaryChannel } from "./config.js";
 import { t } from "./locale.js";
 import type { InteractionSnapshot } from "./backend/types.js";
 import { presentationState, interactionSummary } from "./interaction-observation.js";
@@ -58,7 +58,7 @@ import {
   DeliveryStatusArgs,
   RequestInformationArgs,
   RestartInstanceArgs,
-  SendToInstanceArgs,
+  SendToAssistantArgs, SendToInstanceArgs,
   PauseInstanceArgs,
   WakeInstanceArgs,
   StopInstanceArgs,
@@ -75,6 +75,7 @@ import {
   GetCacheReportArgs,
   GetUsageReportArgs,
   GetWebSettingsArgs,
+  QuickRepliesArgs,
   SetWebSettingsArgs,
   ListModelsArgs,
   GetFleetConfigArgs,
@@ -97,6 +98,7 @@ function hubContactRefusal(ctx: OutboundContext, agent: string): string {
 
 /** Shared context available to all outbound tool handlers. */
 export interface OutboundContext {
+  sendToAssistant?(instance: string, id: string, text: string, files: string[]): unknown;
   requestContextPolicy?:RequestContextPolicyPort;
   requestContextRelay?:import("./request-context-relay.js").RequestContextRelayPort;
   requestDeliveryView?(deliveryId:string):{view:import("./request-context-view.js").RequestProvenanceView;body:string}|null;
@@ -150,6 +152,7 @@ export interface OutboundContext {
   requestWindowsConfig?(requester: string, name: string, patch: Record<string, unknown>): Promise<WindowsRequestView>;
   /** M-2297: the fleet's stop (lifecycle transition; a native pane closed, never detached). Throws when it cannot. */
   stopInstance(name: string): Promise<{ backgroundWorkEnded: boolean }>;
+  stopInstanceByPerson(name: string): Promise<{ backgroundWorkEnded: boolean }>;
   /** #3715: a ClassicBot room's account (backend_options.<cli>.credential_profile), written and relaunched as Settings does. */
   switchClassicRoomProfile?(name: string, backendOptions: unknown): Promise<
     { ok: true; channel: string; backend: string; profile: string | null; changed: boolean } | { ok: false; error: string; loginCommand?: string }>;
@@ -157,7 +160,7 @@ export interface OutboundContext {
   credentialProfileOf?(name: string, backend: string): string | null;
   /** M-3943: the account an agent signs in with — a profile name, "default", "invalid", or null when its backend has none. */
   credentialProfileLabel?(name: string, backend?: string): string | null;
-  restartSingleInstance(name: string, opts?: { freshStart?: boolean; explicit?: boolean; carry?: { backend: string; from: string | null; to: string | null; result?: CarryResult | null } }): Promise<void>;
+  restartSingleInstance(name: string, opts?: { freshStart?: boolean; explicit?: boolean; carry?: { backend: string; from: string | null; to: string | null; result?: CarryResult | null }; antigravitySwitch?: { from: string | null; to: string | null } }): Promise<void>;
   /** M-4314: an agent paused for a sign-in it no longer uses becomes an ordinary pause (its Needs you item clears). */
   liftSignInPauseAfterLoginChange?(name: string, opts?: { force?: boolean }): boolean;
   /** Phase 2b: an operator wake that respects the warm hard cap (FleetManager.explicitWake). */
@@ -723,7 +726,7 @@ const sendToInstance: Handler = async (ctx, rawArgs, respond, meta) => {
   // #1302: each topic follows its own instance's cross_instance_visibility (full / summary / hidden); the texts and
   // which kinds post where are in cross-instance-notice.ts. Delivery and the Mirror Topic below never read it.
   const requestKind = ipcMeta.request_kind;
-  const groupId = ctx.fleetConfig?.channel?.group_id;
+  const groupId = primaryChannel(ctx.fleetConfig)?.group_id;
   // User-facing labels (#1301, unique across the fleet per #1305 P2-1):
   // display_name first, else a long -t<digits> suffix shortened — lengthened
   // while the label stays unique. Used by topic posts and the Mirror Topic
@@ -1287,7 +1290,7 @@ const stopInstance: Handler = async (ctx, rawArgs, respond) => {
     // Windows pane — its CLI kept running unsupervised and kept a machine slot — and this then answered "stopped". The
     // lifecycle closes a native pane (kill confirmed → its positive exit → the slot released) and throws when that exit
     // is unconfirmed, which is answered as a failure below, never "stopped".
-    await ctx.stopInstance(v.data.name);
+    await ctx.stopInstanceByPerson(v.data.name);
     respond({ success: true, status: "stopped" });
   } catch (err) {
     respond(null, `Failed to stop '${v.data.name}': ${(err as Error).message}`);
@@ -1990,7 +1993,16 @@ export function applyInstanceConfigPatch(ctx: OutboundContext, name: string, pat
   // A switch that cannot take the conversation along starts fresh: the new store
   // has no conversation for this directory, so resuming can only spend the
   // resume startup budget waiting for something that is not there.
-  ctx.restartSingleInstance(name, carry ? { carry } : switchLosesConversation || backendSwitched ? { freshStart: true } : undefined).then(
+  const antigravitySwitch = profileSwitched && !backendSwitched && backendAfter === "antigravity"
+    ? { from: profileBefore, to: profileAfter }
+    : undefined;
+  ctx.restartSingleInstance(
+    name,
+    carry ? { carry }
+      : switchLosesConversation || backendSwitched ? { freshStart: true }
+      : antigravitySwitch ? { antigravitySwitch }
+      : undefined,
+  ).then(
     async () => {
       const carried = carry?.result?.carried === true;
       const handoverChars = carried ? 0 : await deliverProfileHandover(ctx, name, profileBefore, profileAfter, handover);
@@ -2554,6 +2566,7 @@ const deleteTeam: Handler = (ctx, rawArgs, respond) => {
   if (!ctx.fleetConfig?.teams?.[name]) { respond(null, `Team not found: ${name}`); return; }
   delete ctx.fleetConfig.teams[name];
   ctx.saveFleetConfig();
+  ctx.webSettings?.forgetTeamReplies(name);
   respond({ deleted: name });
 };
 
@@ -3004,7 +3017,7 @@ const hubRoom = (kind: "list"|"post"|"members"|"history"|"people"|"intro"): Hand
     const value=parsed.data as {room:string;text:string;receipt_id?:string;files?:string[]};
     const result=await ctx.hubRoomPost?.(caller, {room:value.room,text:value.text,operationId:meta.operationId,...(value.files?.length?{files:value.files}:{}),
       ...(value.receipt_id ? {receiptId:value.receipt_id} : {})}) ?? {ok:false as const,code:"unavailable"};
-    const reasons:Record<string,string>={uncertain:"Not confirmed: this message may already have arrived; do not resend as a fresh call.",stale:"The sending agent or its sharing changed; check hub_room_list before trying again.",invalid:"Check the room, message and files; files are supported only in a compatible one-to-one chat.",conflict:"This operation or duplicate message was already used; check the chat before sending anything else.",unavailable:"No compatible connected Hub is available for this agent.",denied:"This agent is not allowed to post in that chat.",revoked:"The person's permission to ask this agent is no longer current.","not-found":"Use a current chat ID from hub_room_list."};
+    const reasons:Record<string,string>={uncertain:"Not confirmed: this message may already have arrived; do not resend as a fresh call.",stale:"The sending agent or its sharing changed; check hub_room_list before trying again.",invalid:"Check the room, message and files.",conflict:"This operation or duplicate message was already used; check the chat before sending anything else.",unavailable:"No compatible connected Hub is available for this agent.",denied:"This agent is not allowed to post in that chat.",revoked:"The person's permission to ask this agent is no longer current.","not-found":"Use a current chat ID from hub_room_list."};
     respond(!result.ok&&!("message" in result)?{...result,message:reasons[result.code]??"This Hub refused the message; check hub_room_list before trying again."}:result);
   } else if(kind === "history") {const {room,...options}=parsed.data as {room:string}&import("./hub/room-history-model.js").RoomHistoryOptions;const result=await ctx.hubRoomHistory?.(caller,room,options)??{ok:false as const,code:"unavailable" as const};
     // M-4354: the agent reads the note in today's words; the wire keeps ROOM_HISTORY_NOTE so Hubs and Fleets of either version still agree.
@@ -3024,6 +3037,16 @@ export const outboundHandlers = new Map<string, Handler>([
   ["hub_room_members", hubRoom("members")],
   ["hub_people_search", hubRoom("people")],
   ["delivery_status", deliveryStatus],
+  ["send_to_assistant", (ctx, args, respond, meta) => {
+    const input = SendToAssistantArgs.safeParse(args);
+    if (!input.success || (!input.data.text?.trim() && !input.data.files?.length)) return respond({ status: "invalid" });
+    if (!ctx.sendToAssistant || (meta.callerCurrent && !meta.callerCurrent()) ||
+        (meta.sourceDaemonBootId && ctx.getDaemonBootId?.(meta.instanceName) !== meta.sourceDaemonBootId))
+      return respond({ status: "unavailable" });
+    try {
+      respond(ctx.sendToAssistant(meta.instanceName, meta.operationId ?? randomUUID(), input.data.text ?? "", input.data.files ?? []));
+    } catch { respond({ status: "refused" }); }
+  }],
   ["send_to_instance", sendToInstance],
   ["broadcast", broadcast],
   ["list_instances", listInstances],
@@ -3059,6 +3082,15 @@ export const outboundHandlers = new Map<string, Handler>([
   ["get_cache_report", getCacheReport],
   ["get_usage_report", getUsageReport],
   ["get_web_settings", getWebSettings],
+  ["quick_replies", (ctx, args, respond, meta) => {
+    const v = validateArgs(QuickRepliesArgs, args, "quick_replies");
+    if (!v.ok) return respond(null, v.error);
+    if (!ctx.webSettings) return respond(null, "quick_replies: unavailable");
+    const admission = meta.requestContextAdmission ?? ctx.requestContextCallAdmission;
+    if (ctx.requestContextPolicy && !admission) return respond(null, "quick_replies: unknown_person");
+    try { respond(ctx.webSettings.quickReplies(meta.instanceName, v.data, admission)); }
+    catch { respond(null, "quick_replies: unavailable"); }
+  }],
   ["set_web_settings", setWebSettings],
   ["list_models", listModels],
   ["get_instance_logs", getInstanceLogs],

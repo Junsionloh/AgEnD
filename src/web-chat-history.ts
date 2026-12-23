@@ -34,6 +34,7 @@ import { WEB_REACTIONS_MAX, webReactionsOf } from "./web-reactions.js";
 import { join } from "node:path";
 import { KEPT_FILE, type ArchivedLine, type WebChatArchive } from "./web-chat-archive.js";
 import { webCompactionOf, type WebCompaction } from "./compaction-divider.js";
+import { UPLOAD_LIMITS } from "./web-upload.js";
 
 /** A file shown with a message: an id the dashboard can fetch, never a path. */
 export interface WebChatAttachment { id: string; kind: "photo" | "document"; name: string; size: number; mime: string; width?: number; height?: number }
@@ -264,7 +265,7 @@ export interface WebChatMessage {
 
 /** M-4350 PR 2: what a sub-topic status line carries for the page. Only the server's own lines; validated on the way in. */
 export interface WebChatSubTopic {
-  kind: "started" | "closed" | "archived_idle" | "reopened" | "proposal";
+  kind: "started" | "closed" | "archived_idle" | "reopened" | "proposal" | "idle_reminder";
   title: string;
   child?: string;
   /** "closed": the conclusion was written (false: the turn didn't finish). */
@@ -273,8 +274,10 @@ export interface WebChatSubTopic {
   proposal?: string;
   /** "closed": its worktree, when it holds uncommitted changes. */
   path?: string;
+  /** "idle_reminder": the idle stretch it was for (ISO time); its buttons show only while it is the child's current one. */
+  stretch?: string;
 }
-const SUB_TOPIC_KINDS: ReadonlySet<string> = new Set(["started", "closed", "archived_idle", "reopened", "proposal"]);
+const SUB_TOPIC_KINDS: ReadonlySet<string> = new Set(["started", "closed", "archived_idle", "reopened", "proposal", "idle_reminder"]);
 export function webChatSubTopic(v: unknown): WebChatSubTopic | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
   const r = v as Record<string, unknown>;
@@ -283,10 +286,11 @@ export function webChatSubTopic(v: unknown): WebChatSubTopic | undefined {
   const child = name(r.child), proposal = name(r.proposal);
   // eslint-disable-next-line no-control-regex
   const path = typeof r.path === "string" && r.path.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(r.path) ? r.path : undefined;
+  const stretch = typeof r.stretch === "string" && /^\d{4}-\d\d-\d\dT[\d:.]{8,15}Z$/.test(r.stretch) ? r.stretch : undefined;
   return {
     kind: r.kind as WebChatSubTopic["kind"], title: r.title.slice(0, 200),
     ...(child ? { child } : {}), ...(typeof r.concluded === "boolean" ? { concluded: r.concluded } : {}), ...(proposal ? { proposal } : {}),
-    ...(path ? { path } : {}),
+    ...(path ? { path } : {}), ...(stretch ? { stretch } : {}),
   };
 }
 
@@ -391,10 +395,19 @@ function webChatClick(raw: unknown): WebChatClick | undefined {
   return { label: c.label.slice(0, CLICK_LABEL_MAX), ...(typeof c.of === "string" && /^[0-9a-f]{32}$/.test(c.of) ? { of: c.of } : {}) };
 }
 
+/**
+ * M-5346: what one message takes of its chat's bound (perInstanceChars). Its files count too, by name plus this much for
+ * the rest of their row (id, path, type). Uncounted, some 200 messages of 100 files grew the chat's file past what the
+ * store reads back (WEB_CHAT_FILE_MAX_BYTES), and a restart skipped the whole chat.
+ */
+export const WEB_CHAT_FILE_WEIGHT = 200;
+const weightOf = (m: Pick<WebChatMessage, "text" | "attachments">): number =>
+  (m.attachments ?? []).reduce((sum, a) => sum + WEB_CHAT_FILE_WEIGHT + a.name.length, m.text.length);
+
 export interface WebChatHistoryOptions {
   /** Messages kept per instance. */
   perInstance?: number;
-  /** Bytes of text kept per instance (UTF-16 length × 2 is close enough for a bound). */
+  /** Text kept per instance, in characters; a file counts as its name and WEB_CHAT_FILE_WEIGHT more (weightOf). */
   perInstanceChars?: number;
   /** Most messages one SSE reconnect is sent. */
   replayMax?: number;
@@ -515,22 +528,24 @@ export class WebChatHistory {
   private readonly answerWaiters = new Set<(entry: WebChatMessage) => void>();
 
   /** One-shot notification only. Never retain a request past its deadline or pass reply data to a waiter. */
-  waitForAnswer(instance: string, after: { boot: string; id: number } | undefined, ms: number, signal?: AbortSignal): Promise<void> {
+  waitForAnswer(instance: string, after: { boot: string; id: number } | undefined, ms: number, signal?: AbortSignal): Promise<"reply" | "timeout" | "busy" | "aborted"> {
     // Under pressure degrade to the ordinary non-blocking read.
-    if (signal?.aborted || this.answerWaiters.size >= 32) return Promise.resolve();
+    if (signal?.aborted) return Promise.resolve("aborted");
+    if (this.answerWaiters.size >= 32) return Promise.resolve("busy");
     return new Promise(resolve => {
-      const finish = () => {
+      const abort = () => finish("aborted");
+      const finish = (outcome: "reply" | "timeout" | "aborted") => {
         clearTimeout(timer);
         this.answerWaiters.delete(wake);
-        signal?.removeEventListener("abort", finish);
-        resolve();
+        signal?.removeEventListener("abort", abort);
+        resolve(outcome);
       };
       const wake = (entry: WebChatMessage) => {
-        if (entry.instance === instance && (after?.boot !== entry.boot || this.at(entry) > after.id)) finish();
+        if (entry.instance === instance && (after?.boot !== entry.boot || this.at(entry) > after.id)) finish("reply");
       };
-      const timer = setTimeout(finish, ms);
+      const timer = setTimeout(() => finish("timeout"), ms);
       this.answerWaiters.add(wake);
-      signal?.addEventListener("abort", finish, { once: true });
+      signal?.addEventListener("abort", abort, { once: true });
     });
   }
 
@@ -641,6 +656,14 @@ export class WebChatHistory {
    * messages it restored. Only for an instance with nothing recorded yet in this process.
    */
   restore(instance: string, rows: unknown[] | null): number {
+    const steps = this.restoreSteps(instance, rows);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  /** Boot can give timers a turn between files. Publish only a complete history. */
+  *restoreSteps(instance: string, rows: unknown[] | null): Generator<void, number> {
     if (!Array.isArray(rows) || this.byInstance.has(instance)) return 0;
     const seen = new Set<string>();
     const out: Array<{ message: WebChatMessage; files: RestoredFile[]; posts: WebChatPost[]; retiredNativeIds: string[] }> = [];
@@ -652,17 +675,19 @@ export class WebChatHistory {
       seen.add(key);
       out.push(r);
     }
-    // The newest within the bounds, in their order.
+    // The newest within the bounds, in their order. Text only: what the files take beyond it leaves with the next message,
+    // into the archive. Dropped here, it would be gone (a chat kept before M-5346 may hold more files than the bound).
     let chars = 0, from = out.length;
     while (from > 0 && out.length - from < this.perInstance && chars + out[from - 1]!.message.text.length <= this.perInstanceChars) chars += out[--from]!.message.text.length;
-    const kept = out.slice(from).map((r) => {
-      const message = this.restoreFiles(r, instance);
+    const kept: WebChatMessage[] = [];
+    for (const r of out.slice(from)) {
+      const message = yield* this.restoreFiles(r, instance);
       if (r.posts.length) this.posts.set(message, r.posts);
       if (r.retiredNativeIds.length) this.retiredNativeIds.set(message, r.retiredNativeIds);
-      return message;
-    });
+      kept.push(message);
+    }
     if (!kept.length) return 0;
-    this.byInstance.set(instance, { messages: kept, chars });
+    this.byInstance.set(instance, { messages: kept, chars: kept.reduce((sum, m) => sum + weightOf(m), 0) });
     for (const m of kept) {
       const first = this.restoredBoots.get(m.boot);
       if (first === undefined || m.ts < first) this.restoredBoots.set(m.boot, m.ts);
@@ -671,10 +696,10 @@ export class WebChatHistory {
   }
 
   /** #1565: a restored row's files served again (only the rows kept: an older one's file is never registered). */
-  private restoreFiles(r: { message: WebChatMessage; files: RestoredFile[] }, instance: string): WebChatMessage {
+  private *restoreFiles(r: { message: WebChatMessage; files: RestoredFile[] }, instance: string): Generator<void, WebChatMessage> {
     if (!r.files.length) return r.message;
     const seen = new Set<string>();
-    r.message.attachments = r.files.map((f) => {
+    const restore = (f: RestoredFile): WebChatAttachment | WebChatGoneAttachment => {
       const gone: WebChatGoneAttachment = { gone: true, kind: f.kind, name: f.name, size: f.size, mime: f.mime };
       // One id, one file: a second row naming an id again is shown as unavailable rather than served twice.
       if (!f.id || !f.path || !this.files || seen.has(f.id)) return gone;
@@ -682,7 +707,12 @@ export class WebChatHistory {
       if (!served || served.id !== f.id) return gone;
       seen.add(f.id);
       return { id: served.id, kind: served.kind, name: f.name, size: served.size, mime: served.mime, ...drawnSize(served) };
-    });
+    };
+    r.message.attachments = [];
+    for (const file of r.files) {
+      r.message.attachments.push(restore(file));
+      yield;
+    }
     return r.message;
   }
 
@@ -759,7 +789,7 @@ export class WebChatHistory {
       sender: String(msg.sender),
       text: msg.retryOwner ? String(msg.text ?? "").slice(0, WEB_CHAT_RETRY_TEXT_MAX) : String(msg.text ?? "").slice(0, WEB_CHAT_TEXT_MAX),
       ts: String(msg.ts),
-      ...(msg.attachments && msg.attachments.length ? { attachments: msg.attachments.slice(0, 20).map(a => ({ id: a.id, kind: a.kind, name: a.name, size: a.size, mime: a.mime, ...drawnSize(a) })) } : {}),
+      ...(msg.attachments && msg.attachments.length ? { attachments: msg.attachments.slice(0, UPLOAD_LIMITS.maxFiles).map(a => ({ id: a.id, kind: a.kind, name: a.name, size: a.size, mime: a.mime, ...drawnSize(a) })) } : {}),
       ...(typeof msg.messageId === "string" && msg.messageId ? { messageId: msg.messageId.slice(0, 64) } : {}),
     };
     // AGEND-181: a web person's message is anchored by the id the agent was given for it; any row by the `anchor` given.
@@ -822,11 +852,11 @@ export class WebChatHistory {
       while (at > 0 && slot.messages[at - 1]!.boot === this.boot && sortsAfter(slot.messages[at - 1]!, entry)) at--;
       slot.messages.splice(at, 0, entry);
     } else slot.messages.push(entry);
-    slot.chars += entry.text.length;
+    slot.chars += weightOf(entry);
     const evicted: WebChatMessage[] = [];
     while (slot.messages.length > 1 && (slot.messages.length > this.perInstance || slot.chars > this.perInstanceChars)) {
       const old = slot.messages.shift()!;
-      slot.chars -= old.text.length;
+      slot.chars -= weightOf(old);
       evicted.push(old);
     }
     // M-3272: archived, not dropped (before its files go: M-3281, the line keeps them — kept by the archive now).
@@ -995,7 +1025,7 @@ export class WebChatHistory {
     if (!changed) return false;
     if (removed.size) {
       slot.messages = slot.messages.filter(m => !removed.has(m));
-      slot.chars = slot.messages.reduce((chars,m) => chars+m.text.length,0);
+      slot.chars = slot.messages.reduce((chars,m) => chars+weightOf(m),0);
       this.dropFiles(instance,[...removed]);
     }
     this.persist(instance);
@@ -1259,7 +1289,7 @@ export class WebChatHistory {
     const role = line.role, text = line.text, sender = line.sender, ts = line.ts;
     if (!k || typeof role !== "string" || !ROLES.has(role) || typeof text !== "string" || typeof sender !== "string" || typeof ts !== "string") return null;
     const { key: _key, attachments: files, compaction: rawCompaction, before: rawBefore, ...rest } = line;
-    const attachments = Array.isArray(files) ? files.slice(0, 20).flatMap(f => this.archivedFile(f, instance)) : [];
+    const attachments = Array.isArray(files) ? files.slice(0, UPLOAD_LIMITS.maxFiles).flatMap(f => this.archivedFile(f, instance)) : [];
     const compaction = role === "status" ? webCompactionOf(rawCompaction) : null;   // M-4428 PR3: as a kept row's
     const before = compaction && lineBefore(rawBefore, Number(k[2])) ? { before: rawBefore as number } : {};
     return { ...(rest as object), ...(attachments.length ? { attachments } : {}), ...(compaction ? { compaction } : {}), ...before, boot: k[1]!, id: Number(k[2]), instance, role: role as WebChatRole, sender, text: text.slice(0, WEB_CHAT_TEXT_MAX), ts, archived: true } as WebChatMessage;
@@ -1462,7 +1492,7 @@ function restoredRow(raw: unknown, instance: string, thisBoot: string): { messag
   if (role === "user" && isWebSteerState(r.steer)) message.steer = r.steer;
   const reactions = webReactionsOf(r.reactions);
   if (reactions) message.reactions = reactions;
-  const files = !Array.isArray(r.attachments) ? [] : r.attachments.slice(0, 20).flatMap((a): RestoredFile[] => {
+  const files = !Array.isArray(r.attachments) ? [] : r.attachments.slice(0, UPLOAD_LIMITS.maxFiles).flatMap((a): RestoredFile[] => {
     if (!a || typeof a !== "object" || Array.isArray(a)) return [];
     const f = a as Record<string, unknown>;
     if (typeof f.name !== "string") return [];

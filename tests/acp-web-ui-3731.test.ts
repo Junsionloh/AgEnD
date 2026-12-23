@@ -222,7 +222,7 @@ describe("a permission request", () => {
       calls = [];
       const pg = await mountOnly(card(pendingStep()));
       (pg.root.querySelectorAll(".perm-actions button").find((b: any) => text(b) === label) as any).click(); await settle(6);
-      expect(calls).toEqual([{ method: "POST", url: "/ui/permission", body: { instance: "web dev", request_id: "req-1", decision } }]);
+      expect(calls).toEqual([{ method: "POST", url: "/ui/permission", body: { instance: "web dev", step_id: "req-1", decision } }]);
       // Sent: the buttons stay off until the step itself says it was answered.
       expect(Object.values(buttons(pg))).toEqual([false, false, false]);
       expect(text(pg.root.querySelector(".perm-sending"))).toBe("Answer sent…");
@@ -289,7 +289,7 @@ describe("a permission request in the rows both pages share (log-row.js)", () =>
     const pg = await mountOnly(h(R.LogRow, { x: pendingStep(), instance: "agy", chat: true, compact: true }));
     expect(pg.root.querySelector(".log-item.compact.k-permission")).not.toBeNull();
     (pg.root.querySelector(".perm-allow") as any).click(); await settle(6);
-    expect(calls).toEqual([{ method: "POST", url: "/ui/permission", body: { instance: "agy", request_id: "req-1", decision: "allow" } }]);
+    expect(calls).toEqual([{ method: "POST", url: "/ui/permission", body: { instance: "agy", step_id: "req-1", decision: "allow" } }]);
   });
   it("the chat's live block opens by itself while a request waits for a person, and a finished one stays shut", async () => {
     const group = (over: Record<string, unknown>, items: unknown[]) => ({ key: "act:1:0", turn: "1", n: 0, level: "id", rowKey: null, items, trailing: [], ts: 1, from: 1, to: 2, ended: false, turnEnded: false, busy: true, ...over });
@@ -364,7 +364,7 @@ describe("the Log tab of an ACP agent", () => {
     expect(text(permission.querySelector(".log-head"))).toContain("Permission");
     expect(text(permission.querySelector(".perm-what"))).toBe("Wants to use run_command rm -rf build");
     (permission.querySelector(".perm-allow") as any).click(); await settle(6);
-    expect(calls.filter(c => c.url === "/ui/permission")).toEqual([{ method: "POST", url: "/ui/permission", body: { instance: "agy", request_id: "req-1", decision: "allow" } }]);
+    expect(calls.filter(c => c.url === "/ui/permission")).toEqual([{ method: "POST", url: "/ui/permission", body: { instance: "agy", step_id: "req-1", decision: "allow" } }]);
     // The server answers the step (a tick, then the same step done): the outcome replaces the buttons' wait.
     stepAnswers = [ON({ steps: [pendingStep({ status: "done", note: "Allow once" })] })];
     await tick();

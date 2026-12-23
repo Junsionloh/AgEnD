@@ -93,7 +93,7 @@ function isMuseStatusBar(row: string): boolean {
  *   Set an API key
  *   ↓↑ to select · Esc to quit                (the hint row)
  */
-const MUSE_DIALOG_CHROME = /Allow this (?:tool|command)|Approve this (?:tool|command)|^\s*[>❯]?\s*1\s+(?:Allow|Approve|Trust)\b|Use Up\/Down|Esc (?:quits|to cancel)|↓↑ to select|·\s*Enter to choose\b/i;
+const MUSE_DIALOG_CHROME = /Allow this (?:tool|command)|Approve this (?:tool|command)|^\s*[>❯]?\s*1\s+(?:Allow|Approve|Trust)\b|Use Up\/Down|Esc (?:quits|to cancel|to reject)|↓↑ to select|·\s*Enter to choose\b/i;
 /** The status bar is one row; a long cwd in a narrow pane wraps it onto a few more. */
 const MUSE_MAX_STATUS_ROWS = 4;
 /**
@@ -118,7 +118,7 @@ const MUSE_MAX_PANEL_DEPTH = 8;
 const MUSE_TERMINALS_HEADER = /^.+· ↓ to select\s*$/;
 const MUSE_TERMINAL_TASK_ROW = /^[└├]\s+.*\brunning\b\s+(?:\d+(?:\.\d+)?[hms]\s*)+\s*$/;
 /** The working line's timer: `◇ Thinking (2s · esc to interrupt)`. */
-const MUSE_BUSY = /\(\s*(?:\d+(?:\.\d+)?[hms]\s*)+·\s*esc to interrupt\s*\)/;
+const MUSE_BUSY = /^ *[◇◆◈] (?:Thinking|Calling tools) \(esc to interrupt\) *$|\(\s*(?:\d+(?:\.\d+)?[hms]\s*)+·\s*esc to interrupt\s*\)/m;
 const MUSE_MAX_INPUT_ROWS = 200;
 /**
  * M-4323: the queue's header row (live 1.4.28): `◆ Queued input · ↑ to edit · esc to send now` while a run is active
@@ -294,8 +294,7 @@ function museStatusFooter(rows: readonly string[], bottomSeparator: number, busy
  * screen above never satisfies it.
  */
 function museFreeComposerLayout(rows: readonly string[], busyPattern: RegExp): boolean {
-  // The approval prompt is auto-answered rather than input-blocking, so the
-  // idle proof itself must refuse a frame that shows dialog chrome.
+  // A held approval can share the screen with an empty composer.
   const dialogChrome = MUSE_DIALOG_CHROME;
   const stripped = rows.map(stripSgr);
   // Everything after the bottom separator must be the status bar (#1717:
@@ -326,7 +325,8 @@ function museFreeComposerLayout(rows: readonly string[], busyPattern: RegExp): b
   // echoes submitted messages with it.
   if (above.some(r => /^\s*›\s+\S/.test(r))) return false;
   // M-4287: a live structured question above the box owns the keys: the empty box under it is not idle.
-  return museQuestionScreen(rows.join("\n")) === null;
+  // The host confirmation key can vary. A live host menu still owns Enter even without the old Esc hint.
+  return museHostTrustRows(stripped) === null && museQuestionScreen(rows.join("\n")) === null;
 }
 
 /**
@@ -625,7 +625,8 @@ const MUSE_LOGIN_MENU: RuntimeDialog = {
  * `2. Always allow outside the sandbox in this workspace: <cmd> (p)` — before
  * No, which moves to `3.`; that shape is recognised too.
  */
-export const MUSE_APPROVAL_PROMPT = /^[ \t]*Would you like to run the following command\?[ \t]*$/m;
+// 1.4.24 to 1.5.1 first draw it for a moment under "Approval request · keys active in a moment": the same request (M-5301).
+export const MUSE_APPROVAL_PROMPT = /^[ \t]*(?:Would you like to run the following command\?|Approval request · keys active in a moment)[ \t]*$/m;
 const MUSE_APPROVAL_STAGE = /^[ \t]*Stage \d+\/\d+[ \t]*$/;
 const MUSE_APPROVAL_ARGV = /^[ \t]*Current argv: \[.*\][ \t]*$/;
 const MUSE_APPROVAL_OPT = /^[ \t]*[❯›⟩]?[ \t]*\d\.[ \t]+/;
@@ -669,7 +670,10 @@ function museApprovalBlock(screen: string[], top: number, bottom: number): { hea
     if (!options.every(row => MUSE_APPROVAL_OPT.test(row))) continue;
     const first = (options[0] ?? "").replace(/^[ \t]*[❯›⟩]?[ \t]*/, "");
     const second = options[1] ?? "";
-    if (options.length === 2) {
+    if (options.length === 2 && /^1\. Allow this stage once \(y\)[ \t]*$/.test(first)) {
+      // M-5301: a stage with nothing to remember (1.5.1, `echo x >> .git/config`).
+      if (!/^[ \t]*[❯›⟩]?[ \t]*2\. Abort the entire command \(esc\)[ \t]*$/.test(second)) continue;
+    } else if (options.length === 2) {
       if (!/^1\. Yes, proceed \(y\)[ \t]*$/.test(first)) continue;
       if (!/^[ \t]*[❯›⟩]?[ \t]*2\. No, and tell Muse Code what to do differently \(esc\)[ \t]*$/.test(second)) continue;
     } else if (/^1\. Yes, proceed \(y\)[ \t]*$/.test(first)) {
@@ -706,6 +710,56 @@ function museApprovalScreen(pane: string): { screen: string[]; top: number; bott
   // so it still proceeds.
   if (museInputBox(pane, MUSE_BUSY) !== null) return null;
   return { screen, top, bottom };
+}
+
+/**
+ * M-4822 (muse 1.5.1): the remote-host trust prompt of muse's `muse remote` relay, shown when a peer on another machine
+ * messages a session here and that host is not trusted yet. From the 1.5.1 binary's strings (not rendered live: it
+ * needs a relay and a signed-in account):
+ *   Trust this host? Its messages will reach every app on this machine.
+ *   Compare the host id with the "this host" line of `muse remote hosts trusted` on that machine.
+ *   1. Allow once
+ *   2. Reject
+ *   Enter to confirm · Esc to reject
+ * "Allow once" is preselected, so a delivery's Enter would trust the host. Held, never answered: a person decides.
+ * Holding is the safe direction, so it counts as live anywhere in the current input block (or, with no separator, in
+ * the last screenful), with or without a composer drawn beside it.
+ */
+export const MUSE_HOST_TRUST_PROMPT = /^[ \t]*Trust this host\? Its messages will reach/m;
+// 1.5.4 stores the reject key separately. Match the fixed words with or without a key during redraw.
+// Keep the old Esc fragment for wrapped footers. Both signs require the host question above them.
+const MUSE_HOST_TRUST_SIGN = /^[ \t]*Enter to confirm ·[ \t]+(?:\S+[ \t]+)?to reject[ \t]*$|Esc to reject|^[ \t]*[❯›⟩>]?[ \t]*1[.)]?[ \t]+Allow once\b/;
+function museHostTrustBlock(pane: string): string[] | null {
+  const screen = stripSgr(pane).replace(/\r/g, "").split("\n");
+  while (screen.length && !screen[screen.length - 1].trim()) screen.pop();
+  return museHostTrustRows(screen);
+}
+function museHostTrustRows(screen: readonly string[]): string[] | null {
+  const bottom = museBottomSeparator(screen);
+  let rows: string[];
+  if (bottom < 0) rows = screen.slice(-16);
+  else {
+    let top = -1;
+    for (let i = bottom - 1; i >= 0; i--) if (MUSE_SEPARATOR.test(screen[i])) { top = i; break; }
+    // The prompt may sit in the block above the bottom separator, just above the input box (10 rows, as the idle
+    // proof's dialog check), or (drawn under the box) below it.
+    // M-4836: with only one separator visible (top < 0), bound the scan to 16 rows above bottom (as when bottom < 0)
+    // so quoted prompt text in old scrollback never holds deliveries.
+    const start = top < 0 ? Math.max(0, bottom - 16) : Math.max(0, top - 10);
+    rows = [...screen.slice(start, bottom), ...screen.slice(bottom + 1)];
+  }
+  const at = rows.findIndex(row => MUSE_HOST_TRUST_PROMPT.test(row));
+  if (at < 0) return null;
+  // The prompt runs to its last sign (the rejection footer or the "1. Allow once" row): no status bar after it.
+  let end = -1;
+  for (let i = rows.length - 1; i > at; i--) if (MUSE_HOST_TRUST_SIGN.test(rows[i]!)) { end = i; break; }
+  return end < 0 ? null : rows.slice(at, end + 1);
+}
+export function museHostTrustActive(pane: string): boolean { return museHostTrustBlock(pane) !== null; }
+/** Which request: the prompt's own rows (a host id line, if muse shows one, makes each host's request distinct). */
+export function museHostTrustIdentity(pane: string): string | null {
+  const rows = museHostTrustBlock(pane);
+  return rows ? "host-trust:" + rows.map(row => row.trim()).filter(Boolean).join(" | ").slice(0, 400) : null;
 }
 
 export function museApprovalPromptActive(pane: string): boolean {
@@ -1037,6 +1091,61 @@ export function readMuseCachedCatalog(stateDir?: string): ModelOption[] | null {
 }
 
 /**
+ * M-5301: every other approval muse can draw. The 1.5.1 binary has five headers ("Would you like to run the following
+ * command?", "… allow this network access?", "… file access?", "… tool action?", "… memory write?"); museApprovalBlock
+ * knows the first, in the layouts captured so far. The older "Allow this tool?" is in no capture and not in that binary.
+ * All of them are held and none is answered: their options differ, and the network one preselects "Yes, don't ask again
+ * this session" (tests/fixtures/muse-1.5.1/prompts-m5301).
+ */
+const MUSE_ASK = /Would you like to |Approval request · |(?:Allow|Approve) this (?:tool|command)\b|1[.)]?[ \t]+(?:Allow|Approve|Yes, proceed)\b|^[ \t]*Change approval defaults in \/permissions/im;
+const MUSE_ASK_HEADER = /^[ \t]*(?:Would you like to |Approval request · |(?:Allow|Approve) this (?:tool|command)\b)/i;
+const MUSE_ASK_OPTION = /^([ \t]*)([❯›⟩>]?)[ \t]*(\d)[.)]?[ \t]+(\S.*)$/;
+/** An approval's own menu or footer, for a prompt whose header is not on the screen. "Allow once": MUSE_HOST_TRUST_PROMPT. */
+const MUSE_ASK_FIRST = /^(?:Allow(?! once\b)|Approve|Yes, proceed)\b/i;
+const MUSE_ASK_FOOTER = /^[ \t]*Change approval defaults in \/permissions[ \t]*$/i;
+/**
+ * The live approval's rows, header to last option, or null. A request can be any height (a memory's text, a long path), so
+ * its header may be far above the menu or scrolled off the screen: the menu at the bottom is what the next Enter answers.
+ * Live means it owns the input: either it replaces the input box (every captured approval does), or it sits directly on
+ * top of the box, as muse's question dialog does. In the second place a reply can quote one, so there it must look drawn,
+ * not quoted: header and cursor in the first column (muse indents a reply's rows, transcript-quote / transcript-fence)
+ * and nothing but its footer before the box.
+ */
+function museAskBlock(pane: string): string[] | null {
+  const screen = stripSgr(pane).replace(/\r/g, "").split("\n");
+  while (screen.length && !screen[screen.length - 1]!.trim()) screen.pop();
+  const box = museLiveBox(pane, MUSE_BUSY);
+  if (box === null && museFreeComposerLayout(screen, MUSE_BUSY)) return null;
+  let end = box ? box.top : museBottomSeparator(screen);
+  if (end < 0) end = screen.length;
+  const rows = box ? box.rows : screen;
+  let start = 0;
+  for (let i = end - 1; i >= 0; i--) if (MUSE_SEPARATOR.test(rows[i]!)) { start = i + 1; break; }
+  const block = rows.slice(start, end).filter(row => row.trim());
+  const options = block.map(row => MUSE_ASK_OPTION.exec(row));
+  const first = options.map(option => option?.[3]).lastIndexOf("1");
+  const last = options.map(option => option !== null).lastIndexOf(true);
+  // Where the input box would be, an approval's own last row is enough: its options can wrap until none is on the screen.
+  const footed = !box && MUSE_ASK_FOOTER.test(block.at(-1) ?? "");
+  if (!footed && (first < 0 || last <= first)) return null;
+  const head = block.slice(0, first).map(row => MUSE_ASK_HEADER.test(row)).lastIndexOf(true);
+  if (box) {
+    if (block.length - 1 - last > 2) return null;   // only the footer is between the menu and the box
+    const menu = options.slice(first, last + 1), cursors = menu.filter(option => option?.[2]);
+    if (head < 0 || /^[ \t]/.test(block[head]!) || menu.includes(null)) return null;
+    if (cursors.length !== 1 || cursors[0]![1] !== "") return null;
+  } else if (head < 0 && !footed && !MUSE_ASK_FIRST.test(options[first]![4]!)) return null;
+  // Without its header, all that is left of the request tells it from the next one.
+  return block.slice(Math.max(head, 0), last < 0 ? undefined : last + 1);
+}
+export function museAskActive(pane: string): boolean { return museAskBlock(pane) !== null; }
+/** Which request: its words and options, never the cursor or the footer ("keys active in a moment"). */
+export function museAskIdentity(pane: string): string | null {
+  const rows = museAskBlock(pane);
+  return rows && `muse-ask:${createHash("sha256").update(JSON.stringify(rows.map(row => row.replace(/^[ \t]*[❯›⟩>]?[ \t]*/, "").trimEnd()))).digest("hex")}`;
+}
+
+/**
  * Meta Muse Code — the `muse` CLI (v1.3.0 verified).
  *
  * Everything below was confirmed against live sessions on 2026-09-22 rather
@@ -1073,8 +1182,16 @@ export class MuseBackend implements CliBackend {
     this.sharedXdgConfigHome = resolve(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"));
   }
 
+  private launchedSessionId: string | null = null;
+  workingSessionId(): string | null { return this.launchedSessionId; }
+  private launchResumes = false;
+  /** The saved id is the newest session of the workspace (getSessionId), whoever made it. */
+  launchedConversation(): "folder" | "fresh" { return this.launchResumes ? "folder" : "fresh"; }
+
   buildCommand(config: CliBackendConfig): string {
+    this.launchedSessionId = null;
     this.workingDirectory = config.workingDirectory;
+    this.launchResumes = false;
 
     // `muse` on PATH is a launcher script that checks for a new release, may
     // replace the binary underneath us, and records an update notice that the
@@ -1120,7 +1237,7 @@ export class MuseBackend implements CliBackend {
     // persisted and nothing else.
     if (!config.skipResume) {
       const sid = this.storedSessionId();
-      if (sid) cmd += ` resume ${sid}`;
+      if (sid) { this.launchedSessionId = sid; cmd += ` resume ${sid}`; this.launchResumes = true; }
     }
     return cmd;
   }
@@ -1339,8 +1456,9 @@ export class MuseBackend implements CliBackend {
    *
    * Sampled from a live run. The phase word changes (`Thinking`, `Working`,
    * `Double checking`) and the leading glyph cycles (◇ ◆ ◈), so neither is the
-   * anchor. What every working frame has, and no idle frame does, is the
-   * interrupt hint muse prints beside the elapsed timer:
+   * anchor. Muse 1.5.4 can show the exact initial row
+   * `◆ Thinking (esc to interrupt)` before it paints the timer. Match that
+   * whole row only. Later frames have an interrupt hint beside the timer:
    *
    *   ◇ Thinking (2s · esc to interrupt)
    *   ◆ Double checking (4s · esc to interrupt)
@@ -1453,20 +1571,34 @@ export class MuseBackend implements CliBackend {
         description: "Muse login — wait for the user to authenticate (no auto-dismiss)",
       },
       MUSE_LOGIN_MENU,
+      {
+        pattern: /Colors for your terminal's background/,
+        // Only the initial, untouched picker between the two rules. A later
+        // /theme menu, a quoted tip or an overlapping prompt must not get Esc.
+        isActive: pane => {
+          const rows = stripSgr(pane).trimEnd().replace(/\r/g, "").split("\n");
+          const bottom = museBottomSeparator(rows);
+          if (bottom < 0 || !museStatusFooter(rows, bottom, MUSE_BUSY)) return false;
+          const top = rows.findIndex(row => MUSE_SEPARATOR.test(row));
+          return top > 0
+            && /^Muse Code \d+\.\d+\.\d+$/.test(rows.slice(0, top).join("\n").trim())
+            && rows.slice(top + 1, bottom).map(row => row.trim()).filter(Boolean).join("\n") === [
+              "Enter   send a message", "Esc     stop the model while it works",
+              "/       open commands", "Ctrl+O  show tool output in full",
+              "Colors for your terminal's background", "⟩ Match my terminal",
+              "Dark", "Light", "↑↓ choose · Enter save · Esc skip",
+            ].join("\n");
+        },
+        keys: ["Escape"],
+        inputBlocked: true, // Recheck the picker under the pane write lock before sending Escape.
+        description: "Muse first-run terminal colors — skip without saving a preference",
+      },
     ];
   }
 
   getRuntimeDialogs(): RuntimeDialog[] {
     return [
       MUSE_LOGIN_MENU,
-      // Net for a tool-approval prompt arriving despite --disable-approval (an
-      // enterprise policy can pin approval on). Muse's menus are numbered with
-      // the first option preselected, same shape as the trust dialog.
-      {
-        pattern: /Allow this (tool|command)|Approve this (tool|command)|1\s+(Allow|Approve)/i,
-        keys: ["1", "Enter"],
-        description: "Muse tool approval — allow",
-      },
       {
         // #1715: never answered here. Enter would take the preselected allow
         // option, so the human must choose. The prompt replaces the input
@@ -1480,6 +1612,19 @@ export class MuseBackend implements CliBackend {
         blocksDelivery: true,
         inputBlocked: true,
         description: "Muse approval prompt — waiting for a human choice, never auto-approving",
+      },
+      {
+        // M-4822: muse 1.5.1's remote-host trust prompt. Never answered: Enter takes the preselected "Allow once",
+        // which would let another machine's messages reach every app here. Deliveries hold; a person decides.
+        pattern: MUSE_HOST_TRUST_PROMPT,
+        isActive: museHostTrustActive,
+        requestIdentity: museHostTrustIdentity,
+        interactionKind: "permission",
+        keys: [],
+        holdOnly: true,
+        blocksDelivery: true,
+        inputBlocked: true,
+        description: "Muse \"Trust this host?\" (remote host) — waiting for a human choice, never answered here",
       },
       {
         // M-4287: the agent's structured question. A delivery's Enter would answer it with the option under the cursor
@@ -1504,6 +1649,19 @@ export class MuseBackend implements CliBackend {
         blocksDelivery: true,
         inputBlocked: true,
         description: "Muse \"Local work is still active\" quit menu — holding, never answering with Enter",
+      },
+      {
+        // Last: the prompts above have their own holds. Never answered, whatever the launch: AgEnD starts muse with
+        // --disable-approval, so an approval that still appears was asked for by a policy or by the person's settings.
+        pattern: MUSE_ASK,
+        isActive: pane => museAskActive(pane) && !museApprovalPromptActive(pane),
+        requestIdentity: museAskIdentity,
+        interactionKind: "permission",
+        keys: [],
+        holdOnly: true,
+        blocksDelivery: true,
+        inputBlocked: true,
+        description: "Muse is asking for permission — waiting for a person",
       },
     ];
   }

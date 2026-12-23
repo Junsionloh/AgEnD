@@ -77,6 +77,7 @@ import { clearOwnUpdateMarker, clearUpdateMarker, markUpdateInProgress, setRecor
 import { describeSignalSource, forceAllowed, gateFleetControl, recordInstanceControl, withOrigin } from "./fleet-control-audit.js";
 import { takeUpdateLaunch } from "./update-selection-preflight.js";
 import { dropUpdateNpmBounds, npmAllowScripts, npmGlobalPrefix, withoutUpdateNpmBounds } from "./update-npm-env.js";
+import { notifyFleetReload, reloadFleetByPid, stopFleetByPid, stopServiceFleetByPid } from "./fleet-pid-signal.js";
 import { FLEET_STOP_TIMEOUT_MS, stopDetachedOwner, systemdStopTimeoutMs, detachedProcessStart, detachedProcessExited, type DetachedOwnerState } from "./fleet-stop-budget.js";
 import { fleetServiceOwner } from "./fleet-service-owner.js";
 import { retargetInstallLock } from "./install-lock.js";
@@ -90,7 +91,7 @@ import {
   SYSTEMD_RESTART_INDETERMINATE_EXIT_CODE,
 } from "./service-restart-selection.js";
 import { getTmuxSession, loadRawFleetConfig } from "./config.js";
-import { detectLocale, setLocale, getLocale, t } from "./locale.js";
+import { detectLocale, setLocale, getLocale, readBackLine, t, tForLocale } from "./locale.js";
 import { settingsOutcomeText, settingsSourceLabel } from "./settings-confirmation.js";
 import { DeliveryOutbox, deliveryStatusSelector, type DeliveryStatusSelector } from "./delivery-outbox.js";
 import { DeliveryStatusArgs } from "./outbound-schemas.js";
@@ -193,6 +194,7 @@ const NO_START_BANNER = new Set(["fleet", "completion", "web-token", "health"]);
 program.hook("preAction", async (_hooked, action) => {
   let top = action;
   while (top.parent && top.parent !== program) top = top.parent;
+  if (top.name() === "update" && top.opts().forcedCheck !== undefined) return;
   if (NO_START_BANNER.has(top.name()) || (action.opts() as { json?: unknown }).json) return;
   try {
     const { checkStartFailure } = await import("./start-failure.js");
@@ -219,7 +221,7 @@ function unresolvedAttemptSync(): string | null {
  * /update's receipt) says so; any other updater's in-progress record is left exactly as it is.
  */
 function refuseUpdate(why: string): void {
-  console.error(`\n  ✗ Not updated: ${why}\n`);
+  console.error(`\n  ✗ ${t("update.terminal.notUpdatedWhy", why)}\n`);
   failUpdateRecord(`Not updated: ${why}`);
   process.exitCode = 1;
 }
@@ -376,8 +378,8 @@ function openCliSchedulerDb(): SchedulerDb {
 
 /**
  * S-312: before any lock or attempt, wait (nothing held) for the running fleet to be idle — up to `updates.maxIdleWait`.
- * Every launch comes here: a typed `agend update`, and the fleet's own (web, card, idle queue, unattended) through
- * launchInstalledUpdate. No fleet, or no answer: the update goes on as before ("go-on").
+ * M-5314: only an idle or automatic update comes here (the fleet marks those, UPDATE_LAUNCH.waitIdle); a person's own start
+ * goes through startManualUpdate below. No fleet, or no answer: the update goes on as before ("go-on").
  * While it waits, the update's record is marked waiting (Fable #4949 F2): still an update for admission, not yet one for
  * crash alerts or a full restart, and its 15-minute life starts when the wait ends. `create`: with no record (a typed
  * update), this updater writes its own. "superseded": a restart or another update replaced that record — stop.
@@ -385,13 +387,10 @@ function openCliSchedulerDb(): SchedulerDb {
 async function waitForIdleFleetBeforeUpdate(create: boolean): Promise<"go-on" | "timeout" | "superseded"> {
   const [{ loadFleetConfig }, { resolveUpdates }, { readFleetLockRecord }, w, m] = await Promise.all([
     import("./config.js"), import("./update-settings.js"), import("./fleet-lock.js"), import("./update-idle-wait.js"), import("./update-marker.js")]);
-  const rec = readFleetLockRecord(DATA_DIR);
-  if (rec?.role !== "fleet") return "go-on";
-  let port = 19280, raw: import("./update-settings.js").UpdatesSettings | undefined;
-  try { const fleet = loadFleetConfig(FLEET_CONFIG_PATH); port = fleet.health_port ?? 19280; raw = fleet.updates; } catch { /* the defaults */ }
-  let token = "";
-  try { token = readFileSync(join(DATA_DIR, "web.token"), "utf-8").trim(); } catch { /* no answer without it */ }
-  const maxMs = resolveUpdates(raw).maxIdleWait * 3_600_000;
+  const fleet = runningFleetAsk(readFleetLockRecord, loadFleetConfig);
+  if (!fleet) return "go-on";
+  const { port, token } = fleet;
+  const maxMs = resolveUpdates(fleet.updates).maxIdleWait * 3_600_000;
   let marked = false;
   const r = await w.waitForIdleFleet({
     ask: () => w.askFleetIdle(port, token), sleep: ms => new Promise(res => setTimeout(res, ms)), now: () => performance.now(),
@@ -403,6 +402,53 @@ async function waitForIdleFleetBeforeUpdate(create: boolean): Promise<"go-on" | 
   if (marked) sharedWrite("the idle wait's end", () => m.endUpdateWait(DATA_DIR, process.pid, r === "timeout" ? "timeout" : "go-on"));
   return r === "timeout" ? "timeout" : "go-on";
 }
+
+/** The running fleet's port, its token and its update settings, to ask it something; null with no fleet on this home. */
+function runningFleetAsk(readLock: typeof import("./fleet-lock.js").readFleetLockRecord, loadConfig: typeof import("./config.js").loadFleetConfig,
+): { port: number; token: string; updates: import("./update-settings.js").UpdatesSettings | undefined } | null {
+  if (readLock(DATA_DIR)?.role !== "fleet") return null;
+  let port = 19280, updates: import("./update-settings.js").UpdatesSettings | undefined, token = "";
+  try { const fleet = loadConfig(FLEET_CONFIG_PATH); port = fleet.health_port ?? 19280; updates = fleet.updates; } catch { /* the defaults */ }
+  try { token = readFileSync(join(DATA_DIR, "web.token"), "utf-8").trim(); } catch { /* no answer without it */ }
+  return { port, token, updates };
+}
+
+/**
+ * M-5314: a manual update's or Go back's start through the transaction, before any lock or attempt. It never waits for an
+ * agent to finish, and gives a hand-off, a starting fleet or a topic check two minutes. `sayInterrupted` says how many
+ * working agents it interrupts: for just before the fleet is asked to stop them, so a refused update never says it.
+ */
+async function startManualUpdate(create: boolean): Promise<import("./update-idle-wait.js").ManualStart & { sayInterrupted?(): void }> {
+  const [{ loadFleetConfig }, { readFleetLockRecord }, w, m] = await Promise.all([
+    import("./config.js"), import("./fleet-lock.js"), import("./update-idle-wait.js"), import("./update-marker.js")]);
+  const fleet = runningFleetAsk(readFleetLockRecord, loadFleetConfig);
+  if (!fleet) return { result: "go-on", working: 0 };
+  const maxMs = w.MANUAL_START_WAIT_MS;
+  let marked = false;
+  const r = await w.waitForManualStart({
+    ask: () => w.askManualStart(fleet.port, fleet.token), sleep: ms => new Promise(res => setTimeout(res, ms)), now: () => performance.now(),
+    log: line => console.log(line), maxMs,
+    onWait: () => { marked = sharedWrite("the short wait", () => m.markUpdateWaiting(DATA_DIR, { now: Date.now(), pid: process.pid, untilMs: maxMs + 60_000, create })) === true; },
+    stillMine: () => !marked || m.holdsUpdateWait(DATA_DIR, process.pid),
+  });
+  if (r.result === "superseded") return r;
+  if (marked) sharedWrite("the short wait's end", () => m.endUpdateWait(DATA_DIR, process.pid, r.result === "not-ready" ? "timeout" : "go-on"));
+  if (r.result !== "go-on") return r;
+  return { ...r, sayInterrupted: () => { const line = w.interruptedLine(r.working); if (line) console.log(line); } };
+}
+
+/** M-5314: today's updater never waited; it says how many working agents it interrupts, when the running fleet can tell. */
+async function sayInterruptedAgents(): Promise<number> {
+  const [{ loadFleetConfig }, { readFleetLockRecord }, w] = await Promise.all([import("./config.js"), import("./fleet-lock.js"), import("./update-idle-wait.js")]);
+  const fleet = runningFleetAsk(readFleetLockRecord, loadFleetConfig);
+  const working = fleet ? (await w.askManualStart(fleet.port, fleet.token, fetch, 5_000))?.working ?? 0 : 0;
+  const line = w.interruptedLine(working);
+  if (line) console.log(line);
+  return working;
+}
+
+const NOT_UPDATED = { starting: "update.terminal.notUpdatedStarting", reconcile: "update.terminal.notUpdatedTopics" } as const;
+const NOT_BACK = { starting: "update.terminal.notBackStarting", reconcile: "update.terminal.notBackTopics" } as const;
 
 /**
  * M-3770 2.5: the service a Phase 2 update drives — a systemd unit (the user's, else the system's) as the transaction
@@ -417,29 +463,35 @@ async function transactionServiceOf(): Promise<{ kind: "systemd" | "launchd" | n
   return { kind: "systemd", system: !user, owned: { kind: "systemd", unit: basename(path), fragmentPath: path, scope: user ? "user" : "system" } };
 }
 
+/** Go back refused before it began: why, in the person's language where the reason has one. */
+function refuseGoBack(why: string): void {
+  console.error(`  ✗ ${t("update.terminal.notBack", why)}`);
+  process.exitCode = 1;
+}
+
 /**
  * S-327: `agend update --go-back <attempt>` — Go back through the update transaction (update-phase2.ts runGoBackUpdate),
  * the web's Go back launches it detached. The same host wiring as Phase 2's updater, S-230's real guard, and the update
  * marker (its receipt kept: a web Go back's progress is the web update's), tagged as the transaction's own (S-252).
  */
 async function goBackFromCli(committedId: string): Promise<void> {
-  if (!/^\d{8}T\d{6}Z-[a-f0-9]{8}$/.test(committedId)) { console.error("  ✗ Not gone back: that isn't an update's id."); process.exitCode = 1; return; }
+  if (!/^\d{8}T\d{6}Z-[a-f0-9]{8}$/.test(committedId)) { refuseGoBack(t("update.terminal.why.id")); return; }
   // Prism #4896 P2-1: a web Go back names what the person confirmed would be moved aside; unreadable, nothing runs.
   // A launch bound to the fleet's receipt is the web's: it must carry the list (Prism #4896 r2); `agend update --go-back` typed
   // by a person (no receipt) has none and keeps the CLI's path.
-  if (UPDATE_LAUNCH.setAside === "invalid" || (UPDATE_LAUNCH.receipt !== undefined && UPDATE_LAUNCH.setAside === undefined)) { console.error("  ✗ Not gone back: what was confirmed can't be read. Nothing was changed."); process.exitCode = 1; return; }
+  if (UPDATE_LAUNCH.setAside === "invalid" || (UPDATE_LAUNCH.receipt !== undefined && UPDATE_LAUNCH.setAside === undefined)) { refuseGoBack(t("update.terminal.why.confirmed")); return; }
   const service = await transactionServiceOf();
-  if (service.kind === "launchd") { console.error("  ✗ Not gone back: Go back on macOS comes with launchd's update transaction. Nothing was changed."); process.exitCode = 1; return; }
+  if (service.kind === "launchd") { refuseGoBack(t("update.terminal.why.macBack")); return; }
   const { spawnSync } = await import("node:child_process");
   const [{ runGoBackUpdate, goBackWords, claimGoBackProgress }, { realGoBackGuard }, { realHostEnv }, { realHands }, { randomBytes }, { createRequire }] = await Promise.all([
     import("./update-phase2.js"), import("./update-goback-guard.js"), import("./update-host.js"), import("./update-recovery/recover.js"), import("node:crypto"), import("node:module")]);
   const admission = createRequire(import.meta.url)("../launcher/install-admission.cjs") as { processStart(pid: number): string | null; startTicks(pid: number): string | null; bootId(): string | null; exists(pid: number): boolean };
   const processStart = admission.processStart(process.pid);
-  if (!processStart) { console.error("  ✗ Not gone back: this process's own start time can't be read. Nothing was changed."); process.exitCode = 1; return; }
+  if (!processStart) { refuseGoBack(t("update.terminal.why.start")); return; }
   const ticks = admission.startTicks(process.pid), boot = admission.bootId();
   const self = { pid: process.pid, start: { processStart, ...(ticks !== null && boot !== null ? { startTicks: ticks, bootId: boot } : {}) } };
   const liveness = { processStart: admission.processStart, startTicks: admission.startTicks, bootId: admission.bootId, exists: admission.exists };
-  const hands = realHands(DATA_DIR);
+  const hands = realHands(DATA_DIR), outside = await outsideHand(self, liveness);
   // Prism #4876: an update is marked running only under the locks, once everything is proven, and only where no one
   // else's record is touched (claimGoBackProgress). No stage is written after it: a web launch's record is the fleet's
   // (S-327 PR B: recognised by the receipt the fleet named at spawn, never written here).
@@ -450,18 +502,20 @@ async function goBackFromCli(committedId: string): Promise<void> {
   // Prism #5177 (round 3): the home update lock first, held until this command exits, the journal read under it — so the
   // wait's mark below and Go back's claim are written under it (sharedWrite).
   const homeRefused = takeHome("go back", installPrefixOf(fileURLToPath(new URL("..", import.meta.url))));
-  if (homeRefused) { console.error(`  ✗ Not gone back: ${homeRefused}. Nothing was changed.`); process.exitCode = 1; return; }
+  if (homeRefused) { refuseGoBack(homeRefused); return; }
   // A web Go back's record is the fleet's: it is marked waiting, never given a stage here (the fleet writes those).
-  const waited = await waitForIdleFleetBeforeUpdate(false);
-  if (waited !== "go-on") {
-    console.error(`  ✗ ${t(waited === "timeout" ? "update.terminal.backBusy" : "update.terminal.backReplaced")}`);
+  // M-5314: a Go back is always a person's own start: it never waits for working agents.
+  const started = await startManualUpdate(false);
+  if (started.result !== "go-on") {
+    console.error(started.result === "not-ready" ? `  ✗ ${t(NOT_BACK[started.why])}` : `  ✗ ${t("update.terminal.backReplaced")}`);
     process.exitCode = 1; return;
   }
   const r = runGoBackUpdate({ home: DATA_DIR, committedId, service: service.owned, cliEntry: canonicalCliEntry(), ...confirmed, ...(launch ? { webReceipt: launch.receipt } : {}) }, {
     host: realHostEnv(), liveness, self, hex8: () => randomBytes(4).toString("hex"), date: () => new Date(),
     lockDeps: { ...liveness, pid: process.pid, newToken: () => randomBytes(16).toString("hex"), now: () => new Date(), log: (message: string) => console.log(message) },
     installEnv: { run: (command, args, o) => { const x = spawnSync(command, args, { stdio: "inherit", env: o.env, cwd: o.cwd }); return { status: x.status, signal: x.signal }; } },
-    proveWritersGone: () => hands.proveWritersGone({ updater: { pid: self.pid, start: self.start }, runner: null, helpers: [] }),
+    proveWritersGone: () => hands.proveWritersGone({ updater: { pid: self.pid, start: self.start }, runner: null, helpers: [] }), outsidePrograms: outside,
+    beforeHold: () => started.sayInterrupted?.(),
     waitHandedBack: done => hands.waitHandedBack(done),
     log: line => console.log(line),
     guard: realGoBackGuard,
@@ -471,6 +525,14 @@ async function goBackFromCli(committedId: string): Promise<void> {
   const words = goBackWords(r);
   for (const line of words.lines) (words.exitCode ? console.error : console.log)(line);
   process.exitCode = words.exitCode;
+}
+
+/** M-5321: what else uses this home, outside the fleet's own service, seen by this updater (src/update-outside.ts). */
+async function outsideHand(self: import("./update-writers.js").Identity, liveness: import("./update-journal.js").LivenessDeps) {
+  const [{ outsidePrograms, readCgroup }, { realHostEnv }, { procWritersDeps }, { sameStart }] = await Promise.all([
+    import("./update-outside.js"), import("./update-host.js"), import("./update-writers.js"), import("./update-recovery/recover.js")]);
+  const { sleep, now } = realHostEnv(), writers = procWritersDeps(sameStart(liveness), pid => liveness.processStart(pid));
+  return (unit: string, fleetPid: number) => outsidePrograms(DATA_DIR, unit, fleetPid, { updater: self, runner: null, helpers: [] }, { writers, cgroupOf: readCgroup, sleep, now });
 }
 
 /** M-3770 part 6 (design update-wiring-m3770.md §15): `agend update --resolve [--clear <value>]` and `--recover`. */
@@ -572,14 +634,7 @@ registerBuildInfoCommand(program);
 registerAgentSecretCommand(program, DATA_DIR);
 
 function signalFleetReload(): void {
-  const pidPath = join(DATA_DIR, "fleet.pid");
-  try {
-    const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-    process.kill(pid, "SIGHUP");
-    console.log("Fleet manager notified to reload config.");
-  } catch {
-    console.log("Fleet manager not running. Config will be loaded on next start.");
-  }
+  notifyFleetReload(join(DATA_DIR, "fleet.pid"));   // M-5237: only a proven fleet is signalled
 }
 
 // === Fleet commands ===
@@ -790,39 +845,13 @@ fleet
       }
       return;
     }
-    {
-      const pidPath = join(DATA_DIR, "fleet.pid");
-      if (!existsSync(pidPath)) {
-        console.error("Fleet is not running (no PID file found)");
-        process.exit(1);
-      }
-      const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-      try {
-        process.kill(pid, "SIGTERM");
-      } catch {
-        console.error("Failed to send SIGTERM (process may have already exited)");
-        try { unlinkSync(pidPath); } catch {}
-        process.exit(1);
-      }
-      // Wait for process exit (up to 10 seconds)
-      const deadline = Date.now() + 10_000;
-      while (Date.now() < deadline) {
-        try {
-          process.kill(pid, 0);
-          await new Promise(r => setTimeout(r, 200));
-        } catch {
-          // Process exited
-          console.log("Fleet stopped");
-          return;
-        }
-      }
-      console.warn("Warning: fleet process still running after 10s");
-    }
+    const code = await stopFleetByPid(join(DATA_DIR, "fleet.pid"));   // M-5237: only a proven fleet is signalled
+    if (code) process.exit(code);
   });
 
 fleet
   .command("restart")
-  .description("Deprecated: runs `agend restart` (removed in a later 2.4 release)")
+  .description("Deprecated: runs `agend restart`; use that instead")
   .argument("[instance]", "Restart only this instance (now `agend restart <instance>`)")
   .option("--reload", "Ignored: every full restart is `agend restart`")
   .option("-y, --yes", "Confirm when run from a fleet agent session (this affects every instance)")
@@ -1744,6 +1773,7 @@ access
 program
   .command("update")
   .description("Update AgEnD to the selected release and restart the fleet service")
+  .option("--forced-check <table.json>", t("compat.preview.help"))
   .option("--version <ver>", "Specific version to install")
   .option("--alpha", "Install from the alpha channel (the default when an alpha is installed)")
   .option("--beta", "Install from the beta channel (the default when a beta is installed)")
@@ -1755,7 +1785,13 @@ program
   .addOption(new Option("--clear <attempt-or-path>", "With --resolve: clear a manual-recovery attempt (its id) or an unreadable journal (its path), once put right").hideHelp())
   .option("--recover", "Recover an interrupted update whose updater is gone")
   .addOption(new Option("--go-back <attempt>", "Go back to the version before a committed update (Settings → Version offers it)").hideHelp())
-  .action(async (opts: { version?: string; alpha?: boolean; beta?: boolean; stable?: boolean; force?: boolean; yes?: boolean; resolve?: boolean; clear?: string; recover?: boolean; goBack?: string }) => {
+  .action(async (opts: { forcedCheck?: string; version?: string; alpha?: boolean; beta?: boolean; stable?: boolean; force?: boolean; yes?: boolean; resolve?: boolean; clear?: string; recover?: boolean; goBack?: string }) => {
+    if (opts.forcedCheck !== undefined) {
+      const { forcedCheck } = await import("./forced-check.js");
+      try { console.log((await forcedCheck(opts.forcedCheck, pkgVersion)).join("\n")); }
+      catch (error) { console.error((error as Error).message); process.exitCode = 1; }
+      return;
+    }
     // S-327: Go back acts on a committed attempt's retained artifacts only (no npm); it stops and restarts the fleet.
     if (opts.goBack !== undefined) {
       if (opts.version || opts.alpha || opts.beta || opts.stable || opts.force || opts.resolve || opts.recover || opts.clear !== undefined) {
@@ -1764,6 +1800,11 @@ program
         return;
       }
       if (!gateFleetControl(DATA_DIR, "update", { yes: opts.yes })) process.exit(1);
+      if (process.env.AGEND_UPDATE_TX !== "1") {
+        console.error(getLocale() === "zh-TW" ? "預設的更新方式不提供退回。" : "The default updater doesn't offer Go back.");
+        process.exitCode = 1;
+        return;
+      }
       await goBackFromCli(opts.goBack);
       return;
     }
@@ -1803,7 +1844,7 @@ program
       const { npmForUpdate } = await import("./update-dispatch.js");
       const found = await npmForUpdate();
       if (!found.ok) {
-        console.error(`\n  ✗ Not updated: ${found.reason}\n`);
+        console.error(`\n  ✗ ${t("update.terminal.notUpdatedWhy", found.reason)}\n`);
         failUpdateRecord(`Not updated: ${found.reason}`);
         process.exitCode = 1;
         return;
@@ -1853,7 +1894,7 @@ program
 
     // The restart stage, shared by a real update and by the stale-fleet case.
     const restartFleetForUpdate = (command: string, args: string[], version: string): "restarted" | "pending" | "failed" => {
-      console.log("  Restarting fleet...");
+      console.log(`  ${t("update.terminal.restarting")}`);
       sharedWrite("the restart", () => setUpdateProgressStage(DATA_DIR, "stopping", { version }));
       // `agend restart` may synchronously wait for a Type=notify service to finish
       // a multi-minute stop/start and send READY=1. Keep this parent wrapper alive
@@ -1941,7 +1982,7 @@ program
         // an existing service is refreshed: a detached fleet's update never calls this (#1631).
         refresh: () => {
           const result = capture(newAgend.command, [...newAgend.args, "install", "--no-activate"]);
-          if (result.status === 0) console.log("  ✓ Service file refreshed");
+          if (result.status === 0) console.log(`  ✓ ${t("update.terminal.serviceFile")}`);
           return result;
         },
         // Through the verified binary: never this process's code, which may be the old version or another checkout.
@@ -1976,7 +2017,7 @@ program
             } catch { /* receipt unverifiable: retire already ran; stdout stands */ }
           };
           if (!retireResult.ok) {
-            console.error(`  ✗ Old system install was not removed: ${retireResult.reason}`);
+            console.error(`  ✗ ${t("update.terminal.oldNotRemoved", retireResult.reason)}`);
             process.exitCode = 1;
             // Resolve the pending flag so no watch waits out the max age.
             await recordCleanup(null);
@@ -1990,7 +2031,7 @@ program
             await recordCleanup(null);
           }
         } else {
-          console.log("  Note: the old system install was kept, since the new one is not running yet.");
+          console.log(`  ${t("update.terminal.oldKept")}`);
         }
       }
       // The refresh above (`install --no-activate`) records a launchd plan; this activation consumed it. Compare-and-
@@ -2002,7 +2043,7 @@ program
       // #1853: in a WSL terminal without the Windows desktop shortcuts, say once how to make them (never makes them).
       if (outcome.ok) await import("./windows-shortcuts.js").then(m => m.printUpdateShortcutsHint(DATA_DIR)).catch(() => { /* a hint never fails an update */ });
       if (outcome.ok && outcome.via === "launchd-activation") {
-        console.log("  ✓ Service restarted (launchd loaded the verified job)");
+        console.log(`  ✓ ${t("update.terminal.launchdRestarted")}`);
         // The new fleet clears the update marker once it is up.
         return;
       }
@@ -2055,10 +2096,10 @@ program
         processStartMs: pid => processStartMs(pid),
         isFleetProcess: pid => isFleetStartCommandLine(readProcessCommandLine(pid)),
       })) {
-        console.log(`\n  v${pkgVersion} is installed, but the running fleet started before it was — verifying it before restarting onto it.`);
+        console.log(`\n  ${t("update.terminal.newer", pkgVersion)}`);
         const verified = await verifyInstalled();
         if (!verified.ok) return;
-        console.log(`  ✓ v${pkgVersion} verified — restarting the fleet onto it.\n`);
+        console.log(`  ✓ ${t("update.terminal.verified", pkgVersion)}\n`);
         // Prism #5177: the restart acts only under the home update lock for this install (held since the command began).
         const held = takeHome(`restart onto @songsid/agend@${pkgVersion}`, installPrefixOf(fileURLToPath(new URL("..", import.meta.url))));
         if (held) { refuseUpdate(held); return; }
@@ -2083,7 +2124,7 @@ program
         process.exitCode = 1;
         return;
       }
-      console.log(`\n  ✓ Already up to date (v${pkgVersion})\n`);
+      console.log(`\n  ✓ ${t("update.terminal.upToDate", pkgVersion)}\n`);
       updateRecordOutcome("complete", { version: pkgVersion });   // Prism #5177: this launch's own record only
       await import("./windows-shortcuts.js").then(m => m.printUpdateShortcutsHint(DATA_DIR)).catch(() => { /* a hint never fails an update */ });
       return;
@@ -2151,16 +2192,17 @@ program
       if (verdict.kind === "unknown") console.log(verdict.note);
     }
 
+    let interruptedSaid: number | null = null;   // M-5314: how many working agents Phase 2 said it interrupts, if it got that far
     // ── M-3770 2.5: the update transaction (Phase 2), only where selection says so; Phase 1 below otherwise, unchanged ──
     // The journal comes first (Fable #4551 F1): an open or unresolved attempt refuses either updater. S-261: the switch is
-    // on unless AGEND_UPDATE_TX=0 (the way back to today's updater alone); off, nothing more is asked — no registry read,
+    // opt-in with AGEND_UPDATE_TX=1. Otherwise there is no transaction metadata lookup and
     // no readiness run.
     {
       const phase = await import("./update-phase.js");
       const { readCurrent } = await import("./update-journal.js");
       const journal = readCurrent(DATA_DIR);
       const service = await transactionServiceOf();
-      const switchedOn = process.env.AGEND_UPDATE_TX !== "0";
+      const switchedOn = process.env.AGEND_UPDATE_TX === "1";
       const runQuiet = (command: string, args: string[]) => { const r = spawnSync(command, args, { encoding: "utf-8", timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] }); return { status: r.status, stdout: r.stdout ?? "" }; };
       // S-252: the readiness check is the running fleet's own (P2 and P3 judge the fleet, not this updater), or this
       // process's with no fleet on this home. Asked only with the switch on and a known target.
@@ -2214,16 +2256,25 @@ program
           import("./update-phase2.js"), import("./update-host.js"), import("./update-recovery/recover.js"), import("node:crypto"), import("node:module")]);
         const admission = createRequire(import.meta.url)("../launcher/install-admission.cjs") as { processStart(pid: number): string | null; startTicks(pid: number): string | null; bootId(): string | null; exists(pid: number): boolean };
         const processStart = admission.processStart(process.pid);
-        if (!processStart) { console.error("\n  ✗ Not updated: this process's own start time can't be read. Nothing was changed.\n"); process.exitCode = 1; return; }
+        if (!processStart) { console.error(`\n  ✗ ${t("update.terminal.notUpdated", t("update.terminal.why.start"))}\n`); process.exitCode = 1; return; }
         const ticks = admission.startTicks(process.pid), boot = admission.bootId();
         const self = { pid: process.pid, start: { processStart, ...(ticks !== null && boot !== null ? { startTicks: ticks, bootId: boot } : {}) } };
         const liveness = { processStart: admission.processStart, startTicks: admission.startTicks, bootId: admission.bootId, exists: admission.exists };
-        const hands = realHands(DATA_DIR);
+        const hands = realHands(DATA_DIR), outside = await outsideHand(self, liveness);
         let installPrefix = npmPrefixFound;
         try { installPrefix = realpathSync(npmPrefixFound); } catch { /* the prefix lock says so */ }
         // S-312: the wait comes first, so the record isn't "in progress" (alerts held back, its 15 minutes running) for it.
-        const waited = await waitForIdleFleetBeforeUpdate(true);
-        if (waited === "superseded") {
+        // M-5314: only an idle or automatic update waits for idle agents; a person's own start never does.
+        const manual = !UPDATE_LAUNCH.waitIdle;
+        const started = manual ? await startManualUpdate(true) : null;
+        const waited = manual ? "go-on" : await waitForIdleFleetBeforeUpdate(true);
+        if (started?.result === "not-ready") {
+          console.error(`  ✗ ${t(NOT_UPDATED[started.why], targetVersion)}`);
+          failUpdateRecord(`✗ ${tForLocale("en", NOT_UPDATED[started.why], targetVersion)}`);   // the record stays in English, as below
+          process.exitCode = 1;
+          return;
+        }
+        if (waited === "superseded" || started?.result === "superseded") {
           console.error(`  ✗ ${t("update.terminal.replaced")}`);
           process.exitCode = 1;
           return;
@@ -2235,13 +2286,14 @@ program
           process.exitCode = 1;
           return;
         }
-        const r = runTransactionUpdate({ home: DATA_DIR, target: { name: "@songsid/agend", version: targetVersion }, prefix: installPrefix, service: service.owned, cliEntry: canonicalCliEntry() }, {
+        const r = runTransactionUpdate({ home: DATA_DIR, target: { name: "@songsid/agend", version: targetVersion }, prefix: installPrefix, service: service.owned, cliEntry: canonicalCliEntry(), manual }, {
           host: realHostEnv(), liveness, self, hex8: () => randomBytes(4).toString("hex"), date: () => new Date(),
           lockDeps: { ...liveness, pid: process.pid, newToken: () => randomBytes(16).toString("hex"), now: () => new Date(), log: (message: string) => console.log(message) },
           installEnv: { run: (command, args, o) => { const x = spawnSync(command, args, { stdio: "inherit", env: o.env, cwd: o.cwd }); return { status: x.status, signal: x.signal }; } },
-          proveWritersGone: () => hands.proveWritersGone({ updater: { pid: self.pid, start: self.start }, runner: null, helpers: [] }),
+          proveWritersGone: () => hands.proveWritersGone({ updater: { pid: self.pid, start: self.start }, runner: null, helpers: [] }), outsidePrograms: outside,
+          beforeHold: () => { if (started?.result === "go-on") { interruptedSaid = started.working; started.sayInterrupted?.(); } },
           waitHandedBack: done => hands.waitHandedBack(done),
-          progress: stage => { sharedWrite(`the ${stage} stage`, () => setUpdateProgressStage(DATA_DIR, stage, stage === "downloading" || stage === "installed" ? { version: targetVersion } : {})); },
+          progress: stage => { sharedWrite(`the ${stage} stage`, () => setUpdateProgressStage(DATA_DIR, stage, stage === "downloading" || stage === "installed" ? { version: targetVersion } : stage === "stopping" ? { interrupted: interruptedSaid ?? 0 } : {})); },
           // Prism #5177: the record is written once the home lock is held and nothing stands in the way ("preparing" until the
           // barrier holds; S-252).
           homeHeld: () => markOwnUpdate({ writerBound: true }),
@@ -2253,15 +2305,16 @@ program
         if (!r.ran && r.terminal) { refuseUpdate(r.reason); return; }
         // Nothing opened (the install couldn't be proven, or a lock was refused) and every lock released: this host keeps
         // updating the way it does today (Fable part 5 (b)), and says why.
-        if (!r.ran) {
-          console.log(`  ℹ The update transaction can't run here (${r.reason}); today's updater updates it.`);
+        // M-5321: a refusal is the person's to clear first; today's updater must not go on in its place.
+        if (!r.ran && !r.refused) {
+          console.log(`  ℹ ${t("update.terminal.cantRunHere", r.reason)}`);
         } else {
         const words = phase2Words(r, targetVersion);
         for (const line of words.lines) (words.exitCode ? console.error : console.log)(line);
         // A refresh warning travels with the completion (the chat's and the web's update receipt), with its command.
         // Prism #5177: the home lock is released by now — the outcome goes to this updater's own record only (a successor's
         // record, published meanwhile, is never written).
-        updateRecordOutcome(words.exitCode ? "failed" : "complete", words.exitCode ? { error: words.lines.join(" ").trim() }
+        updateRecordOutcome(words.exitCode ? "failed" : "complete", words.record !== null ? { error: words.record }
           : { version: targetVersion, ...(words.notice ? { warning: words.notice, ...(words.command ? { cleanupCommand: words.command } : {}) } : {}) });
         process.exitCode = words.exitCode;
         return;
@@ -2288,6 +2341,8 @@ program
     };
     const viaInstaller = !needsSudo && targetVersion !== null && shipsInstaller();
     if (!needsSudo && !viaInstaller) console.log(t("cli.no_own_installer", pkg));
+    // M-5314: a person's own update says how many working agents it interrupts; an idle or automatic one has waited for them.
+    const interrupted = UPDATE_LAUNCH.waitIdle ? 0 : interruptedSaid ?? await sayInterruptedAgents();
     if (viaInstaller) {
       // Prism #5177: the journal again, under the home update lock, before the target's own installer runs. Its prefix is
       // the one npm installs into, so the fleet it restarts is admitted under this hold.
@@ -2295,9 +2350,9 @@ program
       try { if (npmPrefixFound) installerPrefix = realpathSync(npmPrefixFound); } catch { /* as found */ }
       const held = takeHome(pkg, installerPrefix) ?? checkLinux();
       if (held) { refuseUpdate(held); return; }
-      console.log(`\n  Updating AgEnD v${pkgVersion} → v${targetVersion} (its own installer)...\n`);
+      console.log(readBackLine(`\n  Updating AgEnD v${pkgVersion} → v${targetVersion} (its own installer)...\n`, `\n  正在用新版的安裝程式，將 AgEnD 從 v${pkgVersion} 更新到 v${targetVersion}…\n`));
       markOwnUpdate();
-      sharedWrite("its download", () => setUpdateProgressStage(DATA_DIR, "downloading", { version: targetVersion! }));
+      sharedWrite("its download", () => setUpdateProgressStage(DATA_DIR, "downloading", { version: targetVersion!, interrupted }));
       // AGEND_UPDATE_OWNER_PID: the marker this process just wrote is the installer's to carry on (and no one else's).
       // M-3812: from the filesystem (drive) root, never the folder `agend update` was started in. Inside a project npm
       // exec puts its node_modules/.bin first on PATH, and the installer would run on that project's own `node`. `pkg`
@@ -2316,9 +2371,9 @@ program
     }
 
     if (targetVersion) {
-      console.log(`\n  Updating AgEnD v${pkgVersion} → v${targetVersion}...\n`);
+      console.log(readBackLine(`\n  Updating AgEnD v${pkgVersion} → v${targetVersion}...\n`, `\n  正在將 AgEnD 從 v${pkgVersion} 更新到 v${targetVersion}…\n`));
     } else {
-      console.log(`\n  Updating AgEnD to ${tag}...\n`);
+      console.log(readBackLine(`\n  Updating AgEnD to ${tag}...\n`, `\n  正在將 AgEnD 更新到 ${tag}…\n`));
     }
 
     // Tell the running fleet that what happens next is planned. `npm install -g`
@@ -2329,8 +2384,8 @@ program
     // dies here does not silence real alerts.
     // Prism #5177: the record is written in the install's lock below, once the home update lock is held and the journal is
     // read again under it — never over another updater's record. A failure before that lands only on this launch's receipt.
-    const failUpdate = (message: string): never => {
-      failUpdateRecord(message.trim());
+    const failUpdate = (message: string, record = message.trim()): never => {
+      failUpdateRecord(record);
       console.error(message);
       process.exit(1);
     };
@@ -2338,14 +2393,15 @@ program
     if (needsSudo) {
       // ── nvm path: install without sudo ──
       if (!existsSync(nvmSh)) {
-        console.log("  Installing nvm (npm global requires sudo)...");
+        console.log(`  ${t("update.terminal.nvm")}`);
         try {
           execSync("curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash", { stdio: "inherit" });
         } catch {
-          failUpdate("  Failed to install nvm. Install manually: https://github.com/nvm-sh/nvm");
+          const link = "https://github.com/nvm-sh/nvm";
+          failUpdate(`  ${t("update.terminal.nvmFailed", link)}`, tForLocale("en", "update.terminal.nvmFailed", link));
         }
       }
-      console.log("  Using nvm to install Node 22...");
+      console.log(`  ${t("update.terminal.nvmNode")}`);
     }
 
     // ── Install, then verify, then clean up (#1446): nothing is removed before the new install is proven ──
@@ -2387,7 +2443,7 @@ program
           const homeRefused = takeHome(pkg, installPrefix) ?? checkLinux();
           if (homeRefused) return { ok: false as const, path: DATA_DIR, reason: homeRefused };
           markOwnUpdate();
-          sharedWrite("its download", () => setUpdateProgressStage(DATA_DIR, "downloading"));
+          sharedWrite("its download", () => setUpdateProgressStage(DATA_DIR, "downloading", { interrupted }));
           const lock = acquireInstallLock(prefix, { spec: pkg, agendHome: DATA_DIR }, lockDeps);
           if (!lock.ok) return lock;
           releaseLock = () => { lock.release(); };
@@ -2414,7 +2470,7 @@ program
     if (!installed.ok) return failUpdate(installed.message);
     const agendPath = installed.agendPath;
     const newVersion = installed.version;
-    console.log(`\n  ✓ Installed: v${newVersion} (${agendPath}; opened a database on its Node)`);
+    console.log(readBackLine(`\n  ✓ Installed: v${newVersion} (${agendPath}; opened a database on its Node)`, `\n  ✓ 已安裝 v${newVersion}（${agendPath}，已確認能用這個版本選用的 Node 開啟資料庫）`));
     sharedWrite("the install", () => setUpdateProgressStage(DATA_DIR, "installed", { version: newVersion }));
 
     await activateVerified(installed, needsSudo);
@@ -2424,19 +2480,8 @@ program
   .command("reload")
   .description("Hot-reload fleet.yaml and reconcile instance configuration")
   .action(async () => {
-    const pidPath = join(DATA_DIR, "fleet.pid");
-    if (!existsSync(pidPath)) {
-      console.error("Fleet is not running. Start with: agend start");
-      process.exit(1);
-    }
-    const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-    try {
-      process.kill(pid, "SIGHUP");
-      console.log("✓ Sent SIGHUP to fleet (PID " + pid + ") — config will be reloaded");
-    } catch {
-      console.error("Fleet process not found (PID " + pid + "). It may have crashed.");
-      process.exit(1);
-    }
+    const code = reloadFleetByPid(join(DATA_DIR, "fleet.pid"));   // M-5237: only a proven fleet is signalled
+    if (code) process.exit(code);
   });
 
 // === Install/Uninstall ===
@@ -2685,14 +2730,9 @@ program
       return;
     }
     if (!getServicePath()) {
-      // No service — try killing by PID
-      const pidPath = join(DATA_DIR, "fleet.pid");
-      if (existsSync(pidPath)) {
-        const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-        try { process.kill(pid, "SIGTERM"); console.log(`Stopped fleet (PID ${pid})`); } catch { console.log("Fleet not running."); }
-      } else {
-        console.log("No service installed and no running fleet found.");
-      }
+      // No service: the fleet fleet.pid names, once it is proven to be one (M-5237)
+      const code = stopServiceFleetByPid(join(DATA_DIR, "fleet.pid"), false);
+      if (code) process.exitCode = code;
       return;
     }
     const report = serviceStopReport(stopService());   // #2505: "unloading" is not stopped
@@ -2700,14 +2740,9 @@ program
       console.log(report.line);
       if (report.exitCode) process.exitCode = report.exitCode;
     } else {
-      // systemd/launchd failed (e.g. no D-Bus user session) — fallback to PID kill
-      const pidPath = join(DATA_DIR, "fleet.pid");
-      if (existsSync(pidPath)) {
-        const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-        try { process.kill(pid, "SIGTERM"); console.log(`Stopped fleet via PID (${pid}). Service manager unavailable.`); } catch { console.log("Fleet not running."); }
-      } else {
-        console.log("Service is not running or already stopped.");
-      }
+      // systemd/launchd failed (e.g. no D-Bus user session): the fleet fleet.pid names, once it is proven to be one (M-5237)
+      const code = stopServiceFleetByPid(join(DATA_DIR, "fleet.pid"), true);
+      if (code) process.exitCode = code;
     }
   });
 
@@ -2736,9 +2771,13 @@ program
       // A service file means the service manager owns this fleet. Falling back
       // to a detached process here creates a second fleet when the bus recovers.
       console.error("Failed to start the installed AgEnD service; refusing to start a detached duplicate.");
-      console.error(t("cli.service_retry", process.platform === "darwin" ? `launchctl print ${launchdServiceDomain()}/com.agend.fleet` : systemServicePath ? "systemctl status agend" : "systemctl --user status com.agend.fleet"));
-      // #2356: a service file that cannot run here (never activated, no session for it) would otherwise leave no start.
-      console.error(t("cli.service_direct_hint"));
+      const busHint = !systemServicePath && fleetServiceOwner.userBusHint(undefined, getLocale());
+      if (busHint) console.error(busHint);
+      else {
+        console.error(t("cli.service_retry", process.platform === "darwin" ? `launchctl print ${launchdServiceDomain()}/com.agend.fleet` : systemServicePath ? "systemctl status agend" : "systemctl --user status com.agend.fleet"));
+        // #2356: a service file that cannot run here (never activated, no session for it) would otherwise leave no start.
+        console.error(t("cli.service_direct_hint"));
+      }
       process.exitCode = 1;
     }
   });
@@ -2891,6 +2930,10 @@ program
         : "systemctl status agend";
       if (systemdTarget.state === "unavailable") {
         console.error(`Cannot reach the ${scope} manager; refusing a detached restart that could duplicate the fleet.`);
+        if (systemdTarget.user) {
+          const busHint = fleetServiceOwner.userBusHint(undefined, getLocale());
+          if (busHint) console.error(busHint);
+        }
         console.error(`Check: ${statusCommand}`);
         process.exitCode = 1;
         return;
@@ -3666,14 +3709,20 @@ program
   });
 
 // === Export / Import ===
+function archiveCommandError(error: unknown): void {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+}
+
 program
   .command("export")
   .description("Export configuration for migration to another device")
   .argument("[output]", "Output file path")
   .option("--full", "Include all instance data (not just config)")
-  .action(async (output?: string, opts?: { full?: boolean }) => {
+  .option("--restore", "Back up Fleet state, sign-ins, secrets and each agent's current conversation. Stop the Fleet and its CLIs first.")
+  .action(async (output?: string, opts?: { full?: boolean; restore?: boolean }) => {
     const { exportConfig } = await import("./export-import.js");
-    await exportConfig(DATA_DIR, output, opts?.full ?? false);
+    await exportConfig(DATA_DIR, output, opts?.full ?? false, opts?.restore).catch(archiveCommandError);
   });
 
 program
@@ -3682,7 +3731,7 @@ program
   .argument("<file>", "Path to export tarball")
   .action(async (file: string) => {
     const { importConfig } = await import("./export-import.js");
-    await importConfig(DATA_DIR, file);
+    await importConfig(DATA_DIR, file).catch(archiveCommandError);
   });
 
 // === Quick management commands ===
@@ -3969,19 +4018,15 @@ async function lsAction(opts: { json?: boolean; namesOnly?: boolean; resources?:
     } catch { /* tmux not running */ }
 
     // Determine platform source for each instance
-    const channelTypes = new Set<string>();
-    if (config.channels?.length) {
-      for (const ch of config.channels) channelTypes.add(ch.type);
-    } else if (config.channel?.type) {
-      channelTypes.add(config.channel.type);
-    }
+    const { chatConnections } = await import("./web-only-fleet.js");
+    const channelList = chatConnections(config);
+    const channelTypes = new Set<string>(channelList.map(ch => ch.type).filter(Boolean));
     const singleSource = channelTypes.size === 1
       ? (channelTypes.has("telegram") ? "TG" : channelTypes.has("discord") ? "DC" : "—")
       : null;
 
     // A fleet instance's source is the adapter the fleet routes it by: its channel_id, else the first connection
     // (FleetManager.getInstanceAdapterId) — never guessed from its topic id, so `ls` and routing cannot disagree.
-    const channelList = config.channels?.length ? config.channels : config.channel ? [config.channel] : [];
     const typeByAdapter = new Map(channelList.map((ch) => [ch.id ?? ch.type, ch.type] as const));
     const firstAdapter = channelList[0] ? (channelList[0].id ?? channelList[0].type) : undefined;
     const sourceOfType = (type: string | undefined): string => (type === "telegram" ? "TG" : type === "discord" ? "DC" : "—");
@@ -4001,7 +4046,7 @@ async function lsAction(opts: { json?: boolean; namesOnly?: boolean; resources?:
 
     // Row collection runs concurrently (see ls-rows.ts): the per-instance
     // tmux captures overlap instead of stacking their 2s bounds serially.
-    const { collectLsRows, capturePaneAsync, formatTimeSince, lsStatusIcon, lsStatusLabel, displayWidth, computeLsNameWidth, padToDisplayWidth } =
+    const { collectLsRows, capturePaneAsync, enrichLsRowsFromFleetApi, formatTimeSince, lsStatusIcon, lsStatusLabel, displayWidth, computeLsNameWidth, padToDisplayWidth } =
       await import("./ls-rows.js");
     const { tmuxSocket } = await import("./tmux-binary.js");
     const socketName = tmuxSocket();
@@ -4027,53 +4072,14 @@ async function lsAction(opts: { json?: boolean; namesOnly?: boolean; resources?:
       },
     );
 
-    // Enrich with idle state from fleet API (if fleet is running)
-    try {
-      const port = (config as any).health_port ?? 19280;
-      const resp = await fetch(`http://127.0.0.1:${port}/api/fleet`, { signal: AbortSignal.timeout(2000) });
-      const apiData = await resp.json() as { instances?: Array<{
-        name: string;
-        backend?: string;
-        status?: "running" | "paused" | "stopped" | "crashed";
-        idle?: boolean;
-        state?: "idle" | "working" | "stuck" | "paused" | null;
-        classic?: boolean;
-        channelId?: string;
-        adapterId?: string | null;
-        lastActivity?: number | null;
-        lastAgentTurn?: string | null;
-      }> };
-      for (const inst of apiData.instances ?? []) {
-        let row = rows.find(r => r.name === inst.name);
-        if (!row && inst.classic) {
-          classicNames.add(inst.name);
-          const channelId = inst.channelId ?? "";
-          row = {
-            name: inst.name,
-            backend: inst.backend ?? "claude-code",
-            status: inst.status ?? "stopped",
-            teams: ["(classic)"],
-            source: inst.adapterId?.toLowerCase().includes("telegram") || channelId.startsWith("-") || (channelId.length > 0 && channelId.length < 17) ? "TG" : "DC",
-            context: null,
-            memMb: null,
-            lastActivity: inst.lastActivity ? formatTimeSince(new Date(inst.lastActivity).toISOString()) : null,
-            classic: true,
-            idle: inst.idle,
-            state: inst.state,
-          };
-          rows.push(row);
-        }
-        if (row) {
-          row.idle = inst.idle;
-          if (inst.status) row.status = inst.status;
-          if (inst.backend) row.backend = inst.backend;
-          if (inst.classic) row.classic = true;
-          if (inst.state) row.state = inst.state;
-          if (inst.lastActivity) row.lastActivity = formatTimeSince(new Date(inst.lastActivity).toISOString());
-          if (typeof inst.lastAgentTurn === "string") row.lastAgentTurn = formatTimeSince(inst.lastAgentTurn);
-        }
-      }
-    } catch { /* fleet not running or API unreachable */ }
+    // Enrich with idle state from fleet API (if fleet is running; M-4728: the
+    // request carries the CLI header token, or the gate answers 401 and every
+    // running row falls through to Idle).
+    await enrichLsRowsFromFleetApi(rows, {
+      port: (config as any).health_port ?? 19280,
+      dataDir: DATA_DIR,
+      classicNames,
+    });
 
     // Assign stable global indices BEFORE any filtering (#P2-1 — filters must not
     // renumber rows, so `agend attach N` always resolves the same instance).

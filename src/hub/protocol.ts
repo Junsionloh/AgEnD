@@ -47,6 +47,27 @@ export const HUB_REVOCATION_CATCH_UP_INTERVAL_MS = 5 * 60_000;
 export const HUB_CAPABILITIES = ["identity-v1", "receipts-v1", "reconcile-v1"] as const;
 /** The member hello's capability cap (HUB_CAPABILITIES included). */
 export const HUB_HELLO_MAX = 32;
+/**
+ * M-5430: the hello is full (HUB_HELLO_MAX, which every older Hub enforces), so features added from here on travel on the
+ * connect upgrade instead: a header, as the revocation floor above, which an older Hub ignores and the strict hello never
+ * sees. A Hub names one in its welcome only to a member that sent it, so an older member's bounded welcome is unchanged.
+ * Add a new optional feature HERE, not to the hello lists.
+ */
+export const HUB_HEADER_FEATURES: readonly string[] = Object.freeze([]);
+export const HUB_FEATURES_HEADER = "x-agend-features";
+/** At most this many names, one comma between them. */
+export const HUB_HEADER_FEATURES_MAX = 32;
+/** The names on the header, or none at all when any part of it is malformed. */
+export function parseHubFeaturesHeader(value: unknown): string[] {
+  if (typeof value !== "string" || value.length > 2_048) return [];
+  const names = value.split(",");
+  return names.length <= HUB_HEADER_FEATURES_MAX && names.every(n => /^[a-z0-9][a-z0-9-]{0,62}$/.test(n)) ? [...new Set(names)] : [];
+}
+/** A list the other side could not read, or a name that also rides in the hello or welcome, fails at mount. */
+export function assertHubHeaderFeatures(list: readonly string[], other: readonly string[]): void {
+  if (list.length && parseHubFeaturesHeader(list.join(",")).length !== list.length) throw new Error("Hub header features: a name is malformed or repeated, or there are too many");
+  const both = list.find(n => other.includes(n)); if (both) throw new Error(`Hub header features: ${both} is also in the main list`);
+}
 /** Track C's injectable adapter uses these frames; advertised only when live dispatch is composed (R2). */
 export const HUB_ROOM_ASK_CAPABILITY = "room-ask-v1";
 /** Opted into by the mounted agent room-post adapter, never by an uncomposed member. */
@@ -81,6 +102,7 @@ export const HUB_PAIRING_NOTICE_REVIEW_CAPABILITY = "pairing-notice-review-v1";
  * `hub.restarting { version, expectedBy }`. The member then says "restarting for an update" instead of "can't reach" while
  * it is disconnected, until expectedBy. Bilateral: an older member never lists it and never gets the frame.
  */
+export const HUB_ACCESS_NOTICE_CAPABILITY = "person-access-v1";
 export const HUB_RESTART_NOTICE_CAPABILITY = "hub-restart-notice-v1";
 /** The longest a restart notice may claim (the update marker's own maximum age). */
 export const HUB_RESTART_NOTICE_MAX_MS = 15 * 60_000;
@@ -142,6 +164,8 @@ export const roomAskSchema=roomAskBaseSchema.extend({
   // File counts are live-link presentation data. The portable asker proof binds the stable base ask.
   context: z.array(roomContextSchema.extend({ fileCount: roomFileCountSchema })).max(31).refine(boundedContextRows),
   askerIdentity:roomAskerIdentitySchema.optional(),
+  // M-5375: the replied-to message's files, live-link data too (room-replied-files-v1 links only).
+  repliedFiles: z.strictObject({ files: attachmentList.optional(), omitted: z.array(attachmentName).min(1).max(HUB_ATTACHMENTS_PER_MESSAGE).optional(), unavailable: z.literal(true).optional() }).optional(),
 });
 export const roomAnswerSchema = z.strictObject({ notAnswered:z.literal("finished-without-answer").optional(),messageId: uuid, roomId: uuid, exposureId: uuid, answerId: uuid, text: plain(HUB_LIMITS.answer),
   buttons: answerButtonsSchema.optional(), attachments: attachmentList.optional(),mentionFeedback:z.literal(true).optional() }).refine(v=>!v.notAnswered||v.text===""&&!v.buttons&&!v.attachments);
@@ -157,7 +181,7 @@ export const roomListResultSchema = z.discriminatedUnion("ok", [
   z.strictObject({ ok: z.literal(false), exposureId: uuid, code: roomPostRefusalCode, retryAt: epoch.optional() }),
 ]);
 export const roomPostSchema = z.strictObject({ exposureId: uuid, room: plain(128).refine(s => s.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(s)),
-  text: plain(HUB_LIMITS.answer), direct:z.literal(true).optional(), attachments:attachmentList.optional(), idempotencyKey: uuid, onBehalfOf: z.strictObject({ receiptId: z.string().regex(/^hmsg-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i).transform(s => s.toLowerCase()) }).optional(),mentionFeedback:z.literal(true).optional() }).refine(b=>b.direct ? (b.text.trim().length>0||!!b.attachments?.length)&&!b.onBehalfOf&&!b.mentionFeedback : !b.attachments&&Buffer.byteLength(b.text)<=HUB_LIMITS.question&&b.text.trim().length>0);
+  text: plain(HUB_LIMITS.answer), direct:z.literal(true).optional(), attachments:attachmentList.optional(), idempotencyKey: uuid, onBehalfOf: z.strictObject({ receiptId: z.string().regex(/^hmsg-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i).transform(s => s.toLowerCase()) }).optional(),mentionFeedback:z.literal(true).optional() }).refine(b=>b.direct ? (b.text.trim().length>0||!!b.attachments?.length)&&!b.onBehalfOf&&!b.mentionFeedback : Buffer.byteLength(b.text)<=HUB_LIMITS.question&&(b.text.trim().length>0||!!b.attachments?.length));
 export const roomPostResultSchema = z.discriminatedUnion("ok", [
   z.strictObject({ ok: z.literal(true), roomId: uuid, messageId: uuid, at: epoch,message:plain(512).optional(),mentionRefusals:roomMentionFeedbackSchema.optional() }),
   z.strictObject({ ok: z.literal(false), code: roomPostRefusalCode, message:plain(512).optional(), retryAt: epoch.optional(), rooms: z.array(roomPostChoice).max(200).optional() }),
@@ -165,7 +189,7 @@ export const roomPostResultSchema = z.discriminatedUnion("ok", [
 
 export const roomMembersSchema = z.strictObject({ exposureId: uuid, room: plain(128).refine(s => s.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(s)),v2:z.literal(true).optional(),...roomMemberOptions }).refine(v=>v.v2||![v.query,v.kind,v.limit,v.cursor].some(x=>x!==undefined));
 export const roomMembersResultSchema = z.union([boundedRoomMembersSchema,
-  z.strictObject({ ok: z.literal(true), roomId: uuid, members: z.array(z.strictObject({ id: plain(128), kind: z.enum(["person", "agent", "assistant"]), name: plain(256), presence: plain(32),
+  z.strictObject({ ok: z.literal(true), roomId: uuid, members: z.array(z.strictObject({ id: plain(128), kind: z.enum(["person", "agent", "assistant","external"]), name: plain(256), presence: plain(32),
     owner: z.strictObject({ name: plain(256) }).optional(), presenceReason: plain(32).optional(), presenceNote: plain(256).optional() })).max(200) }),
   z.strictObject({ ok: z.literal(false), code: roomPostRefusalCode, message:plain(512).optional(), retryAt: epoch.optional(), rooms: z.array(roomPostChoice).max(200).optional() }),
 ]);
@@ -264,6 +288,7 @@ export const serverFrameSchema = z.union([
   frame("pairing.notice-v2", pairingNoticeV2Schema),
   frame("pairing.notice-v3", pairingNoticeV3Schema),
   frame("pairing.notice-reviewed", z.strictObject({ id: uuid })),
+  frame("access.pending", z.strictObject({ first: z.strictObject({ id: uuid, since: epoch }).nullable() })),
   frame("hub.restarting", z.strictObject({ version: z.string().regex(/^[0-9A-Za-z.+-]{1,64}$/), expectedBy: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) })),
   frame("relocate", relocationStatementSchema),
   frame("owner.result", ownerResultSchema),

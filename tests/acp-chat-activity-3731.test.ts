@@ -18,7 +18,7 @@ const store = () => { const d = mkdtempSync(join(tmpdir(), "acp-chat-")); dirs.p
 
 const WIRE = "[agend-human-id:hmsg-1111-aaaa]\nhello\n(message_id: web-m1 | verification_id: v1)";
 const replyCall = (rawOutput?: unknown, status: "in_progress" | "completed" = "completed") =>
-  ({ kind: "tool" as const, id: "c2", title: "agend__reply", toolKind: "other", status, rawInput: { variant: "UseTool", tool_name: "agend__reply", tool_input: { text: "Hi there" } }, ...(rawOutput !== undefined ? { rawOutput } : {}) });
+  ({ kind: "tool" as const, id: "c2", name: "agend_acp__reply", title: "agend_acp__reply", toolKind: "other", status, rawInput: { variant: "UseTool", tool_name: "agend_acp__reply", tool_input: { text: "Hi there" } }, ...(rawOutput !== undefined ? { rawOutput } : {}) });
 
 describe("an ACP turn in the chat's timeline", () => {
   it("the user step carries the ids written into the prompt, though its body is what the person typed", () => {
@@ -30,10 +30,10 @@ describe("an ACP turn in the chat's timeline", () => {
   });
 
   it("the reply call is AgEnD's reply by name and anchor, whatever the CLI calls it, and learns its message id from the result", () => {
-    for (const title of ["agend__reply", "mcp_agend_reply", "Run mcp_agend_reply"]) {
+    for (const name of ["agend_acp__reply", "mcp_agend_acp_reply"]) {
       const s = store();
       s.beginTurn("1", "hello", undefined, WIRE);
-      s.apply({ kind: "tool", id: "c2", title, toolKind: "other", status: "completed", rawInput: { text: "Hi there" }, rawOutput: '{"chatId":"web","messageId":"web-r1"}' });
+      s.apply({ kind: "tool", id: "c2", name, title: name, toolKind: "other", status: "completed", rawInput: { text: "Hi there" }, rawOutput: '{"chatId":"web","messageId":"web-r1"}' });
       const call = s.snapshot(undefined, { thoughts: true }).steps.find(x => x.kind === "tool")!;
       expect(isReplyStep(call)).toBe(true);
       expect(call.anchor).toEqual({ replyText: "Hi there", messageId: "web-r1" });
@@ -43,9 +43,9 @@ describe("an ACP turn in the chat's timeline", () => {
   it("grok's MCP result nests the reply's message id in output.OkayOutput; it still anchors the call by id", () => {
     const s = store();
     s.beginTurn("1", "hello", undefined, WIRE);
-    s.apply({ kind: "tool", id: "c2", title: "agend__reply", toolKind: "other", status: "completed",
-      rawInput: { variant: "UseTool", tool_name: "agend__reply", tool_input: { text: "OK", reply_to: "web-m1" } },
-      rawOutput: { type: "MCP", tool_name: "reply", server_name: "agend", output: { OkayOutput: "{\"chatId\":\"web\",\"messageId\":\"web-r9\"}" } } });
+    s.apply({ kind: "tool", id: "c2", name: "agend_acp__reply", title: "agend_acp__reply", toolKind: "other", status: "completed",
+      rawInput: { variant: "UseTool", tool_name: "agend_acp__reply", tool_input: { text: "OK", reply_to: "web-m1" } },
+      rawOutput: { type: "MCP", tool_name: "reply", server_name: "agend_acp", output: { OkayOutput: "{\"chatId\":\"web\",\"messageId\":\"web-r9\"}" } } });
     const call = s.snapshot(undefined, { thoughts: true }).steps.find(x => x.kind === "tool")!;
     expect(call.anchor).toEqual({ replyText: "OK", messageId: "web-r9" });
   });

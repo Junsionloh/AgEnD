@@ -15,11 +15,18 @@ export type PaneOutputEventName = `output:${string}`;
 
 export interface Pane {
   getLastInputDiagnostic?(): PaneInputDiagnostic | null;
+  /** M-5063: leave the backend's faint input-box text (a prompt suggestion) out of plain captures. */
+  setComposerFaint?(composer: import("./ansi-faint.js").ComposerFaint | null): void;
   createWindow(command: string, cwd: string, windowName?: string): Promise<string>;
   respawnWindow(command: string, cwd: string, admission?: () => void): Promise<void>;
   killWindow(): Promise<void>;
   killWindowConfirmed(): Promise<boolean>;
   isWindowAlive(): Promise<boolean>;
+  /**
+   * M-5413: whether a failed screen read means the window is gone (not that the read was slow or cut). A pane that can
+   * tell needs no isWindowAlive() before its screen is read; one without it (a Windows agent's) is still asked first.
+   */
+  windowGone?(error: unknown): boolean;
   setRemainOnExit(): Promise<void>;
   getPaneStatus(): Promise<PaneStatus | null>;
   getWindowGeometry(): Promise<PaneSize & { mode: string }>;
@@ -44,13 +51,15 @@ export interface Pane {
   capturePaneWithHistory(lines?: number, timeoutMs?: number): Promise<string>;
   capturePaneJoined(lines?: number): Promise<string>;
   getWindowId(): string;
+  /** M-5388: the pane of the window this object just created, as tmux named it then; null when it must be looked up. */
+  getCreatedPaneId?(): string | null;
 }
 
 /** Output timestamps are wall-clock times. Unknown/blind observations never prove idle. */
 export interface PaneObservation {
   start(): void;
   stop(): void;
-  registerWindow(id: string): Promise<void>;
+  registerWindow(id: string, paneId?: string): Promise<void>;
   unregisterWindow(id: string): void;
   getObservationResetAt(): number;
   isObservationBlind(): boolean;

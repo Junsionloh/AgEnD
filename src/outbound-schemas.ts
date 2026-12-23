@@ -13,7 +13,7 @@ import { ReplyPreviewsSchema } from "./reply-preview-spec.js";
 // ── Shared field schemas ────────────────────────────────────────────────
 // Reused across multiple tools; declaring once avoids drift.
 
-export const HubOwnerNoteArgs = z.strictObject({ text: z.string().trim().min(1).refine(text => [...text].length <= 1000) });
+export const HubOwnerNoteArgs = z.strictObject({ text: z.string().trim().min(1).refine(text => [...text].length <= 1000).describe("Owner note (1–1,000 chars).") });
 
 const NonEmptyString = z.string().min(1);
 
@@ -121,7 +121,7 @@ export const CreateScheduleArgs = z.strictObject({
 
 export const ListSchedulesArgs = z.object({
   detail: z.boolean().optional().describe("Return the legacy full answer; omit limit/cursor"),
-  limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
+  limit: z.number().int().min(1).max(100).optional().describe("Page size (default 20, max 100)"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
   target: z.string().optional().describe("Filter by target instance name"),
@@ -149,7 +149,7 @@ export const DeleteScheduleArgs = z.object({
 
 export const TaskBoardArgs = z.object({
   detail: z.boolean().optional().describe("Return the legacy full answer; omit limit/cursor"),
-  limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
+  limit: z.number().int().min(1).max(100).optional().describe("Page size (default 20, max 100)"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
   action: z.enum(["create", "list", "claim", "done", "update", "get", "mine", "move", "projects", "create_project", "move_project", "watch", "unwatch", "attach", "edit_comment"])
@@ -218,7 +218,7 @@ export const PostDecisionArgs = z.object({
 
 export const ListDecisionsArgs = z.object({
   detail: z.boolean().optional().describe("Return the legacy full answer; omit limit/cursor"),
-  limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
+  limit: z.number().int().min(1).max(100).optional().describe("Page size (default 20, max 100)"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
   include_archived: z.boolean().optional()
@@ -408,7 +408,7 @@ export const ListInstancesArgs = z.object({
   name: z.string().optional().describe("Filter by name (fuzzy match, contains) — also matches display_name"),
   backend: z.string().optional().describe("Filter by backend (exact match)"),
   status: z.enum(["running", "paused", "stopped", "crashed"]).optional().describe("Filter by status"),
-  credential_profile: z.string().optional(),
+  credential_profile: z.string().optional().describe("Profile name (default = shared login)."),
 });
 
 export const DescribeInstanceArgs = z.object({
@@ -474,6 +474,15 @@ const Person = NonEmptyString.optional()
   .describe("Whose own settings (custom CSS): a `person` from get_web_settings' people — the one whose platform id is the user's. Default: the host operator. Host settings are everyone's on this host.");
 const Places = z.array(z.enum(["name", "bar", "ring"])).max(3);
 export const GetWebSettingsArgs = z.object({ person: Person }).strict();
+export const QuickRepliesArgs = z.object({
+  action: z.enum(["list", "add", "edit", "remove", "reorder"]).describe("List or change replies."),
+  scope: z.enum(["agent", "team"]).describe("This agent or a team."),
+  team: NonEmptyString.optional().describe("Required only for team scope."),
+  // M-4755: a list holds up to the admin's limit (Settings → Quick replies, 1–10; default 3); `list` says which.
+  position: z.number().int().min(1).max(10).optional().describe("1-based index to edit, remove or move."),
+  to: z.number().int().min(1).max(10).optional().describe("1-based reorder destination."),
+  text: z.string().optional().describe("Add/edit up to 2,000 chars. No slash commands."),
+}).strict();
 export const SetWebSettingsArgs = z.object({
   person: Person,
   change: z.discriminatedUnion("what", [
@@ -538,7 +547,7 @@ export const GetUsageReportArgs = z.object({
 
 export const ListModelsArgs = z.object({
   backend: NonEmptyString.optional()
-    .describe("Backend to list the account catalog for (claude-code, kiro-cli, codex, grok, opencode, antigravity). Defaults to the fleet default backend."),
+    .describe("Account catalog (claude-code, kiro-cli, codex, grok, opencode, opencode2, antigravity, muse). Uses Fleet default if omitted."),
   instance_name: NonEmptyString.optional()
     .describe("List through this instance's own backend config instead. Prefer this before setting a model on an existing instance — an instance on a custom provider can have a different catalog from the account."),
 });
@@ -662,9 +671,16 @@ export const CreateInstanceToolArgs = CreateInstanceArgs.extend({
 
 // ── Cross-instance communication ────────────────────────────────────────
 
-const ForwardMessageIds = z.array(z.string().min(1).max(256).regex(/^[^\s\u0000-\u001f\u007f]+$/))
+// Use .refine() instead of .regex() so JSON Schema doesn't emit a JS `\u` escape
+// that Go RE2 (agy 1.6.1 eager MCP toolbox validation) rejects at turn start.
+const ForwardMessageIds = z.array(z.string().min(1).max(256).refine(v => /^[^\s\u0000-\u001f\u007f]+$/.test(v)))
   .max(16).refine(ids => new Set(ids).size === ids.length, "Each forwarded message ID must appear only once")
   .optional().describe("Grant read access to delivered receipts you can read. Forward IDs at every hop; quoting grants no access.");
+
+export const SendToAssistantArgs = z.strictObject({
+  text: z.string().max(16_384).optional().describe("Message (16,384 chars max)."),
+  files: z.array(z.string().min(1).max(1024)).max(5).optional().describe("Up to five relative paths."),
+});
 
 export const SendToInstanceArgs = z.object({
   detail: z.boolean().optional().describe("Full legacy acknowledgement. Default: IDs and warnings."),
@@ -757,7 +773,7 @@ export const HubRoomPostArgs = z.strictObject({
   room: HubRoomSelector.describe("Room UUID or exact unique name from hub_room_list."),
   text: z.string().refine(value => Buffer.byteLength(value, "utf8") <= 128 * 1024)
     .describe("Message text; empty only with files. Group rooms: 64 KiB; one-to-one: 128 KiB."),
-  files:z.array(z.string().min(1)).max(10).optional().describe("One-to-one file paths."),
+  files:z.array(z.string().min(1)).max(10).optional().describe("File paths, at most 10: 20 MB each, 50 MB in all."),
   receipt_id: z.string().regex(/^hmsg-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/).optional()
     .describe("Group posts for your Fleet admin: their full delivered hmsg receipt for this instruction. Fleet checks current authority; never invent or use unrelated receipts."),
 });

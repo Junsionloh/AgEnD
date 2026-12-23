@@ -148,10 +148,10 @@ export function permissionChoices(step) {
 export const permissionPending = (step) => step.status === "running";
 
 /** POST /ui/permission → null on success, else the message to show. */
-export async function sendPermission(fetcher, instance, requestId, decision) {
+export async function sendPermission(fetcher, instance, stepId, decision) {
   let r;
   try {
-    r = await fetcher("/ui/permission", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ instance, request_id: requestId, decision }) });
+    r = await fetcher("/ui/permission", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ instance, step_id: stepId, decision }) });
   } catch (err) { return (err && err.message) || "network"; }
   let body = null;
   try { body = await r.json(); } catch { /* not JSON */ }

@@ -87,7 +87,7 @@ describe("the exact anchor, not the text, names the row", () => {
     const s = new AcpStepStore(d);
     s.beginTurn("T", "go", undefined, "[agend-human-id:hmsg-9999-cccc]\ngo\n(message_id: web-ug | verification_id: v)");
     s.anchorReply("hello", "web-k1");
-    s.apply({ kind: "tool", id: "x1", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "hello" } });
+    s.apply({ kind: "tool", id: "x1", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "hello" } });
     expect(s.snapshot(undefined, { thoughts: true }).steps.find(x => x.cat === "message")?.anchor).toEqual({ replyText: "hello", messageId: "web-k1" });
   });
 
@@ -95,7 +95,7 @@ describe("the exact anchor, not the text, names the row", () => {
     const d = mkdtempSync(join(tmpdir(), "acp-anchor-")); dirs.push(d);
     const s = new AcpStepStore(d);
     s.beginTurn("T", "go", undefined, "[agend-human-id:hmsg-9999-cccc]\ngo\n(message_id: web-ug | verification_id: v)");
-    s.apply({ kind: "tool", id: "x1", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "hello" } });
+    s.apply({ kind: "tool", id: "x1", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "hello" } });
     s.apply({ kind: "tool", id: "x2", title: "ls", toolKind: "execute", status: "completed", rawInput: { command: "ls" } });
     s.anchorReply("hello", "web-k1");                                      // the fleet's answer, after the next tool was already written
     const order = (st: AcpStepStore) => st.snapshot(undefined, { thoughts: true }).steps.map(x => x.id);
@@ -108,10 +108,10 @@ describe("the exact anchor, not the text, names the row", () => {
     const s = new AcpStepStore(d, () => (t += 10));
     s.beginTurn("T", "go", undefined, "[agend-human-id:hmsg-9999-cccc]\ngo\n(message_id: web-ug | verification_id: v)");
     s.apply({ kind: "thought", text: "one" });
-    s.apply({ kind: "tool", id: "x1", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "ok" } });
+    s.apply({ kind: "tool", id: "x1", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "ok" } });
     s.anchorReply("ok", "web-k1");
     s.apply({ kind: "thought", text: "two" });
-    s.apply({ kind: "tool", id: "x2", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "ok" } });
+    s.apply({ kind: "tool", id: "x2", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "ok" } });
     s.anchorReply("ok", "web-k2");
     s.apply({ kind: "turn_end", stopReason: "end_turn" });
     const ids = s.snapshot(undefined, { thoughts: true }).steps.filter(x => x.cat === "message").map(x => x.anchor?.messageId);
@@ -126,8 +126,8 @@ describe("the exact anchor, not the text, names the row", () => {
     s.apply({ kind: "turn_end", stopReason: "end_turn" });
     s.anchorReply("The command finished: A", "web-late");                    // the fleet's answer: no prompt is running, nothing is announced yet
     s.beginTurn("T2", "and the date?", undefined, "[agend-human-id:hmsg-8888-dddc]\nand the date?\n(message_id: web-u2 | verification_id: v)");
-    s.apply({ kind: "tool", id: "x1", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "The command finished: A" } });   // agy's updates, flushed with the new prompt
-    s.apply({ kind: "tool", id: "x2", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "Today is the 17th." } });
+    s.apply({ kind: "tool", id: "x1", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "The command finished: A" } });   // agy's updates, flushed with the new prompt
+    s.apply({ kind: "tool", id: "x2", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "Today is the 17th." } });
     s.anchorReply("Today is the 17th.", "web-date");
     s.apply({ kind: "turn_end", stopReason: "end_turn" });
     const ids = s.snapshot(undefined, { thoughts: true }).steps.filter(x => x.cat === "message").map(x => [x.anchor?.replyText, x.anchor?.messageId]);
@@ -141,7 +141,7 @@ describe("the exact anchor, not the text, names the row", () => {
     s.apply({ kind: "turn_end", stopReason: "end_turn" });
     s.anchorReply("never announced", "web-stray");
     s.beginTurn("T2", "next", undefined, "[agend-human-id:hmsg-8888-dddc]\nnext\n(message_id: web-u2 | verification_id: v)");
-    s.apply({ kind: "tool", id: "x1", title: "mcp_agend_reply", toolKind: "other", status: "completed", rawInput: { text: "something else" } });
+    s.apply({ kind: "tool", id: "x1", name: "mcp_agend_acp_reply", title: "mcp_agend_acp_reply", toolKind: "other", status: "completed", rawInput: { text: "something else" } });
     s.apply({ kind: "turn_end", stopReason: "end_turn" });
     expect(s.snapshot(undefined, { thoughts: true }).steps.filter(x => x.cat === "message").map(x => x.anchor)).toEqual([{ replyText: "something else" }]);
   });

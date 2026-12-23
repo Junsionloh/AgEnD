@@ -312,14 +312,17 @@ and everything else defaults to `worker` (`resolveToolSet`, `:201-208`).
 ## Needs you
 
 The dashboard's `/ui/needs` queue plus the `needs_you` config: items parked
-for a person — permission prompts, usage-limit holds, dialogs the agent must
+for a person — permission prompts, usage-limit holds (grouped as one line per
+AI account under **AI accounts**, expandable to list the paused agents, with
+**Got it** to hide until state changes or 24 h pass), dialogs the agent must
 not answer, unconfirmed deliveries.
 
-- Can: be acknowledged per item.
+- Can: be acknowledged per item (or dismissed per account for quota-paused
+  agents with **Got it**).
 - Can't: be answered by an agent on the person's behalf.
 - Code: `src/config.ts:309-317` (`needsYouConfig`); `src/web-api.ts` (`/ui/needs/ack`);
-  `src/daemon.ts:1564`, `:2071`, `:9888`.
-- Refs: —
+  `src/needs-you.ts`, `src/needs-you-hub.ts`; `src/daemon.ts:1564`, `:2071`, `:9888`.
+- Refs: #5607
 
 ## dangerous-command guard
 
@@ -373,7 +376,7 @@ The guard also blocks `find` actions `-exec`, `-execdir`, `-ok` and `-okdir` tha
 ## request-based contact approvals (Settings → Access & security)
 
 The card **Request-based contact approvals** (依請求核准聯絡): one approval covers a request's onward contacts. In a
-version that can't turn it on (2.4.0), a never-activated card says only that, plus "Until this is on, nothing changes:
+version that can't turn it on (2.4 and 2.5), a never-activated card says only that, plus "Until this is on, nothing changes:
 contacts between agents keep following your current contact settings." No list, no buttons: nothing to do.
 
 When a version can turn it on, the card lists what an On would wait for:
@@ -391,7 +394,7 @@ When a version can turn it on, the card lists what an On would wait for:
   for, like a deliberately stopped one. Nothing restarts automatically, and the busy test itself is unchanged.
 
 - Can: acknowledge earlier results (owner, verified Settings confirm); Check again.
-- Can't: be turned on in 2.4.0; acknowledge without the owner; resend.
+- Can't: be turned on in 2.4 or 2.5; acknowledge without the owner; resend.
 - Code: `src/fleet-manager.ts` (`requestContextBlockers`, `requestContextUncertainGroups`); `src/delivery-outbox.ts`
   (`REQUEST_CONTEXT_UNCERTAIN_NO_CONTACT_SQL`, `acknowledgeRequestContextLegacyDeliveries`); `src/ui/request-context-control.js`.
 - Refs: M-3963 (#4638), M-3965, M-3896, S-274.
@@ -411,8 +414,8 @@ On a web-only fleet, the Notices feed (`/ui/notices`) — what General would
 have said in chat, kept, pushed and listed. Admins only, never a guest.
 
 - Can: be listed and marked seen.
-- Can't: be read by guests; on a chat fleet the feed is null because General
-  says them.
+- Can't: be read by guests. On a chat fleet General says most of them; the feed
+  is there once something is kept in it.
 - Code: `src/web-api.ts:3391-3399` (`GET /ui/notices/list`, `POST /ui/notices/seen`; #2910 D2); `src/web-notices.ts:2-7`.
 - Refs: #2910 D2.
 
@@ -421,7 +424,8 @@ have said in chat, kept, pushed and listed. Admins only, never a guest.
 A channel message's status reactions, driven by the delivering daemon:
 ⏳ queued (CLI busy, waiting), 👀 delivered (pasted + Enter, the agent has it),
 ✅ confirmed (processing observed, or a native queue hand-off succeeded),
-❌ failed (window gone, retries exhausted). Cross-instance rows add two
+❌ failed (window gone, retries exhausted). These are Discord's; Telegram shows
+👀 while queued or delivered and 👎 on failure. Cross-instance rows add two
 states: `uncertain` — the evidence was inconclusive: it may already have arrived, so
 check it, then confirm (resend only if it shows `failed`), and never forward it as consent; and the queued hand-off (#3030) — a message handed to a
 backend-native queue, watched in the transcript and settled ✅ when a turn
@@ -555,7 +559,7 @@ the next `/status`; if the columns change, it starts clean.
 A named credential set for one backend (`CREDENTIAL_HOMES`), so one fleet can
 act under several accounts. `/login <backend> <profile>` signs a profile in from
 chat for Claude Code, Codex and Kiro only. Antigravity (agy) has named accounts
-too, but they are connected only from the dashboard (Settings → Accounts);
+too, but they are connected only from the dashboard (Settings → AI accounts & keys);
 `/login agy` in chat is not supported.
 
 - Can: separate accounts per instance or backend.
@@ -573,7 +577,7 @@ too, but they are connected only from the dashboard (Settings → Accounts);
 
 ## managed Claude credentials (Settings → AI accounts)
 
-**Managed Claude credentials (M-3419)** — Accounts → Connect (also Needs you → Connect account) offers the existing subscription login, a token obtained with setup-token, or an Anthropic API key. Pasting and removing saved credentials require the local dashboard and a current verified administrator, even though ordinary subscription login can run over a public link. Never put a key/token in chat, an agent tool call or a proposal. Values are encrypted; Save makes no model request and reports saved-unverified. Source-class checks are not provider validation. A fresh normal successful request bound to the current launch/profile/credential revision marks it Verified with a timestamp. A 401/403 shows Needs replacement; network/unconfirmed errors stay Unknown and do not mean the credential is invalid. No extra model request is sent. Replacing, removing or changing source clears the stamp. Managed profiles do not show an old subscription identity, meters or keep-alive. Used-profile changes list affected users, require idle local panes and positive old-pane retirement before commit; busy/paused/unknown consumers refuse, and failed restarts are listed. Removing the saved value leaves the profile disconnected; explicitly choosing Subscription switches back to its native login. Profile/conversation assignments stay. A managed secret must be removed before deleting its profile. Removing AgEnD's copy does not revoke it at Anthropic. The launcher clears ambient credentials and uses a private API-key helper or child-only setup-token environment. Organization-managed Claude settings are unsupported. Same-OS-user agents are not isolated from runtime secrets.
+**Managed Claude credentials (M-3419)** — Accounts → Connect (also Needs you → Connect account) offers the existing subscription login, a token obtained with setup-token, or an Anthropic API key. Pasting and removing saved credentials require the local dashboard and a current verified administrator, even though ordinary subscription login can run over a public link. Never put a key/token in chat, an agent tool call or a proposal. Values are encrypted; Save makes no model request and reports saved-unverified. Source-class checks are not provider validation. A fresh normal successful request bound to the current launch/profile/credential revision marks it Verified with a timestamp. A 401/403 shows Needs replacement; network/unconfirmed errors stay Unknown and do not mean the credential is invalid. No extra model request is sent. Replacing, removing or changing source clears the stamp. A saved credential hides the previous subscription identity and meters. On Linux and Windows, a setup-token connection, including Default, can have a separate Usage sign-in for subscription limits. Agents always use the setup-token. Replacing or removing the Default token disconnects its usage binding. If the usage sign-in expires, sign in again in AI accounts. Automatic checks send no model requests. Used-profile changes list affected users, require idle local panes and positive old-pane retirement before commit; busy/paused/unknown consumers refuse, and failed restarts are listed. Removing the saved value leaves the profile disconnected; explicitly choosing Subscription switches back to its native login. Profile/conversation assignments stay. A managed secret must be removed before deleting its profile. Removing AgEnD's copy does not revoke it at Anthropic. The launcher clears ambient credentials and uses a private API-key helper or child-only setup-token environment. Organization-managed Claude settings are unsupported. Same-OS-user agents are not isolated from runtime secrets.
 
 For the token method, **Get a token for me** opens a private browser sign-in on the local host. On this computer, an administrator signed in with `agend web` can also use **Get a token for me**. It uses a 10-minute Connect-account deadline and an owned cleanup; only safe sign-in controls reach the page, and the printed token goes directly to encrypted storage after cleanup. Cancel or expiry never changes the selected source; if saving is uncertain, read account status before retrying. No model request is made by this flow.
 
@@ -581,10 +585,9 @@ On the fixed link, administrators who authorized their browser through Discord o
 
 ## native Windows agent / paired PC / runtime
 
-Today AgEnD runs on Linux and macOS (on Windows: under WSL, with desktop
-shortcuts from `agend shortcuts`). The rest is alpha only
-(`origin/release/2.3.5-alpha`, adapting the external #2934 — decision
-72353fdf).
+AgEnD runs on Linux and macOS (on Windows: under WSL, with desktop
+shortcuts from `agend shortcuts`). Windows agents and paired PCs are in the
+stable release since 2.4.0 (adapting the external #2934 — decision 72353fdf).
 
 - A native Windows agent uses this PC's Windows-side CLI: AgEnD in WSL
   discovers native Windows CLIs and runs Windows agents in the same fleet
@@ -600,7 +603,7 @@ shortcuts from `agend shortcuts`). The rest is alpha only
   administrator authority — stay on the host (#3007).
 - People are allowed through **Settings → Chat & connections → Chat connections → the bot → Allowed users (primary bot)**, not runtime pairing. Legacy people-access codes are removed;
   existing saved grants remain. This does not grant fleet-admin authority.
-- Code (alpha branch): `docs/remote-runtime.md`, `docs/windows-cli-preview.md`,
+- Code: `docs/remote-runtime.md`, `docs/windows-cli-preview.md`,
   `docs/windows-general.md`; `src/runtime-bundle.ts`.
 - Refs: 72353fdf, #2936, #3007.
 
@@ -620,21 +623,21 @@ with authority.
   `src/public-preview.ts:4-5`.
 - Refs: `docs/named-tunnel.md`.
 
-## connections from outside (alpha only)
+## connections from outside
 
-`origin/release/2.3.5-alpha`: a web-only fleet may open itself to the
+In the stable release since 2.4.0: a web-only fleet may open itself to the
 internet — "Allow connections from outside" — and sign the outside browser in
 with an authenticator-app TOTP code (#3008; fleet decision 0471da59). While
 that switch is on and "Only this computer can authorize" is off, the browser
 signed in this way is the verified owner, the same as the host operator.
 
-- Can (alpha): reach the dashboard from outside without a tunnel the operator
+- Can: reach the dashboard from outside without a tunnel the operator
   builds; sign in with the authenticator app's code and, as the verified owner,
   approve a new device and sign other devices out (maintainer ruling, #3165).
-- Can't: use it on main today — alpha only; set up, re-bind or remove the
-  authenticator (each signed-in admin's own, over a direct connection; connections from outside stay this computer's).
+- Can't: set up, re-bind or remove the
+  authenticator over the link (each signed-in admin's own, over a direct connection; connections from outside stay this computer's).
 - Also (#3486): a browser that is not signed in yet can sign in as one admin with that admin's own app (`/auth/totp` with the 6-digit code alone — the server works out whose it is; `TOTP_SIGNIN_OVER_PUBLIC_LINK`); see SECURITY.md.
-- Code (alpha branch): `src/auth-api.ts` (`/auth/totp`);
+- Code: `src/auth-api.ts` (`/auth/totp`);
   `src/authority/web-authority.ts`; `src/fleet-manager.ts` (`deviceApprovalOwner`).
 - Refs: #3008, #3165, fleet decision 0471da59.
 
@@ -648,7 +651,7 @@ on Discord or Telegram (#1939); a guest session never qualifies. Agents check a
 (see "go-ahead" below) needs a Discord/Telegram receipt or a `web (verified)`
 one — an open browser alone proves nothing.
 
-Device-code sign-in (alpha experiment): on a web-only fleet with web
+Device-code sign-in: on a web-only fleet with web
 authorization on, a new device shows an 8-character code and the verified owner
 approves it from a signed-in device. The session it gets is an ordinary one —
 plain `@web`, never the approver's owner authority. On a web-only fleet only
@@ -705,7 +708,8 @@ right after the agent's Role, with a fixed preface.
   leaves it out unless the person ticks it (it names people and systems).
 - Also: Details → "Loaded every session" lists the files the agent's CLI reads
   each session with their sizes, and warns over 50 KB per file (Codex: over its
-  32 KiB project-doc cut-off, past which Codex never sees the rest).
+  32 KiB project-doc cut-off; Antigravity: over its 24,000-byte per-file rules
+  cut-off, past which the CLI never sees the rest).
 - Code: `src/instructions.ts` (`GO_AHEAD_SCOPE_RULE`, `OPERATIONS_PREFACE`);
   `src/instruction-file-sizes.ts`.
 

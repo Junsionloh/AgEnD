@@ -2,14 +2,14 @@
 
 ## Chat commands (Telegram fleet menu / Discord slash)
 
-The Telegram fleet menu lists 23 commands; the ClassicBot menu lists 11. Discord registers 29 slash names. `/web` is the primary command; `/dashboard` stays listed as deprecated (menu/slash description “Deprecated — use /web”) and still runs `/web` after a one-line notice. `/cancel` and `/save` are also handled when typed on Telegram, outside its menus. 🔒 requires an admin for that scope; see [commands.md](commands.md) for the owning fleet/ClassicBot roles and platform details. The menus and locks come from `src/command-table.ts`.
+The Telegram fleet menu lists 23 commands; the ClassicBot menu lists 11. Discord registers 31 slash names. `/web` is the primary command; `/dashboard` stays listed as deprecated (menu/slash description “Deprecated — use /web”) and still runs `/web` after a one-line notice. `/cancel` and `/save` are also handled when typed on Telegram, outside its menus. 🔒 requires an admin for that scope; see [commands.md](commands.md) for the owning fleet/ClassicBot roles and platform details. The menus and locks come from `src/command-table.ts`.
 
 | Command | Description | Options / args | Permission |
 |---------|-------------|----------------|------------|
 | `/status` | Fleet table with Backend, Model, Ctx, Effort and State columns | — | 🔒 admin |
 | `/sysinfo` | Show detailed system diagnostics (version, load, IPC status, each backend CLI's version); also `/sys-info`, `/sys_info` on Telegram | — | All |
 | `/web` (`/dashboard` alias) | Open the web sign-in menu, then press a login button to get a private one-time code. Discord uses DM with an ephemeral fallback; Telegram DM refusal explains how to start the bot privately. `/web revoke` (on Discord, the `action: revoke` option) signs every browser out. `/dashboard` is listed as deprecated and prints a notice, then does the same | `[revoke]` | 🔒 admin |
-| `/backend` | Switch a fleet instance’s backend; ClassicBot uses Settings or `classicBot.yaml` | Backend name or menu | 🔒 admin |
+| `/backend` | Switch the backend of a fleet instance or a ClassicBot room’s agent | Backend name or menu | 🔒 admin |
 | `/visibility` | Set cross-instance message visibility | `full\|summary\|hidden`; Telegram General only | 🔒 admin |
 | `/profile` | Record the running fleet’s CPU profile in General (default 60 s, max 1,800 s) | `[seconds]` | 🔒 admin |
 | `/ctx` | Show agent context usage | — | All |
@@ -27,6 +27,8 @@ The Telegram fleet menu lists 23 commands; the ClassicBot menu lists 11. Discord
 | `/doctor` | Run fleet health diagnostics | — | 🔒 admin |
 | `/login` | Remote CLI sign-in, installing the CLI first when missing | `[backend] [cancel]`; `/login cancel` anytime | 🔒 admin |
 | `/usage` | Show AI subscription usage | — | All |
+| `/subtopic` | Start a sub-topic for this agent (Discord: in an agent's text channel, or a ClassicBot room on the bot's own server) | Title, optional instructions | 🔒 fleet admin |
+| `/q` | Send one of this agent's quick replies (Discord; in Telegram they are buttons under the message box) | Pick from the list | All |
 | `/tips` | Draw a random usage tip where you ran it | `[mode]` — `on\|off` toggles the daily auto-send, `advanced on` unlocks the advanced tier (both admin) | All for a draw |
 
 All other operations (create/delete/start instances, delegate tasks) are handled by the General instance through natural language.
@@ -44,6 +46,9 @@ agend update --beta             # Install from the beta channel
 agend update --stable           # Install from the stable channel, even from a beta (may go back a version)
 agend update --version 2.1.9    # Install a specific version
 agend update --force            # Force reinstall and restart even when already up to date
+agend update --forced-check <table.json>  # Preview compatibility updates from a local file without installing anything
+agend update --resolve          # Show an interrupted or stuck update and what to do next
+agend update --recover          # Recover an interrupted update whose updater is gone
 agend reload                    # Hot-reload config (sends SIGHUP to fleet process)
 ```
 
@@ -56,6 +61,12 @@ To roll back, the update first copies the installed AgEnD next to it, under `<np
 ```
 
 Free some space and run it again. The copy is removed when the update ends. One left by an update that was killed is removed by the next one. A rollback that could not finish keeps its copy on purpose, names it in its message and leaves a `kept.txt` in it; remove that directory yourself once you no longer need it.
+
+### Trial updates and Go back (optional)
+
+With `AGEND_UPDATE_TX=1` set, `agend update` and **Update now** first start the new version in a trial with no agents running, and keep it only once it is healthy. If it isn't, AgEnD puts the previous version and its data back and restarts it. Messages that arrive during the update wait and are delivered afterwards. For 7 days after such an update, **Settings → Advanced → Version and update** offers **Go back** to the version before it, with its data as it was just before the update. A fleet started by hand, a macOS service install and a fleet with request-based contact approvals on keep the previous way of updating, and Settings says why. Without `AGEND_UPDATE_TX=1` the update works as described above, and the default updater doesn't offer Go back. If an update is interrupted, `agend update --resolve` shows what happened and what to do next.
+
+`agend update --forced-check <table.json>` reads a compatibility table from a local file and prints, for this AgEnD and the installed Claude Code and Codex, whether each rule would update something or skip, and why. It installs nothing, and nothing is saved. Administrators turn the automatic compatibility updates on in **Settings → Advanced → Version and update**.
 
 `agend reload` re-reads `fleet.yaml` and reconciles instances: in topic mode it creates missing topics for newly added agents (just as at startup, unless the primary connection changed awaiting a restart), starts new instances, stops removed ones, and applies changed configs — without restarting the fleet process.
 
@@ -72,7 +83,7 @@ agend fleet start               # Start all instances (manual mode); with a serv
 agend fleet start <name>        # Start a specific instance
 agend fleet stop                # Stop all instances; with a service installed, runs `agend stop`
 agend fleet stop <name>         # Stop a specific instance
-agend fleet restart [<name>]    # Deprecated, removed in a later 2.4 release: runs `agend restart [<name>]` (--reload is ignored)
+agend fleet restart [<name>]    # Deprecated: runs `agend restart [<name>]` (--reload is ignored without a name, refused with one)
 ```
 
 On a host with an AgEnD service installed (a systemd user or system unit, or the launchd job), `agend fleet start` and `agend fleet stop` run by hand hand over to `agend start` / `agend stop` and say so, so the service manager keeps owning the fleet: no second, unmanaged fleet beside the service, and no stop that systemd undoes (#2356). The service manager's own `fleet start` (the unit's `ExecStart`, the launchd job) and hosts without a service (Docker, manual setups) start the fleet directly as before. With an instance name (`fleet start <name>`, `fleet stop <name>`) nothing changes. `agend stop` also stops a system unit (`agend.service`). When the installed service cannot run on this host (it was written but never activated, or launchd has no session for it), `agend start` refuses to start a fleet beside it and says so; `agend fleet start --direct`, from your own shell (never an agent session), starts the fleet without the service. The fleet's own lock still refuses a second fleet on the same AgEnD home. **A second fleet with its own `AGEND_HOME` (#2741)** is never handed to a service that runs another home: the installed unit's or plist's `AGEND_HOME` (the default home when it names none) must be this process's. A fleet of another home starts or stops directly. A unit of any name whose `ExecStart` is `agend fleet start` with `Type=notify` (systemd sets `NOTIFY_SOCKET`, and the process is in that service's cgroup) counts as the service manager's own start, so it runs its fleet instead of handing it to `com.agend.fleet`. If a hand-over still happens with `NOTIFY_SOCKET` set, a second line says so and names `agend fleet start --direct` for the unit's `ExecStart`.
@@ -111,8 +122,11 @@ agend logs --instance <name>    # Filter by instance name
 agend export-chat               # Export fleet activity as HTML chat log
 agend export-chat --from <date> --to <date> -o <path>
 agend profile [seconds]         # Record the running fleet's CPU profile (local operator; default 60, max 1800)
-agend delivery show             # Read a durable delivery status (operator; the query is audited locally)
+agend delivery show --delivery-id <id>  # Read a durable delivery status (operator; the query is audited locally).
+                                # Exactly one of --delivery-id, --operation-id, --correlation-id, --message-id
 ```
+
+`agend rollback <version>` is the way back to a 2.3.x version. Going back from 2.5 to 2.4 means restoring the backup you took before upgrading: see [Going back to 2.4](whats-new-2.5.md#going-back-to-24). Within 2.5, trial updates offer [Go back](#trial-updates-and-go-back-optional).
 
 `agend status` is a hidden alias of `agend ls` (already-shipped update and Windows-shortcut messages still say `agend status`).
 
@@ -226,7 +240,7 @@ idle — a setup form left open is a surface nobody is watching.
 bot token, no admin ID, nothing to verify. It writes the first agent and no chat
 connection, so AgEnD is used from its web dashboard (sign in with
 `agend web --code` on the machine), and backend CLIs are signed in there too
-(Settings → Agents → Sign-ins). Discord or Telegram can be added later from
+(Settings → AI accounts & keys). Discord or Telegram can be added later from
 Settings. The host confirmation (`agend settings confirm <id>`) is the same.
 
 **Working directory** is optional (#2726). If you leave it empty, the agent gets its own folder,
@@ -294,9 +308,9 @@ A user guide to the whole dashboard (panels, chat, files, Stop, sessions, reachi
 
 ### Dashboard sign-in and sessions
 
-Send `/web` in General and press **💻 AgEnD computer: get a code** (or choose the temporary public option for another device). The private packet includes the page and code; `agend web --code` does the same on the host. The newest code works once for five minutes.
+Send `/web` in General and press **💻 AgEnD computer: get a code** (or choose the temporary public option for another device). The private packet includes the page and code; `agend web --code` does the same on the host. The newest code works once for five minutes. The first code on a new install lasts 60 minutes when you run `agend web` in a terminal on the host, except on WSL.
 
-- Direct dashboard sessions default to 48 hours, configurable with `web.session.local.*`. A public-link session ends after at most four hours, 30 minutes idle, or when the link closes.
+- Direct dashboard sessions default to 48 hours, configurable with `web.session.local.*`. A public-link session ends after at most eight hours, 30 minutes idle, or when the link closes; with a fixed hostname, `web.session.public_link.*` can raise these to 168 hours and 1440 minutes, never longer than the account's own limit (`web.session.local` for an admin, `web.guests.session` for a guest).
 - `/web revoke` signs every browser out and withdraws unused codes; `agend web-token rotate` also replaces the header token.
 - A code or session grants web administration. Keep it private; the session cookie is not a verified platform identity.
 - Browser writes require the session’s CSRF value and a matching Origin. Scripts use `X-Agend-Token`; an Origin they supply must still match Host.
@@ -413,6 +427,8 @@ agend export --full [path]      # Export config + all instance data
 agend import <file>             # Import config from export file
 agend shortcuts                 # WSL: the Windows desktop shortcuts; a Linux desktop: launchers
 ```
+
+Stop the Fleet and its CLIs before `agend export --restore [path]`. Keep the compressed backup private. It contains sign-ins and secrets and is not encrypted. Use `agend import <file>` only with your own trusted backup, on the same host with the same paths, an empty AgEnD home and clean CLI stores. Existing files are never replaced. The manifest names agents whose current conversation could not be found. Those conversations cannot be resumed from this backup. Back up workspaces separately. Older CLI conversations, caches, logs and remote machines are excluded.
 
 **Windows desktop shortcuts from WSL (#1853).** `agend shortcuts` makes (or refreshes) **AgEnD 儀表板** and **AgEnD 重新啟動** on the Windows desktop, for an install that predates them or that is only ever updated with `agend update`. It runs the Windows installer's own shortcut code in Windows PowerShell through WSL interop, for this Linux (`WSL_DISTRO_NAME`) and the user running it, and records them in `%LOCALAPPDATA%\AgEnD\install.json`, the same file the installer writes. Each shortcut's first line says which Linux and user it opens ("AgEnD（Linux：AgEnD，使用者：root）"). If install.json already names another Linux or user (for example the separate `AgEnD` Linux and your own Ubuntu), it says so and asks before switching; without a terminal to ask in, it changes nothing. On a Linux desktop (not WSL) it makes launchers instead — see below; anywhere else it changes nothing. When interop is off (no `WSLInterop` binfmt entry, or no `powershell.exe`), it says so and points to the other way: paste the Windows one-liner again, which on a PC that already has AgEnD only offers the shortcuts. After `agend update` in a WSL terminal without the shortcuts, one line suggests `agend shortcuts`, once (not in a chat `/update`, which has no terminal). An update never creates desktop items itself.
 
@@ -553,6 +569,7 @@ from host shutdown or logout that stops the user manager.
 | `GROQ_API_KEY` | Groq API key for voice transcription (optional) |
 | `AGEND_TMUX_SESSION` | Override tmux session name (default: `agend`) |
 | `AGEND_HOME` | Override data directory (default: `~/.agend`) |
+| `AGEND_UPDATE_TX` | `1` turns on trial updates and Go back (see [Trial updates and Go back](#trial-updates-and-go-back-optional)) |
 
 ## `agend settings`
 

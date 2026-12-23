@@ -1,3 +1,5 @@
+import { SUB_TOPIC_TITLE_MAX, SUB_TOPIC_BRIEF_MAX } from "../../sub-topic.js";
+import { DiscordSubTopic } from "./discord-sub-topic.js";
 import { downloadEmbedImage } from "../embed-download.js";
 import {
   BACKEND_SELECT_CALLBACK_PREFIX,
@@ -53,6 +55,7 @@ import {
 } from "discord.js";
 import type {
   ChannelAdapter,
+  DiscordGuildMemberMatch,
   SendOpts,
   ReplyButtonsOutcome,
   SentMessage,
@@ -137,6 +140,7 @@ export interface DiscordAdapterOptions {
   /** Test seams; production callers leave these unset. */
   clientFactory?: () => Client;
   now?: () => number;
+  fetchImpl?: typeof fetch;
   watchdogIntervalMs?: number;
   staleThresholdMs?: number;
   reconnectBaseDelayMs?: number;
@@ -308,7 +312,79 @@ export function withFleetLabel(description: string, label: string | undefined): 
   return description.length + suffix.length <= 100 ? description + suffix : `${description.slice(0, 100 - suffix.length - 1)}…${suffix}`;
 }
 
+const DISCORD_SNOWFLAKE = /^\d{5,25}$/;
+const DISCORD_AVATAR_HASH = /^(?:a_)?[0-9a-f]{16,64}$/i;
+const DISCORD_QUERY_FORBIDDEN = /[\s/?#\u0000-\u001f\u007f]/;
+const DISCORD_AVATAR_MAX_BYTES = 64 * 1024;
+const DISCORD_AVATAR_TIMEOUT_MS = 2_500;
+const AVATAR_MIME_BY_EXT: Record<StickerPreview["ext"], string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+/**
+ * #5582: classify an admin's Discord member lookup input into a snowflake ID or a guild-scoped @username query.
+ * Returns null for empty, overly long, or malformed queries before touching Discord REST.
+ */
+export function parseDiscordLookupQuery(raw: unknown): { kind: "id"; userId: string } | { kind: "search"; query: string } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (DISCORD_SNOWFLAKE.test(trimmed)) return { kind: "id", userId: trimmed };
+  const query = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
+  if (query.length < 2 || query.length > 32 || DISCORD_QUERY_FORBIDDEN.test(query)) return null;
+  return { kind: "search", query };
+}
+
+/**
+ * #5582: project a raw Discord REST Guild Member payload into a safe match object. Bots and malformed payloads
+ * return null. Avatar URLs are synthesized only from validated Discord IDs and hex hashes; `resolveGuildMember`
+ * converts them server-side to bounded `data:` URIs so the web dashboard's `img-src 'self' data: blob:` CSP holds.
+ */
+export function discordGuildMemberFromRaw(guildId: string, raw: unknown): DiscordGuildMemberMatch | null {
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as { nick?: unknown; avatar?: unknown; user?: { id?: unknown; username?: unknown; global_name?: unknown; avatar?: unknown; bot?: unknown } };
+  const u = m.user;
+  if (!u || typeof u !== "object" || u.bot === true) return null;
+  const userId = typeof u.id === "string" && DISCORD_SNOWFLAKE.test(u.id) ? u.id : null;
+  const username = typeof u.username === "string" ? u.username.trim() : "";
+  if (!userId || !username) return null;
+  const nick = typeof m.nick === "string" ? m.nick.trim() : "";
+  const globalName = typeof u.global_name === "string" ? u.global_name.trim() : "";
+  const displayName = (nick || globalName || username).slice(0, 100);
+  const guildHash = typeof m.avatar === "string" && DISCORD_AVATAR_HASH.test(m.avatar) ? m.avatar : null;
+  const userHash = typeof u.avatar === "string" && DISCORD_AVATAR_HASH.test(u.avatar) ? u.avatar : null;
+  const avatarUrl = guildHash && DISCORD_SNOWFLAKE.test(guildId)
+    ? `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${guildHash}.png?size=64`
+    : userHash
+      ? `https://cdn.discordapp.com/avatars/${userId}/${userHash}.png?size=64`
+      : null;
+  return { userId, username, displayName, avatarUrl };
+}
+
+/**
+ * #5582: fetch a validated Discord CDN avatar server-side and encode it as a bounded `data:` URI so the browser
+ * never loads external CDN URLs (`img-src 'self' data: blob:`). Returns null on any failure — never fails lookup.
+ */
+export async function fetchDiscordAvatarDataUrl(cdnUrl: string | null, fetchImpl?: typeof fetch): Promise<string | null> {
+  if (!cdnUrl || !cdnUrl.startsWith("https://cdn.discordapp.com/")) return null;
+  try {
+    const preview = await downloadStickerImage(cdnUrl, {
+      maxBytes: DISCORD_AVATAR_MAX_BYTES,
+      timeoutMs: DISCORD_AVATAR_TIMEOUT_MS,
+      fetchImpl,
+    });
+    const mime = AVATAR_MIME_BY_EXT[preview.ext];
+    return `data:${mime};base64,${preview.bytes.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
+
 export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
+  suggestReplies?: ChannelAdapter["suggestReplies"];
   readonly type = "discord";
   readonly topology = "channels" as const;
   readonly id: string;
@@ -316,6 +392,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   private client: Client;
   private readonly clientFactory: () => Client;
   private readonly now: () => number;
+  private readonly fetchImpl?: typeof fetch;
   private readonly watchdogIntervalMs: number;
   private readonly staleThresholdMs: number;
   private readonly reconnectBaseDelayMs: number;
@@ -371,6 +448,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     this.generalChannelId = opts.generalChannelId;
     this.registerCommands = opts.registerCommands !== false;
     this.fleetLabel = opts.fleetLabel;
+    this.fetchImpl = opts.fetchImpl;
 
     mkdirSync(this.inboxDir, { recursive: true, mode: 0o700 });
 
@@ -781,6 +859,8 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
         timestamp: msg.createdAt,
         isBotMessage,
         humanOriginalBody,
+        ...(humanOrigin && !msg.webhookId && !messageSnapshots?.size && !msg.reference?.type && msg.channel?.type === ChannelType.PublicThread
+          ? { discordThreadText: true } : {}),
         humanOrigin,
         attachments: attachments.length > 0 ? attachments : undefined,
         replyTo: replyReference?.messageId ?? undefined,
@@ -804,6 +884,13 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
           // A replaced client is destroyed, so this should never fire; if it
           // does, the click is not lost without a trace (#1133).
           console.info(`[discord:${this.id}] ignored an interaction on a replaced gateway client`);
+          return;
+        }
+        if (interaction.isAutocomplete?.() && interaction.commandName === "q") {
+          const choices = interaction.guildId && !interaction.user.bot
+            ? this.suggestReplies?.(interaction.guildId, interaction.channelId, interaction.user.id) ?? [] : [];
+          const query = interaction.options.getFocused().toLowerCase();
+          await interaction.respond(choices.filter(c => c.name.toLowerCase().includes(query)));
           return;
         }
         // Buttons: acknowledge IMMEDIATELY, before any guild/channel filtering.
@@ -903,7 +990,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
           // /update progress must survive the fleet process restart. A public
           // bot message can be re-fetched and edited by the new process;
           // Discord ephemeral interaction replies cannot.
-          const ephemeral = interaction.commandName !== "chat" && interaction.commandName !== "update"
+          const ephemeral = interaction.commandName !== "chat" && interaction.commandName !== "q" && interaction.commandName !== "update"
             && !(interaction.commandName === "restart" && interaction.options.getString("mode") === "full");
           try {
             await interaction.deferReply(ephemeral ? { flags: MessageFlags.Ephemeral } : {});
@@ -935,6 +1022,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
             }
             this.emitFromClient(client, generation, "slash_command", {
               command: interaction.commandName,
+              ...(interaction.commandName === "subtopic" ? { guildText: interaction.channel?.type === ChannelType.GuildText } : {}),
               channelId: interaction.channelId,
               channelName,
               guildId: interaction.guildId ?? undefined,
@@ -1120,6 +1208,8 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     this.reconnectPromise = reconnect;
     return reconnect;
   }
+
+  subTopicChannel(): DiscordSubTopic { return new DiscordSubTopic(() => this.readyClient(), this.guildId); }
 
   private async readyClient(): Promise<Client> {
     // A few focused unit tests install a minimal REST-only client stand-in. Real
@@ -1408,6 +1498,17 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
             name: "chat", description: slashLock("chat") + t("slash.chat"),
             options: [{ name: "message", description: t("slash.option.message"), type: 3, required: true }],
           },
+          {
+            name: "q", description: slashLock("q") + t("slash.q"),
+            options: [{ name: "message", description: t("slash.q_message"), type: 3, required: true, autocomplete: true }],
+          },
+          {
+            name: "subtopic", description: slashLock("subtopic") + t("slash.subtopic"),
+            options: [
+              { name: "title", description: t("slash.subtopic_title"), type: ApplicationCommandOptionType.String, required: true, maxLength: SUB_TOPIC_TITLE_MAX },
+              { name: "brief", description: t("slash.subtopic_brief"), type: ApplicationCommandOptionType.String, required: false, maxLength: SUB_TOPIC_BRIEF_MAX },
+            ],
+          },
           { name: "status", description: slashLock("status") + t("slash.status") },
           { name: "sysinfo", description: slashLock("sysinfo") + t("slash.sysinfo") },
           // #1569 / #2359: /web is the primary slash; /dashboard stays listed as deprecated (same options, same row).
@@ -1689,6 +1790,48 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   }
 
   /**
+   * #5582: look up a non-bot member strictly inside this adapter's configured guild (`this.guildId`).
+   * Uses REST `GET /guilds/{id}/members/{user}` (by ID) and `GET /guilds/{id}/members/search` (by @username),
+   * neither of which requires the `GUILD_MEMBERS` privileged intent (unlike `List Guild Members` or Gateway chunking).
+   */
+  async resolveGuildMember(rawQuery: string): Promise<DiscordGuildMemberMatch[]> {
+    const parsed = parseDiscordLookupQuery(rawQuery);
+    if (!parsed || !DISCORD_SNOWFLAKE.test(this.guildId)) return [];
+    const rest = ((await this.readyClient()) as unknown as { rest: { get(route: string, opts?: { query?: URLSearchParams }): Promise<unknown> } }).rest;
+    const inlineAvatars = async (items: DiscordGuildMemberMatch[]): Promise<DiscordGuildMemberMatch[]> => Promise.all(
+      items.map(async (m) => ({ ...m, avatarUrl: await fetchDiscordAvatarDataUrl(m.avatarUrl, this.fetchImpl) })),
+    );
+    if (parsed.kind === "id") {
+      try {
+        const raw = await rest.get(`/guilds/${this.guildId}/members/${parsed.userId}`);
+        const match = discordGuildMemberFromRaw(this.guildId, raw);
+        return match ? inlineAvatars([match]) : [];
+      } catch (err) {
+        const code = (err as { code?: unknown; status?: unknown })?.code;
+        const status = (err as { status?: unknown })?.status;
+        if (code === 10007 || code === 10013 || status === 404) return [];
+        throw err;
+      }
+    }
+    const rawList = await rest.get(`/guilds/${this.guildId}/members/search`, {
+      query: new URLSearchParams({ query: parsed.query, limit: "10" }),
+    });
+    if (!Array.isArray(rawList)) return [];
+    const needle = parsed.query.toLowerCase();
+    const matches: DiscordGuildMemberMatch[] = [];
+    for (const item of rawList) {
+      const m = discordGuildMemberFromRaw(this.guildId, item);
+      if (m) matches.push(m);
+    }
+    matches.sort((a, b) => {
+      const aExact = a.username.toLowerCase() === needle ? 0 : 1;
+      const bExact = b.username.toLowerCase() === needle ? 0 : 1;
+      return aExact - bExact;
+    });
+    return inlineAvatars(matches.slice(0, 10));
+  }
+
+  /**
    * #1920 §3.2: whether a user can read this room as on Discord — a member of the channel's guild (read from Discord,
    * force: never the member cache) with View Channel and Read Message History there (the web shows a room's history,
    * #2092 review). A private thread (a ClassicBot room can be one) also needs the user in it, or Manage Threads:
@@ -1800,6 +1943,12 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     const msg = await channel.messages.fetch(messageId);
     const content = msg.content.replace(DISCORD_POLL_LINE, "");
     await msg.edit({ components: discordPollRows(poll), ...(content !== msg.content ? { content } : {}) });
+  }
+
+  async sendAssistantFile(chatId: string, threadId: string | undefined, caption: string, data: Buffer, name: string): Promise<SentMessage> {
+    const channel = await this._fetchTextChannel(threadId ?? chatId);
+    const msg = await channel.send({ content: caption, allowedMentions: { parse: [] }, files: [{ attachment: data, name }] });
+    return { messageId: msg.id, chatId, threadId };
   }
 
   async sendFile(chatId: string, filePath: string, opts?: SendOpts): Promise<SentMessage> {

@@ -27,13 +27,19 @@ vi.doMock("/ui/js/panel-chat.js", async () => { throw new Error("network: the fi
 afterEach(() => { vi.useRealTimers(); restore?.(); restore = null; vi.resetModules(); });
 
 /** A page with the real entry, whose first chat import fails. `poll` answers each /ui/poll in turn. */
-async function scenario(poll: PollAnswer[]) {
+async function scenario(poll: PollAnswer[], badge?: number[], early?: { read: unknown; history: unknown[] }) {
   vi.resetModules();
   const dom = installDom({ url: "http://127.0.0.1:19280/ui/chat/alpha", storage: { agend_tour_done: "1" } });
   const app = dom.document.createElement("div"); app.id = "app"; dom.document.body.appendChild(app);
   dom.document.body.setAttribute("data-mode", "full");
   const sources: any[] = [], requests: string[] = [];
   const g = globalThis as any;
+  if (early) g.AgendFirstRead = { instance: "alpha", done: Promise.resolve(early.read) };
+  if (badge) {
+    g.matchMedia = (q: string) => ({ matches: q === "(display-mode: standalone)", addEventListener() {}, removeEventListener() {} });
+    g.navigator.setAppBadge = async (n: number) => { badge.push(n); };
+    g.navigator.clearAppBadge = async () => { badge.push(0); };
+  }
   g.EventSource = class { url: string; listeners: Record<string, (e: unknown) => void> = {}; onerror: unknown = null;
     constructor(u: string) { this.url = u; sources.push(this); }
     addEventListener(n: string, f: (e: unknown) => void) { this.listeners[n] = f; } close() {} };
@@ -42,7 +48,7 @@ async function scenario(poll: PollAnswer[]) {
     requests.push(`${init.method ?? "GET"} ${path}`);
     if (path.startsWith("/ui/poll")) return (poll[polls++] ?? poll[poll.length - 1]!)();
     // The history carries each message's current tick, as the server's web-chat history does (m.delivery).
-    const json = path.startsWith("/ui/history") ? { messages: [{ ...MSG, delivery: "delivered" }] } : {};
+    const json = path.startsWith("/ui/history") ? { messages: early?.history ?? [{ ...MSG, delivery: "delivered" }] } : {};
     return { ok: !path.startsWith("/auth/"), status: path.startsWith("/auth/") ? 401 : 200, json: async () => json };
   };
   const { options, render } = await import("/assets/preact.module.js");
@@ -50,10 +56,10 @@ async function scenario(poll: PollAnswer[]) {
   restore = () => {
     // Stop the real stream and unmount before replacing globals; an unfinished retry must never poll the next case.
     dom.window._fire(new Event("pagehide", { target: dom.window, eventPhase: 2 } as any), false); render(null, app);
-    dom.restore(); delete g.EventSource; delete g.fetch;
+    dom.restore(); delete g.EventSource; delete g.fetch; delete g.AgendFirstRead;
   };
   await import("/assets/app.js");
-  await vi.waitFor(() => expect(sources.map(s => s.url)).toEqual(["/ui/events"]));
+  await vi.waitFor(() => expect(sources.map(s => s.url)).toEqual([`/ui/events?status=changes${early ? "&rev=p-1&after=1-4&ticks=1-2" : ""}`]));
   await vi.waitFor(() => expect(app.querySelector(".error-state")).not.toBeNull());
   // The page's stream: the newest EventSource (#1580: a reconnect opens a new one and lets the old one go).
   const send = (name: string, data: unknown, lastEventId?: string) => sources.at(-1).listeners[name]?.({ data: JSON.stringify(data), lastEventId });
@@ -67,7 +73,7 @@ async function scenario(poll: PollAnswer[]) {
     cards: () => app.querySelectorAll(".prompt").map((c: any) => ({ text: c.querySelector(".txt")?.textContent, done: c.className.includes("done"),
       buttons: c.querySelectorAll("button").map((b: any) => !b.disabled) })),
     polls: () => requests.filter(r => r.startsWith("GET /ui/poll")).length,
-    conn: () => app.querySelector(".conn")?.textContent?.trim() ?? null,
+    conn: () => app.querySelector(".conn .notice-detail")?.textContent?.trim() ?? null,
   };
 }
 const answer = (body: unknown): PollAnswer => async () => ({ ok: true, json: async () => body });
@@ -97,6 +103,18 @@ describe("Retry after a failed first load of the chat", () => {
       expect(text).toMatch(/Alice 已於 .+ 嘗試回覆，但沒有成功。/);
       expect(s.app.querySelector(".toast.ok")).toBeNull();
     } finally { setLang("en"); }
+  });
+
+  it("M-5149 (#5760 review): the page's first read is not the late chat's — a message said before Retry is there, with the one before it", async () => {
+    const m4 = { ...MSG, id: 4, text: "in the first read", messageId: "m4" }, m5 = { ...MSG, text: "said while no chat listened" };
+    const s = await scenario([answer({ ...SNAPSHOT, prompts: [] })], undefined,
+      { read: { messages: [m4], status: STATUS, statusRev: "p-1", cursor: "1-4", tickCursor: "1-2" }, history: [m4, m5] });
+    s.send("message", m5, "1-5");                                        // the cursor moves past it, and nobody has it
+    s.retry();
+    await vi.waitFor(() => expect(s.app.querySelectorAll(".msg")).toHaveLength(2), { timeout: 8000 });
+    expect(s.app.querySelector("#msgs, .p-chat")!.textContent).toContain("said while no chat listened");
+    expect(s.requests).toContain("GET /ui/poll?after=1-5&ticks=1-2");     // the catch-up alone would never bring it
+    expect(s.requests.filter(r => r.startsWith("GET /ui/history?instance=alpha"))).toHaveLength(1);
   });
 
   it("shows the prompt still open, not the one resolved in the gap, with the current tick — on one live stream", async () => {
@@ -238,7 +256,7 @@ describe("Retry after a failed first load of the chat", () => {
     expect(s.polls()).toBe(4);
     await new Promise(r => setTimeout(r, 1500));
     expect(s.polls()).toBe(4);                        // bounded: no loop of its own
-    (s.app.querySelector(".conn button") as any).click();
+    (s.app.querySelector(".conn button.btn") as any).click();
     await vi.waitFor(() => expect(s.cards().length).toBe(1));
     expect(s.polls()).toBe(5);
     expect(s.conn()).toBeNull();
@@ -267,4 +285,24 @@ describe("#1463 review: Needs you uses the chat store the page recovered", () =>
     await settle(4);
     expect(s.requests.filter(r => r.startsWith("POST /ui/prompt"))).toHaveLength(1);
   }, 20_000);
+});
+
+it("the installed dashboard tracks Needs you even while hidden and clears on resolution or sign-out", async () => {
+  const badge: number[] = [];
+  const { send } = await scenario([answer(SNAPSHOT)], badge);
+  const { appStore } = await import("/assets/app-store.js");
+  Object.defineProperty(document, "hidden", { value: true, configurable: true });
+  const suggestion = { type: "contact", reason: "contact_restricted_suggestion" };
+  send("needs", { items: [suggestion, suggestion, { type: "contact", reason: "contact_verify_needed", contactVerify: { count: 3 } }] });
+  expect(badge.at(-1)).toBe(4);
+  appStore.set({ proposals: [{}, {}], updateNeeds: true });
+  expect(badge.at(-1)).toBe(7);
+  appStore.set({ proposals: [], updateNeeds: false });
+  send("needs", { items: [{ nonce: P1 }] });
+  send("prompt_resolved", { nonce: P1, webPrompt: true });
+  expect(badge.slice(-2)).toEqual([1, 0]);
+  send("needs", { items: [suggestion] });
+  appStore.get().endAppBadge();
+  send("needs", { items: [suggestion] });
+  expect(badge.slice(-2)).toEqual([1, 0]);
 });

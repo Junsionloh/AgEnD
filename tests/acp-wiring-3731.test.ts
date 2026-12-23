@@ -21,6 +21,7 @@ import { UnsupportedCliError } from "../src/backend/types.js";
 import { AcpRunner } from "../src/adapters/acp/acp-runner.js";
 import { AGY_PROFILE, GROK_PROFILE, checkVersion, cliList, cliText, type AcpProfile } from "../src/adapters/acp/profiles.js";
 import { deriveNeedsYou } from "../src/needs-you.js";
+import { countNeeds, isRead, occurrence, personalNotice } from "/assets/needs-read.js";
 import { AcpStepStore } from "../src/adapters/acp/steps.js";
 import { UpdateTranslator } from "../src/adapters/acp/translate.js";
 import { validateFleetConfig } from "../src/config-validator.js";
@@ -106,6 +107,25 @@ describe("POST /ui/permission", () => {
     const s = await serve(() => "the agent process that asked has ended; the request is no longer waiting");
     expect(await s.call(s.as("admin"), { instance: "w", step_id: "perm-0-t-1", decision: "deny" })).toEqual({ status: 409, body: { error: "the agent process that asked has ended; the request is no longer waiting" } });
   });
+
+  it("[P3] a long (>=50 char) plain request id produces a step id within the 64-char endpoint limit and is accepted by POST /ui/permission", async () => {
+    const store = new AcpStepStore(tmp());
+    store.beginTurn("12345678-42", "run");
+    const longReqId = "s" + "a".repeat(55);
+    store.apply({
+      kind: "permission",
+      requestId: longReqId,
+      tool: { toolCallId: "c1", title: "Execute `ls`", kind: "execute" },
+      options: [{ id: "allow", name: "Allow", kind: "allow_once" }, { id: "deny", name: "Deny", kind: "reject_once" }],
+    }, 1);
+    const stepId = store.pendingPermissions()[0]!.stepId;
+    expect(stepId.length).toBeLessThanOrEqual(64);
+    expect(stepId).toMatch(/^perm-[A-Za-z0-9_.:-]+$/);
+    const answer = vi.fn((_i: string, _s: string, _d: "allow" | "deny" | "cancel"): string | null => null);
+    const s = await serve(answer);
+    expect(await s.call(s.as("admin"), { instance: "w", step_id: stepId, decision: "allow" })).toEqual({ status: 200, body: { ok: true } });
+    expect(answer.mock.calls).toEqual([["w", stepId, "allow"]]);
+  });
 });
 
 describe("asking for permission is gated by release (skipPermissions: false)", () => {
@@ -157,7 +177,7 @@ describe("asking for permission is gated by release (skipPermissions: false)", (
 });
 
 describe("agy 1.5.27 and later call AgEnD's reply through call_mcp_tool (\"MCP Tool reply\")", () => {
-  it.each(["1.5.29", "1.5.30", "1.5.31", "1.5.32"])("agy %s: the recorded call is AgEnD's reply step, with its text as the anchor", version => {
+  it.each(["1.5.29", "1.5.30", "1.5.31", "1.5.32", "1.6.1", "1.6.2", "1.6.3"])("agy %s: the recorded call is AgEnD's reply step, with its text as the anchor", version => {
     const rows = readFileSync(join(import.meta.dirname, "fixtures", "acp", `agy-${version}-agend-tool-no-permission.jsonl`), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)).filter((r: any) => !r._about);
     const store = new AcpStepStore(tmp()), translate = new UpdateTranslator();
     store.beginTurn("t1", "reply OK");
@@ -212,6 +232,15 @@ describe("Needs you", () => {
     expect(items.map(i => [i.type, i.reason])).toEqual([["prompt", "permission"]]);
     expect(items[0]!.actions?.map(a => a.label)).toEqual(["Allow once", "Deny", "Cancel the turn"]);
   });
+  it("marked read (#5629), it keeps its buttons and stays a decision; the next request is a new unread item", () => {
+    const one = deriveNeedsYou({ prompts: [prompt({ acpPermission: true })], instances: [awaiting] as never, deliveries: [], ownerOf: () => undefined })[0]!;
+    const two = deriveNeedsYou({ prompts: [prompt({ acpPermission: true, nonce: "n2" })], instances: [awaiting] as never, deliveries: [], ownerOf: () => undefined })[0]!;
+    expect(personalNotice(one)).toBe(false);                  // "Mark as read", never "Got it": it is not hidden
+    const { key, revision } = occurrence(one);
+    expect(isRead(one, { [key]: revision })).toBe(true);
+    expect(isRead(two, { [key]: revision })).toBe(false);
+    expect(countNeeds({ needs: [one, two] }, { [key]: revision })).toBe(1);
+  });
   it("another card stays a question", () => {
     expect(deriveNeedsYou({ prompts: [prompt({})], instances: [], deliveries: [], ownerOf: () => undefined }).map(i => i.reason)).toEqual(["question"]);
   });
@@ -246,7 +275,7 @@ describe("a sub-topic of an ACP agent", () => {
       const host = h.fm.subTopicHost();
       let inherited: Partial<InstanceConfig> | undefined;
       host.create = async (_args: unknown, sub: { inherited: Partial<InstanceConfig> }) => { inherited = sub.inherited; return { error: "stopped by the test" }; };
-      expect(await new SubTopicController(host).start({ parent: "dev", title: "Fix", startedBy: "Ann", summary: "s" })).toEqual({ error: "stopped by the test" });
+      expect(await new SubTopicController(host).start({ parent: "dev", title: "Fix", startedBy: "Ann", summary: "s" })).toMatchObject({ error: "stopped by the test" });   // (the result also names its code)
       expect(inherited).toMatchObject({ backend: "grok", cli_adapter: "acp", skipPermissions: false });
     }
   });
@@ -279,5 +308,19 @@ describe("a sub-topic of an ACP agent", () => {
     const { acpPermission: _a, ...terminal } = card;
     await h.fm.postRemoteCard("dev-sub1", terminal);                         // a tmux CLI's dialog: no place, the parked notice stands, as before
     expect(post).not.toHaveBeenCalled();
+  });
+  it("its permission card is a dashboard prompt, never a chat message: a sub-topic's Discord thread, which mirrors chat messages (also those with buttons, #5648 / #5656), never carries it", async () => {
+    const h = fleet("    backend: grok\n    cli_adapter: acp\n");
+    h.fm.fleetConfig.instances["dev-sub1"] = { working_directory: "/tmp/x", backend: "grok", cli_adapter: "acp", parent: "dev", sub_topic: record };
+    const events: [string, any][] = [];
+    const emit = h.fm.emitSseEvent.bind(h.fm);
+    vi.spyOn(h.fm, "emitSseEvent").mockImplementation((...args: unknown[]) => { events.push([args[0] as string, args[1]]); return emit(...args); });
+    const card = { kind: "question", identity: "acp-permission:perm-2", title: "Permission", question: "Permission request: Execute `cat notes-7Q2.txt`", page: "options",
+      options: [{ n: 1, title: "Allow once", recommended: false, description: null }, { n: 2, title: "Deny", recommended: false, description: null }],
+      freeText: false, cursor: null, typed: null, rowWidth: 0, noSkip: true, webOnly: true, acpPermission: true };
+    await h.fm.postRemoteCard("dev-sub1", card);
+    const prompts = events.filter(([e]) => e === "prompt").map(([, d]) => d);
+    expect(prompts).toEqual([expect.objectContaining({ instance: "dev-sub1", text: expect.stringContaining("notes-7Q2.txt") })]);
+    expect(events.filter(([e, d]) => e === "message" && JSON.stringify(d).includes("notes-7Q2"))).toEqual([]);
   });
 });

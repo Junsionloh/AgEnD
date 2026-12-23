@@ -1,3 +1,4 @@
+import { emptyOpenCodeComposer } from "./opencode-composer.js";
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { execFile } from "../child-process.js";
 import { atomicWriteFileSync } from "../atomic-write.js";
 import { ensureInstanceDir } from "../private-dir.js";
 import { t } from "../locale.js";
-import { analyzeShellCommand, CLAUDE_DANGER_GUARD_REASONS } from "./claude-danger-guard.js";
+import { analyzeShellCommand, CLAUDE_DANGER_GUARD_REASONS, CLAUDE_DANGEROUS_COMMAND_BLOCKED_NOTICE } from "./claude-danger-guard.js";
 import { openCode2Efforts } from "./effort-metadata.js";
 import { writeOpencodeMcpWrapper } from "./opencode.js";
 import { discoverOpenCode2, openCode2Busy, openCode2Ready } from "./opencode2-probe.js";
@@ -135,15 +136,33 @@ export function openCode2Permission(pane: string): string | null {
   return card;
 }
 
-function dangerousShell(pane: string): boolean {
+type OpenCode2DangerRule = keyof typeof CLAUDE_DANGER_GUARD_REASONS;
+
+function dangerousShellRule(pane: string): OpenCode2DangerRule | null {
   const card = openCode2Permission(pane);
   // The 2.x shell card prints "$ command" directly under the heading.
-  if (!card) return false;
+  if (!card) return null;
   // The validated footer is last. A command may itself quote the option.
   const command = card.slice(0, card.lastIndexOf("Allow once")).replace(/^[ ┃│]+/gm, "").trim()
     .match(/^△ Permission required\s+\$ ([\s\S]+)$/)?.[1];
   const hit = command && analyzeShellCommand(command);
-  return !!hit && hit.rule !== "too-deep";
+  return hit && hit.rule !== "too-deep" ? hit.rule : null;
+}
+
+function dangerousShell(pane: string): boolean {
+  return dangerousShellRule(pane) !== null;
+}
+
+/**
+ * M-4879 (rule e836a515; leader copy PASS): the two-line notice to the main agent after AgEnD
+ * declined a dangerous shell prompt with Escape. Uses the rule-specific guard reason and falls
+ * back to the static notice if the rule cannot be read — 100% code-owned words, never the command.
+ */
+export function openCode2DangerousBlockedNotice(pane: string): string {
+  const rule = dangerousShellRule(pane);
+  return rule
+    ? "[system:dangerous-command-blocked]\n" + CLAUDE_DANGER_GUARD_REASONS[rule]
+    : CLAUDE_DANGEROUS_COMMAND_BLOCKED_NOTICE;
 }
 
 export class OpenCode2Backend implements CliBackend {
@@ -194,12 +213,18 @@ export class OpenCode2Backend implements CliBackend {
     });
   }
 
+  private launchResumes = false;
+  /** AgEnD made this id for this instance alone. */
+  launchedConversation(): "own" | "fresh" { return this.launchResumes ? "own" : "fresh"; }
+
   buildCommand(config: CliBackendConfig): string {
     const binary = this.executable();
     if (!this.content) throw new UnsupportedCliError(t("opencode2.unverified"));
     // 2.x creates the requested ID on first submission. Allocate before launch so
     // a sibling agent in this folder can never win a newest-session race.
-    this.session = (!config.skipResume && this.savedSession()) || "ses_" + randomBytes(13).toString("hex");
+    const saved = config.skipResume ? null : this.savedSession();
+    this.launchResumes = !!saved;
+    this.session = saved || "ses_" + randomBytes(13).toString("hex");
     // Disable .claude skill discovery only. AgEnD publishes to .agents/skills.
     return "OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1 OPENCODE_CONFIG_CONTENT=" + shellQuote(this.content)
       + " " + shellQuote(binary) + " --standalone --session " + this.session;
@@ -211,6 +236,9 @@ export class OpenCode2Backend implements CliBackend {
       return /^ses_[A-Za-z0-9]{26}$/.test(id) ? id : null;
     } catch { return null; }
   }
+
+  workingSessionId(): string | null { return this.session; }
+  emptyRecoveryInput(pane: string): boolean { return emptyOpenCodeComposer(pane); }
 
   getSessionId() { return this.session ?? this.savedSession(); }
   getContextUsage() { return null; }
@@ -255,6 +283,13 @@ export class OpenCode2Backend implements CliBackend {
       inputBlocked: true, blocksDelivery: true, verifyAfterKeys: true,
       autoResolutionKey: "opencode2-dangerous-command", answeredByAgend: true,
       requestIdentity: openCode2Permission,
+      postDismissNotice: {
+        text: CLAUDE_DANGEROUS_COMMAND_BLOCKED_NOTICE,
+        label: "dangerous-command-blocked",
+        retryAfterDismissal: true,
+        build: openCode2DangerousBlockedNotice,
+        completeRequest: openCode2Permission,
+      },
     }];
   }
 

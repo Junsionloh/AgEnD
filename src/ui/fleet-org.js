@@ -1,3 +1,4 @@
+import { appStore } from "/assets/app-store.js";
 import { modelSwitchText, modelName, observationLabel } from "/assets/model-observation.js";
 // #1389: Fleet → Org chart (/ui/fleet/org) — General at the top, then the teams fleet.yaml defines, then their
 // instances; each node names the instance, says what it does, which backend and model it runs, how it is doing now,
@@ -28,8 +29,8 @@ register("org", {
   "zh-TW": {
     starting: "啟動中", queued: "等待啟動", title: "組織圖", general: "General", unteamed: "未加入團隊", members: "{0} 名成員", member: "1 名成員", instances: "{0} 個 Agent", instance: "1 個 Agent",
     needs: "等你回應", working: "工作中", idle: "閒置", stuck: "似乎卡住", paused: "已暫停", stopped: "已停止", crashed: "已當掉",
-    missing: "不在 fleet 中", thread_discord: "Discord 討論串", thread_telegram: "Telegram topic", openChat: "開啟聊天",
-    classic: "ClassicBot 頻道", empty: "還沒有 Agent", emptyHint: "fleet 有 Agent 和團隊後會顯示在這裡。",
+    missing: "不在 Fleet 中", thread_discord: "Discord 討論串", thread_telegram: "Telegram topic", openChat: "開啟聊天",
+    classic: "ClassicBot 頻道", empty: "還沒有 Agent", emptyHint: "Fleet 有 Agent 和團隊後會顯示在這裡。",
     noTeams: "還沒有團隊——到 Fleet → 團隊 定義後，組織圖會依團隊分組。", newTab: "（在新分頁開啟）",
     reportsTo: "直屬於 {0}",
     sending: "傳送中：", queuedNote: "（排隊中）", workingNote: "（進行中）",
@@ -130,6 +131,9 @@ function OrgNodes({ rows, sending, nested = false }) {
 }
 
 function Node({ n, sending, children = [] }) {
+  // The public Office drawing also imports this module. Only the authenticated
+  // dashboard supplies the CLI picker artwork through chat boot.
+  const Mark = appStore.get().cliProductMark;
   const outgoing = sending?.get(n.name);
   const alias = n.i && typeof n.i.display_name === "string" && n.i.display_name.trim() && n.i.display_name.trim() !== n.name ? n.i.display_name.trim() : "";
   const thread = n.info.thread;
@@ -144,7 +148,7 @@ function Node({ n, sending, children = [] }) {
     ${n.info.description ? html`<p class="org-desc" title=${n.info.description}>${n.info.description}</p>` : null}
     ${n.manager ? html`<p class="muted org-manager">${to("reportsTo", namesOf(n.manager).primary)}</p>` : null}
     ${outgoing?.length ? html`<${Sending} list=${outgoing} />` : null}
-    ${n.i ? html`<div class="org-meta">${n.i.backend ? html`<span class="org-chip">${n.i.backend}</span>` : null}
+    ${n.i ? html`<div class="org-meta">${n.i.backend ? html`<span class="org-chip">${Mark ? html`<${Mark} id=${n.i.backend} size=${14} />` : null}${backendLabel(n.i.backend)}</span>` : null}
       ${n.i.cli_adapter === "acp" ? html`<span class="org-chip" title=${t("view.modeAcpTitle")}>${t("view.modeAcp")}</span>` : null}
       ${model ? html`<span class="org-model mono" title=${model}>${model}</span>` : null}
       ${n.info.classic ? html`<span class="org-chip">${to("classic")}</span>` : null}</div>` : null}

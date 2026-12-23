@@ -376,13 +376,13 @@ function codexTrustPromptState(pane: string): CodexTrustPrompt {
   // The folder must be the first content row after the title. Do not let a
   // later repository-root path stand in for a missing folder path.
   const folderRow = noteRows.find(row => row.trim() !== "");
-  const folder = folderRow && /^\s{0,2}\//.test(folderRow) ? folderRow.trim() : null;
+  const folder = folderRow && /^\s{0,2}(?:\/|[A-Za-z]:[\\/])/.test(folderRow) ? folderRow.trim() : null;
   const hasRootNote = noteRows.some(row => /\bNote:|\brepository root\b|Trusting will apply/i.test(row));
   const rootLabel = noteRows.findIndex(row => /\brepository root:/i.test(row));
   const inlineRoot = rootLabel < 0 ? "" : noteRows[rootLabel].split(/\brepository root:/i)[1]?.trim() ?? "";
   const followingRoot = rootLabel < 0 ? "" : noteRows.slice(rootLabel + 1).find(row => row.trim() !== "")?.trim() ?? "";
   const candidateRoot = inlineRoot || followingRoot;
-  const root = candidateRoot.startsWith("/") ? candidateRoot : null;
+  const root = /^(?:\/|[A-Za-z]:[\\/])/.test(candidateRoot) ? candidateRoot : null;
   const rootNote = !hasRootNote ? "absent" : root ? "parsed" : "invalid";
   const choices = rows.slice(question + 1, last + 1).flatMap((row, offset) => {
     const match = row.match(/^\s*([›❯>]?)\s*(\d+)\.\s+(.+?)\s*$/);
@@ -1479,7 +1479,9 @@ export class CodexPaneDetectors {
         // #4147: the running process cannot reload a changed login. A file-level status check can still pass.
         // Require the exact decorated live error immediately above the last composer, including hard wraps.
         pattern: new RegExp(
-          String.raw`^■[ \t]+Your\s+access\s+token\s+could\s+not\s+be\s+refreshed\s+because\s+you\s+have\s+since\s+logged\s+out\s+or\s+signed\s+in\s+to\s+another\s+account\.\s+Please\s+sign\s+in\s+again\.[ \t]*\r?$`
+          String.raw`^■[ \t]+(?:Your\s+access\s+token\s+could\s+not\s+be\s+refreshed\s+because\s+you\s+have\s+since\s+logged\s+out\s+or\s+signed\s+in\s+to\s+another\s+account\.\s+Please\s+sign\s+in\s+again\.`
+          + String.raw`|Your\s+access\s+token\s+could\s+not\s+be\s+refreshed\s+because\s+your\s+refresh\s+token\s+(?:has\s+already\s+been|was\s+already)\s+used\.\s+Please\s+(?:log\s+out\s+and\s+)?sign\s+(?:back\s+)?in(?:\s+again)?\.`
+          + String.raw`|refresh_token_reused|(?:unexpected\s+status\s+401\b[^›>■•]{0,160}?)?\{[^›>■•]{0,400}?["']code["']\s*:\s*["']refresh_token_reused["'][^›>■•]{0,200}\})[ \t]*\r?$`
           + String.raw`(?=\n(?:[ \t]*\n)*[›>][^\n]*(?:\n(?![•■⚠›>])[^\n]*)*(?![\s\S]))`,
           "mu",
         ),
@@ -1493,9 +1495,10 @@ export class CodexPaneDetectors {
         // Same false-positive boundary as rate limits: `authentication` is a
         // normal English/code word. Require a structured 401/code or a
         // decorated CLI error line before pausing every instance on the shared
-        // credential.
+        // credential. A reuse error already handled (or baselined as history)
+        // above must not fall through to the shared login check.
         pattern: new RegExp(
-          String.raw`^\s*unexpected\s+status\s+401\b|^\s*(?:${CODEX_STATUS_GLYPH}|Error:|API Error:)\s*[\s\S]{0,240}?(?:["'](?:status|code)["']\s*:\s*401\b|\b(?:invalid_api_key|authentication_error)\b|\b401\s+Unauthorized\b|\bauthentication (?:failed|error)\b|\binvalid api key\b)`,
+          String.raw`^\s*(?!■?[^›>■•]{0,640}?["']code["']\s*:\s*["']refresh_token_reused["'])(?:unexpected\s+status\s+401\b|(?:${CODEX_STATUS_GLYPH}|Error:|API Error:)\s*[\s\S]{0,240}?(?:["'](?:status|code)["']\s*:\s*401\b|\b(?:invalid_api_key|authentication_error)\b|\b401\s+Unauthorized\b|\bauthentication (?:failed|error)\b|\binvalid api key\b))`,
           "im",
         ),
         type: "auth_error",
@@ -1731,6 +1734,7 @@ export class CodexPaneDetectors {
       autoResolutionKey: "codex-folder-auto-trust",
       // One Enter per prompt (claimed, then checked): a prompt still up after it is held, never pressed again (#2896 review).
       verifyAfterKeys: true,
+      // M-5362 (the user's decision, hmsg-07aa3ede): every agent's folder, the home folder and a repository root there included.
       isActive: pane => codexTrustPromptState(pane).trustCursor,
       answerDetail: pane => ({ autoTrusted: true, ...this.trustPaneFields(pane) }),
     };
@@ -1972,6 +1976,15 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
   /** Set by buildCommand when the resume plan fell back; read once by the daemon. */
   private launchWarning: string | null = null;
   private resumedRollout: CodexTranscriptLocation["resumed"] = null;
+  workingSessionId(): string | null { return this.resumedRollout?.id ?? null; }
+
+  emptyRecoveryInput(pane: string, sessionId: string | null): boolean {
+    if (!this.isPeriodicRedrawIdlePane(pane) || this.getQueuedInputMarker()?.test(pane)) return false;
+    // No known session (`resume --last`): the launch record already decided whose conversation this is (M-5325).
+    const visible = this.readRawPasteSession(pane);
+    return !sessionId || !visible || visible.sessionId === sessionId;
+  }
+
   codexTranscriptLocation() {
     return { sessionsDir: join(this.isolatedCodexHome, "sessions"), resumed: this.resumedRollout };
   }
@@ -2785,7 +2798,8 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
     const rootMatches = authorized !== null && (state.rootNote === "absent" ? authorized.root === authorized.cwd
       : state.rootNote === "parsed" && state.root === authorized.root);
     const authorizedMatch = state.active && state.safeChoice && authorized !== null && state.folder === authorized.cwd && rootMatches;
-    // hmsg-53600a2c: Trust is pressed whenever the cursor is on it; a hold is a layout, a row, or a press that did not take.
+    // hmsg-53600a2c, hmsg-07aa3ede: Trust is pressed whenever the cursor is on it; a hold is a layout, a row, or a press that did not
+    // take. A Windows computer's pane gives its own reason (CodexPaneDetectors.trustHoldReason).
     const reason = !state.active ? "a trust layout AgEnD never answers (Folder access options, or Do you trust the files…)"
       : !state.trustCursor ? "the cursor is not on Trust and continue, or the options are not the known ones"
       : "Trust was already pressed for this prompt and it is still up";
@@ -2804,6 +2818,9 @@ export class CodexBackend extends CodexPaneDetectors implements CliBackend {
   getContextUsage(): number | null {
     return null;
   }
+
+  /** The thread is chosen by exact folder (planResume), not by instance. */
+  launchedConversation(): "folder" | "fresh" { return this.lastLaunchResumes ? "folder" : "fresh"; }
 
   getSessionId(): string | null {
     // The resumed thread is chosen per launch from Codex's own state DB

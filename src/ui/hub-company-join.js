@@ -17,8 +17,10 @@ const { HubJoinCard } = joinSteps, stepsGateRoles = joinSteps.joinAdmissionV1 ==
 // company-join dictionary must not leave a key showing).
 register("hubJoinOne", {
   en: { closing: "Connected. You can close this tab.", redeemUntil: "Keep AgEnD running. Your Fleet has until {0} to finish connecting.",
-    offerPending: "Another connection with a pairing code is still in progress for you. Finish or stop it on the Hub first." },
-  "zh-TW": { closing: "已連接。可以關閉這個分頁。", redeemUntil: "請讓 AgEnD 保持執行。Fleet 必須在 {0} 前完成連接。", offerPending: "你有另一個用配對碼的連接還沒完成。請先在 Hub 完成或停止它。" },
+    offerPending: "Another connection is still in progress for you, such as a pairing code from your administrator. Finish it, or wait for it to end by itself within 10 minutes, then try again. You can also stop a pairing code in My agents.",
+    inviteeDenied: "Your organization account may not connect this Fleet. If you used an invitation, it may have expired (it works for 10 minutes). Ask your Hub administrator." },
+  "zh-TW": { closing: "已連接。可以關閉這個分頁。", redeemUntil: "請讓 AgEnD 保持執行。Fleet 必須在 {0} 前完成連接。", offerPending: "你有另一個連接還沒完成，例如管理員給你的配對碼。請先完成它，或等它在 10 分鐘內自動結束，然後再試一次。你也可以在「我的 Agent」停止配對碼。",
+    inviteeDenied: "你的組織帳號沒有連接這個 Fleet 的權限。如果你用的是邀請，邀請可能已過期（10 分鐘內有效）。請找 Hub 管理員。" },
 });
 const hj1 = (key, ...args) => t(`hubJoinOne.${key}`, ...args);
 // S-294: the 「讓成員加入」 card's refusal, in its own namespace with its consumer (a tab can keep an older company-join
@@ -28,11 +30,12 @@ register("hubJoinManage", {
   "zh-TW": { denied: "變更成員連接 Fleet 的方式需要 Hub 管理員，或有「管理加入方式」權限的角色。", reload: "重新整理這個頁面後才能建立加入碼。" },
 });
 const manageDenied = () => t("hubJoinManage.denied");
-const approveError = result => {
+export const approveError = result => {
   const code = typeof result === "string" ? result : result?.code;
   if (code === "denied" && result?.reason === "code-scope") return he("scopeDenied");
   if (code === "denied" && result?.reason === "code-ended") return he("codeEnded");
-  return code === "offer-pending" ? hj1("offerPending") : joinError(code);
+  // M-5222: the Hub answers an expired invitation as any other refusal; the person who used one is told it may be that.
+  return code === "offer-pending" ? hj1("offerPending") : code === "denied" ? hj1("inviteeDenied") : joinError(code);
 };
 export function joinRequest() {
   try { const id = new URLSearchParams(location.search).get("join"); return /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id || "") ? id : null; }
@@ -215,4 +218,72 @@ export function CompanyJoinAdminCard({ entry = false, groups = false } = {}) {
     </details>` : null}
     ${entry && admitted === true && view ? html`<${DirectoryCodes} features=${features} enabled=${view.enabled === true} webOrigin=${view.webOrigin} onChanged=${read} />` : null}
   </section>`;
+}
+
+/** M-4849 W2-9: join-aware sign-in page, loaded lazily by panel-hub.js only when ?join=<uuid> is present. */
+export function HubJoinSignIn({ onSignedIn, addressRefusalText, rememberLogin, linkHubSigninCss, closeDrawer, hw }) {
+  const company = useCompanyJoinContext();
+  const generation = useRef(0);
+  const approval = useJoinApproval({ requestId: company.requestId, deadline: company.view?.outerDeadline, approve: approveCompanyJoin, current: () => joinRequest() === company.requestId });
+  useEffect(() => {
+    linkHubSigninCss();
+    closeDrawer();
+    const body = typeof document !== "undefined" ? document.body : null;
+    if (body) body.classList.add("hub-signed-out");
+    return () => { if (body) body.classList.remove("hub-signed-out"); };
+  }, []);
+  const name = typeof document !== "undefined" ? (document.body.dataset.hubName || "") : "";
+  const [form, setForm] = useState({ login: "", password: "" });
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  useEffect(() => { setBusy(false); setMsg(null); return () => { generation.current++; }; }, [company.requestId]);
+  const submit = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    const submittedLogin = e.currentTarget?.querySelector("#hubLogin")?.value ?? form.login;
+    const submittedPassword = e.currentTarget?.querySelector("#hubPassword")?.value ?? form.password;
+    if (!submittedLogin.trim() || !submittedPassword) {
+      const doc = typeof document !== "undefined" ? document : null;
+      doc?.getElementById(!submittedLogin.trim() ? "hubLogin" : "hubPassword")?.focus();
+      return;
+    }
+    const mine = ++generation.current, requestId = company.requestId;
+    setForm({ login: submittedLogin, password: submittedPassword });
+    setBusy(true); setMsg(null);
+    const r = await hubClient().signIn(submittedLogin.trim(), submittedPassword);
+    if (mine !== generation.current || joinRequest() !== requestId) return;
+    if (r.ok) {
+      rememberLogin(submittedLogin, submittedPassword);
+      if (company.requestId) {
+        const joined = await approval.run(r.csrf);
+        if (mine !== generation.current || joined.code === "retired") return;
+        if (!joined.ok) { setBusy(false); onSignedIn({ ...r, companyJoinFailure: { requestId: company.requestId, code: joined.code, reason: joined.reason } }); return; }
+      }
+      setBusy(false); onSignedIn(r); return;
+    }
+    setBusy(false);
+    setForm((f) => ({ ...f, password: "" }));
+    setMsg(r.code === "backpressure" ? hw("errBusyHub") : r.code === "unavailable" ? hw("errDirectory")
+      : r.code === "cross-site" ? addressRefusalText(r.webOrigin) : hw("errSignIn"));
+  };
+  return html`<main class="hub-signin-page"><section class="hub-signin hub-signin-card" aria-labelledby="hubSignInTitle">
+    <div class="hub-signin-brand"><strong>${t("hubShell.brand")}</strong>${name ? html`<span>${name}</span>` : null}</div>
+    <h1 id="hubSignInTitle">${hw("signInTitle")}</h1>
+    <${CompanyJoinLead} context=${company.view?.ok ? company.view : null} />
+    <p class="note hub-signin-preview">${hw("signInPreview")}</p>
+    ${company.requestId && company.view === undefined ? html`<${Skeleton} variant="form" lines=${2} label=${hj("loading")} />` : company.requestId && company.view && !company.view.ok ? html`<${ErrorState} message=${joinError(company.view.code)} onRetry=${company.retry} />` : null}
+    ${!company.requestId || company.view?.ok && company.view.state === "pending" ? html`<form class="hub-signin-form" onSubmit=${submit}>
+      <label for="hubLogin">${hw("login")}</label>
+      <input id="hubLogin" name="username" autocomplete="username" spellcheck=${false} autocapitalize="none"
+        value=${form.login} onInput=${(e) => { const v = e.target.value; setForm((f) => ({ ...f, login: v })); }} />
+      ${typeof document !== "undefined" && document.body?.dataset?.hubLogin === "email-or-account" ? html`<p class="note">${hw("loginEmailHint")}</p>` : null}
+      <label for="hubPassword">${hw("password")}</label>
+      <input id="hubPassword" name="password" type="password" autocomplete="current-password"
+        value=${form.password} onInput=${(e) => { const v = e.target.value; setForm((f) => ({ ...f, password: v })); }} />
+      <button type="submit" class="hub-signin-go" disabled=${busy || company.requestId && !company.view?.ok}>${hj("signInConnect")}</button>
+    </form>` : company.view?.ok ? html`<p role="status">${joinError(company.view.reason || company.view.state)}</p>` : null}
+    ${approval.queued ? html`<p class="note" role="status">${queueMessage(approval.retryAttempt)}</p>` : null}
+    <p class="hub-signin-msg" role=${msg ? "alert" : undefined}>${msg || ""}</p>
+    ${company.requestId && (msg || company.view?.state !== "pending") && company.view?.returnPath ? html`<a class="btn btn-sm" href=${company.view.returnPath} rel="noreferrer">${hj("return")}</a>` : null}
+  </section></main>`;
 }

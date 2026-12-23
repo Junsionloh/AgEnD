@@ -15,6 +15,9 @@ import { namesOf } from "/assets/instance-nav.js";
 
 register("subTopic", {
   en: {
+    shareDiscord: "Share to Discord", discordAudience: "Anyone who can see the parent channel can read this thread.",
+    discordOff: "Discord sharing is unavailable because Web echo is off.",
+    discordPaused: "Discord sync paused. You can keep chatting here.",
     branchHere: "Branch into a sub-topic", newSub: "New sub-topic", formTitle: "New sub-topic of {0}", title: "Title", brief: "Brief (optional)",
     titleExample: "For example: Compare the two log formats", briefExample: "For example: what to decide, and what to leave alone", folder: "Folder",
     briefHint: "What the sub-topic is for. It starts from {0}'s last messages up to this point, plus this brief.",
@@ -26,8 +29,12 @@ register("subTopic", {
     started: "Sub-topic started: {0}", open: "Open", closed: "Sub-topic archived: {0}",
     noConclusion: "It was archived without a conclusion, because the conclusion turn didn't finish.",
     uncommitted: "Its worktree has uncommitted changes in {0}. They stay there.",
-    archivedIdle: "Sub-topic archived after 24 hours idle: {0}", reopened: "Sub-topic reopened: {0}",
+    archivedIdle: "Sub-topic archived after 7 days idle: {0}", reopened: "Sub-topic reopened: {0}",
     of: "Sub-topic of {0}", close: "Archive sub-topic", up: "Back to {0}",
+    // #5733: Keep open and the idle reminder.
+    keepOpen: "Keep open", archiveNow: "Archive now", keptOpenNote: "Kept open: it won't be archived for being idle.",
+    idleReminder: "{0} has been idle for 6 days and will be archived in about a day. Keep it open, or archive it now. A new message also restarts the 7 days.",
+    reminderKept: "Kept open.", reminderArchived: "Archived.", reminderStale: "This reminder no longer applies.",
     closeAsk: "Archive this sub-topic? {0} first writes a conclusion for {1}. Its folder and branch stay, and you can reopen it.",
     closeGo: "Archive", writing: "Writing the conclusion…", archived: "This sub-topic is archived. Reopen it to continue.", reopen: "Reopen",
     needTitle: "Give the sub-topic a title.",
@@ -36,8 +43,13 @@ register("subTopic", {
     capAgent: "{0} already has {1} open sub-topics. Archive one first. The one idle longest is {2}.",
     capFleet: "This Fleet already has {0} open sub-topics. Archive one first. The one idle longest is {1}, a sub-topic of {2}.",
     messageGone: "That message is no longer in the chat.", menuItem: "Sub-topic: {0}",
+    workspace: "AgEnD couldn’t verify the workspace. Ask an administrator to check the agent’s folder and Git settings.",
+    notCreated: "The sub-topic couldn't be started. Try again in a moment.",
   },
   "zh-TW": {
+    shareDiscord: "分享到 Discord", discordAudience: "看得到原頻道的人都能閱讀這個討論串。",
+    discordOff: "Web 同步已關閉，無法分享到 Discord。",
+    discordPaused: "Discord 同步已暫停，你可以繼續在這裡聊天。",
     branchHere: "從這裡開子主題", newSub: "新增子主題", formTitle: "{0} 的新子主題", title: "標題", brief: "說明（選填）",
     titleExample: "例如：比較兩種記錄格式", briefExample: "例如：要決定什麼、哪些不要動", folder: "資料夾",
     briefHint: "這個子主題要做什麼。它會帶著 {0} 到這裡為止的最近訊息，加上這段說明開始。",
@@ -49,8 +61,11 @@ register("subTopic", {
     started: "子主題已開始：{0}", open: "開啟", closed: "子主題已封存：{0}",
     noConclusion: "封存時沒有結論，因為寫結論的那一輪沒有完成。",
     uncommitted: "它的 worktree 在 {0} 有尚未提交的變更，都會留在那裡。",
-    archivedIdle: "子主題閒置 24 小時，已封存：{0}", reopened: "子主題已重新開啟：{0}",
+    archivedIdle: "子主題閒置 7 天，已封存：{0}", reopened: "子主題已重新開啟：{0}",
     of: "{0} 的子主題", close: "封存子主題", up: "回到 {0}",
+    keepOpen: "保持開啟", archiveNow: "立即封存", keptOpenNote: "保持開啟：不會因為閒置而封存。",
+    idleReminder: "{0} 已閒置 6 天，大約一天後會封存。你可以保持開啟，或現在就封存。傳新訊息也會重新計算 7 天。",
+    reminderKept: "已保持開啟。", reminderArchived: "已封存。", reminderStale: "這則提醒已經不適用了。",
     closeAsk: "要封存這個子主題嗎？{0} 會先為 {1} 寫一份結論。它的資料夾和分支都會保留，之後可以重新開啟。",
     closeGo: "封存", writing: "正在寫結論…", archived: "這個子主題已封存。重新開啟後就能繼續。", reopen: "重新開啟",
     needTitle: "請替子主題取個標題。",
@@ -59,6 +74,8 @@ register("subTopic", {
     capAgent: "{0} 已經有 {1} 個進行中的子主題，請先封存一個。閒置最久的是「{2}」。",
     capFleet: "這個 Fleet 已經有 {0} 個進行中的子主題，請先封存一個。閒置最久的是 {2} 的「{1}」。",
     messageGone: "那則訊息已經不在對話裡了。", menuItem: "子主題：{0}",
+    workspace: "AgEnD 無法確認工作區是否安全。請管理員檢查 Agent 的資料夾和 Git 設定。",
+    notCreated: "無法開始子主題，請稍後再試。",
   },
 });
 const ts = (key, ...v) => t(`subTopic.${key}`, ...v);
@@ -109,6 +126,9 @@ export function refusalText(r) {
   if (r && r.code === "sub_topic_cap_fleet" && idle && Number.isInteger(r.limit)) return ts("capFleet", r.limit, idle.title, shownAs(idle.parent));
   if (r && r.code === "sub_topic_title") return ts("needTitle");
   if (r && r.code === "sub_topic_message_gone") return ts("messageGone");
+  if (r && r.code === "sub_topic_workspace") return ts("workspace");
+  if (r && r.code === "sub_topic_not_created") return ts("notCreated");
+  if (r && r.code === "sub_topic_reminder_stale") return ts("reminderStale");
   return String((r && r.error) || t("app.failed"));
 }
 /** A refusal in a dialog or a notice: its words, and Open on the sub-topic idle longest (a cap names one). */
@@ -149,6 +169,8 @@ export function SubTopicStartHost({ name }) {
  * folded under Folder, and Starting… in the form while it runs (no toast left behind after the child opens or a refusal).
  */
 export function SubTopicStartDialog({ parent, branchMessage = null, onClose }) {
+  const discord = instOf(parent)?.discord_sub_topics;
+  const [share, setShare] = useState(true);
   const [title, setTitle] = useState(""), [brief, setBrief] = useState("");
   const [busy, setBusy] = useState(false), [missing, setMissing] = useState(false), [refusal, setRefusal] = useState(null);
   const [repo, setRepo] = useState(repoKnown.has(parent) ? repoKnown.get(parent) : null);
@@ -157,7 +179,7 @@ export function SubTopicStartDialog({ parent, branchMessage = null, onClose }) {
     if (busy) return;
     if (!title.trim()) { setMissing(true); return; }
     setBusy(true); setRefusal(null);
-    const r = await post("/ui/sub-topics/start", { parent, title: title.trim(), ...(brief.trim() ? { brief: brief.trim() } : {}), ...(branchMessage ? { branch_message: branchMessage } : {}) });
+    const r = await post("/ui/sub-topics/start", { parent, title: title.trim(), ...(!share || discord === false ? { discord: false } : {}), ...(brief.trim() ? { brief: brief.trim() } : {}), ...(branchMessage ? { branch_message: branchMessage } : {}) });
     setBusy(false);
     if (!r.ok) { if (r.code === "sub_topic_title") setMissing(true); else setRefusal(r); return; }
     onClose();
@@ -177,6 +199,10 @@ export function SubTopicStartDialog({ parent, branchMessage = null, onClose }) {
     <label class="field"><span>${ts("brief")}</span>
       <textarea rows=${4} maxLength=${4000} value=${brief} placeholder=${ts("briefExample")} onInput=${(e) => setBrief(e.target.value)}></textarea>
       <small class="hint">${ts("briefHint", shown)}</small></label>
+    ${discord == null ? null : html`<label class="field"><span>
+      <input type="checkbox" disabled=${!discord || busy} checked=${!!discord && share}
+        onChange=${(e) => setShare(e.target.checked)} /> ${ts("shareDiscord")}</span>
+      <small class="hint">${ts(discord ? "discordAudience" : "discordOff")}</small></label>`}
     ${folder ? html`<details class="sub-topic-folder"><summary>${ts("folder")}</summary><p class="note" data-sub-topic-folder=${repo ? "git" : "plain"}>${folder}</p></details>` : null}
     ${busy ? html`<p class="note" role="status">${ts("starting")}</p>` : null}
     ${refusal ? html`<${Refusal} r=${refusal} onOpen=${openIdle} />` : null}
@@ -216,6 +242,8 @@ export function subTopicMenuItems(name, inst, instances, { narrow = false, onArc
     return [
       { key: "subTopicUp", label: ts("up", shownAs(inst.parent)), icon: "up", onSelect: () => navigate(chatPath(inst.parent)) },
       sub.state === "open" ? { key: "subTopicArchive", label: ts("close"), icon: "clock", onSelect: () => { void closeSubTopic(name); } } : null,
+      // #5733: Keep open (a checkbox item: the menu stays open and shows its state).
+      sub.state === "open" ? { key: "subTopicKeepOpen", label: ts("keepOpen"), checkbox: true, checked: !!sub.keep_open, onSelect: () => { void setKeepOpen(name, !sub.keep_open); } } : null,
     ].filter(Boolean);
   }
   if (!mayStartSubTopic(inst)) return [];
@@ -240,16 +268,24 @@ export function ArchivedSubTopicsDialog({ name, onClose }) {
 }
 
 // ── the child's header line (D1, D2–D5) and archived notice (D6, D7) ───────────
+/** #5733: Keep open on or off (Fleet admins: the server refuses anyone else). */
+export async function setKeepOpen(name, on) {
+  const r = await post("/ui/sub-topics/keep", { child: name, keep: !!on });
+  if (!r.ok) toast(refusalText(r), false);
+  return !!r.ok;
+}
 /** Children whose Archive is being asked or posted: a second click (the header, Settings or the ⋯ menu) does nothing. */
 const archiving = createStore({});
 /** Archive sub-topic (M-4521 item 8: archive / reopen): asked first (D3, D4), then the server's close (the conclusion turn runs there). */
-export async function closeSubTopic(name) {
+export async function closeSubTopic(name, { reminder = "" } = {}) {
   const inst = instOf(name);
   if (archiving.get()[name] || !subTopicOf(inst)) return;
   archiving.set((s) => ({ ...s, [name]: true }));
   try {
     if (!await confirmDialog({ title: ts("close"), message: ts("closeAsk", shownAs(name, inst), shownAs(inst.parent)), confirmLabel: ts("closeGo") })) return;
-    const r = await post("/ui/sub-topics/close", { child: name });
+    // #5733: from a reminder card, its stretch goes with it, checked by the server after the confirmation.
+    const r = reminder ? await post("/ui/sub-topics/reminder", { child: name, action: "archive", stretch: reminder })
+      : await post("/ui/sub-topics/close", { child: name });
     if (!r.ok) toast(refusalText(r), false);
   } finally { archiving.set((s) => { const next = { ...s }; delete next[name]; return next; }); }
 }
@@ -261,6 +297,8 @@ export function SubTopicChildLine({ name, inst }) {
   const busy = useArchiving(name);
   if (!sub) return null;
   return html`<span class="sub-topic-of"><a class="sub-topic-hd" href=${chatPath(inst.parent)}>${ts("of", shownAs(inst.parent))}</a>
+    ${!guestPage() && sub.state === "open" && sub.discord_paused ? html`<span role="status">${ts("discordPaused")}</span>` : null}
+    ${!guestPage() && sub.state === "open" && sub.keep_open ? html`<span class="sub-topic-kept">${ts("keptOpenNote")}</span>` : null}
     ${guestPage() ? null : sub.state === "open" ? html`<button type="button" class="sub-topic-hd" disabled=${busy} onClick=${() => closeSubTopic(name)}>${ts("close")}</button>`
       : sub.state === "closing" ? html`<span class="sub-topic-hd" role="status">${ts("writing")}</span>` : null}</span>`;
 }
@@ -312,18 +350,34 @@ export function SubTopicNotice({ name, inst }) {
 // ── status-line cards (C4–C10, B1–B4), drawn by the thread (chat-thread.js opts.statusCard) ──
 /** A parent's proposals as the server last said: parent → Map(id → { state, child?, by? }). */
 export const proposalsStore = createStore({});
-const asking = new Set();
+const asking = new Map();
 /** Read `parent`'s proposals (once per page unless `again`): a card shows Start / Not now only while one is pending. */
 export async function loadProposals(parent, again = false) {
   if (guestPage() || (!again && (Object.hasOwn(proposalsStore.get(), parent) || asking.has(parent)))) return;
-  asking.add(parent);
+  const request = {};
+  asking.set(parent, request);
   try {
     const res = await fetch(`/ui/sub-topics?parent=${encodeURIComponent(parent)}`);
     const body = res.ok ? await res.json() : null;
+    if (asking.get(parent) !== request || !res.ok) return;
     const map = new Map((Array.isArray(body?.proposals) ? body.proposals : []).map((p) => [p.id, p]));
     proposalsStore.set((s) => ({ ...s, [parent]: map }));
   } catch { /* the card keeps its buttons; a click answers */ }
-  finally { asking.delete(parent); }
+  finally { if (asking.get(parent) === request) asking.delete(parent); }
+}
+
+/** Refresh only visible chats with proposal cards, including after polling or a stream reconnect. */
+export function followProposals(on, parent, rows) {
+  let revision;
+  const refresh = () => { if (hasProposal(rows())) void loadProposals(parent, true); };
+  const status = on("status", data => {
+    const next = data?.sub_topic_proposals_rev;
+    if (!Number.isSafeInteger(next) || next === revision) return;
+    revision = next;
+    refresh();
+  });
+  const connection = on("connection", state => { if (state === "live") refresh(); });
+  return () => { if (typeof status === "function") status(); if (typeof connection === "function") connection(); };
 }
 
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -354,20 +408,59 @@ export function subTopicCardHtml(x, parent) {
       if (p && p.state === "started") return `${head}<p class="sub-topic-answer">${esc(ts("startedBy", p.by || ""))}${openLink(p.child)}</p></div>`;
       if (p && p.state === "declined") return `${head}<p class="sub-topic-answer">${esc(ts("notStarted"))}</p></div>`;
       if (guestPage() || !SAFE_NAME.test(s.proposal || "")) return `${head}</div>`;
-      return `${head}<div class="sub-topic-actions" data-trust="thread-control">`
+      const discord = instOf(parent)?.discord_sub_topics;
+      const share = discord == null ? "" : `<label><input type="checkbox" data-share-discord ${discord ? "checked" : "disabled"}> ${esc(ts("shareDiscord"))} <small>${esc(ts(discord ? "discordAudience" : "discordOff"))}</small></label>`;
+      return `${head}<div class="sub-topic-actions" data-trust="thread-control">${share}`
         + `<button type="button" class="btn btn-sm btn-primary" data-act="subTopic" data-arg="start:${esc(s.proposal)}">${esc(ts("start"))}</button>`
         + `<button type="button" class="btn btn-sm" data-act="subTopic" data-arg="decline:${esc(s.proposal)}">${esc(ts("notNow"))}</button></div></div>`;
+    }
+    case "idle_reminder": {
+      // #5733: in the child's own chat. Its answer is the child's state now: kept open, archived, or still asking.
+      const sub = subTopicOf(instOf(s.child));
+      const head = line(ts("idleReminder", s.title));
+      if (!sub || sub.state !== "open") return `${head}<p class="sub-topic-answer">${esc(ts("reminderArchived"))}</p></div>`;
+      if (sub.keep_open) return `${head}<p class="sub-topic-answer">${esc(ts("reminderKept"))}</p></div>`;
+      // Only the reminder for the child's current idle stretch has buttons: an older one (activity, Keep open off, a
+      // reopen since) is just its text (Prism on #5735).
+      if (guestPage() || !SAFE_NAME.test(s.child || "") || !s.stretch || sub.reminded_for !== s.stretch) return `${head}</div>`;
+      return `${head}<div class="sub-topic-actions" data-trust="thread-control">`
+        + `<button type="button" class="btn btn-sm btn-primary" data-act="subTopic" data-arg="keep:${esc(s.child)}@${esc(s.stretch)}">${esc(ts("keepOpen"))}</button>`
+        + `<button type="button" class="btn btn-sm" data-act="subTopic" data-arg="archive:${esc(s.child)}@${esc(s.stretch)}">${esc(ts("archiveNow"))}</button></div></div>`;
     }
     default: return "";
   }
 }
-/** A card's button (data-act="subTopic"): Start or Not now on a proposal in `parent`'s chat. */
+/** A card's button (data-act="subTopic"): Start or Not now on a proposal in `parent`'s chat; Keep open or Archive now on
+ *  an idle reminder in the child's own chat (#5733). */
 export async function subTopicThreadAction(arg, el, parent) {
+  const idle = /^(keep|archive):([A-Za-z0-9._-]{1,128})@(\d{4}-\d\d-\d\dT[\d:.]{8,15}Z)$/.exec(String(arg || ""));
+  if (idle) {
+    const box = el && el.closest ? el.closest(".sub-topic-actions") : null;
+    if (idle[1] === "archive") { await closeSubTopic(idle[2], { reminder: idle[3] }); return; }
+    for (const b of box ? box.querySelectorAll("button") : []) b.disabled = true;
+    const r = await post("/ui/sub-topics/reminder", { child: idle[2], action: "keep", stretch: idle[3] });
+    if (r.ok) {
+      if (box) {
+        // DOM nodes, never an HTML write (web-csp-1268): the answer replaces the buttons.
+        const answer = box.ownerDocument.createElement("p");
+        answer.className = "sub-topic-answer";
+        answer.textContent = ts("reminderKept");
+        box.textContent = "";
+        box.appendChild(answer);
+      }
+      return;
+    }
+    toast(refusalText(r), false);
+    if (r.code === "sub_topic_reminder_stale") { if (box) box.textContent = ""; return; }
+    for (const b of box ? box.querySelectorAll("button") : []) b.disabled = false;
+    return;
+  }
   const m = /^(start|decline):([A-Za-z0-9._-]{1,128})$/.exec(String(arg || ""));
   if (!m) return;
   const box = el && el.closest ? el.closest(".sub-topic-actions") : null;
   for (const b of box ? box.querySelectorAll("button") : []) b.disabled = true;
-  const r = await post("/ui/sub-topics/proposal", { parent, id: m[2], action: m[1] });
+  const share = box?.querySelector?.("[data-share-discord]");
+  const r = await post("/ui/sub-topics/proposal", { parent, id: m[2], action: m[1], ...(share && !share.checked ? { discord: false } : {}) });
   if (!r.ok) { toast(refusalText(r), false); for (const b of box ? box.querySelectorAll("button") : []) b.disabled = false; }
   await loadProposals(parent, true);
   if (r.ok && m[1] === "start" && typeof r.child === "string" && r.child) navigate(chatPath(r.child));

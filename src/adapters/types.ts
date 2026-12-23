@@ -87,14 +87,14 @@ type RunnerMembers = Pick<Daemon,
   | "bootId" | "isPaused" | "lastPausedAt" | "usageHold" | "notAcceptingReason"
   | "isErrorState" | "isCrashLoop" | "errorStateCause" | "lastErrorType"
   | "getConfigSnapshot" | "applyConfigUpdate" | "getInstanceState" | "getInteractionSnapshot"
-  | "getProcessStatus" | "getWorkingStateObservation" | "getWorkingRecoveryState" | "deliverWorkingRecovery"
+  | "getProcessStatus" | "getWorkingStateObservation" | "getWorkingRecoveryState" | "deliverWorkingRecovery" | "recoveryWorkedAndIdle"
   | "getModelOverride" | "setModelOverride" | "launchSupportsSteer" | "isNewSession" | "logLaunch" | "logTranscriptPath"
   | "stop" | "waitForIdle" | "requestPauseWhenIdle" | "pause" | "wake" | "waitForPauseWakeTransition" | "hasPendingPauseWake"
   | "fenceDeliveryWritesForStop" | "waitForDeliveryWritesToDrain" | "clearPendingDeliveries"
   | "isSessionOomStopped" | "isUnclearOomStopped" | "collectHandoverContext"
   | "captureHumanReceiptOwner" | "humanReceiptWire" | "answerRemoteCard" | "repostRemoteCard"
   | "subagentSource" | "sendEscape" | "seedErrorPatternOccurrenceCount" | "noteLegacyRestartReminder"
-  | "kiroMigrationIdle" | "kiroMigrationObservation" | "getPaneContextSource" | "compactPaneUi"
+  | "codexSwitchRestartIdle" | "kiroMigrationIdle" | "kiroMigrationObservation" | "getPaneContextSource" | "compactPaneUi"
   | "confirmAuthFailure" | "clearSuspectedAuthFailure"
   // Windows Runtime (native pane) and later callers: a native pane is a tmux-adapter feature, so these are all `tmux`.
   | "usesNativePane" | "nativePaneCurrent" | "nativePaneHasExited" | "nativePauseReady" | "nativePauseStillReady"
@@ -117,13 +117,16 @@ type RunnerMembers = Pick<Daemon,
  * answer matters for it (`requestContextCallsRequired`, `adoptFleetDeliveryEpoch`, `launchedModel`, `currentRemoteCardIdentity`).
  */
 type OptionalRunnerMembers = Partial<Pick<Daemon,
-  | "stopWithdrawnHubTurn" | "hasQueuedPaste"
+  | "stopWithdrawnHubTurn" | "hasQueuedPaste" | "seedActivityNow"
   | "registerHumanReceiptPreparation" | "hostFootprintRoot" | "setHostFootprintEnabled" | "requestContextCallsRequired"
   | "registerHubReplyInput" | "captureHubReplyCompletion" | "adoptFleetDeliveryEpoch" | "launchedModel" | "dismissMcpMissing"
-  | "claudeSessionIssue" | "currentRemoteCardIdentity" | "staleAuthIssue" | "codexModelIssue" | "mcpMissing"
+  | "connectorSignin" | "claudeSessionIssue" | "currentRemoteCardIdentity" | "staleAuthIssue" | "codexModelIssue" | "mcpMissing"
+  | "usagePauseInfo" | "heldDeliveries"
   | "claudeSignInLostIssue" | "holdForEndedSignIn" | "claudeCredentialReady" | "holdPausedClaudeCredential"
   // M-4350: the agent's own process group, ended before its worktree is removed (none: nothing to wait for).
   | "processGroup"
+  // M-5324: a settled pause. Without it an idle check reads the runner's process status alone.
+  | "isAsleep"
 >>;
 
 /** What the fleet holds per running instance. Events are the existing daemon events (`on`/`once`/`off`). */

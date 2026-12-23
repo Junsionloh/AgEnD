@@ -200,6 +200,8 @@ export interface ErrorPattern {
   notice?: (match: RegExpMatchArray | null) => string;
   /** Run the backend's live quota check before surfacing a quota notice. */
   verifyQuota?: boolean;
+  /** M-4946: false for per-pool/plan limits that already show in their own usage bucket and must not overwrite the whole account's Usage row (Antigravity). Defaults to true when omitted. */
+  accountCap?: boolean;
   /** A quota pause the live usage-window check cannot judge (codex workspace credits and spend caps are not one of
    * its windows): pause without asking it. Only for rows anchored to the CLI's own error decoration. */
   skipUsageVerify?: boolean;
@@ -567,14 +569,14 @@ export interface RuntimeDialog {
    * a quota modal that leaves no error row behind (grok's weekly limit) still pauses the instance with one notice.
    * Never from the pane: a stale screen cannot raise it, so a wake cannot pause again on it.
    */
-  dismissIncident?: { type: ErrorType; action: ErrorActionType; message: string; notice?: string };
+  dismissIncident?: { type: ErrorType; action: ErrorActionType; message: string; notice?: string | ((pane: string) => string); accountCap?: boolean };
   /**
    * #2872: send `keys` that are not special keys as typed characters (`send-keys -l`), never as a paste: a paste ends
    * with Enter, which on a picker submits the option under the cursor.
    */
   literalKeys?: boolean;
   /** #2872: the parked notice adds this advice (Claude's session-resume prompt only). */
-  parkedAdvice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review";
+  parkedAdvice?: "claude-resume" | "claude-account-owner" | "codex-hooks-review" | "claude-mcp-signin";
   /**
    * A held dialog that a sibling entry could have answered automatically: why it didn't, as log fields (daemon.log, once
    * per hold). Log only, never shown in a channel; null when there is nothing to add.
@@ -803,6 +805,18 @@ export interface CliBackend {
    * it (stranded), where a backend without one can only say "unverifiable".
    */
   readInputRow?(pane: string): InputBox | null;
+  /** M-5325: for a CLI without `readInputRow`: true when AgEnD can see text in the box. False or absent proves nothing. */
+  inputBoxHoldsText?(pane: string): boolean;
+  /**
+   * M-5325: which conversation the last buildCommand continued: this instance's "own" (an id kept for it alone), the
+   * latest one of its "folder" (another agent, or a person, may have made it), or none ("fresh").
+   */
+  launchedConversation?(): import("../working-recovery.js").LaunchConversation;
+  /** M-5063: the input-box row whose faint text (a prompt suggestion) the pane leaves out of plain captures. */
+  composerFaint?(): import("../ansi-faint.js").ComposerFaint;
+
+  /** Exclude UI labels that can repeat a message ID before counting submission echoes. */
+  submissionEvidencePane?(pane: string): string;
 
   /**
    * M-3098: the lead markers (`[agend-delivery-id:…]`, `[hid:…]`) this CLI shows as taken — echoed into its transcript
@@ -1001,6 +1015,10 @@ export interface CliBackend {
    * cheap: a backend that has to ask a CLI answers from what `refreshSessionId` last found.
    */
   getSessionId(): string | null;
+  /** Exact conversation selected for this launch. Never infer from newest cwd or a stale checkpoint. */
+  workingSessionId?(): string | null;
+  /** Recovery only, for CLIs without readInputRow. Require a positively empty live composer. */
+  emptyRecoveryInput?(pane: string, sessionId: string | null): boolean;
   /** #3810: exact UUID passed to this launch, never inferred from newest cwd files. */
   getDeliverySessionId?(): string | null;
   /**

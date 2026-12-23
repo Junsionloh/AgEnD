@@ -100,6 +100,10 @@ register("settingsYamlEditor", {
   en: { unsupported: "The editor can't read {0} reliably. Put it in quotes, or change it directly in fleet.yaml." },
   "zh-TW": { unsupported: "編輯器無法準確讀取 {0}。請加上引號，或直接在 fleet.yaml 裡修改。" },
 });
+register("accountSave", {
+  en: { suffix: " · Account: {0}" },
+  "zh-TW": { suffix: " · 帳號：{0}" },
+});
 const tn = (k, ...v) => k === "sec_notifications" ? quotaNoticeText().title : t(`settings.${k}`, ...v);
 /**
  * M-2733: tool_progress in the words its segment says (settings.seg_*; the value saved is the word). Local, not
@@ -119,7 +123,7 @@ const APPLY_ERRORS = new Set(["unsupported_sensitive_effect", "confirmation_diff
 export const applyErrorText = (code, message) => (code === "unsupported_sensitive_identity" && typeof message === "string" && message ? message
   : code === "windows_delete_fixed_link_required" ? t("chat.deleteWindowsFixedLink")
   : APPLY_ERRORS.has(code) ? tn(`applyError_${code}`) : tn("applyErrorOther", hostText(String(code), lang())));
-const ICONS = { preferences: "user", look: "palette", agents: "bot", notifications: "sliders", runtimes: "view", accounts: "idcard", connectors: "link", "agent-defaults": "sliders", chat: "chat", "web-dashboard": "globe", access: "key", hub: "plug", advanced: "code" };
+const ICONS = { preferences: "user", look: "palette", agents: "bot", notifications: "bell", runtimes: "view", accounts: "idcard", connectors: "link", "agent-defaults": "sliders", chat: "chat", "web-dashboard": "globe", access: "key", hub: "plug", advanced: "code" };
 
 /** GET under the panel's lease → { ok, status, body }. */
 async function read(lease, path) {
@@ -132,44 +136,45 @@ async function read(lease, path) {
 }
 
 let loads = 0;
-/** Everything the panel shows, in the order the old page read it. Returns null if the lease ended meanwhile. */
+/**
+ * Everything the panel shows. Returns null if the lease ended meanwhile. M-5374: in two rounds, never one request after another: on a
+ * busy host each answer can take seconds, and eight in a row added up. The second round is what only the schema can say to ask for.
+ * A config that can't be read is said at once, whatever the other answers do. A read that fails on the way rejects (the caller says so).
+ */
 export async function loadAll(lease) {
   const out = { schema: DEFAULT_SCHEMA };
-  const schema = await read(lease, "/api/settings/schema");
-  if (!lease.current()) return null;
-  if (schema.ok && schema.body) out.schema = schema.body;
-  // Forms edit the user-authored config, not defaults-expanded runtime values.
-  const fleet = await read(lease, "/api/settings/fleet/raw");
+  // fleet/raw: forms edit the user-authored config, not defaults-expanded runtime values.
+  const config = read(lease, "/api/settings/fleet/raw");
+  const others = Promise.all([read(lease, "/api/settings/schema"), read(lease, "/api/settings/classic"), read(lease, "/api/settings/connections"), loadLive(lease)]);
+  others.catch(() => {});                                    // heard below; without the config nobody waits for them
+  const fleet = await config;
   if (!lease.current()) return null;
   if (!fleet.ok) return { error: true };
+  const [schema, classic, connections, live] = await others;
+  if (!lease.current()) return null;
+  if (schema.ok && schema.body) out.schema = schema.body;
   out.fleet = fleet.body || {};
-  if(out.schema?.host_alert_defaults){const alerts=await read(lease,'/api/settings/fleet/host-alerts');if(!lease.current())return null;out.hostAlerts=alerts.ok?alerts.body:null;}
-  const classic = await read(lease, "/api/settings/classic");
-  if (!lease.current()) return null;
   out.classic = classic.body || {};
-  const connections = await read(lease, "/api/settings/connections");
-  if (!lease.current()) return null;
   out.connections = connections.ok && Array.isArray(connections.body) ? connections.body : [];
-  // Only where the fleet offers them (the schema says so): otherwise the route is a 404 and there is nothing to show.
-  const secrets = out.schema && out.schema.provider_secrets === false ? { ok: false } : await read(lease, "/api/settings/provider-secrets");
-  if (!lease.current()) return null;
+  const [alerts, secrets] = await Promise.all([
+    out.schema?.host_alert_defaults ? read(lease, "/api/settings/fleet/host-alerts") : null,
+    // Only where the fleet offers them (the schema says so): otherwise the route is a 404 and there is nothing to show.
+    out.schema && out.schema.provider_secrets === false ? { ok: false } : read(lease, "/api/settings/provider-secrets")]);
+  if (!lease.current() || !live) return null;
+  if (alerts) out.hostAlerts = alerts.ok ? alerts.body : null;
   out.providerOk = secrets.ok;
   out.providerSecrets = secrets.ok && Array.isArray(secrets.body) ? secrets.body : [];
-  const live = await loadLive(lease);
-  if (!live) return null;
   return { ...out, ...live, loadedAt: ++loads };
 }
 async function loadLive(lease) {
-  const f = await read(lease, "/api/fleet");
+  // /api/fleet carries live state for ClassicBot rooms; the profiles are the fallback for one not listed there yet.
+  const [f, pr] = await Promise.all([read(lease, "/api/fleet"), read(lease, "/api/profiles")]);
   if (!lease.current()) return null;
   const live = {}, classicLive = {};
   if (f.ok && f.body && Array.isArray(f.body.instances)) for (const i of f.body.instances) {
     live[i.name] = { display_name: i.display_name || i.classicName, status: i.status, state: i.state, backend: i.backend, model: i.model, model_display: modelText(i, i.model_display), effort: i.effort, effort_supported: i.effort_supported, effort_observed: i.effort_observed, runtime:i.runtime, capabilities:i.capabilities, machine_id:i.machine_id, machine_name:i.machine_name, machine_status:i.machine_status, connectors_only:i.connectors_only || null };
     if (i.classic) classicLive[i.name] = { status: i.status, state: i.state };
   }
-  // /api/fleet carries live state for ClassicBot rooms; the profiles are the fallback for one not listed there yet.
-  const pr = await read(lease, "/api/profiles");
-  if (!lease.current()) return null;
   const classicStatus = {};
   if (pr.ok && Array.isArray(pr.body)) for (const r of pr.body) classicStatus[r.instance_name] = r.status;
   return { live, classicLive, classicStatus, fleetUp: f.ok, version: (f.ok && f.body && f.body.version) || "", build: f.ok && f.body ? f.body.build : null };
@@ -219,13 +224,21 @@ export function SettingsPanel({ route, navKey }) {
   };
   const { settingsOp: op, pendingChanges } = useStore(appStore);
   const gen = useRef(0);
+  const shown = useRef(false);                        // the settings are on screen (not the wait, not the error)
 
   useEffect(() => { setTitle(`${tn("title")} · ${tn(`sec_${section}`)}`); }, [section, navKey]);
 
   const reload = async () => {
     const mine = ++gen.current;
-    const next = await loadAll(mount);
+    let next;
+    try { next = await loadAll(mount); } catch (err) {
+      // A connection that dropped: nothing shown yet, so the error with Retry, never a wait without end. Later the page stays, and whoever asked hears it.
+      if (mine !== gen.current || !mount.current()) return;
+      if (shown.current) throw err;
+      next = { error: true };
+    }
     if (!next || mine !== gen.current || !mount.current()) return;
+    shown.current = !next.error;
     setData(next);
   };
   const reloadLive = async () => {
@@ -475,7 +488,7 @@ export function SettingsPanel({ route, navKey }) {
   const sectionBody = section === "preferences" ? html`<${DeviceSection} key=${you.key} />`
     : section === "look" ? html`<${AppearanceSection} ...${you} part="look" />`
     : section === "runtimes" ? html`<${RuntimesPanel} navKey=${navKey} />`
-    : !data ? html`<${Skeleton} lines=${6} />`
+    : !data ? html`<${Skeleton} lines=${6} say=${true} />`
     : data.error ? html`<${ErrorState} message=${tn("configLoadFailed")} onRetry=${reload} />`
     : section === "agents" ? html`<${YamlLock} staged=${staged}><${Agents} ctx=${ctx} search=${search} clearSearch=${() => setSearch("")} openDialog=${toDialog} /></${YamlLock}>${SETTINGS_SECTIONS.includes("accounts") ? html`<p class="note s-agents-accounts-link">${layoutText("agentsAccountsNote")} <a href=${settingsPath("accounts")}>${layoutText("agentsAccountsLink")}<span aria-hidden="true">→</span></a></p>` : accountsCard()}`
     : section === "accounts" ? accountsCard()
@@ -587,7 +600,7 @@ export function SettingsPanel({ route, navKey }) {
       ${ctx && (section === "agents" || section === "chat") ? html`<${FirstRunCard} onConnect=${openWizard} />` : null}
       <div class="s-section-layout" data-section=${section}>${sectionBody}</div>
     </div></div>
-    ${staged.size ? html`<${PendingBar} staged=${staged} busy=${opBusy(op)} onApply=${apply} onDiscard=${discard} section=${section} />` : null}
+    ${staged.size ? html`<${PendingBar} staged=${staged} defaults=${data?.fleet?.defaults} busy=${opBusy(op)} onApply=${apply} onDiscard=${discard} section=${section} />` : null}
     ${open && ctx ? renderDialog(open, ctx, close) : null}
     ${open && open.kind === "help" ? html`<${HelpDialog} onClose=${close} />` : null}
   </div>`;
@@ -1690,7 +1703,6 @@ function WebSection({ ctx, staged, part = "all" }) {
         ${["web", "web_terminal"].map(group => html`<h4 class="s-ro-group">${group === "web" ? tn("sec_web-dashboard") : tn("webTerminalTitle")}</h4>
           <dl class="s-web-ro">${WEB_READ_ONLY.filter(k => k.startsWith(`${group}.`)).map((k) => html`<div key=${k}><dt><code>${k}</code></dt><dd class="s-ro-value">${shown(k)}</dd><dd class="s-ro-source" aria-label=${layoutText("effectiveSource")}><span class="tag">${layoutText(configured(k) ? "effectiveSourceConfig" : "effectiveSourceDefault")}</span></dd></div>`)}</dl>`)}
       </section><div class="s-effective-footnotes"><p class="note">${tn("webReadOnlyLead")}</p><p class="note">${tn("webSearchHint")}</p></div>
-      <div class="s-effective-actions"><button type="button" class="btn" onClick=${() => revealSettingsTarget(document.getElementById("advanced-panel-editor"))}><${Icon} name="edit" size=${16} />${layoutText("revGoEditor")}</button></div>
     </div>` : null}
   </div>`;
 }
@@ -1725,7 +1737,8 @@ function Developer({ ctx }) {
   const download = () => {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([toYaml(fleetModel(ctx.fleet))], { type: "text/plain" }));
-    a.download = "fleet.yaml"; a.click(); URL.revokeObjectURL(a.href);
+    a.download = "agend-settings.yaml";   // M-5222: channels, defaults and agents only, not the whole fleet.yaml
+    a.click(); URL.revokeObjectURL(a.href);
   };
   const save = () => {
     let parsed;
@@ -1768,13 +1781,23 @@ function Developer({ ctx }) {
  * #2347: the section's Save. Shown while anything is unsaved: how many changes, what they will cost, Discard and Save —
  * Save waits while a field is invalid ("Fix 1 field to save").
  */
-export function PendingBar({ staged, busy, onApply, onDiscard, section }) {
+export function PendingBar({ staged, busy, onApply, onDiscard, section, defaults }) {
+  // Resolve inheritance against the same defaults that this Save will write.
+  const options = staged.get("defaults:account")?.request?.body?.backend_options ?? defaults?.backend_options;
   const changes = [...staged.values()];
   // What Save will cost, one line each: a change that knows its own words (the shared agent settings: how many agents
   // restart) says them; any other says its impact label.
   const costs = [];
   for (const c of changes) {
     if (c.invalid) continue;
+    if (c.request?.method === "PATCH" && /^(agent|classic):/.test(c.stageKey)) {
+      for (const [backend, edit] of Object.entries(c.request.body?.backend_options ?? {})) {
+        if (!edit || !Object.hasOwn(edit, "credential_profile")) continue;
+        const target = edit.credential_profile ?? options?.[backend]?.credential_profile;
+        const account = typeof target !== "string" || !target.trim() || target.trim().toLowerCase() === "default" ? t("accounts.def") : target;
+        costs.push(c.label + t("accountSave.suffix", account));
+      }
+    }
     for (const line of Array.isArray(c.notes) && c.notes.length ? c.notes : [impactText(c.impact)]) if (!costs.includes(line)) costs.push(line);
   }
   const invalid = changes.filter((c) => c.invalid).length;

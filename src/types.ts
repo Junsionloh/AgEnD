@@ -105,7 +105,8 @@ export interface InstanceConfig {
   /** Display-only parent, keyed by fleet instance name. */
   reports_to?: string;
   /** Execution host. Unset preserves the existing Linux/WSL runtime. */
-  runtime?: "wsl" | "windows";
+  runtime?: "wsl" | "windows" | "linux";
+  linux_location?: { account:string; workspace:import("./linux-runtime-readiness.js").LinuxSelection["workspace"] };
   /** Paired execution machine. Unset keeps the existing local runtime and provider session. */
   machine_id?: string;
   /** Stable native conversation/profile identity; set only for Windows instances. */
@@ -520,7 +521,7 @@ export interface WebConfig {
    * Read on each upload: `agend reload` applies a change; an open page uses the new limits after it reloads.
    */
   upload_max_file_mb?: number;
-  /** #1937: all files on one web chat message together, in MB (whole number, 1–500; default 100). At most 5 files. */
+  /** #1937: all files on one web chat message together, in MB (whole number, 1–500; default 100). At most 100 files. */
   upload_max_total_mb?: number;
   /**
    * #1218: the instance Log tab (紀錄) — each agent's steps (prompts, replies, tool calls and results, errors) read on

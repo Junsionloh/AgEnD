@@ -149,6 +149,24 @@ describe("M-2738: /ui/update on the dashboard", () => {
     } finally { await f.stop(); }
   });
 
+  it("only an admin can dismiss a failed card, without launching an update (M-4703)", async () => {
+    const f = await fleet();
+    try {
+      const card = f.fm.ensureUpdateCard();
+      card.beginRun("2.3.5-beta.3");
+      card.settleRunning({ state: "failed" });
+      const admin = f.session("admin");
+      const readCard = async () => (await raw(f.port, "GET", "/ui/update", admin.read)).body.card;
+      const { failureId } = await readCard();
+      const body = JSON.stringify({ action: "dismiss", failureId });
+      expect((await raw(f.port, "POST", "/ui/update/answer", f.session("read").write("read-dismiss"), body)).status).toBe(403);
+      expect(await readCard()).toMatchObject({ state: "failed", failureId });
+      expect(await raw(f.port, "POST", "/ui/update/answer", admin.write("admin-dismiss"), body)).toEqual({ status: 200, body: { card: null } });
+      expect(await readCard()).toBeNull();
+      expect(spawned).toEqual([]);
+    } finally { await f.stop(); }
+  });
+
   it("Update: chat /update's own launch (the installed agend, independently), a web progress target, once per key", async () => {
     const f = await fleet();
     try {
@@ -311,7 +329,7 @@ describe("M-2738: /ui/update on the dashboard", () => {
       const control = { current: () => true, claim: () => true };
       expect((await answer("k-kind-0001", { action: "when-idle" })).status).toBe(200);
       await card.deps.launchIdle("2.3.5-beta.3", control, "row-1");
-      expect(launches.mock.calls.at(-1)![4]).toBe("press");
+      expect(launches.mock.calls.at(-1)![4]).toBe("press-when-idle");                     // M-5314: a press, and it waits for idle
       setUpdateProgressStage(f.dir, "failed", { error: "stub" });                       // the stubbed launch ended (a real one fails its marker)
       expect((await answer("k-kind-0002", { action: "cancel" })).status).toBe(200);
       expect((await answer("k-kind-0003", { action: "pick-time", at: Date.now() + 3_600_000 })).status).toBe(200);
