@@ -41,6 +41,15 @@ const listing={op:"native-mcp",method:"tools/list",params:{}};
 const call=(id:string,tool="task",args:Record<string,unknown>={action:"list"})=>({op:"native-mcp",method:"tools/call",callId:id,params:{name:tool,arguments:args}});
 
 describe("native MCP capabilities and live menus",()=>{
+  it("rejects a misspelled field before native dispatch and allows a corrected call",async()=>{
+    const f=fixture();
+    const bad=await invoke(f,call("typo","task",{action:"list",limt:1})).done();
+    expect(bad.value.isError).toBe(true);
+    expect(bad.value.content[0].text).toMatch(/unknown key "limt".*Valid keys:.*limit/);
+    expect(f.ctx.handleTaskCrudHttp).not.toHaveBeenCalled();
+    expect((await invoke(f,call("typo")).done()).value.isError).not.toBe(true);
+    expect(f.ctx.handleTaskCrudHttp).toHaveBeenCalledOnce();
+  });
   it("grants one ephemeral child capability and exposes only the supported profile-filtered tools",async()=>{
     const f=fixture();expect(f.lease.connection.token).toMatch(/^[a-f0-9]{64}$/);expect(f.manager.hasActive(name)).toBe(true);
     const {status,value}=await invoke(f,listing).done();expect(status).toBe(200);
@@ -112,6 +121,13 @@ describe("Hub room native MCP scope",()=>{
     expect(remote).not.toHaveBeenCalled();
     online=true;const active=await invoke(f,call("online-"+tool,tool as string,args as Record<string,unknown>)).done();
     expect(active.status).toBe(200);expect(JSON.parse(active.value.content[0].text)).toMatchObject({ok:true});expect(remote).toHaveBeenCalledOnce();
+  });
+  it("assigns a trusted operation identity to a native Hub introduction",async()=>{
+    const f=fixture();
+    f.ctx.hubSetIntro=vi.fn(async()=>({ok:true}));
+    const response=await invoke(f,call("intro","hub_set_intro",{text:"Hello"})).done();
+    expect(response.status).toBe(200);
+    expect(f.ctx.hubSetIntro).toHaveBeenCalledWith(expect.objectContaining({agent:name}),"Hello",expect.any(String));
   });
   it("retains post operation identity and retires the exact native caller during a suspended call",async()=>{
     const f=fixture();f.ctx.hubRoomToolsAvailable=()=>true;

@@ -1,3 +1,6 @@
+import { countNeeds } from "./needs-read.js";
+import { TopNotice } from "./top-notice.js";
+import { stripText } from "./strip-text.js";
 // #1408 §2/§7: the app's frame — the sidebar (a drawer on a phone), the main area with its panel, the bottom tabs on a
 // phone, the connection line, toasts. Panels render their own header through <PanelHeader>, so every panel's title,
 // status and ⋯ actions sit in the same place.
@@ -23,12 +26,22 @@ import { usageRailStore } from "./header-tools.js";
 import { RightRail, sidePanelStore } from "./side-panel.js";
 import { OwnerCssKeepBar } from "./owner-css.js";
 import { UpdateLine } from "./app-update.js";
+import { quietReload, reloadPage, showCarriedNotice } from "./page-reload.js";
 import { AgentWidget, fleetBinds, sidebarWidget, sidebarWidgetStore } from "./agent-widget.js";
 import { initSettingsContentWidth } from "./settings-width.js";
 import * as paneContext from "./app-ctx.js";
+import {
+  Outlet, SIDEBAR_W, SidebarResize as CoreSidebarResize, clampSidebarWidth, closeDialog, closeDrawer,
+  handleKey, isMacLike, narrow, onPanelKey, openDrawer, retryable, searchShortcut, setSidebarWidth,
+  setTitle, setTitleCount, shellStore, showDialog, sidebarWidthStore, toggleSidebar,
+} from "./shell-core.js";
+import * as shellCore from "./shell-core.js";
 
-/** Shell state shared with panels: the phone drawer, the collapsed sidebar, extensions a panel module adds. */
-export const shellStore = createStore({ drawer: false, collapsed: readCollapsed(), keyboard: false, dialog: null, side: null, banner: null });
+export {
+  Outlet, SIDEBAR_W, clampSidebarWidth, closeDialog, closeDrawer,
+  handleKey, isMacLike, onPanelKey, openDrawer, retryable, searchShortcut, setSidebarWidth,
+  setTitle, shellStore, showDialog, sidebarWidthStore, toggleSidebar,
+};
 
 /**
  * The mounted panel's own sidebar section, in place of the instance list (View's roster: its groups, filter and order,
@@ -67,15 +80,8 @@ export function useCanCreate() {
   return s.value;
 }
 
-/** An app-level dialog (New instance): rendered by the shell until closed, whatever panel is showing. */
-export function showDialog(Component, props = {}) { shellStore.set({ dialog: { Component, props } }); }
-export function closeDialog() { shellStore.set({ dialog: null }); }
-
 // ── #2293: global search — an admin's. The dialog lives behind the session gate (/ui/js/search-dialog.js) and loads the
 // first time it opens; the sidebar row, the header's button and the shortcuts only open it. ──
-export const isMacLike = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
-/** What the row and tooltips show: ⌘K on a Mac, Ctrl K elsewhere. */
-export const searchShortcut = () => (isMacLike() ? "⌘K" : "Ctrl K");
 /**
  * Whether this page offers search: an admin's page. A guest's never. #2478 (the user's request): over the public link
  * too, unless the fleet keeps it off there (web.search.public_link: false — the page says data-search-link="0", the
@@ -124,200 +130,25 @@ export function handleSearchKey(e) {
 const searchRow = () => html`<button type="button" class="side-row side-search" onClick=${() => openSearch()} title=${t("app.searchTitle", searchShortcut())}
   aria-keyshortcuts=${isMacLike() ? "Meta+K" : "Control+K"}><${Icon} name="search" /><span class="grow">${t("app.search")}</span><kbd class="kbd-hint" aria-hidden="true">${searchShortcut()}</kbd></button>`;
 
-function readCollapsed() { try { return localStorage.getItem("agend_sidebar") === "hidden"; } catch { return false; } }
-const narrow = () => typeof matchMedia === "function" && matchMedia("(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)").matches;
-
-// ── #1722: the sidebar's width — this device's (the #1665 split: a width depends on the screen), through the CSSOM ──
-export const SIDEBAR_W = { min: 200, max: 480, def: 260, step: 16, mainMin: 480 };
-const SIDEBAR_W_KEY = "agend_sidebar_w";
-const win = () => (typeof window !== "undefined" ? window : null);
-const viewportWidth = () => { const w = win(); return w && typeof w.innerWidth === "number" && w.innerWidth > 0 ? w.innerWidth : 1366; };
-/** The width the sidebar may have on a viewport `vw` px wide: within [min, max], and leaving the main pane mainMin. */
-export function clampSidebarWidth(w, vw) {
-  const max = Math.max(SIDEBAR_W.min, Math.min(SIDEBAR_W.max, vw - SIDEBAR_W.mainMin));
-  return Math.round(Math.min(max, Math.max(SIDEBAR_W.min, w)));
-}
-function storedSidebarWidth() { try { const v = Number(localStorage.getItem(SIDEBAR_W_KEY)); return Number.isFinite(v) && v > 0 ? v : null; } catch { return null; } }
-
 // #2978 merge (stale tabs, quality rule 3): Settings' content width lives in its own module — a tab opened before an
 // upgrade keeps this shell module, and a lazily loaded Settings panel that imported these names from here would fail to
 // load at all. Re-exported, so the shell and its callers are unchanged.
 export { SETTINGS_CONTENT_WIDTH_KEY, SETTINGS_CONTENT_WIDTHS, DEFAULT_SETTINGS_CONTENT_WIDTH, settingsContentWidthStore,
   initSettingsContentWidth, setSettingsContentWidth } from "./settings-width.js";
 
-/** { width: px | null } — null: the default width (tokens.css). */
-export const sidebarWidthStore = createStore({ width: null });
-/** Set the width (clamped to this viewport); `save`: this device keeps it. null: back to the default, nothing kept. */
-/**
- * The room the main pane has beside the sidebar: the window, less the usage rail when it is on screen (#1673 — shown
- * open, ≥ 1200 px; its CSS width when the layout gives none). #1722 review: the sidebar never leaves main under 480.
- */
-function mainBudget() {
-  const vw = viewportWidth();
-  if (vw < 1200 || typeof document === "undefined") return vw;
-  const rail = document.querySelector(".shell > .u-rail, .shell > .side-panel");   // #2585: a docked panel in its place
-  if (!rail) return vw;
-  const w = Math.round(rail.getBoundingClientRect ? rail.getBoundingClientRect().width : 0) || RAIL_W;
-  return vw - w;
-}
-const RAIL_W = 320;
-/** Show a width (clamped to the room there is now) — this page only; null: the default width. Nothing is kept. */
-function showSidebarWidth(w) {
-  const root = document.documentElement;
-  if (w == null) { root.style.removeProperty("--sidebar-w"); sidebarWidthStore.set({ width: null }); return null; }
-  const v = clampSidebarWidth(w, mainBudget());
-  root.style.setProperty("--sidebar-w", `${v}px`);   // CSSOM: the page's CSP allows no style attribute
-  sidebarWidthStore.set({ width: v });
-  return v;
-}
-/** Set the width (clamped to the room there is now); `save`: this device keeps it. null: back to the default, nothing kept. */
-export function setSidebarWidth(w, save = false) {
-  if (w == null) {
-    try { localStorage.removeItem(SIDEBAR_W_KEY); } catch { /* this page only */ }
-    return showSidebarWidth(null);
-  }
-  const v = showSidebarWidth(w);
-  // Kept: the choice within the window, not the squeeze beside the rail — it comes back when the rail goes.
-  if (save) { try { localStorage.setItem(SIDEBAR_W_KEY, String(clampSidebarWidth(w, viewportWidth()))); } catch { /* this page only */ } }
-  return v;
-}
-/** A drag in progress (one at a time): its end(commit). Only it may set the width until it ends. */
-let activeDrag = null;
-/**
- * This device's kept width, shown within the room there is now — again whenever that changes (the window, the usage
- * rail, the page). A squeeze is shown, never kept: the device's choice comes back when there is room. On a phone (the
- * drawer) none applies, and a drag in progress is cancelled.
- */
-function applyKeptSidebarWidth() {
-  if (narrow()) {
-    if (activeDrag) activeDrag.end(false);
-    showSidebarWidth(null);
-    return;
-  }
-  if (activeDrag) return;
-  const w = storedSidebarWidth();
-  if (w != null) showSidebarWidth(w);
-}
-const afterPaint = (fn) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => fn()) : setTimeout(fn, 0));
-/** The separator on the sidebar's right edge: drag, ← → (16 px), Home / End, Enter or a double-click resets. */
 function SidebarResize() {
-  const { width } = useStore(sidebarWidthStore);
-  useStore(usageRailStore);   // the rail's room is the separator's limit too
-  useLayoutEffect(() => {
-    applyKeptSidebarWidth();
-    // The room changes with the window, the rail (opened, closed) and the page (a page with no rail): shown again,
-    // once the page has drawn its change.
-    const again = () => afterPaint(applyKeptSidebarWidth);
-    const offRail = usageRailStore.subscribe(again);
-    // #2585: a docked panel in the rail's place (it is published on every render of its editor: only its coming and
-    // going changes the room).
-    let docked = !!sidePanelStore.get().panel;
-    const offPanel = sidePanelStore.subscribe(() => { const now = !!sidePanelStore.get().panel; if (now !== docked) { docked = now; again(); } });
-    const offNav = navStore.subscribe(again);
-    const w = win();
-    if (w && typeof w.addEventListener === "function") w.addEventListener("resize", applyKeptSidebarWidth);
-    return () => {
-      offRail(); offPanel(); offNav();
-      if (w && typeof w.removeEventListener === "function") w.removeEventListener("resize", applyKeptSidebarWidth);
-      if (activeDrag) activeDrag.end(false);   // unmounted mid-drag: nothing kept, nothing left behind
-    };
-  }, []);
-  const now = width ?? SIDEBAR_W.def;
-  const onKey = (e) => {
-    const cur = sidebarWidthStore.get().width ?? SIDEBAR_W.def;
-    if (e.key === "ArrowRight") setSidebarWidth(cur + SIDEBAR_W.step, true);
-    else if (e.key === "ArrowLeft") setSidebarWidth(cur - SIDEBAR_W.step, true);
-    else if (e.key === "Home") setSidebarWidth(SIDEBAR_W.min, true);
-    else if (e.key === "End") setSidebarWidth(SIDEBAR_W.max, true);
-    else if (e.key === "Enter") setSidebarWidth(null);
-    else return;
-    e.preventDefault();
-  };
-  // One pointer owns a drag. Only its release keeps the width; a cancel, a lost capture, the drawer or an unmount
-  // puts back the width shown before it and keeps nothing — and no event of it can write after it ended. What is kept
-  // is where the pointer went (within the window), not what the room beside the rail let it show.
-  const onDown = (e) => {
-    if (e.button !== 0 || activeDrag || narrow()) return;
-    e.preventDefault();
-    const handle = e.currentTarget, pointerId = e.pointerId;
-    const before = sidebarWidthStore.get().width;
-    let chosen = null;   // the pointer's own width this drag; null: it never moved
-    const left = handle.parentElement ? handle.parentElement.getBoundingClientRect().left : 0;
-    const mine = {};
-    const own = (ev) => activeDrag === mine && (ev.pointerId === undefined || ev.pointerId === pointerId);
-    const move = (ev) => { if (own(ev)) { chosen = ev.clientX - left; showSidebarWidth(chosen); } };
-    const up = (ev) => { if (own(ev)) mine.end(true); };
-    const cancel = (ev) => { if (own(ev)) mine.end(false); };
-    mine.end = (commit) => {
-      if (activeDrag !== mine) return;
-      activeDrag = null;
-      handle.removeEventListener("pointermove", move);
-      handle.removeEventListener("pointerup", up);
-      handle.removeEventListener("pointercancel", cancel);
-      handle.removeEventListener("lostpointercapture", cancel);
-      handle.classList.remove("dragging");
-      document.body.classList.remove("side-resizing");
-      try { handle.releasePointerCapture(pointerId); } catch { /* not held */ }
-      if (commit && chosen != null) setSidebarWidth(chosen, true);
-      else showSidebarWidth(before);
-    };
-    activeDrag = mine;
-    try { handle.setPointerCapture(pointerId); } catch { /* the move still works while over the handle */ }
-    handle.classList.add("dragging");
-    document.body.classList.add("side-resizing");
-    handle.addEventListener("pointermove", move);
-    handle.addEventListener("pointerup", up);
-    handle.addEventListener("pointercancel", cancel);
-    handle.addEventListener("lostpointercapture", cancel);
-  };
-  return html`<div data-trust="navigation" class="side-resize" role="separator" aria-orientation="vertical" tabindex="0" aria-controls="sidebar"
-    aria-label=${t("app.resizeSidebar")} title=${t("app.resizeSidebarHint")} aria-valuemin=${String(SIDEBAR_W.min)}
-    aria-valuemax=${String(clampSidebarWidth(Infinity, mainBudget()))} aria-valuenow=${String(now)}
-    onKeyDown=${onKey} onPointerDown=${onDown} ondblclick=${() => setSidebarWidth(null)}></div>`;
+  useStore(usageRailStore);
+  return html`<${CoreSidebarResize} watch=${[
+    (again) => usageRailStore.subscribe(again),
+    (again) => {
+      let docked = !!sidePanelStore.get().panel;
+      return sidePanelStore.subscribe(() => { const now = !!sidePanelStore.get().panel; if (now !== docked) { docked = now; again(); } });
+    },
+  ]} />`;
 }
 
-export function openDrawer() { shellStore.set({ drawer: true }); }
-export function closeDrawer() { if (shellStore.get().drawer) shellStore.set({ drawer: false }); }
-export function toggleSidebar() {
-  if (narrow()) { shellStore.set(s => ({ ...s, drawer: !s.drawer })); return; }
-  const collapsed = !shellStore.get().collapsed;
-  shellStore.set({ collapsed });
-  try { localStorage.setItem("agend_sidebar", collapsed ? "hidden" : "shown"); } catch { /* this page only */ }
-}
-
-// ── Keys ── One document listener for the page. Esc closes what is on top first (the drawer); then the panel's own
-// handlers run — only for the mounted panel, and only when the focus is inside it or on nothing (the body).
-const panelKeys = new Set();
-/** A panel's key handler while it is mounted; returns the off function (take it through the panel's lease). */
-export function onPanelKey(fn) { panelKeys.add(fn); return () => panelKeys.delete(fn); }
-export function handleKey(e) {
-  if (e.key === "Escape" && !e.isComposing && shellStore.get().drawer) { e.preventDefault(); closeDrawer(); return; }
-  const main = document.getElementById("main");
-  const active = document.activeElement;
-  if (active && active !== document.body && main && !main.contains(active)) return;
-  for (const fn of [...panelKeys]) fn(e);
-}
-
-/** document.title for the panel on screen. */
-/**
- * The tab's title: the panel's own, prefixed with "(N) " while N things need you (#1386 §6.1), so a background tab
- * says so. The count follows the store; the panel only names itself.
- */
-let titleBase = "", titleCount = 0;
-function drawTitle() {
-  if (typeof document === "undefined") return;
-  document.title = `${titleCount ? `(${titleCount}) ` : ""}${titleBase ? `${titleBase} · AgEnD` : "AgEnD"}`;
-}
-export function setTitle(text) { titleBase = text || ""; drawTitle(); }
-// M-3710 (#4447 capture check): Needs you's "N contact requests need a verified browser" counts as its N requests, so a
-// count stays the same when the browser is verified and the requests replace the line.
-const needsWeight = (i) => (i?.type === "contact" && i.reason === "contact_verify_needed" ? Math.max(1, Math.floor(Number(i.contactVerify?.count) || 1)) : 1);
-const needsTotal = (needs) => needs.reduce((n, i) => n + needsWeight(i), 0);
-appStore.subscribe((s) => {
-  // #4487 review P3: AgEnD's own update item (app-update.js keeps it in appStore) counts in the tab's title too.
-  const n = (Array.isArray(s.needs) ? needsTotal(s.needs) : 0) + (s.updateNeeds ? 1 : 0);
-  if (n !== titleCount) { titleCount = n; drawTitle(); }
-});
+// The tab title, installed badge and navigation share the personal unread projection.
+appStore.subscribe(s => setTitleCount(needsCount(s)));
 
 // ── The parts ──
 
@@ -444,13 +275,14 @@ function Sidebar({ route, onNewInstance, viewOnly }) {
     return html`<aside id="sidebar" class=${`sidebar fleet-side${narrowDrawer ? " drawer-narrow" : ""}`} aria-label=${t("app.menu")}>
       <div class="side-head" data-trust="navigation">
         <a class="brand" href="/ui" onClick=${closeDrawer}>${t("app.brand")}</a>
-        <button type="button" class="icon-btn side-collapse" onClick=${toggleSidebar} aria-label=${narrow() ? t("app.closeMenu") : t("app.collapse")} title=${narrow() ? t("app.closeMenu") : t("app.collapse")} aria-controls="sidebar"><${Icon} name="sidebar" /></button>
+        <button type="button" class="icon-btn side-collapse" onClick=${toggleSidebar} aria-label=${narrow() ? t("app.closeMenu") : t("app.collapse")} title=${narrow() ? t("app.closeMenu") : t("app.collapse")} aria-controls="sidebar"><${Icon} name="sidebar" cls="ic-sidebar" /><${Icon} name="close" cls="ic-close" /></button>
       </div>
       ${searchOffered(false) ? html`<nav data-trust="navigation" class="side-nav" aria-label=${t("app.menu")}>${searchRow()}</nav>` : null}
       <${InstanceNav} route=${route} items=${app.instances} loaded=${app.ready !== false} exec=${app.exec} awaiting=${app.awaiting} onPick=${closeDrawer} />
       <div class="side-foot" data-trust="navigation">
         <${GuestChip} />
         <${SessionMenu} />
+        <${PrefsPopover} fields=${["theme", "language"]} />
       </div>
       <${SidebarResize} />
     </aside>`;
@@ -483,9 +315,11 @@ function Sidebar({ route, onNewInstance, viewOnly }) {
     ${shell.side ? html`<${shell.side.Component} />` : html`<${InstanceNav} route=${route} items=${app.instances} loaded=${app.ready !== false}
         exec=${app.exec} awaiting=${app.awaiting} onPick=${closeDrawer} onNew=${canCreate && onNewInstance ? onNewInstance : null} />`}
     <${SidebarWidget} app=${app} />
-    <div class="side-foot" data-trust="navigation">
-      ${navLink("settings", settingsPath(), "settings", t("app.settings"))}
-      <${SessionMenu} />
+    ${/* M-4827 / M-4884: one account row — wide Settings button on the left (gear + label), then the compact status-dot account button (its menu still opens upward across the row). */ ""}
+    <div class="side-foot account-row" data-trust="navigation">
+      <a class=${`side-row side-settings${on("settings") ? " active" : ""}`} href=${settingsPath()}
+        aria-current=${on("settings") ? "page" : undefined} onClick=${closeDrawer}><${Icon} name="settings" /><span class="grow">${t("app.settings")}</span></a>
+      <${SessionMenu} status=${true} />
     </div>
     <${SidebarResize} />
   </aside>`;
@@ -551,11 +385,11 @@ export function DevicePrefs({ labels = false, fields = ["theme", "language", "na
   </div>`;
 }
 
-/** #1604: the anonymous View reader has no Settings: theme and language from one compact control beside Sign in. */
-function PrefsPopover() {
+/** #1604: the anonymous View reader (and a guest, who has no Settings) gets theme and language from one compact control. */
+function PrefsPopover({ fields = ["theme", "language", "names"] } = {}) {
   return html`<details class="prefs-pop">
     <summary class="icon-btn" aria-label=${t("app.devicePrefs")} title=${t("app.devicePrefs")}><${Icon} name="sun" /></summary>
-    <div data-trust="popover" class="pop" role="group" aria-label=${t("app.devicePrefs")}><${DevicePrefs} labels=${true} /></div>
+    <div data-trust="popover" class="pop" role="group" aria-label=${t("app.devicePrefs")}><${DevicePrefs} labels=${true} fields=${fields} /></div>
   </details>`;
 }
 
@@ -575,10 +409,7 @@ register("phoneNav", {
 /** What Needs you counts: its items and the agents' proposals (the tab's badge, the sidebar's). */
 /** M-3381: the rooms' restricted-mode suggestions count once (one group on the page), however many rooms. */
 export function needsCount(app) {
-  const needs = Array.isArray(app.needs) ? app.needs : [], proposals = Array.isArray(app.proposals) ? app.proposals : [];
-  const suggestions = needs.filter(i => i?.type === "contact" && i.reason === "contact_restricted_suggestion").length;
-  // #4487 review P2: AgEnD's own update item (app-update.js keeps it in appStore), counted once.
-  return needsTotal(needs) - suggestions + (suggestions ? 1 : 0) + proposals.length + (app.updateNeeds ? 1 : 0);
+  return countNeeds(app, app.needsReads);
 }
 
 export function PanelHeader({ title, sub, children, headingRef, nav, notice, pageControls, pageActions, back = null }) {
@@ -649,14 +480,74 @@ function BottomTabs({ route, viewOnly }) {
   </nav>`;
 }
 
+/** #2015: one of the largest processes as text: "python3 18.1 GB (dev-a)". */
+export function memoryHogText(p) { return processText(p, false); }
+function processText(p, compact) {
+  const size = p.rssBytes >= 1024 ** 3 ? `${(p.rssBytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(p.rssBytes / 1024 ** 2)} MB`;
+  const owner = p.owner === "instance" && p.instance ? p.instance
+    : t(p.owner === "fleet" ? "memoryNotice.hostMemory_ownerFleet" : p.owner === "tmux" ? "memoryNotice.hostMemory_ownerTmux" : "memoryNotice.hostMemory_ownerOther");
+  return compact ? `${p.name} ${size} · ${owner}` : `${p.name} ${size} (${owner})`;
+}
+
+register("memoryNotice", {
+  "en": {
+    hostMemory_elevated: "Host memory pressure: elevated — new agents start one at a time, at least 5 s apart",
+    hostMemory_critical: "Host memory pressure: critical — new agents wait for memory to recover",
+    hostMemory_top: "Largest: {0}", hostMemory_ownerFleet: "the fleet", hostMemory_ownerTmux: "tmux", hostMemory_ownerOther: "not an instance",
+    elevated: "High memory use (largest: {0}). Agents start one at a time.",
+    critical: "Critical memory use (largest: {0}). New starts are on hold.",
+    elevatedShort: "High memory · One start at a time",
+    criticalShort: "Critical memory · Starts paused",
+  },
+  "zh-TW": {
+    hostMemory_elevated: "主機記憶體壓力偏高：新的 Agent 一次啟動一個，至少間隔 5 秒",
+    hostMemory_critical: "主機記憶體壓力嚴重：新的 Agent 會等記憶體恢復再啟動",
+    hostMemory_top: "最大：{0}", hostMemory_ownerFleet: "Fleet 本身", hostMemory_ownerTmux: "tmux", hostMemory_ownerOther: "不屬於任何 Agent",
+    elevated: "主機記憶體偏高（最大：{0}）。這段期間 Agent 會一個一個啟動。",
+    critical: "主機記憶體不足（最大：{0}）。暫停啟動新的 Agent。",
+    elevatedShort: "記憶體偏高，Agent 逐一啟動",
+    criticalShort: "記憶體不足，暫停啟動 Agent",
+  },
+});
+
+export function MemoryNotice() {
+  const { hostMemory: level, hostMemoryTop: processes } = useStore(appStore);
+  if (!level) return null;
+  const first = processes?.[0];
+  const short = t(`memoryNotice.${level}Short`);
+  const largest = first && processText(first, true);
+  const mark = html`<span class=${`dot ${level === "critical" ? "bad" : "warn"}`} aria-hidden="true"></span>`;
+  return html`<${TopNotice} key=${level} cls=${`host-mem ${level}`} mark=${mark}
+    summary=${largest ? t(`memoryNotice.${level}`, largest) : short} narrow=${short}>
+    <div>${t(`memoryNotice.hostMemory_${level}`)}</div>
+    ${first ? html`<div class="host-mem-top">${t("memoryNotice.hostMemory_top", processes.map(memoryHogText).join(" · "))}</div>` : null}
+  </${TopNotice}>`;
+}
+
+// The Fleet's memory pressure belongs with the other page notices, never in a chat.
+export function NoticeStack({ route, viewOnly, guest, hub, banner: Banner }) {
+  return html`<div class="notice-stack">
+    ${viewOnly || guest || hub ? null : html`<${UpdateLine} />`}
+    ${!hub && !viewOnly && !guest && route?.panel === "fleet" ? html`<${MemoryNotice} />` : null}
+    <${ConnectionLine} />
+    <${StartupLine} />
+    ${viewOnly || guest || hub || !hubMarks().member || (route?.panel === "settings" && route.section === "hub") ? null : html`<${MemberPairingNoticesSlot} />`}
+    ${viewOnly || guest || hub ? null : html`<${OperationLine} route=${route} />`}
+    ${viewOnly || guest || hub ? null : html`<${RestartLine} />`}
+    ${viewOnly || guest || hub || !Banner ? null : html`<${Banner} />`}
+  </div>`;
+}
+
 export function ConnectionLine() {
   const { connection, hydration, retryHydration } = useStore(appStore);
+  // M-4381 PR2: a catch-up that failed for good leaves a page that can't be trusted: when idle it reloads by itself (its
+  // notice says so after); otherwise the line below stays, with its Reload.
+  useEffect(() => { if (hydration === "failed") quietReload("gap"); }, [hydration]);
   // A late catch-up that is not done: the chat may be missing what was open before it loaded (#1425 review).
   // M-2260: never a dead end — beside Try again, a reload reads everything current, whatever kept the catch-up from it.
   if (hydration === "retrying" || hydration === "failed") {
-    return html`<div data-trust="status" class="conn" role="status">${hydration === "failed" ? t("app.hydrateFailed") : t("app.hydrating")}
-      ${hydration === "failed" && retryHydration ? html` <button type="button" class="btn btn-sm" onClick=${() => retryHydration()}>${t("app.retry")}</button>` : null}
-      ${hydration === "failed" ? html` <button type="button" class="btn btn-sm" onClick=${() => location.reload()}>${t("app.reloadPage")}</button>` : null}</div>`;
+    return html`<${TopNotice} cls="conn" summary=${stripText(hydration)} actions=${html`${hydration === "failed" && retryHydration ? html` <button type="button" class="btn btn-sm" onClick=${() => retryHydration()}>${t("app.retry")}</button>` : null}
+      ${hydration === "failed" ? html` <button type="button" class="btn btn-sm" onClick=${() => void reloadPage()}>${t("app.reloadPage")}</button>` : null}`}>${hydration === "failed" ? t("app.hydrateFailed") : t("app.hydrating")}</${TopNotice}>`;
   }
   if (connection === "reconnecting") return html`<${Reconnecting} />`;
   // #1603: polling is a working transport (the public link polls by design; a buffering proxy makes a page poll), not
@@ -676,7 +567,7 @@ function Reconnecting() {
   const { retryAt } = useStore(appStore);
   useTick(true);
   const s = typeof retryAt === "number" ? Math.max(0, Math.ceil((retryAt - NOW()) / 1000)) : 0;
-  return html`<div data-trust="status" class="conn reconnecting" role="status">${s > 0 ? t("app.connReconnectingIn", s) : t("app.connReconnecting")}</div>`;
+  return html`<${TopNotice} cls="conn reconnecting" summary=${stripText(s > 0 ? "reconnect" : "reconnecting", s)}>${s > 0 ? t("app.connReconnectingIn", s) : t("app.connReconnecting")}</${TopNotice}>`;
 }
 
 const NOW = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -709,6 +600,8 @@ register("pendingSummary", {
     "host_clock.sync": "Set this computer's clock now: {0}",
     "host_cli.update": "Update {0} on the AgEnD computer to {1}, the release AgEnD has audited (the registry's update command, run unattended). Only this CLI changes, using AgEnD's own command.",
     "host_cli.update_latest": "Update {0} on the AgEnD computer to the LATEST release (not audited by AgEnD): the registry's update command for this CLI, run unattended; the CLI's own updater picks the release. Only this CLI changes, using AgEnD's own command.",
+    "host_cli.codex_switch": "Switch this Fleet to standalone Codex {0}. New Codex sessions will use it. The npm copy stays until you remove it separately.",
+    "host_cli.codex_npm_remove": "Remove the npm copy of Codex from this computer. The Fleet will keep using standalone Codex.",
     "host_cli.native_switch": "Switch Claude Code on the AgEnD computer from its npm install to Claude's native install: run claude.ai/install.sh for {0}, the release AgEnD has audited (unattended). The npm copy stays until you remove it in a separate step.",
     "host_cli.npm_remove": "Remove the npm copy of Claude Code from the AgEnD computer (npm -g uninstall @anthropic-ai/claude-code, in that copy's own npm prefix). Only after `claude` already runs from the native install.",
     "runtime_cli.install": "Install {0} {1} on the paired Windows computer {2}: the version AgEnD pins, checked on that computer (its pinned hashes, the registry's signatures, the publisher's signature). Only this CLI is installed; nothing the page sent is run. That computer's owner's own switch still has to allow it.",
@@ -774,7 +667,7 @@ register("pendingSummary", {
     "settings_confirm.summary.default": "default", "settings_confirm.summary.absent": "absent", "settings_confirm.summary.fingerprint": "fingerprint",
     "settings_confirm.summary.text_chars": "{0} characters", "settings_confirm.summary.text_none": "not set",
     "settings_confirm.summary.in_effect": "{0} (in effect)", "settings_confirm.summary.inherit": " — {0} agent(s) inherit it: {1}", "settings_confirm.summary.more": " +{0} more",
-    "settings_confirm.summary.deleted": "deleted", "settings_confirm.summary.add": "add", "settings_confirm.summary.remove": "remove", "settings_confirm.summary.order": "order",
+    "settings_confirm.summary.deleted": "deleted", "settings_confirm.summary.deleted_discarding": "deleted, discarding uncommitted worktree changes", "settings_confirm.summary.add": "add", "settings_confirm.summary.remove": "remove", "settings_confirm.summary.order": "order",
     "settings_confirm.summary.removed": "field removed (inherit/omitted policy)", "settings_confirm.summary.connections": "ordered connections / primary",
     "settings_confirm.summary.connection": "connection", "settings_confirm.summary.confirmed": "confirmed operation",
     "settings_confirm.summary.role.classicAdmin": "Classic admin (C)", "settings_confirm.summary.role.fleetAdmin": "fleet admin (F)",
@@ -785,6 +678,8 @@ register("pendingSummary", {
     "host_clock.sync": "立即校正這台電腦的時鐘：{0}",
     "host_cli.update": "在 AgEnD 這台電腦上把 {0} 更新到 {1}（AgEnD 稽核過的版本），使用登錄表裡的更新指令（無人值守執行）。只會更新這個 CLI，使用 AgEnD 自己的指令。",
     "host_cli.update_latest": "在 AgEnD 這台電腦上把 {0} 更新到「最新版」（未經 AgEnD 稽核）：使用登錄表裡這個 CLI 的更新指令（無人值守執行），版本由 CLI 自己的更新器決定。只會更新這個 CLI，使用 AgEnD 自己的指令。",
+    "host_cli.codex_switch": "讓這個 Fleet 改用獨立版 Codex {0}。新的 Codex 工作階段會使用它。npm 那份會保留，直到你另外移除。",
+    "host_cli.codex_npm_remove": "從這台電腦移除 npm 安裝的 Codex。Fleet 會繼續使用獨立版 Codex。",
     "host_cli.native_switch": "把 AgEnD 這台電腦上的 Claude Code 從 npm 安裝改成 Claude 的原生安裝：以 claude.ai/install.sh 安裝 {0}（AgEnD 稽核過的版本，無人值守執行）。npm 那份會留著，等你另外移除。",
     "host_cli.npm_remove": "從 AgEnD 這台電腦移除 npm 安裝的 Claude Code（在那份所在的 npm 目錄執行 npm -g uninstall @anthropic-ai/claude-code）。只有在 `claude` 已經改用原生安裝時才會執行。",
     "runtime_cli.install": "在已配對的 Windows 電腦 {2} 上安裝 {0} {1}：AgEnD 固定的版本，並在那台電腦上檢查（固定的雜湊、registry 簽章、發行者簽章）。只會安裝這個 CLI；頁面送來的內容不會被執行。仍需要那台電腦主人自己的開關允許。",
@@ -849,8 +744,8 @@ register("pendingSummary", {
     "hub.pairing.summary.withdraw": "撤下所有分享到該 Hub 的 Agent；由 Hub 管理員在該處撤銷這個 Fleet",
     "settings_confirm.summary.default": "預設", "settings_confirm.summary.absent": "未設定", "settings_confirm.summary.fingerprint": "指紋",
     "settings_confirm.summary.text_chars": "{0} 字", "settings_confirm.summary.text_none": "未設定",
-    "settings_confirm.summary.in_effect": "{0}（實際生效）", "settings_confirm.summary.inherit": " — {0} 個 agent 繼承此設定：{1}", "settings_confirm.summary.more": " 等另外 {0} 個",
-    "settings_confirm.summary.deleted": "已刪除", "settings_confirm.summary.add": "新增", "settings_confirm.summary.remove": "移除", "settings_confirm.summary.order": "順序",
+    "settings_confirm.summary.in_effect": "{0}（實際生效）", "settings_confirm.summary.inherit": " — {0} 個 Agent 繼承此設定：{1}", "settings_confirm.summary.more": " 等另外 {0} 個",
+    "settings_confirm.summary.deleted": "已刪除", "settings_confirm.summary.deleted_discarding": "已刪除，並捨棄 worktree 裡未提交的變更", "settings_confirm.summary.add": "新增", "settings_confirm.summary.remove": "移除", "settings_confirm.summary.order": "順序",
     "settings_confirm.summary.removed": "已移除欄位（繼承／未指定的政策）", "settings_confirm.summary.connections": "連接順序／主要連接",
     "settings_confirm.summary.connection": "連接", "settings_confirm.summary.confirmed": "需確認的操作",
     "settings_confirm.summary.role.classicAdmin": "Classic 管理員（C）", "settings_confirm.summary.role.fleetAdmin": "Fleet 管理員（F）",
@@ -862,6 +757,8 @@ const pendingSummaryArguments = Object.fromEntries([
   ["host_clock.sync", "s"],
   ["host_cli.update", "ss"],
   ["host_cli.update_latest", "s"],
+  ["host_cli.codex_switch", "s"],
+  ["host_cli.codex_npm_remove", ""],
   ["host_cli.native_switch", "s"],
   ["host_cli.npm_remove", ""],
   ["runtime_cli.install", "sss"],
@@ -1011,6 +908,7 @@ export function PendingChanges({ inline = false } = {}) {
       ${p.state === "pending" ? html`<span class="pending-left">${t("app.pendingLeft", mmss(p.deadline - NOW()))}</span>` : null}
       ${p.dismiss ? html`<button type="button" class="icon-btn" aria-label=${t("app.close")} title=${t("app.close")} onClick=${p.dismiss}><${Icon} name="close" size=${14} /></button>` : null}</div>
     ${p.label ? html`<div class="pending-label">${p.label}</div>` : null}
+    ${p.outcomeNote ? html`<p class="note">${p.outcomeNote()}</p>` : null}
     ${pendingRequestContextEnable(p) ? html`<p class="notice warn">${t("pendingHost.requestContextFloor")}</p>` : null}
     ${Array.isArray(p.summary) && p.summary.length ? html`<details class="pending-details" open=${Array.isArray(p.summary_i18n)&&p.summary_i18n.some(line=>line?.v===1&&Array.isArray(line.parts)&&line.parts.some(part=>part&&typeof part==="object"&&part.key==="hub.exposure.summary.classicRoom"))}><summary>${t("pendingHost.details")}</summary><ul class="pending-summary">${p.summary.map((line, i) => html`<li key=${i}>${pendingSummaryNodes(line, Array.isArray(p.summary_i18n) && p.summary_i18n.length === p.summary.length ? p.summary_i18n[i] : null)}</li>`)}</ul></details>` : null}
     ${p.state === "pending" ? html`<${PendingHow} p=${p} />` : null}
@@ -1141,7 +1039,7 @@ register("pendingEnded", {
     why_expired: "5 分鐘內沒有完成，請確認設定目前的內容。",
     why_not_found: "AgEnD 已經沒有這項請求（已逾時或已清除），請確認設定目前的內容。",
     why_settings_changed: "你送出之後設定又被修改了，所以沒有套用。請檢查設定後，到設定重新做一次這項變更。",
-    why_request_no_longer_current: "送出這項變更的登入已結束，或 fleet 有變動，所以沒有套用。請到設定重新做一次這項變更。",
+    why_request_no_longer_current: "送出這項變更的登入已結束，或 Fleet 有變動，所以沒有套用。請到設定重新做一次這項變更。",
     why_fleet_stopped: "AgEnD 在套用前停止了。請到設定重新做一次這項變更。",
     resend: "重新送出",
     resendFailed: "無法重新送出，請到設定重新做一次這項變更。",
@@ -1222,20 +1120,83 @@ function PendingHow({ p }) {
     ${advanced}`;
 }
 
-/** Settings' Apply, followed from another panel: one line, and the way back to it (§5: progress shows in any panel). */
+/**
+ * Settings' Apply, followed from another panel: one line, and the way back to it (§5: progress shows in any panel).
+ * M-4437 (the user 12-12): a finished operation's line no longer stays for good. A clean "applied" leaves by itself after a
+ * few seconds; one that needs a look (failed, partly applied, a restart, an outcome not known) stays until closed with
+ * its ×. Prism on #5169: the line is only hidden (that run of the operation, below) — the operation itself stays, so
+ * Settings still has every edit it did not run; and a late timer for an earlier run hides nothing newer.
+ */
+const OP_DONE_MS = 6000;
+/**
+ * Prism on #5169: what is hidden is a run of an operation, not the operation — its id with the state it finished in. A
+ * restart of the same operation (Settings' Restart now reuses it) is another run: its progress and its new result show.
+ */
+// Each time an operation goes busy again (a restart of it), a new run: counted per operation as the shell sees it.
+const opRuns = new Map(), opWasBusy = new Map();
+const opBusy = (op) => !!op && (op.phase === "writing" || op.phase === "posting" || op.phase === "watching" || op.restart === "busy");
+function noteOpRun(op) {
+  if (!op) return;
+  const busy = opBusy(op);
+  if (busy && !opWasBusy.get(op.id)) opRuns.set(op.id, (opRuns.get(op.id) || 0) + 1);
+  opWasBusy.set(op.id, busy);
+}
+const opRun = (op) => (op ? [opRuns.get(op.id) || 0, op.phase, op.restart, op.lostJob ? 1 : 0, op.job ? op.job.id : "", op.job ? op.job.status : "",
+  ...(op.job && op.job.targets ? op.job.targets.map((r) => r.status) : [])].join("|") : "");
+const hideOpLine = (id, run) => {
+  const cur = appStore.get().settingsOp;
+  if (!cur || cur.id !== id || opRun(cur) !== run) return;          // a late timer of an earlier run changes nothing
+  appStore.set({ opLineHidden: { ...(appStore.get().opLineHidden || {}), [id]: run } });
+};
 function OperationLine({ route }) {
-  const { settingsOp: op } = useStore(appStore);
-  if (!op || (route && route.panel === "settings")) return null;
+  const { settingsOp: op, opLineHidden } = useStore(appStore);
+  noteOpRun(op);
+  const run = opRun(op);
+  const shown = !!op && !(route && route.panel === "settings") && !(opLineHidden && opLineHidden[op.id] === run);
+  const restart = !!(op && op.job && op.job.targets && op.job.targets.some(r => r.status === "restart-required"));
+  // A failed job counts even when no row says so (a job-level failure).
+  const failedRows = !!(op && op.job && ((op.job.targets && op.job.targets.some(r => r.status === "failed")) || op.job.status === "failed"));
+  // A step's note (a token kept for the next start, a change waiting for a restart) is something to read, not to hide.
+  const noted = !!(op && op.steps.some(s => s.note || (Array.isArray(s.notes) && s.notes.length)));
+  // Still going: its writes, its job, or a restart it asked for (as operationActive() counts it).
+  const busy = opBusy(op);
+  // Done, but not known how: the job was lost, or the watch ended while it still said it was running.
+  const unknown = !!op && !busy && op.phase === "done" && (op.lostJob === true || (!!op.job && op.job.status === "running"));
+  const clean = !!op && !busy && !unknown && op.phase === "done" && !restart && !failedRows && !noted && !(op.leftover && op.leftover.length)
+    && (!op.job || op.job.status === "done");
+  const lineRef = useRef(null);
+  useEffect(() => {
+    if (!shown || !clean) return undefined;
+    const id = op.id, thisRun = run;
+    let off = null;
+    const timer = setTimeout(() => {
+      // Not from under a person's focus (its link or ×): it leaves once focus does.
+      const el = lineRef.current, doc = el && el.ownerDocument;
+      if (el && doc && el.contains(doc.activeElement)) {
+        const leave = (e) => { if (!el.contains(e.relatedTarget)) { el.removeEventListener("focusout", leave); hideOpLine(id, thisRun); } };
+        el.addEventListener("focusout", leave); off = () => el.removeEventListener("focusout", leave);
+        return;
+      }
+      hideOpLine(id, thisRun);
+    }, OP_DONE_MS);
+    return () => { clearTimeout(timer); off?.(); };
+  }, [shown, clean, op && op.id, run]);
+  if (!shown) return null;
   const waiting = op.steps.some(s => s.status === "waiting");
   const done = op.steps.filter(s => s.status === "done").length;
-  const restart = op.job && op.job.targets && op.job.targets.some(r => r.status === "restart-required");
-  const failedRows = op.job && op.job.targets && op.job.targets.some(r => r.status === "failed");
   const text = op.phase === "writing" ? (waiting ? t("app.opWaiting") : t("app.opWriting", done, op.steps.length))
     : op.phase === "posting" || op.phase === "watching" ? t("app.opApplying")
-    : op.phase === "failed" ? t("app.opFailed") : restart ? t("app.opRestart") : failedRows ? t("app.opPartial") : t("app.opDone");
-  const busy = op.phase === "writing" || op.phase === "posting" || op.phase === "watching";
-  return html`<div data-trust="status" class=${`conn op-line${busy ? "" : op.phase === "failed" || restart || failedRows ? " bad" : " ok"}`} role="status">
-    <span>${text}</span> <a class="btn btn-sm" href=${settingsPath()}>${t("app.openSettings")}</a></div>`;
+    : op.phase === "failed" ? t("app.opFailed") : unknown ? t("settings.applyLostJob")
+    : restart ? t("app.opRestart") : failedRows ? t("app.opPartial") : t("app.opDone");
+  const key = op.phase === "writing" && waiting ? "op-waiting"
+    : op.phase !== "done" ? null : unknown ? "op-lost" : failedRows ? "op-partial" : restart ? "op-restart" : null;
+  const actions = html`<a class="btn btn-sm" href=${settingsPath()}>${t("app.openSettings")}</a>
+    ${busy ? null : html`<button type="button" class="icon-btn op-close" aria-label=${t("app.close")} title=${t("app.close")}
+      onClick=${() => hideOpLine(op.id, run)}><${Icon} name="close" size=${14} /></button>`}`;
+  const cls = `conn op-line${busy ? "" : op.phase === "failed" || unknown || restart || failedRows ? " bad" : " ok"}`;
+  if (key) return html`<${TopNotice} cls=${cls} summary=${stripText(key)} actions=${actions}>${text}
+    ${failedRows && restart ? html`<span>${t("app.opPartial")}</span>` : null}</${TopNotice}>`;
+  return html`<div data-trust="status" ref=${lineRef} class=${cls} role="status"><span>${text}</span> ${actions}</div>`;
 }
 
 /**
@@ -1290,48 +1251,26 @@ function RestartLine() {
       refreshRestartPending();
     }
   };
-  return html`<div data-trust="status" class="conn restart-line lbar" role="status">
-    <span>${t("app.restartWaiting", Math.max(1, pending.keys.length))}</span>
+  return html`<${TopNotice} cls="conn restart-line lbar" summary=${stripText(canRestart ? "restart-admin" : connections > 0 ? "restart-chat" : "restart-host", Math.max(1, pending.keys.length))} actions=${html`${canRestart ? html`<button type="button" class="btn btn-sm btn-primary" disabled=${busy} onClick=${restart}>${t("app.restartNow")}</button>` : null}
+    <button type="button" class="btn btn-sm" onClick=${() => setLater(seen)}>${t("app.restartLater")}</button>`}><span>${t("app.restartWaiting", Math.max(1, pending.keys.length))}</span>
     ${pending.keys.length ? html`<span class="muted restart-keys">${pending.keys.join(", ")}</span>` : null}
-    ${hint ? html`<span class="muted">${hint}</span>` : null}
-    ${canRestart ? html`<button type="button" class="btn btn-sm btn-primary" disabled=${busy} onClick=${restart}>${t("app.restartNow")}</button>` : null}
-    <button type="button" class="btn btn-sm" onClick=${() => setLater(seen)}>${t("app.restartLater")}</button></div>`;
+    ${hint ? html`<span class="muted">${hint}</span>` : null}</${TopNotice}>`;
 }
+
+// retryable and Outlet live in shell-core.js and are re-exported above.
 
 /**
- * A module loader that can be tried again: a failed attempt is forgotten (the next call loads afresh) and `attempt`
- * counts, so a retry can ask for a new URL — a browser may keep a failed module import cached under the old one.
+ * M-5374: a page whose module is still on its way, as the Outlet shows it: its own title in the usual header, and the wait in words. After an
+ * update Settings alone is over 200 files, which a busy host can take many seconds to serve; four pale bars with no title read as a blank page.
  */
-export function retryable(load) {
-  let pending = null, attempt = 0;
-  return () => (pending ??= load(attempt++).catch((err) => { pending = null; throw err; }));
+const PANEL_TITLES = { settings: "app.settings", fleet: "app.fleet", needs: "app.needsNav", notices: "app.noticesNav", chat: "app.chat" };
+function PanelLoading({ route }) {
+  const { instances } = useStore(appStore, (s) => ({ instances: s.instances }));
+  const name = openInstanceOf(route), it = name ? (instances || []).find((i) => i.name === name) : null;
+  const title = name ? (it && it.display_name) || name : t(Object.hasOwn(PANEL_TITLES, route.panel) ? PANEL_TITLES[route.panel] : "app.loading");
+  return html`<div class="panel p-loading"><${PanelHeader} title=${title} /><div class="panel-body"><${Skeleton} lines=${4} say=${true} /></div></div>`;
 }
-
-/** Shows the panel for the route, loading its module the first time; Retry is a real new attempt. */
-export function Outlet({ route, seq, panels, loading = null }) {
-  const [attempt, setAttempt] = useState(0);
-  const [, force] = useState(0);
-  const entry = route ? panels.get(route.panel) : null;
-  useEffect(() => {
-    if (!entry || entry.Component) return;
-    let current = true;
-    if (!entry.loading) {
-      entry.error = null;
-      entry.loading = entry.load().then(C => { entry.Component = C; entry.error = null; }, err => { entry.error = err; }).finally(() => { entry.loading = null; });
-      force(n => n + 1);
-    }
-    // Every host follows the same import; a disposed host cannot publish its late completion.
-    entry.loading.then(() => { if (current) force(n => n + 1); });
-    return () => { current = false; };
-  }, [entry, seq, attempt]);
-  if (!route) return html`<div class="panel"><${ErrorState} message=${t("app.loadFailed")} /></div>`;
-  // #3822: a panel that would not link (this tab is older than AgEnD) needs a reload, not a Retry that loads the same old copy.
-  if (entry && entry.error && !entry.loading) return html`<div class="panel">${isStaleModuleError(entry.error) ? html`<${StaleTabPrompt} />`
-    : html`<${ErrorState} onRetry=${() => setAttempt(n => n + 1)} />`}</div>`;
-  if (!entry || !entry.Component) return loading ?? html`<div class="panel"><${Skeleton} lines=${4} /></div>`;
-  const C = entry.Component;
-  return html`<${C} route=${route} navKey=${`${routeKey(route)}|${seq}|${lang()}`} />`;
-}
+shellCore.setPanelLoading?.(PanelLoading);   // by feature: a tab open across an update may still hold the shell-core.js from before
 
 /**
  * #2196: the open agent's colours on the whole page (its theme's page section, or a person's choice), drawn on the
@@ -1384,6 +1323,8 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
   const shell = useStore(shellStore);
   const root = useRef(null);
   useLayoutEffect(() => { initSettingsContentWidth(); }, []);
+  // M-4381 PR2: a quiet reload says why, once, as the new page shows.
+  useEffect(() => { showCarriedNotice(); }, []);
   usePageTheme(root, nav.route);
   const [, relang] = useState(0);
   // A language switch re-renders everything and gives the panel a new lease (its key includes the language).
@@ -1467,6 +1408,8 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
       || (typeof matchMedia === "function" && matchMedia("(display-mode: standalone)").matches);
     const affected = () => ios() && standalone();
     const unzoomed = () => Math.abs((Number(vv.scale) || 1) - 1) < 0.01;
+    // M-5152: a hidden page (the app switcher, another app) has no keyboard, whatever the focus says.
+    const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
     const orientation = () => (vv.width > tallest ? "landscape" : "portrait");
     // The keyboards this device reported, per orientation: read from storage once, kept in memory; the latest settled reading
     // of an episode is written once, when its field is left (never on the typing path, never the largest ever seen).
@@ -1499,7 +1442,7 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
     // focusout came, its focusin not yet) — the keyboard stays up then (Prism #4689).
     const typingOn = (typing) => typing || (focusedAt > 0 && !leaving);
     const unreported = (typing) => turned && typingOn(typing) && !held && tallest > 2 * KEYBOARD_MIN_PX && focusedAt > 0 && now() - focusedAt >= STALE_MS
-      && coarse() && unzoomed() && affected() && tallest - vv.height <= KEYBOARD_MIN_PX;
+      && coarse() && unzoomed() && affected() && tallest - vv.height <= KEYBOARD_MIN_PX && visible();
     /** The view's height, or — the keyboard up but unreported (M-4054) — the tallest view less the keyboard. */
     const viewHeight = (typing) => {
       if (!unreported(typing)) return vv.height;
@@ -1537,6 +1480,28 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
     let leaving = false, closingUntil = 0;
     const closing = (el, on) => { if (el?.setAttribute) { if (on) el.setAttribute("data-kb-closing", ""); else el.removeAttribute("data-kb-closing"); } };
     const unfit = (el) => { if (el?.style) { el.style.removeProperty("height"); el.style.removeProperty("transform"); el.style.removeProperty("--view-h"); } closing(el, false); closingUntil = 0; };
+    // M-5152 (the user, iPhone home-screen app: a keyboard-height blank under the composer with no keyboard, seen in the
+    // app switcher; not reproducible): what the fit saw when it set a gap with no text field focused, or found one on the
+    // way back — numbers and states only, never text. console.debug, and the last KB_DIAG_MAX in localStorage
+    // (agend_kb_diag) for Safari's Web Inspector. At most one line per KB_DIAG_MS for the same reason.
+    const KB_DIAG = "agend_kb_diag", KB_DIAG_MAX = 20, KB_DIAG_MS = 2000;
+    let diagAt = -Infinity, diagWhy = "";
+    const kbDiag = (why) => {
+      const t = now();
+      if (why === diagWhy && t - diagAt < KB_DIAG_MS) return;
+      diagAt = t; diagWhy = why;
+      const el = root.current, line = { at: new Date().toISOString(), why, shellH: el?.style?.height || "", fitH, tallest,
+        viewH: Math.round(vv.height), viewW: Math.round(vv.width), innerH: typeof window !== "undefined" ? window.innerHeight : 0,
+        keyboard: !!shellStore.get().keyboard, field: isTextEntry(document.activeElement), turned, held, leaving,
+        focusedMs: focusedAt > 0 ? Math.round(t - focusedAt) : -1, follow: t < followUntil, visible: visible(), scale: Number(vv.scale) || 1 };
+      try { console.debug("[agend kb]", line); } catch { /* no console */ }
+      try {
+        const kept = JSON.parse(localStorage.getItem(KB_DIAG) || "[]");
+        const list = Array.isArray(kept) ? kept : [];
+        list.push(line);
+        localStorage.setItem(KB_DIAG, JSON.stringify(list.slice(-KB_DIAG_MAX)));
+      } catch { /* storage refused: the console line is enough */ }
+    };
     const fit = () => {
       const el = root.current;
       if (!el?.style || tapHeld()) return;
@@ -1582,6 +1547,8 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
       fitH = gone ? tallest : left ? h : pending ? fitH : h;
       fitTop = top; fitW = w;
       closing(el, now() < closingUntil);
+      // M-5152: a keyboard's gap with no text field focused should never be: noted (numbers only) for a later diagnosis.
+      if (!typingNow && !composingNow && tallest - fitH > KEYBOARD_MIN_PX) kbDiag("gap-without-field");
       el.style.setProperty("height", `${fitH}px`);
       el.style.setProperty("--view-h", `${fitH}px`);   // M-4055: the composer's box keeps to this view (app.css)
       el.style.removeProperty("transform");
@@ -1591,7 +1558,9 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
       if (!frame || !coarse()) return;
       followUntil = now() + FOLLOW_MS;
       if (raf) return;
-      const step = () => { raf = 0; check(); if (now() < followUntil) raf = frame(step); };
+      // M-4937: sample whether the window was still open BEFORE check() so a frame that straddles followUntil
+      // (fit() sees now() < followUntil, then step() sees now() >= followUntil) still schedules one cleanup frame.
+      const step = () => { raf = 0; const active = now() < followUntil; check(); if (active || now() < followUntil) raf = frame(step); };
       raf = frame(step);
     };
     const check = () => {
@@ -1672,11 +1641,34 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
       } else if (leaving) { focusedAt = 0; turned = false; keepKb(); }   // the episode after the turn is over
       check(); follow();
     };
+    // M-5152: coming back (the app switcher, another app, a restored page) iOS shows no keyboard, even with a text field
+    // still focused, and the view may report nothing new. Every keyboard state from before is dropped and the view measured
+    // afresh: a stand-in (M-4054) ends, a held or pending "down" ends, a composition still open ends (its compositionend
+    // may never come), and this width's tallest is read again — so a
+    // keyboard's gap left from before cannot stay. A window resize is measured like the view's own.
+    const resync = (e) => {
+      if (!visible()) return;
+      const el = root.current, shellH = parseFloat(el?.style?.height || "");
+      if (shellH > 0 && tallest - shellH > KEYBOARD_MIN_PX && !isTextEntry(document.activeElement)) kbDiag(`back-with-gap:${e?.type || "?"}`);
+      turned = false; focusedAt = 0; held = false; downSince = 0; upLowest = 0; leaving = false; retireKb();
+      // An IME composition iOS ended while away (no compositionend reached the page) holds nothing either (Prism #5749).
+      composing = null; composedAt = -Infinity; moveSince = 0;
+      if (staleTimer && typeof clearTimeout === "function") clearTimeout(staleTimer);
+      staleTimer = 0; width = -1; facing = "";
+      check();
+    };
+    const sized = () => check();
+    // The window's focus can come with a text field focused and its keyboard really up: then measured, never reset.
+    const refocused = (e) => (isTextEntry(document.activeElement) ? check() : resync(e));
     const start = (e) => { composing = (e && e.target) || document.activeElement || null; };
     const end = () => { composing = null; composedAt = now(); check(); };
     check();
     vv.addEventListener("resize", check);
     vv.addEventListener("scroll", fit);
+    document.addEventListener("visibilitychange", resync);
+    window.addEventListener("pageshow", resync);
+    window.addEventListener("focus", refocused);
+    window.addEventListener("resize", sized);
     document.addEventListener("focusin", focusChanged);
     document.addEventListener("focusout", focusChanged);
     document.addEventListener("pointerdown", tapped, true);
@@ -1688,6 +1680,8 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
     document.addEventListener("compositionend", end, true);
     return () => {
       vv.removeEventListener("resize", check); vv.removeEventListener("scroll", fit); document.removeEventListener("focusin", focusChanged); document.removeEventListener("focusout", focusChanged);
+      document.removeEventListener("visibilitychange", resync); window.removeEventListener("pageshow", resync);
+      window.removeEventListener("focus", refocused); window.removeEventListener("resize", sized);
       document.removeEventListener("pointerdown", tapped, true); document.removeEventListener("pointerup", tapped, true); document.removeEventListener("click", clicked, true);
       document.removeEventListener("pointercancel", untapped, true); document.removeEventListener("keydown", untapped, true);
       if (tapTimer && typeof clearTimeout === "function") clearTimeout(tapTimer);
@@ -1703,22 +1697,17 @@ export function Shell({ panels, onNewInstance, viewOnly = false }) {
   const guest = guestPage();             // #1920: a guest's page — no operations, pending changes or owner CSS (#2855: usage, yes)
   // AgEnD Hub P1 (S3b): a Hub workspace has none of the fleet's lines, rails, tabs or bars (their endpoints are the fleet's).
   const hub = hubMarks().hub;
-  const popout = shell.popout === true && !!openInstanceOf(nav.route);
+  // M-4398: a Hub room's own window (hub-popout.js) is drawn as the Fleet chat's is — no list beside its one conversation.
+  const popout = hub ? shell.hubPopout === true : shell.popout === true && !!openInstanceOf(nav.route);
   // M-3115: an agent's own pages (its chat, View, Log, Details) — a phone shows them without the bottom tabs.
-  const inAgent = !!openInstanceOf(nav.route) && !guest;
+  const inAgent = !!openInstanceOf(nav.route);
   const cls = ["shell", popout ? "chat-popout" : "", shell.collapsed ? "sb-collapsed" : "", shell.drawer ? "sb-open" : "", shell.keyboard ? "kb-open" : "", guest ? "guest" : "", inAgent ? "in-agent" : ""].filter(Boolean).join(" ");
   return html`<div ref=${root} class=${cls}>
     <a data-trust="navigation" class="skip" href="#main">${t("app.skip")}</a>
     ${popout ? null : html`<${Sidebar} route=${nav.route} onNewInstance=${onNewInstance} viewOnly=${viewOnly} />`}
     <div class="scrim" onClick=${closeDrawer} aria-hidden="true"></div>
     <main id="main" class="main" tabindex="-1" inert=${shell.drawer && narrow() ? true : undefined}>
-      <${ConnectionLine} />
-      <${StartupLine} />
-      ${viewOnly || guest || hub || !hubMarks().member || (nav.route?.panel === "settings" && nav.route.section === "hub") ? null : html`<${MemberPairingNoticesSlot} />`}
-      ${viewOnly || guest || hub ? null : html`<${OperationLine} route=${nav.route} />`}
-      ${viewOnly || guest || hub ? null : html`<${RestartLine} />`}
-      ${viewOnly || guest || hub ? null : html`<${UpdateLine} />`}
-      ${viewOnly || guest || hub || !shell.banner ? null : html`<${shell.banner} />`}
+      <${NoticeStack} route=${nav.route} viewOnly=${viewOnly} guest=${guest} hub=${hub} banner=${shell.banner} />
       ${shell.workspaceHost ? html`<${shell.workspaceHost} nav=${nav} panels=${panels} />` : html`<${Outlet} route=${nav.route} seq=${nav.seq} panels=${panels} />`}
     </main>
     ${hub || popout ? null : html`<${RightRail} route=${nav.route} />`}

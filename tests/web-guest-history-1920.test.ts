@@ -156,8 +156,8 @@ describe("the stream and the poll follow the same rule", () => {
   it("the poll: what it may see of the replay, its ticks, the poll cursor; never prompts or Needs you", () => {
     const { h, say } = hist(), g = guestOf(h);
     say("a", "seen", { channel: true }); say("a", "not seen");
-    const body = guestPollBody({ instances: [{ name: "a", model: "secret" }] }, SCOPE, 5, g, null, () => h.after(0));
-    expect(body).toMatchObject({ status: { instances: [{ name: "a" }] }, deliveries: [], reply_buttons: [], prompts: [], needs: [], cursor: h.pollCursor(), now: 5 });
+    const body = guestPollBody({ instances: [{ name: "a", model: "opus", description: "secret", tags: ["secret"] }] }, SCOPE, 5, g, null, () => h.after(0));
+    expect(body).toMatchObject({ status: { instances: [{ name: "a", model: "opus" }] }, deliveries: [], reply_buttons: [], prompts: [], needs: [], cursor: h.pollCursor(), now: 5 });
     expect((body.messages as Array<{ text: string }>).map((m) => m.text)).toEqual(["seen"]);
     expect(JSON.stringify(body)).not.toContain("secret");
   });
@@ -203,6 +203,26 @@ describe("FleetManager: where a reply landed; the marks recorded; a copy that ma
       getChannelIdByInstance: (n: string) => (n === "room" ? "5550001" : undefined), getAdapterIdByInstance: (n: string) => (n === "room" ? "tg" : undefined) };
     return fm;
   }
+  it("notifies only for the local reply, including ordinary web turns but excluding plain Test Room dialogue", async () => {
+    const fm = fleet();
+    const { SceneTurnTracker } = await import("../src/scene-turns.js");
+    const turns = new SceneTurnTracker();
+    const record = vi.fn();
+    fm.withAssistantStream = (use: (stream: unknown) => void) => use({ record });
+    fm.daemons.set("a", { scenePersonTurn: () => turns.current({ generation: 1, messageId: "wm-1" }) });
+    const reply = (text: string, localReply: boolean, sender = "a") =>
+      fm.showWebReply("a", { text }, sender, fm.webChatIdentity("a"), { localReply });
+    turns.noteInput({ source: "web", message_id: "wm-1", test_room: "1" });
+    turns.noteArmed(1);
+    await reply("room", true);
+    turns.noteInput({ source: "web", message_id: "wm-1" });
+    turns.noteArmed(1);
+    await reply("other route", false);
+    await reply("peer", true, "b");
+    await reply("ordinary", true);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({ role: "agent", instance: "a", text: "ordinary" }));
+  });
   it("landedInOwnChannel: its topic in its connection's group; its room; nothing else", () => {
     const fm = fleet();
     expect(fm.landedInOwnChannel("a", "dc", { chatId: "G", threadId: "42" })).toBe(true);

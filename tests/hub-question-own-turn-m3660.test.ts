@@ -17,6 +17,8 @@ import { ClaudeCodeBackend } from "../src/backend/claude-code.js";
 import { createBackend } from "../src/backend/factory.js";
 import { freezeHubRequestSnapshot } from "../src/request-hub-context.js";
 import { Daemon, isHubQuestionMeta } from "../src/daemon.js";
+import { FleetManager } from "../src/fleet-manager.js";
+import { REQUEST_CONTEXT_POLICY_COPY } from "../src/request-context-policy.js";
 
 const BUSY = readFileSync(join(__dirname, "fixtures", "claude-2.1.293-busy-empty.pane.txt"), "utf8");
 const roots: string[] = [];
@@ -101,8 +103,24 @@ describe("a Hub question is a turn of its own (M-3660)", () => {
     expect(resumed.d.hubAnswerTurn).toBeNull();
   });
 
+  it("admits a deferred note during a saved-policy direct question without opening owner chat", async () => {
+    const { d, hub, setQuiet } = rig();
+    const cid = `hub-${randomUUID()}`;
+    setQuiet(true);
+    d.pushChannelMessage("Hub question", { ...hub(cid), hub_sharing_policy: "answer-only" });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(d.hubAnswerTurn).toMatchObject({ correlationId: cid, answerOnly: true });
+    const dispatch = vi.fn(() => true);
+    const peer = { current: () => true, send: vi.fn(() => true), dispatch };
+    d.handleTrackedToolCall({ tool: "reply", args: { text: "early" }, requestId: 1 }, undefined, peer);
+    expect(dispatch).not.toHaveBeenCalled();
+    d.handleTrackedToolCall({ tool: "hub_owner_note", args: { text: "summary" }, requestId: 2 }, undefined, peer);
+    expect(dispatch).toHaveBeenCalledWith("hub_owner_note", { text: "summary" }, expect.any(Function));
+  });
+
   it("checks tool calls before dispatch for live, restored and unreadable answer turns", async () => {
-    const first = rig(), cid = `hub-${randomUUID()}`;
+    // A room question's correlation id, so the react below targets this turn's own question (Prism P3).
+    const first = rig(), cid = `hub-room-${randomUUID()}`;
     first.setQuiet(true);
     first.d.pushChannelMessage("Hub question", { ...first.hub(cid), hub_sharing_policy: "answer-only" });
     await vi.advanceTimersByTimeAsync(3_000);
@@ -119,6 +137,14 @@ describe("a Hub question is a turn of its own (M-3660)", () => {
         expect(denied.dispatch).not.toHaveBeenCalled();
         expect(denied.send).toHaveBeenCalledWith(expect.objectContaining({ error: expect.any(String) }));
       }
+      // M-4370: under a sharing policy the turn answers only with report_result: even a react on the Hub room question is
+      // refused (the prompt and owed-answer warning say so), and a reply gets the Hub-turn sentence.
+      const react = call(daemon, "react", { message_id: cid, emoji: "👍" });
+      expect(react.dispatch).not.toHaveBeenCalled();
+      expect(react.send).toHaveBeenCalledWith(expect.objectContaining({ error: REQUEST_CONTEXT_POLICY_COPY.en.settings }));
+      const reply = call(daemon, "reply", { text: "to my owner" });
+      expect(reply.dispatch).not.toHaveBeenCalled();
+      expect(reply.send).toHaveBeenCalledWith(expect.objectContaining({ error: REQUEST_CONTEXT_POLICY_COPY.en.hubturn }));
       const allowed = call(daemon, "report_result", exact);
       expect(allowed.dispatch).toHaveBeenCalledOnce();
       expect(allowed.send).toHaveBeenCalledWith(expect.objectContaining({ result: "accepted", error: undefined }));
@@ -545,4 +571,28 @@ describe("M3938 real recovery delivery preserves its exact Hub turn", () => {
     await vi.advanceTimersByTimeAsync(3_000); await r.d.pasteLock;
     expect(r.d.writeMessageToPane).not.toHaveBeenCalled();
   });
+});
+
+it.each(["success", "failure", "cancel"])("M-4584: the daemon releases one owner note on %s", async outcome => {
+  const { d, root, work } = rig();
+  const fm: any = new FleetManager(root);
+  try {
+    fm.fleetConfig = { instances: { rep: { backend: "claude-code" } }, defaults: {} };
+    fm.daemons.set("rep", d);
+    d.broadcastFleetMessage.mockImplementation((msg: any) => fm.hubTurnSignal("rep", msg));
+    const cid = "hub-" + randomUUID();
+    d.hubAnswerTurnBegins(cid, false);
+    expect(fm.queueHubOwnerNote("rep", d.bootId, cid, "summary")).toEqual({ queued: true, replaced: false });
+    expect(fm.webChatHistory.list("rep")).toEqual([]);
+    if (outcome === "success") work();
+    else {
+      d.noteTurnEdge("working");
+      if (outcome === "cancel") d.clearPendingDeliveries();
+      else d.noteHubAnswerFailure();
+      expect(fm.webChatHistory.list("rep")).toEqual([]);
+      d.noteTurnEdge("idle");
+    }
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(fm.webChatHistory.list("rep")).toEqual([expect.objectContaining({ role: "agent", text: "Note after a Hub question\nsummary" })]);
+  } finally { fm.stormWindow.shutdown(); }
 });

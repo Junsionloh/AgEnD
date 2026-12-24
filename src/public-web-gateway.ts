@@ -1,3 +1,4 @@
+import { assistantLog, type AssistantLog } from "./connect/diagnostics.js";
 import { publicTunnelHostname } from "./public-tunnel-config.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -29,8 +30,12 @@ export const PUBLIC_GATEWAY_WAIT_MS = 4_000;
 
 /** Reviewed panel routes. No health, agent, issue-code, preview, legacy restart or SSE. */
 export function isPublicWebRoute(method: string, path: string): boolean {
+  if (path === "/ui/claude-credentials/setup-token") return method === "GET" || method === "POST";
   const reads = method === "GET" || method === "HEAD";
   if (method === "POST" && path === "/ui/host-alert-action") return true;
+  // M-4320 (#5053): the Muse door rides the fixed link only (named check below).
+  if (isPublicMuseDoorRoute(method, path)) return true;
+  if (isPublicMuseDoorSettingsRoute(method, path)) return true;
   if (method === "GET" && (path === "/ui/host-health" || path === "/ui/host-history")) return true; // cached only; handler requires a current admin session
   if (reads && isWebIconPath(path)) return true;
   if (method === "GET" && path === "/ui/reply-preview") return true; // handler requires an admin session on every read
@@ -57,7 +62,7 @@ export function isPublicWebRoute(method: string, path: string): boolean {
   // M-4302 (docs/design/agent-secrets.md §2): an agent's secrets — list, save, delete. The handler asks for web-verified
   // authority on every request (a guest, an unverified session or a non-admin is answered 403); over the link as here,
   // so a verified admin there is never pushed to paste a token into the chat instead.
-  if ((method === "GET" && path === "/ui/secrets") || (method === "POST" && (path === "/ui/secrets" || path === "/ui/secrets/delete" || path === "/ui/secret-request"))) return true;
+  if ((method === "GET" && path === "/ui/secrets") || (method === "POST" && (path === "/ui/secrets" || path === "/ui/secrets/delete" || path === "/ui/secrets/hub-delete" || path === "/ui/secrets/hub-mode" || path === "/ui/secrets/level" || path === "/ui/secret-request"))) return true;
   if (reads && /^\/api\/(pane|profile|avatar)\/[^/]+$/.test(path)) return true;
   // #1665: the sidebar's order is a host preference now; the old fleet-wide /api/sort-order write, which the page no
   // longer makes, is not offered on the public link either. #4084: a guest saves its own preferences here too (#2855:
@@ -65,6 +70,8 @@ export function isPublicWebRoute(method: string, path: string): boolean {
   // over the link (prefs_not_over_public_link). Before, this route list refused the guest's write before the handler saw
   // it, and the page put the host's view back: a star vanished moments after it was set.
   if (method === "POST" && path === "/ui/prefs") return true;
+  if ((method === "GET" || method === "POST") && path === "/ui/chat-copy") return true; // M-5444: handler offers it only to an admin over the fixed link
+  if (method === "POST" && path === "/ui/chat-opened") return true; // M-5444: one log line of numbers; handler requires an admin session
   if (method === "POST" && /^\/api\/(profile|avatar)\/[^/]+$/.test(path)) return true;
   if (method === "DELETE" && /^\/api\/avatar\/[^/]+$/.test(path)) return true;   // #1630 follow-up: removing it, as uploading it
   // #1629 r4.1 Q2: the identity card follows the profile and avatar (the person's card, read and edited here); the
@@ -87,6 +94,9 @@ export function isPublicWebRoute(method: string, path: string): boolean {
   // #1630: avatars and server emoji, read-only — nothing a signed-in public user cannot already see in the page.
   if (method === "GET" && /^\/ui\/(?:img\/(?:bot|avatar|emoji)\/[^/]+|emojis|mentions|people)$/.test(path)) return true;
   if (method === "POST" && /^\/ui\/(send|resend|office-tell|upload|prompt|reply-button|command|needs\/ack|cancel\/[^/]+|stop\/[^/]+|start\/[^/]+|instances\/[^/]+\/delete|restart\/[^/]+|instances|config)$/.test(path)) return true;
+  // M-4350 PR 2: sub-topics, as creating and deleting an agent above (the handlers refuse guests and read-only sessions).
+  if (method === "GET" && path === "/ui/sub-topics") return true;
+  if (method === "POST" && /^\/ui\/sub-topics\/(?:start|close|reopen|proposal|pending|keep|reminder)$/.test(path)) return true;
   // The task board (scheduler/task-board.ts) is read over the public link — a card too — and changed only on the local
   // page, the old /ui/tasks create and update included: the handlers refuse a write over the public link too
   // (confirming, sending back and assigning are the person's authority, never carried here).
@@ -133,6 +143,7 @@ export function isPublicWebRoute(method: string, path: string): boolean {
   if (method === "POST" && /^\/ui\/api\/instances\/[^/]+\/contact-permissions\/origin-clear$/.test(path)) return true;
   // M-3680 (decision 7933bf90; found by the link-parity audit): Needs you's "Try again" on held Hub work (M-3632) was
   // missing here. The handler admits an admin session only over the link.
+  if ((method === "GET" || method === "POST") && path === "/ui/needs/read") return true;
   if (method === "POST" && path === "/ui/needs/hub-retry") return true;
   // M-3678: same verified target-manager check as the local held-question close.
   if (method === "POST" && (path === "/ui/needs/hub-close" || path === "/ui/needs/hub-owner-question")) return true;
@@ -181,6 +192,8 @@ function isPublicPrivilegedRoute(method: string, path: string): boolean {
   if (["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method) && /^\/ui\/(?:runtimes|windows-cli)(?:\/[A-Za-z0-9_-]+)*$/.test(path)) return true;
   if (reads && /^\/ui\/windows-agents\/[a-f0-9-]{36}$/i.test(path)) return true;
   if ((method === "GET" || method === "POST") && /^\/ui\/instances\/[^/]+\/runtime$/.test(path)) return true;
+  // M-4350: the delete dialogs ask what a delete would discard (a count only, never the path or file names).
+  if (method === "GET" && /^\/ui\/instances\/[^/]+\/worktree-changes$/.test(path)) return true;
   if ((method === "GET" || method === "PATCH") && /^\/ui\/instances\/[^/]+$/.test(path)) return true;
   if (method === "POST" && /^\/ui\/instances\/[^/]+\/(?:messages|cancel|recover|recover-pane|new-conversation)$/.test(path)) return true;
   return false;
@@ -190,6 +203,24 @@ function isPublicPrivilegedRoute(method: string, path: string): boolean {
  * these on the fixed link only (below; the temporary link answers 404, as #4946 had it everywhere), and the handler admits a
  * verified admin only (settings-api.ts, connectorsOverLink). A stdio connector is a command run as the Fleet's account.
  */
+/**
+ * M-4320 (#5053): the Fleet's Muse door — one MCP route for a bound owner
+ * token. Passed on the fixed (named) link only; the quick tunnel refuses it.
+ */
+const INBOX_PATH = "/mcp/fleet/events";
+const TICKET_PATH = "/mcp/fleet/events/ticket";
+export function isPublicMuseDoorRoute(method: string, path: string): boolean {
+  return method === "POST" && (path === "/mcp/fleet" || path === TICKET_PATH);
+}
+/**
+ * M-4320 (#5053): the door's token routes ride the fixed link only (named
+ * check below). The handler refuses every gateway request (403, local only),
+ * so the Settings tab reads its refused note there instead of a 404.
+ */
+export function isPublicMuseDoorSettingsRoute(method: string, path: string): boolean {
+  return (method === "GET" || method === "POST")
+    && (path === "/api/settings/muse-door" || path === "/api/settings/muse-door/revoke");
+}
 export function isPublicConnectorsRoute(method: string, path: string): boolean {
   if (method === "GET" && (path === "/api/settings/connectors" || path === "/api/settings/connectors/import")) return true;
   if (method === "POST" && /^\/api\/settings\/connectors\/(?:stage|import\/preview|import\/reveal)$/.test(path)) return true;
@@ -227,7 +258,7 @@ function isPublicSettingsRoute(method: string, path: string): boolean {
   // fixed address's test and (M-3814) its preview address's check — an admin session's over the link as anywhere (the
   // handlers admit an admin only).
   if (method === "GET" && /^\/api\/settings\/(?:guests|guests\/people|web-authority|fleet\/appearance|chat-archive)$/.test(path)) return true;   // M-3281: chat-archive
-  if (method === "POST" && /^\/api\/settings\/(?:guests\/send-code|guests\/revoke|web-authority\/revoke|public-link\/test|public-link\/preview-test|connections\/[^/]+\/retry)$/.test(path)) return true;
+  if (method === "POST" && /^\/api\/settings\/(?:guests\/send-code|guests\/revoke|guests\/lookup-discord|guests\/telegram-invite|guests\/telegram-invite\/cancel|web-authority\/revoke|public-link\/test|public-link\/preview-test|connections\/[^/]+\/retry)$/.test(path)) return true;
   if (method === "PUT" && path === "/api/settings/fleet/appearance") return true;
   // M-3278 (decision 7933bf90): "Apply now" and the authenticator's confirmation of one's own pending change. The fleet
   // decides who may (settingsSelfConfirmation / settingsCodeSession, by web authority); before, this list refused them
@@ -273,6 +304,11 @@ function isPublicPrivilegedSettingsRoute(method: string, path: string): boolean 
   return false;
 }
 
+function assistantHeaders(req: IncomingMessage) {
+  return req.headers.origin === undefined && req.headers.cookie === undefined
+    && req.headersDistinct.host?.length === 1 && req.headersDistinct.authorization?.length === 1;
+}
+
 export interface PublicGateway {
   readonly server: Server;
   readonly readinessMarker: string;
@@ -287,6 +323,8 @@ export function createPublicWebGateway(opts: {
   isCurrent(): boolean;
   isOpen(): boolean;
   dispatch(req: IncomingMessage, res: ServerResponse): void;
+  assistantLogger?: AssistantLog;
+  assistant?: () => Pick<import("./muse-door-stream.js").MuseDoorStream, "ticket" | "upgrade">;
   onError?(): void;
   create?: typeof createServer;
   /** Tests: the connection limits (PUBLIC_GATEWAY_MAX_SOCKETS, _QUEUE, _WAIT_MS). */
@@ -312,7 +350,12 @@ export function createPublicWebGateway(opts: {
       }
     });
   };
-  const reject = (res: ServerResponse, status: number): void => { res.writeHead(status); res.end(JSON.stringify({ error: "public web request refused" })); };
+  const reject = (res: ServerResponse, status: number, reason: "gateway" | "headers" | "closed" = "gateway"): void => {
+    if (res.req?.url?.split("?")[0] === TICKET_PATH)
+      assistantLog(opts.assistantLogger, "ticket", { outcome: "refused", reason });
+    res.writeHead(status);
+    res.end(JSON.stringify({ error: "public web request refused" }));
+  };
   const server = (opts.create ?? createServer)((req, res) => {
     // M-3331: while connections wait for a slot, a served one closes after its response, so the next one gets it now
     // rather than after the keep-alive timeout. Under the cap nothing waits: connections stay kept alive.
@@ -336,16 +379,30 @@ export function createPublicWebGateway(opts: {
         if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/signin") {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(`<html><body>${marker}</body></html>`); return;
         }
-        return reject(res, 503);
+        return reject(res, 503, "closed");
       }
       // #2453: named only on the exact configured hostname (setHost also takes a trycloudflare name: never named).
       const named = !!opts.hostname && publicTunnelHostname(opts.hostname) === host;
       // M-3278 (part 5): the live stream only on the fixed link (a quick tunnel buffers it); the handler admits an admin only.
+      if (!named && url.pathname === "/ui/claude-credentials/setup-token") return reject(res, 404);
       if (url.pathname === "/ui/events" && !named) return reject(res, 404);
       // M-4291: AgEnD connectors only on the fixed link; the temporary link refuses them as before.
       if (!named && isPublicConnectorsRoute(req.method ?? "GET", url.pathname)) return reject(res, 404);
       if (!named && isPublicHubHostRoute(req.method ?? "GET", url.pathname)) return reject(res, 404);
+      // M-4320 (#5053): the Muse door only on the fixed link.
+      if (!named && isPublicMuseDoorRoute(req.method ?? "GET", url.pathname)) return reject(res, 404);
+      if (!named && isPublicMuseDoorSettingsRoute(req.method ?? "GET", url.pathname)) return reject(res, 404);
       bindGatewayRequest(req, { surface: "gateway", named, exposureId: opts.exposureId, expectedOrigin: `https://${host}`, isCurrent: () => opts.isCurrent() && opts.isOpen() });
+      if (url.pathname === TICKET_PATH) {
+        if (!named || host.endsWith(".trycloudflare.com") || !opts.assistant || raw !== TICKET_PATH || req.method !== "POST") return reject(res, 404);
+        if (!assistantHeaders(req)) return reject(res, 403, "headers");
+        const expected = host;
+        const timer = setTimeout(() => req.destroy(), PUBLIC_GATEWAY_RECEIVE_MS);
+        res.once("close", () => clearTimeout(timer));
+        void opts.assistant().ticket(req, res, { exposureId: opts.exposureId,
+          isCurrent: () => host === expected && opts.isCurrent() && opts.isOpen() });
+        return;
+      }
       opts.dispatch(req, res);
     } catch {
       if (!res.headersSent) reject(res, 400); else res.destroy();
@@ -371,8 +428,20 @@ export function createPublicWebGateway(opts: {
     socket.once("close", () => { clearTimeout(entry.timer); const i = waiting.indexOf(entry); if (i >= 0) waiting.splice(i, 1); });
     waiting.push(entry);
   });
-  // Upgrades are never accepted, but they still leave HTTP's ordinary connection accounting.
-  server.on("upgrade", (_req, socket) => socket.destroy());
+  // Only the exact fixed-link inbox may leave HTTP. Upgraded sockets still occupy gateway slots.
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      if (!opts.assistant || !opts.hostname || !host || host.endsWith(".trycloudflare.com") || publicTunnelHostname(opts.hostname) !== host
+        || !opts.isCurrent() || !opts.isOpen() || req.headers.host !== host || req.method !== "GET"
+        || req.url !== INBOX_PATH || req.headers.upgrade?.toLowerCase() !== "websocket"
+        || !assistantHeaders(req) || req.headers["transfer-encoding"] !== undefined
+        || req.headers["content-length"] !== undefined) {
+        if (req.url === INBOX_PATH) assistantLog(opts.assistantLogger, "connect", { outcome: "refused", reason: "gateway" });
+        return socket.destroy();
+      }
+      opts.assistant().upgrade(req, socket, head, opts.exposureId);
+    } catch { socket.destroy(); }
+  });
   server.on("connect", (_req, socket) => socket.destroy());
   server.on("clientError", (_err, socket) => socket.destroy());
   server.on("error", () => { host = null; opts.onError?.(); });

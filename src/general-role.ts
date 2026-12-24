@@ -13,6 +13,7 @@ export const GENERAL_SKILL_NAMES = [
   "delegation-playbook",
   "development-workflow",
   "docker-install",
+  "first-run-duel",
   "fleet-config",
   "fleet-health",
   "fleet-restart",
@@ -24,9 +25,11 @@ export const GENERAL_SKILL_NAMES = [
   "multi-channel",
   "scheduling",
   "session-management",
+  "sub-topics",
   "task-board",
   "tui-effort",
   "web-appearance",
-  "web-dashboard"
+  "web-dashboard",
+  "web-dashboard-settings"
 ] as const;
 export const GENERAL_KNOWLEDGE_FILES = ["steering/core-rules.md", ...GENERAL_SKILL_NAMES.map(name => `skills/${name}/SKILL.md`)] as const;

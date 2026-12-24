@@ -21,8 +21,8 @@ const MB = 1024 * 1024;
 export const UPLOAD_LIMITS = {
   /** One file. */
   maxFileBytes: 50 * MB,
-  /** Files on one message. */
-  maxFiles: 5,
+  /** Files on one message: a safety ceiling (M-5346). What a person meets first is the total size below. */
+  maxFiles: 100,
   /** All files on one message together. */
   maxTotalBytes: 100 * MB,
 } as const;
@@ -436,6 +436,16 @@ export class WebFileLedger {
     const out = new Set<string>();
     for (const e of this.uploads.values()) if (e.state !== "sent") out.add(e.path);
     return out;
+  }
+
+  /** An assistant request has no upload handles to retry. Drop only its own untouched files. */
+  discardUnsent(entries: readonly UploadEntry[]): void {
+    for (const e of entries) {
+      if (this.uploads.get(e.id) !== e || e.state === "sent") continue;
+      if (this.isWritten(e, e.path)) removeQuietly(e.path);
+      this.uploads.delete(e.id);
+      this.served.delete(e.id);
+    }
   }
 
   /** The reserved uploads were delivered: they are the agent's now. */

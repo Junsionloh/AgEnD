@@ -115,7 +115,7 @@ function requireSynchronous<T>(result: T, what: string): T {
  * before SQLite touches it; its directory is a private, owned, non-symlink chain (S1's privatePath). WAL/SHM files are
  * checked to be private after the journal mode is set.
  */
-export function openHubDatabase(home: string, rel: string, options: { create: boolean }): Database.Database {
+export function openHubDatabase(home: string, rel: string, options: { create: boolean; incrementalVacuum?: boolean }): Database.Database {
   let db: Database.Database | undefined;
   try {
     ensurePrivateDirectory(home, dirname(rel).replaceAll("\\", "/"));
@@ -127,11 +127,17 @@ export function openHubDatabase(home: string, rel: string, options: { create: bo
     }
     privatePath(home, rel);
     db = new Database(path, { fileMustExist: true });
+    // M-5135: a new database whose purged rows can be given back to the disk (reclaimFreePages). Only settable before the
+    // first table; an existing one keeps its mode (turning it on later is a full VACUUM).
+    if (options.create && options.incrementalVacuum) db.pragma("auto_vacuum = INCREMENTAL");
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");
     db.pragma("busy_timeout = 5000");
     db.pragma("secure_delete = ON");
     db.pragma("synchronous = FULL");
+    db.pragma("cache_size = -65536");
+    db.pragma("temp_store = MEMORY");
+    db.pragma("mmap_size = 268435456");
     for (const suffix of ["-wal", "-shm"]) {
       if (existsSync(path + suffix)) privatePath(home, rel + suffix);
     }
@@ -140,6 +146,28 @@ export function openHubDatabase(home: string, rel: string, options: { create: bo
     db?.close();
     if (err instanceof HubStateError) throw err;
     throw new HubStateError("hub-storage", `the Hub database could not be opened privately: ${(err as Error).message}`);
+  }
+}
+
+/**
+ * M-5135: give a database's free pages (left by the retention purge) back to the disk, a few at a time. Only a database
+ * created with auto_vacuum INCREMENTAL can; any other answers 0 at once. Each step is a short write (8 pages: ≤25 ms on a
+ * 900 MB copy with the Hub's pragmas), then the event loop gets a turn; it stops as soon as `current()` is false.
+ */
+export async function reclaimFreePages(db: Database.Database, current: () => boolean,
+  options: { pagesPerStep?: number; yieldTurn?: () => Promise<void> } = {}): Promise<number> {
+  const step = options.pagesPerStep ?? 8;
+  if (!Number.isSafeInteger(step) || step < 1) throw new Error("pagesPerStep must be a positive integer");
+  const yieldTurn = options.yieldTurn ?? (() => new Promise<void>((resolve) => setImmediate(resolve)));
+  if (!current() || db.pragma("auto_vacuum", { simple: true }) !== 2) return 0;
+  let reclaimed = 0;
+  for (;;) {
+    if (!current() || db.inTransaction) return reclaimed;
+    const free = Number(db.pragma("freelist_count", { simple: true }));
+    if (free <= 0) return reclaimed;
+    db.pragma(`incremental_vacuum(${step})`);
+    reclaimed += free - Number(db.pragma("freelist_count", { simple: true }));
+    await yieldTurn();
   }
 }
 
@@ -209,20 +237,52 @@ export function hubTxDatabase(tx: HubTx): Database.Database {
   return db;
 }
 
+// Lazy, savepoint-local state. Even if a caller keeps the opaque token, its data is
+// released on either exit. Flushes run inside the same transaction and may abort it.
+type TxBuffer = { data: unknown; flush: () => void };
+const pending = new WeakMap<HubTx, Map<object, TxBuffer>>();
+const currentTx = new WeakMap<Database.Database, HubTx>();
+
+/** Database-only bridges can see an existing buffer only in the innermost unit of work. */
+export function currentHubTxBuffer<T>(db: Database.Database, init: () => T): T | undefined {
+  const tx = currentTx.get(db);
+  if (!tx || !db.inTransaction) return undefined;
+  return pending.get(tx)?.get(init)?.data as T | undefined;
+}
+
+export function hubTxBuffer<T>(tx: HubTx, init: () => T, flush: (data: T) => void): T {
+  if (currentTx.get(hubTxDatabase(tx)) !== tx) throw new Error("Hub transaction is not the current savepoint");
+  let buffers = pending.get(tx);
+  if (!buffers) pending.set(tx, buffers = new Map());
+  const existing = buffers.get(init);
+  if (existing) return existing.data as T;
+  const data = init();
+  buffers.set(init, { data, flush: () => flush(data) });
+  return data;
+}
+
 /** HubUnitOfWork over one database: immediate transactions; nested calls are savepoints; async work is refused. */
 export function createHubUnitOfWork(db: Database.Database): HubUnitOfWork {
   return {
-    atomic<T>(work: (tx: HubTx) => T): T {
+    atomic<T>(work: (tx: HubTx) => T, mode?: "deferred"): T {
       const run = db.transaction(() => {
         const tx: HubTx = Object.freeze({ id: randomUUID() });
+        const parent = currentTx.get(db);
+        currentTx.set(db, tx);
         liveTx.set(tx, db);
         try {
-          return requireSynchronous(work(tx), "transaction (atomic)");
+          const result = requireSynchronous(work(tx), "transaction (atomic)");
+          const buffers = pending.get(tx);
+          if (buffers) for (const buffer of buffers.values()) requireSynchronous(buffer.flush(), "transaction flush");
+          return result;
         } finally {
+          if (parent) currentTx.set(db, parent);
+          else currentTx.delete(db);
+          pending.delete(tx);
           liveTx.delete(tx);
         }
       });
-      return db.inTransaction ? run() : run.immediate();
+      return db.inTransaction ? run() : mode === "deferred" ? run.deferred() : run.immediate();
     },
   };
 }

@@ -37,7 +37,7 @@ const supportsShape: Check = v => isRecord(v) && ["execution", "resume", "model"
 const FACTS: Readonly<Record<CapabilityPath, Readonly<Record<string, Check>>>> = {
   "host.install": { binary: text, command: text, "unattended?": text },
   // `command` is checked below with `release` in view: exactly one {version}, or (the named exception) none.
-  "host.update": { binary: text, command: text, "release?": oneOf("latest-unaudited") },
+  "host.update": { binary: text, command: text, "release?": oneOf("latest-unaudited"), "nativeMigration?": oneOf("install", "select") },
   "host.chatLogin": { aliases: words(0), mode: oneOf("device-code", "paste-code", "menu", "declined", "install-only") },
   "host.dashboardSignIn": { named: bool },
   "host.structuredSignIn": { argv: words(1), rank: int, ends: oneOf("success-line", "exit-code"), screen: oneOf("login-flow", "own"), answer: oneOf("code", "code-or-address"), "minVersion?": version, "marker?": text, named: bool },
@@ -47,8 +47,10 @@ const FACTS: Readonly<Record<CapabilityPath, Readonly<Record<string, Check>>>> =
   "host.namedAccounts": { "env?": envName, home: oneOf("relocate-home", "redirect-files", "launch-argument"), "arg?": argName, "store?": fileName, "pin?": envMap, carry: oneOf("carries", "keeps", "handover") },
   "host.signOut": { "binary?": text, "args?": words(1), "remove?": fileNames },
   "host.keepAlive": {},
+  "host.transcriptCompactions": {},
   "host.accountCard": { rank: int },
   "host.usage": { providerId: text, name: text, rank: int, profileRows: bool, hostRows: bool, pools: oneOf("single", "several"), windows: someOf(...USAGE_WINDOW_KINDS) },
+  "host.idleSessionCheckpoint": {},
   "runtime.provider": {
     name: text, company: text, binaryNames: words(1), supports: supportsShape, readOnlySupport: bool, permission: oneOf("os-sandbox", "read-tools", "native-policy"),
     permissionNote: text, promptTransport: oneOf("stdin-text", "stdin-json", "file"), modelProbe: orNull(words(1)), "reason?": text, rank: int,

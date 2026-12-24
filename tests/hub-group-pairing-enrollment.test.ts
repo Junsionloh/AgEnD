@@ -62,6 +62,8 @@ describe("group enrollment with an actual pairing credential", () => {
     expect(w.service.authenticate(result.credential)).toMatchObject({ fleetId: p.fleetId, owner: w.owner });
     expect(w.resources.read(p.resource)).toMatchObject({ source: "group", state: "active" }); expect(w.atomic).toHaveBeenCalledOnce();
     expect(w.db.prepare("SELECT action FROM hub_audit WHERE action='group-resource.registered'").all()).toHaveLength(1);
+    expect(w.db.prepare(`SELECT a.result FROM hub_audit a JOIN hub_group_events g ON g.id=a.id
+      WHERE a.action='group-policy.pair-fleet' AND a.result='allowed'`).all()).toEqual([{ result: "allowed" }]);
     expect(w.audit.verifyChain()).toMatchObject({ ok: true }); await expect(w.service.claim(p.input)).rejects.toThrow();
   });
   it.each(["unknown", "denied"] as const)("refuses %s membership without issuing any fleet or provenance", async kind => {
@@ -159,7 +161,7 @@ describe("explicit manual grants share the real credential transaction", () => {
     const store = new HubTransportStore(db, { floor: { read: () => 0, raise: () => {} }, appendAudit: () => {} }); store.initialize();
     const before = db.prepare("SELECT state FROM hub_transport_state").get(); applyHubMigrations(db, [HUB_TRANSPORT_MIGRATION]);
     expect(db.prepare("SELECT state FROM hub_transport_state").get()).toEqual(before);
-    expect(db.prepare("SELECT version FROM hub_schema WHERE component='s1-transport'").get()).toEqual({ version: 2 });
+    expect(db.prepare("SELECT version FROM hub_schema WHERE component='s1-transport'").get()).toEqual({ version: 3 });
     expect(() => applyHubMigrations(db, [old])).toThrow(); applyHubMigrations(db, [HUB_TRANSPORT_MIGRATION]); expect(store.read().fleets).toEqual([]);
   });
 

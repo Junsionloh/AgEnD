@@ -45,6 +45,8 @@ export const HOT_INSTANCE_CONFIG_KEYS: ReadonlySet<keyof InstanceConfig> = new S
   "cross_instance_visibility",
   // #2303: the fleet reads it at each task board claim; the daemon only keeps it current.
   "board_cards_at_once",
+  // M-4553: the fleet reads it when a compaction is seen; the daemon only keeps it current.
+  "reread_soul_after_compact",
   // The fleet reads it at each tool call; the daemon keeps it current for the next spawn's tool menu.
   "dashboard", "office_access", "office_pack_access", "scene_access",
 ]);
@@ -75,7 +77,7 @@ const FLEET_SCOPED_INSTANCE_KEYS: ReadonlySet<string> = new Set([
 
 /** Instance-scoped fields the settings page renders. */
 const INSTANCE_FIELDS = [
-  "quota_notice", "display_name", "description", "backend", "model", "working_directory",
+  "quota_notice", "display_name", "description", "backend", "cli_adapter", "skipPermissions", "model", "working_directory",
   "resume_interrupted_work", "auto_pause_after", "warm_cap", "topic_id", "channel_id", "general_topic",
   "tool_progress", "reply_completion_guard", "reply_triggers", "mcp_proxy_reply", "log_level",
   "systemPrompt", "operations", "tags", "hang_detector", "agent_mode", "tool_set",
@@ -86,6 +88,8 @@ const INSTANCE_FIELDS = [
   "cross_instance_visibility",
   // #2303: read by the fleet at each task board claim.
   "board_cards_at_once",
+  // M-4553: read by the fleet when a compaction is seen.
+  "reread_soul_after_compact",
   // Read by the fleet at each tool call (dashboard-permissions.ts).
   "dashboard", "office_access", "office_pack_access", "scene_access",
   // M-2446: the agent dialog's Codex speed (backend_options.codex.speed) — read at launch, so an agent restart.
@@ -121,6 +125,7 @@ const FLEET_FIELD_IMPACTS: Readonly<Record<string, ConfigImpact>> = {
   "web.experimental.canvas_worker": "now",
   "web.echo_to_channel": "now",
   "web.log_tab": "now",
+  "web.chat_copy": "now",
   // M-2255: applied when saved (the fleet's observeRuntimeSwitches), no restart.
   "runtimes.windows_cli": "now",
   "runtimes.remote_runtime": "now",
@@ -185,7 +190,8 @@ export function splitHotColdConfig(config: InstanceConfig): {
   const hot: Partial<InstanceConfig> = {};
   const cold: Partial<InstanceConfig> = {};
   for (const [key, value] of Object.entries(config) as Array<[keyof InstanceConfig, InstanceConfig[keyof InstanceConfig]]>) {
-    (HOT_INSTANCE_CONFIG_KEYS.has(key) ? hot : cold)[key] = value as never;
+    // Read by FleetManager for display, with no daemon update or restart.
+    if (key !== "reports_to") (HOT_INSTANCE_CONFIG_KEYS.has(key) ? hot : cold)[key] = value as never;
   }
   return { hot, cold };
 }
@@ -218,6 +224,7 @@ export function classifyInstanceChange(
 }
 
 export function instanceFieldImpact(key: string): ConfigImpact {
+  if (key === "reports_to") return "now";
   if (FLEET_SCOPED_INSTANCE_KEYS.has(key)) return "fleet";
   return HOT_INSTANCE_CONFIG_KEYS.has(key as keyof InstanceConfig) ? "now" : "instance";
 }
@@ -245,7 +252,7 @@ export interface SettingsImpactSchema {
 
 /** The payload behind `GET /api/settings/schema`. */
 export function buildSettingsImpactSchema(): SettingsImpactSchema {
-  const impacts: Record<string, ConfigImpact> = { ...FLEET_FIELD_IMPACTS };
+  const impacts: Record<string, ConfigImpact> = { ...FLEET_FIELD_IMPACTS, "instance.reports_to": instanceFieldImpact("reports_to") };
   for (const key of INSTANCE_FIELDS) {
     impacts[`instance.${key}`] = instanceFieldImpact(key);
     // Fleet defaults carry the same restart cost as the instance field they

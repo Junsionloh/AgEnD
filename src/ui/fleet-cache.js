@@ -4,11 +4,13 @@
 //
 // One GET /ui/cache?window=… per opening or per choice of window (a person's navigation); no timer re-reads it
 // (#1374). While the server is still reading transcripts the page says so and offers Refresh.
+import { tokens } from "/assets/usage-window.js";
 import { html } from "/assets/app-html.js";
 import { t, register } from "/assets/app-i18n.js";
 import { Empty } from "/assets/ui-states.js";
 import { Icon } from "/assets/ui-icons.js";
 import { unitText } from "/assets/clock-text.js";
+import { cliLabel } from "./cli-picker.js";
 
 register("cache", {
   en: {
@@ -57,7 +59,7 @@ register("cache", {
     costsMoreUnits: "每次過期約需送 {0} 次 ping——保溫的花費比省下的多。",
     unavailable: "不提供", creditBilled: "以點數計費，沒有快取資料", unsupported: "這個 CLI 沒有快取資料", noData: "尚未讀到任何請求",
     shared: "與 {0} 共用工作目錄，無法分辨各自的對話紀錄",
-    empty: "沒有 Agent", emptyHint: "fleet 有 Agent 後會顯示在這裡。",
+    empty: "沒有 Agent", emptyHint: "Fleet 有 Agent 後會顯示在這裡。",
     b0: "≤5分", b1: "≤30分", b2: "≤1時", b3: "≤2時", b4: "≤6時", b5: "≤24時", b6: ">24時", tokensUnit: "輸入 token 當量",
     writeMix: "快取寫入 5 分 / 1 時", effectiveTtl: "實際存活", gapMiss: "{1} 個 5–60 分鐘空檔中有 {0} 個重寫", gapMissNone: "還沒有 5–60 分鐘的空檔",
     effMeasured: "{0}（實測）", effLabel: "{0}（依寫入標記）", effUnproven: "尚無法判斷",
@@ -76,12 +78,7 @@ export function money(usd) {
   if (usd < 0.01) return "<$0.01";
   return usd >= 100 ? `$${Math.round(usd).toLocaleString("en-US")}` : `$${usd.toFixed(2)}`;
 }
-export function tokens(n) {
-  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
-  return String(Math.round(n));
-}
+export { tokens };
 export function bytes(n) { return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`; }
 export function ttlText(sec) { return sec >= 3600 ? unitText(sec / 3600, "h") : unitText(Math.round(sec / 60), "min"); }
 const pct = (x) => `${x >= 0.1 ? Math.round(x * 100) : (x * 100).toFixed(1)}%`;
@@ -136,7 +133,7 @@ function InstanceCard({ r }) {
   return html`<article class=${`ch-card${on ? " on" : ""}`} aria-labelledby=${`ch-${r.name}`}>
     <header class="ch-head">
       <div class="ch-id"><h3 id=${`ch-${r.name}`} class="mono">${r.name}</h3>
-        <span class="ch-models">${r.backend}${a.models.length ? ` · ${a.models.join(", ")}` : ""}</span></div>
+        <span class="ch-models">${cliLabel(r.backend)}${a.models.length ? ` · ${a.models.join(", ")}` : ""}</span></div>
       <span class=${`ch-rec${on ? " on" : ""}`}>${on ? tc("keepWarm") : tc("leaveOff")}</span>
     </header>
     <p class="ch-reason">${reasonText(a)}${a.estimate ? html` <span class="ch-tag">${tc("estimate")}</span>` : null}${a.priced ? null : html` <span class="ch-tag">${tc("notPriced")}</span>`}</p>
@@ -185,7 +182,7 @@ export function CacheReport({ report, win, setWin, refresh }) {
     </div>
     <div class="ch-cards">${ok.map((r) => html`<${InstanceCard} key=${r.name} r=${r} />`)}</div>
     ${rest.length ? html`<ul class="rows ch-rest">${rest.map((r) => html`<li key=${r.name} class="row-item">
-      <span class="grow strong mono">${r.name}</span><span class="muted">${r.backend} · ${r.status === "no_data" ? tc("noData")
+      <span class="grow strong mono">${r.name}</span><span class="muted">${cliLabel(r.backend)} · ${r.status === "no_data" ? tc("noData")
         : `${tc("unavailable")} (${r.status === "credit_billed" ? tc("creditBilled") : r.status === "shared" ? tc("shared", (r.with || []).join(", ")) : tc("unsupported")})`}</span></li>`)}</ul>` : null}
   </div>`;
 }

@@ -54,7 +54,7 @@ describe("a composite call is its action's tool", () => {
     expect(expandCompositeCall("web_appearance", { action: "get" })).toEqual({ name: "get_web_appearance", args: {} });
     expect(expandCompositeCall("emoji_sticker", { action: "set_persona_emoji", args: { emoji: "🦊" } })).toEqual({ name: "set_persona_emoji", args: { emoji: "🦊" } });
     expect(expandCompositeCall("web_appearance", { action: "constructor" })).toEqual({ error: expect.stringMatching(/action must be one of get, get_theme/) });
-    expect(expandCompositeCall("web_appearance", { action: "get", accent: "x" })).toEqual({ error: "web_appearance: put accent inside args" });
+    expect(expandCompositeCall("web_appearance", { action: "get", accent: "x" })).toEqual({ error: 'Invalid args for web_appearance: unknown key "accent". Valid keys: action, args' });
     expect(expandCompositeCall("emoji_sticker", { action: "list_emojis", args: ["x"] })).toEqual({ error: "emoji_sticker: args must be an object" });
     expect(expandCompositeCall("reply", { text: "hi" })).toEqual({ name: "reply", args: { text: "hi" } });
   });
@@ -77,7 +77,12 @@ describe("M-3526: shorter words, the same schemas", () => {
     // M-3943 adds 0.1 KB (list_instances' credential_profile filter and its "default" hint).
     // M-3694 S-265 (propose_update) fits under it: 67,287 bytes measured after #4555 and #4559 merged.
     // M-4302 P2 adds 0.4 KB (reply's secret_request: an agent asks a person for a secret): 67,646 bytes measured.
-    expect(Buffer.byteLength(JSON.stringify(menu("general")))).toBeLessThan(67_700);
+    // #5051 adds 0.3 KB (create_instance and deploy_template reports_to, which defaults to the creator): 67,933 bytes measured.
+    // Merged with release/2.3.5-alpha at 3d009aad (list_instances' "crashed" status and others): 68,000 bytes measured.
+    // M-4350 PR 2 adds 0.9 KB (propose_sub_topic: an agent offers a person a sub-topic chat): 68,940 bytes measured.
+    // 2026-12-17 #5422 adds send_to_assistant (+469 bytes). General measured 68,990 → 69,459, worker 45,476 → 45,945.
+    // 2026-12-18 #5444 adds quick_replies (+565 bytes). General 69,459 → 70,024, worker unchanged at 45,945.
+    expect(Buffer.byteLength(JSON.stringify(menu("general")))).toBeLessThan(70_225);
   });
   it("the task tool tells an agent how to point at a card (#M-3, not a URL) in one sentence — what it costs: tests/task-card-ref-hint.test.ts", () => {
     const description = TOOLS.find(t => t.name === "task")!.description!;
@@ -113,6 +118,38 @@ async function world(dashboardOff: string) {
 }
 
 describe("the real MCP child", () => {
+  it("rejects unknown public keys before any IPC, then accepts the corrected reply", async () => {
+    const { client, calls } = await world("office,office_packs");
+    const buttons = [{ label: "Yes", value: "yes" }];
+    const text = "Private message";
+    const bad = await client.callTool({ name: "reply", arguments: { text, components: buttons } });
+    expect(bad.isError).toBe(true);
+    const reply = TOOLS.find(t => t.name === "reply")!;
+    expect(bad.content).toEqual([{ type: "text", text:
+      `Invalid args for reply: unknown key "components". Valid keys: ${Object.keys(reply.inputSchema.properties!).join(", ")}` }]);
+    expect(JSON.stringify(bad)).not.toMatch(/Private message|Yes|chat_id|thread_id/);
+
+    // Exercise every built-in family, including empty schemas and resumed sessions' member names.
+    for (const { name } of TOOLS) {
+      const answer = await client.callTool({ name, arguments: { unexpected_field: true } });
+      expect(answer.isError, name).toBe(true);
+      expect(answer.content, name).toMatchObject([{ text: expect.stringContaining('unknown key "unexpected_field". Valid keys:') }]);
+    }
+    for (const [name, args] of [
+      ["reply", { text, chat_id: "wrong" }],
+      ["reply", { text, constructor: "wrong" }],
+      ["emoji_sticker", { action: "list_emojis", args: { limt: 1 } }],
+      ["web_appearance", { action: "get", args: { colour: "blue" } }],
+    ] as const) {
+      const answer = await client.callTool({ name, arguments: args });
+      expect(answer.isError, name).toBe(true);
+      expect(answer.content).toMatchObject([{ text: expect.stringContaining("Valid keys:") }]);
+    }
+    expect(calls).toEqual([]);
+    await client.callTool({ name: "reply", arguments: { text, buttons } });
+    expect(calls).toEqual([{ tool: "reply", args: { text, buttons } }]);
+  }, 30_000);
+
   it("lists the composites and sends each call to the daemon as its tool, with its args", async () => {
     const w = await world("office,office_packs");   // appearance switched on
     const names = (await w.client.listTools()).tools.map(t => t.name);

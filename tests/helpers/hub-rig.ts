@@ -1,4 +1,5 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
+import { scratchDatabase } from "./scratch-database.js";
 import { createServer as netServer } from "node:net";
 import { mkdtempSync, mkdirSync, chmodSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -29,7 +30,7 @@ export async function freeHubPort(): Promise<number> {
   const server = netServer(); await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port; await new Promise<void>(resolve => server.close(() => resolve())); return port;
 }
-export async function hubRig(options: { parentDir?: string; clientLog?: HubClientOptions["log"]; serverReady?: HubServerOptions["ready"]; clientRecommendations?: boolean; serverConnected?: HubServerOptions["connected"]; serverLog?: HubServerOptions["log"]; serverCapabilities?: readonly string[]; clientCapabilities?: readonly string[];
+export async function hubRig(options: { serverSecrets?: HubServerOptions["secrets"]; clientSecrets?: HubClientOptions["secrets"]; parentDir?: string; clientLog?: HubClientOptions["log"]; serverReady?: HubServerOptions["ready"]; clientRecommendations?: boolean; serverConnected?: HubServerOptions["connected"]; serverLog?: HubServerOptions["log"]; serverCapabilities?: readonly string[]; clientCapabilities?: readonly string[];
   clientRoomContext?: HubClientOptions["roomContext"];
   clientAgentIntro?: HubClientOptions["agentIntro"];
   /** M-4183 S-322: the member opts in to owner-manage-v1 when the Hub offers it (no hello slot). */
@@ -41,6 +42,8 @@ export async function hubRig(options: { parentDir?: string; clientLog?: HubClien
   serverOwner?: HubServerOptions["owner"];
   /** M-2901: the Hub's signed web-address statement (server) and the member's receiver of it (client). */
   serverWebOrigin?: HubServerOptions["webOrigin"]; clientWebOrigin?: HubClientOptions["webOrigin"];
+  /** M-5430: the features each end takes over the connect header. */
+  serverHeaderFeatures?: HubServerOptions["headerFeatures"]; clientHeaderFeatures?: HubClientOptions["headerFeatures"];
   /** Phase 1 Fleet values; offered only to a reporting Hub. */
   clientInfo?: HubClientOptions["fleetInfo"];
   /** #3429 B: the member's dial order (a pending relocation's `to`, then the anchor). */
@@ -68,14 +71,14 @@ export async function hubRig(options: { parentDir?: string; clientLog?: HubClien
     const owner = { realm: "directory", objectId: randomUUID() }; let eligible = true, enabled = true, floor = 0;
     const directory: HubDirectory = { realm: "directory", signIn: async () => ({ ok: false, reason: "invalid-credentials" }), checkEligibility: async () => eligible ? { eligible: true, person: { key: owner, login: "owner", dn: "private", groups: [] } } : { eligible: false, reason: "disabled" }, close: async () => {} };
     const ctx: HubRequestContext = { requestId: randomUUID(), current: async () => ({ kind: "directory", person: owner, sessionId: randomUUID() }), requirePerson: async () => owner, requireAdmin: async () => ({ kind: "local-host", sessionId: randomUUID(), directoryBinding: owner }) };
-    const db = new Database(join(root, "test.sqlite")); cleanups.push(() => { db.close(); }); chmodSync(join(root, "test.sqlite"), 0o600); db.exec("CREATE TABLE audit (value TEXT)"); migrateHubTransportStore(db);
+    const db = scratchDatabase(join(root, "test.sqlite")); cleanups.push(() => { db.close(); }); chmodSync(join(root, "test.sqlite"), 0o600); db.exec("CREATE TABLE audit (value TEXT)"); migrateHubTransportStore(db);
     const store = new HubTransportStore(db, { floor: { read: () => floor, raise: n => { floor = n; } }, appendAudit: (value, tx) => { tx.prepare("INSERT INTO audit VALUES(?)").run(JSON.stringify(value)); } }); store.initialize();
     const received: HubMemberFrame[] = [], holds: Array<{ fleet: string | null; code: string }> = [];
     let server!: HubServer;
     const pairing = new HubPairingService({ store, directory, identity: { ...identity, memberOrigin, webOrigin: `https://127.0.0.1:${port + 1}` }, enabled: () => enabled, fenceFleet: (id, reason) => server?.fenceFleet(id, reason), refreshAuthorization: () => server?.refreshAuthorization() });
     let serverGate: (() => Promise<void>) | undefined;
     let receiver: HubServerOptions["receive"] | undefined;
-    server = new HubServer({ home: root, hubId: identity.hubId, memberOrigin, displayName: options.serverDisplayName, listen: { host: "127.0.0.1", port }, pairing, capabilities: options.serverCapabilities, webOrigin: options.serverWebOrigin,
+    server = new HubServer({ secrets: options.serverSecrets, home: root, hubId: identity.hubId, memberOrigin, displayName: options.serverDisplayName, listen: { host: "127.0.0.1", port }, pairing, capabilities: options.serverCapabilities, headerFeatures: options.serverHeaderFeatures, webOrigin: options.serverWebOrigin,
       ready: options.serverReady, connected: options.serverConnected, log: options.serverLog, ...(options.serverOwner ? { owner: options.serverOwner } : {}),
       current: () => enabled, hold: (fleet, code) => holds.push({ fleet, code }), receive: async (frame, link) => {
         received.push(frame); await serverGate?.(); if (!link.current()) return;
@@ -97,7 +100,7 @@ export async function hubRig(options: { parentDir?: string; clientLog?: HubClien
     /** `capabilities`: the optional features this member offers ([] stands in for an older member). */
     const client = (onFrame: (frame: any, link: HubMemberLink) => Promise<void> = async () => {}, reconcileGate?: () => Promise<void>, capabilities?: readonly string[], home = memberHome) => {
       const state: { link: HubMemberLink | null; holds: string[]; syncs: number } = { link: null, holds: [], syncs: 0 };
-      const value = new HubMemberClient({ home, hubId: identity.hubId, memberOrigin, current: () => enabled, log: options.clientLog, fleetInfo: options.clientInfo, receiveRecommendations: options.clientRecommendations, roomContext: options.clientRoomContext, agentIntro:options.clientAgentIntro, ownerManage: options.clientOwnerManage, capabilities: capabilities ?? options.clientCapabilities, webOrigin: options.clientWebOrigin, ...(options.clientDial ? { dial: options.clientDial } : {}),
+      const value = new HubMemberClient({ secrets: options.clientSecrets, home, hubId: identity.hubId, memberOrigin, current: () => enabled, log: options.clientLog, fleetInfo: options.clientInfo, receiveRecommendations: options.clientRecommendations, roomContext: options.clientRoomContext, agentIntro:options.clientAgentIntro, ownerManage: options.clientOwnerManage, capabilities: capabilities ?? options.clientCapabilities, headerFeatures: options.clientHeaderFeatures, webOrigin: options.clientWebOrigin, ...(options.clientDial ? { dial: options.clientDial } : {}),
         reconcile: async link => { state.link = link; state.syncs++; await link.exchange({ v: 1, type: "reconcile", requestId: randomUUID(), linkEpoch: link.linkEpoch, payload: { afterReceiptSequence: 0, messages: [] } }, "reconcile"); await reconcileGate?.(); }, receive: onFrame,
         hold: code => state.holds.push(code), random: () => 0 }); clients.push(value); return { value, state };
     };

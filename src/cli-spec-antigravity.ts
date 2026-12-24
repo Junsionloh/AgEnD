@@ -1,5 +1,5 @@
 /** Antigravity (Google; the `agy` command). See cli-capability.ts for what each capability means. Built-ins only: part of the Runtime bundle. */
-import { byDesign, yes, notYetBuilt, type CliSpec } from "./cli-capability.js";
+import { toVerify, byDesign, yes, notYetBuilt, type CliSpec } from "./cli-capability.js";
 
 /** The launch-argument facts of an Antigravity account, host and Runtime alike (cli-registry-check.ts holds them to be the same): one table, so they cannot drift. */
 const NAMED = { arg: "--app_data_dir", store: "antigravity-oauth-token", pin: { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" } } as const;
@@ -23,22 +23,25 @@ export const ANTIGRAVITY_SPEC = {
     authCheck: yes({ argv: ["agy", "models"] }),
     // The `id_token_email` of agy's own token file (the whole address) (`~/.gemini/antigravity-cli/antigravity-oauth-token`), read locally: that one field only, no process, no network request.
     identity: yes({ source: "token-file", field: "id_token_email" }),
-    // AGEND-119: several accounts on this host. agy takes the account's folder as `--app_data_dir <path relative to ~/.gemini>` (a `..` path reaches AgEnD's own credential-profiles folder), and keeps the
-    // sign-in in `<folder>/antigravity-oauth-token`. Its keyring is shared by every folder (the folder is ignored there), so each launch also carries `pin`: `SSH_CONNECTION` makes agy 1.5.3 log
-    // "Using file-based token storage because SSH session detected" and keep the sign-in in the file (checked on Linux and on Windows; a sign-in first proves it, see structured-signin.ts). A Move starts
-    // a new conversation: agy keeps them in the same folder as the sign-in.
+    // AGEND-119 / #5669: several accounts on this host. agy takes the app-data folder as `--app_data_dir <path relative to ~/.gemini>` (a `..` path reaches AgEnD's own folders), and keeps the
+    // sign-in in `<folder>/antigravity-oauth-token`. Its keyring is shared by every folder (the folder is ignored there), so each launch also carries `pin`: `SSH_CONNECTION` makes agy 1.5.3+ log
+    // "Using file-based token storage because SSH session detected" and keep the sign-in in the file (checked on Linux and on Windows; a sign-in first proves it, see structured-signin.ts).
+    // #5669: each agent keeps its own `<instanceDir>/agy-home` and symlinks only `antigravity-oauth-token` to the chosen account's file, so a Move keeps the conversation (resumed via `--conversation <id>`).
     // Side effect to know: there is no agy-only switch for this (agy 1.5.3's strings on Linux and Windows hold no AGY_*/flag for the token store: AGY_ACCOUNT, AGY_ADC_AUTH, AGY_BROWSER_WS_URL, AGY_CLI_*, AGY_LLM_GATEWAY_*,
     // AGY_PROXY_STRICT_SSL … none of them), so `pin` is a variable that means "an SSH session" to every program the agent starts: an agent on a named account sees SSH_CONNECTION in its shell, tools and MCP servers.
-    namedAccounts: yes({ home: "launch-argument", ...NAMED, carry: "handover" }),
+    namedAccounts: yes({ home: "launch-argument", ...NAMED, carry: "keeps" }),
     // agy has no logout command (the TUI's `/logout` is interactive only): AgEnD removes the account's token file and then asks `agy models`, so a sign-out that did not take effect (a sign-in kept in the system
     // keyring) is reported as that. The default sign-in is `~/.gemini/antigravity-cli/antigravity-oauth-token`; a named account's is the same file in its own folder.
     signOut: yes({ remove: ["antigravity-oauth-token"] }),
     // `agy models` refreshes the access token (an hour) when it is past it, and the refresh token behind it outlives idle days (measured on Windows: 66 starts after the access token had lapsed, up to 4 days 20 hours
     // past it, none refused), so a scheduled run keeps the usage row current and tells a login that was revoked.
     keepAlive: yes(),
+    /** M-4553 (#5301): its own compactions are recorded in a transcript AgEnD reads (the soul.md reminder follows them). */
+    transcriptCompactions: toVerify("Antigravity's own compactions are not visible to AgEnD today (#5301)."),
     accountCard: yes({ rank: 3 }),
     // Pools the CLI names (Gemini; Claude & others; Gemini 4 Argon), each with its own 5h and weekly limit, or one number when only per-model data exists: an Accounts row shows every pool and every window.
     usage: yes({ providerId: "antigravity", name: "Antigravity", rank: 5, profileRows: true, hostRows: true, pools: "several", windows: ["session", "weekly", "unwindowed"] }),
+    idleSessionCheckpoint: byDesign("Antigravity checkpoints its session id on lifecycle transitions rather than idle polling."),
   },
   runtime: {
     provider: yes({

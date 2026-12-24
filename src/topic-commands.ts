@@ -1,3 +1,4 @@
+import { subTopicOf, SUB_TOPIC_IDLE_PAUSE_MS } from "./sub-topic.js";
 import { setNoticeMode } from "./notice-delivery.js";
 import { PaneContextCache } from "./pane-context-cache.js";
 import { sanitizeInstanceName } from "./instance-names.js";
@@ -16,7 +17,7 @@ const execAsync = promisify(exec);
 import type { FleetContext } from "./fleet-context.js";
 import type { ChannelAdapter, InboundMessage, SendOpts } from "./channel/types.js";
 import { ReplyTargetGoneError, StrictReplyRefusedError } from "./channel/message-edit-errors.js";
-import { DEFAULT_INSTANCE_CONFIG, newInstanceKiroUi, NEW_INSTANCE_CONNECTORS_ONLY } from "./config.js";
+import { DEFAULT_INSTANCE_CONFIG, newInstanceKiroUi, NEW_INSTANCE_CONNECTORS_ONLY, primaryChannel } from "./config.js";
 import { discordGeneralChannelId } from "./discord-general.js";
 import { formatCents } from "./cost-guard.js";
 import { truncateDisplay, MODEL_DISPLAY_WIDTH_MAX } from "./ls-rows.js";
@@ -30,6 +31,7 @@ import type { ChannelConfig } from "./types.js";
 import {
   clampContextPercent,
   parseContextPercent,
+  parseMuseContextPercent,
   parseTokenContextRatio,
   type TokenContextRatio,
 } from "./context-percent.js";
@@ -44,7 +46,7 @@ import { GENERAL_POINTING_REFUSALS, placeSuffix } from "./topic-link.js";
 /** Where `/dashboard` points a phone user, until the public link (#1367) gives them a menu option. */
 export const WEB_REMOTE_DOCS_URL = "https://github.com/songsid/AgEnD/blob/main/docs/web-dashboard.md#reaching-it-from-elsewhere";
 
-export { parseContextPercent, parseTokenContextRatio } from "./context-percent.js";
+export { parseContextPercent, parseMuseContextPercent, parseTokenContextRatio } from "./context-percent.js";
 export type { TokenContextRatio } from "./context-percent.js";
 
 /** Longest one setMyCommands call may take. */
@@ -55,6 +57,11 @@ type ExecutionFleetContext = FleetContext & {
   getInstanceExecutionState?(instanceName: string): "idle" | "working" | "stuck" | null;
   /** The running launch's own steer capability (CliBackend.supportsSteer, #1405); undefined when it has none to give. */
   instanceLaunchSupportsSteer?(instanceName: string): boolean | undefined;
+  /** The instance runs over ACP: it has no terminal, so what is typed into a pane is answered, not sent. */
+  instanceRunsAcp?(instanceName: string): boolean;
+  /** How an interruption from `meta`'s sender would go on an ACP instance (E's; undefined in PR C: a steer is queued). */
+  acpSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "idle" | "held" | "held_unverified" | undefined;
+  humanOriginIsAdmin?(origin: import("./human-delivery-receipts.js").HumanOrigin | undefined): boolean;
 };
 
 /** Sanitize a directory name into a valid instance name. Keeps Unicode letters (incl. CJK). */
@@ -333,6 +340,7 @@ export function clearCommandForBackend(backend: string): string | null {
     case "codex":
     case "kiro-cli":
     case "antigravity":
+    case "opencode2":
     case "opencode":
     case "muse":
     case "mock":
@@ -416,6 +424,20 @@ export function readStatuslineModel(dataDir: string, instanceName: string): stri
 function readStatuslineModelSync(dataDir: string, instanceName: string): string | null {
   return statuslineModel(readStatuslineJson(dataDir, instanceName));
 }
+/**
+ * M-4466: the reasoning effort a parsed Claude Code statusline reports in use (`effort.level`, e.g. "high"), or null.
+ * Claude Code writes it whether or not an effort was set, so with none set it is the level the CLI chose itself.
+ */
+export function statuslineEffort(data: unknown): string | null {
+  try {
+    const level = (data as { effort?: { level?: unknown } } | null | undefined)?.effort?.level;
+    if (typeof level !== "string") return null;
+    const word = level.trim().toLowerCase();
+    return /^[a-z][a-z0-9-]{0,15}$/.test(word) ? word : null;
+  } catch {
+    return null;
+  }
+}
 /** The model a parsed statusline reports (readStatuslineModel's rule). */
 export function statuslineModel(data: unknown): string | null {
   try {
@@ -444,6 +466,7 @@ export function scrapePaneContext(
       timeout: 2000,
       stdio: ["pipe", "pipe", "pipe"],
     }));
+    if (backend === "muse") return { context: parseMuseContextPercent(pane), tokenRatio: null };
     const tokenRatio = backend === "grok" ? parseTokenContextRatio(pane) : null;
     const context = tokenRatio?.percentage ?? parseContextPercent(pane);
     return { context, tokenRatio };
@@ -470,8 +493,11 @@ export function resolveInstanceContext(
   dataDir: string,
   instanceName: string,
   backend: string,
-  opts?: { bypassCache?: boolean; source?: import("./pane-context-cache.js").PaneContextSource | null; statusline?: unknown },
+  opts?: { bypassCache?: boolean; source?: import("./pane-context-cache.js").PaneContextSource | null; statusline?: unknown;
+    /** What the instance itself reports (an ACP agent has no screen to read): used as it is, before anything else is tried. */
+    reported?: { context: number; tokenRatio: TokenContextRatio | null } | null },
 ): { context: number | null; tokenRatio: TokenContextRatio | null } {
+  if (opts?.reported) return opts.reported;
   if (backend === "claude-code") {
     // #1956: a caller that already read the statusline passes it (`statusline` present, even undefined: no file).
     const fromFile = opts && "statusline" in opts ? statuslineContextPct(opts.statusline) : readStatuslineContextPct(dataDir, instanceName);
@@ -1025,10 +1051,17 @@ export class TopicCommands {
     // `/raw <text>` is pasted into the CLI as typed, with no [user:] envelope (daemon.ts): it is CLI input, so only
     // the owning bot's fleet admin may send it (#754 audit). An admin's falls through to delivery unchanged.
     if (command === "raw") {
-      if (this.ctx.isFleetAdmin(msg.userId, msg.adapterId)) return false;
       const adapter = this.getReplyAdapter(msg);
-      if (adapter) await adapter.sendText(msg.chatId, t("permission.denied"), { threadId: msg.threadId });
-      return true;
+      if (!this.ctx.isFleetAdmin(msg.userId, msg.adapterId)) {
+        if (adapter) await adapter.sendText(msg.chatId, t("permission.denied"), { threadId: msg.threadId });
+        return true;
+      }
+      // An ACP agent has no terminal to type into: `/raw` would reach it as a question.
+      if (this.runsAcp(instanceName)) {
+        if (adapter) await adapter.sendText(msg.chatId, t("acp.unsupported_command", "/raw", instanceName), { threadId: msg.threadId });
+        return true;
+      }
+      return false;
     }
 
     if (command !== "ctx") return false;
@@ -1054,6 +1087,8 @@ export class TopicCommands {
     }
   }
 
+  private runsAcp(instanceName: string): boolean { return this.ctx.instanceRunsAcp?.(instanceName) === true; }
+
   /** Resolve the effective backend name for fleet or classic instances. */
   private effectiveBackend(instanceName: string): string {
     const classicBackend = this.ctx.classicChannels?.getChannelIdByInstance(instanceName)
@@ -1074,7 +1109,7 @@ export class TopicCommands {
       this.ctx.dataDir,
       instanceName,
       backend,
-      { bypassCache: true, source: this.ctx.getPaneContextSource?.(instanceName) },
+      { bypassCache: true, source: this.ctx.getPaneContextSource?.(instanceName), reported: this.ctx.reportedContext?.(instanceName) },
     );
     const contextLine = context == null ? null : formatContextUsageLine(context, tokenRatio);
     // Effective model (resolves per-instance → fleet default → classic channel →
@@ -1140,10 +1175,8 @@ export class TopicCommands {
       // Classic instance: channel → classicBot defaults → fleet defaults
       minutes = this.ctx.classicChannels.getAutoPauseAfterByInstance?.(instanceName, fleetDefault) ?? fleetDefault ?? 0;
     } else {
-      // Fleet-topic instance: instance override → fleet defaults → 0
-      minutes = this.ctx.fleetConfig?.instances[instanceName]?.auto_pause_after
-        ?? fleetDefault
-        ?? 0;
+      const config = this.ctx.fleetConfig?.instances[instanceName];
+      minutes = subTopicOf(config) ? SUB_TOPIC_IDLE_PAUSE_MS / 60_000 : config?.auto_pause_after ?? fleetDefault ?? 0;
     }
     if (!minutes) return `\n${t("ctx.auto_pause_disabled")}`;
     return `\n${t("ctx.auto_pause", `${minutes}m`)}`;
@@ -1160,6 +1193,7 @@ export class TopicCommands {
    * the command reached the pane (`raw_paste_written`). A write the IPC refuses is not sent.
    */
   compactInstance(instanceName: string, instructions?: string, notify?: () => string | null): { sent: boolean; text: string } {
+    if (this.runsAcp(instanceName)) return { sent: false, text: t("acp.unsupported_command", "/compact", instanceName) };
     const ipc = this.ctx.instanceIpcClients.get(instanceName);
     if (ipc?.connected) {
       const classicBackend = this.ctx.classicChannels?.getChannelIdByInstance(instanceName)
@@ -1176,8 +1210,12 @@ export class TopicCommands {
         // Refuse rather than cut: a truncated instruction is a different instruction.
         return { sent: false, text: t("compact.instructions_too_long", String(COMPACT_INSTRUCTIONS_MAX)) };
       }
-      const id = notify?.() ?? null;
-      const paste = (content: string) => ipc.send({ type: "raw_paste", content, context_reset: "compact", ...(id ? { notify_written: id } : {}) }) !== false;
+      const id = notify?.() ?? this.ctx.compactFollowId?.(instanceName, backend) ?? null;   // M-4553: a report for any caller
+      const paste = (content: string) => {
+        const sent = ipc.send({ type: "raw_paste", content, context_reset: "compact", ...(id ? { notify_written: id } : {}) }) !== false;
+        if (sent) this.ctx.onCompactSent?.(instanceName, backend, id);   // M-4553: followed up once its write is reported
+        return sent;
+      };
       if (!custom) {
         if (!paste(base)) return { sent: false, text: t("compact.not_connected") };
         return { sent: true, text: t("compact.sent", base) };
@@ -1196,6 +1234,7 @@ export class TopicCommands {
 
   /** Whether the instance backend exposes a verified full-reset command. */
   supportsClear(instanceName: string): boolean {
+    if (this.runsAcp(instanceName)) return false;
     return clearCommandForBackend(this.effectiveBackend(instanceName)) !== null;
   }
 
@@ -1219,8 +1258,11 @@ export class TopicCommands {
     msg: Pick<InboundMessage, "chatId" | "messageId" | "username" | "userId" | "threadId" | "adapterId" | "source" | "humanOrigin" | "humanOriginalBody"> & { webGuest?: boolean },
   ): string {
     const backend = this.effectiveBackend(instanceName);
+    // ACP defines no mid-turn input, and an ACP agent's turn is never cut short for another message: `/steer` is handed over like any
+    // message, the runner queues it behind the running turn, and the reply says so.
+    const acp = this.runsAcp(instanceName);
     const launchSupportsSteer = this.ctx.instanceLaunchSupportsSteer?.(instanceName);
-    if (!instanceSupportsSteer(backend, launchSupportsSteer)) {
+    if (!acp && !instanceSupportsSteer(backend, launchSupportsSteer)) {
       // A backend that answers per launch (kiro, #1405) can steer, just not as this instance runs now.
       return launchSupportsSteer === false ? t("steer.unsupported_launch", backend) : t("steer.unsupported", backend);
     }
@@ -1241,10 +1283,15 @@ export class TopicCommands {
         ...(msg.webGuest ? { web_guest: "1" } : {}),     // #2855: "[user:… via web (guest), id:…]", as /ui/send
       },
     };
+    // Decided before the message is handed over (the runner's queue changes once it is): an ACP agent's running turn is cut short only for the
+    // sender who started it or a fleet admin; anyone else's /steer waits in the queue and the reply says it could not interject.
+    const mode = acp ? this.ctx.acpSteerMode?.(instanceName, payload.meta as Record<string, string>, this.ctx.humanOriginIsAdmin?.(msg.humanOrigin) === true)
+      ?? (["working", "stuck"].includes(this.ctx.getInstanceExecutionState?.(instanceName) ?? "") ? "held" : "idle") : undefined;
     const sent = this.ctx.sendHumanControl
       ? this.ctx.sendHumanControl(instanceName, payload, msg.humanOrigin, msg.humanOriginalBody ?? content)
       : ipc.send(payload) !== false;
     if (!sent) return t("steer.not_connected");
+    if (acp) return t(["working", "stuck"].includes(this.ctx.getInstanceExecutionState?.(instanceName) ?? "") ? "steer.queued_acp" : "steer.idle_acp", instanceName);
     return t("steer.sent", instanceName);
   }
 
@@ -1287,6 +1334,7 @@ export class TopicCommands {
 
   /** sendClear, saying whether the command was handed to the daemon (board 003648ac: the web chat's card then leaves). */
   clearInstance(instanceName: string): { sent: boolean; text: string } {
+    if (this.runsAcp(instanceName)) return { sent: false, text: t("acp.unsupported_command", "/clear", instanceName) };
     const backend = this.effectiveBackend(instanceName);
     const cmd = clearCommandForBackend(backend);
     if (!cmd) return { sent: false, text: t("clear.unsupported") };
@@ -1306,6 +1354,7 @@ export class TopicCommands {
 
   /** Send a backend-appropriate session-save command to a fleet-topic instance. */
   async sendSave(instanceName: string, filename: string): Promise<string> {
+    if (this.runsAcp(instanceName)) return t("acp.unsupported_command", "/save", instanceName);
     const classicBackend = this.ctx.classicChannels?.getChannelIdByInstance(instanceName)
       ? this.ctx.classicChannels.getBackendByInstance(instanceName, this.ctx.fleetConfig?.defaults?.backend)
       : undefined;
@@ -1345,7 +1394,7 @@ export class TopicCommands {
       return;
     }
 
-    const sent = await adapter.sendText(chatId, t("restart.full_preparing"), { threadId });
+    const sent = await adapter.sendText(chatId, t("restart.full_preparing"), { threadId, editable: true });
     if (!this.ctx.requestFullRestart) {
       await adapter.editMessage(sent.chatId, sent.messageId, t("restart.full_launch_failed"), sent.threadId)
         .catch(() => { /* production FleetManager always supplies the reload bridge */ });
@@ -1537,7 +1586,7 @@ export class TopicCommands {
       // Without this, kiro/grok/codex always showed "-" in the Ctx column.
       const { context } = backend === "-"
         ? { context: null as number | null }
-        : resolveInstanceContext(this.ctx.dataDir, name, backend, { source: this.ctx.getPaneContextSource?.(name) });
+        : resolveInstanceContext(this.ctx.dataDir, name, backend, { source: this.ctx.getPaneContextSource?.(name), reported: this.ctx.reportedContext?.(name) });
       const contextStr = context == null ? "-" : `${Math.round(context)}%`;
 
       // Merged State (#1052): lifecycle + execution state in one column. The
@@ -1780,7 +1829,7 @@ export class TopicCommands {
       await adapter.sendText(chatId, t("update.failure.busy"), { threadId });
       return;
     }
-    const sent = await adapter.sendText(chatId, t("update.progress.preparing", 0), { threadId });
+    const sent = await adapter.sendText(chatId, t("update.progress.preparing", 0), { threadId, editable: true });
     await this.ctx.refreshUpdateOffer?.({ forRun: true });   // M-3964: the run's label is what it installs; M-4041: no card under it
     const allowed = () => this.ctx.hasFleetAdmins(msg.adapterId) && this.ctx.isFleetAdmin(msg.userId, msg.adapterId) && !this.ctx.isFleetStopping();
     const place = { adapter, chatId, ...(threadId ? { threadId } : {}), messageId: sent.messageId };
@@ -1916,15 +1965,26 @@ export class TopicCommands {
     return instanceName;
   }
 
-  /** Create Telegram topics for instances that don't have topic_id */
   async autoCreateTopics(): Promise<void> {
-    if (!this.ctx.fleetConfig?.channel?.group_id) return;
-    const botToken = process.env[this.ctx.fleetConfig.channel.bot_token_env];
-    if (!botToken) return;
+    const pending = await this.createMissingTopics();
+    if (!pending.size) return;
+    for (const [name, id] of pending) this.ctx.fleetConfig!.instances[name].topic_id = id;
+    this.ctx.saveFleetConfig();
+  }
 
-    let configChanged = false;
+  /** Resolve missing bindings without mutating live config. Reload checks the batch after the last platform call. */
+  async createMissingTopics(only?: ReadonlySet<string>): Promise<Map<string, number | string>> {
+    const pending = new Map<string, number | string>();
+    const primary = primaryChannel(this.ctx.fleetConfig);
+    if (!this.ctx.fleetConfig || !primary?.group_id) return pending;
+    const botToken = process.env[primary.bot_token_env];
+    if (!botToken) return pending;
+
     const channels = this.ctx.fleetConfig?.channels ?? (this.ctx.fleetConfig?.channel ? [this.ctx.fleetConfig.channel] : []);
     for (const [name, config] of Object.entries(this.ctx.fleetConfig.instances)) {
+      if (only && !only.has(name)) continue;
+      // A child may have a Discord thread, never a standalone channel (even after restart).
+      if (config.sub_topic) continue;
       // Native headless runtimes currently publish through shared web chat, not an external channel binding.
       if (config.runtime === "windows") continue;
       if (config.topic_id != null) continue;
@@ -1950,12 +2010,11 @@ export class TopicCommands {
             this.ctx.logger.warn({ name }, "Discord general has no valid general_channel_id — skipping topic bind (set channel.options.general_channel_id)");
             continue;
           }
-          config.topic_id = gcid;
+          pending.set(name, gcid);
         } else {
-          config.topic_id = 1;
+          pending.set(name, 1);
         }
-        configChanged = true;
-        this.ctx.logger.info({ name, topicId: config.topic_id, platformType: owner.type }, "Bound to General topic");
+        this.ctx.logger.info({ name, topicId: pending.get(name), platformType: owner.type }, "Resolved General topic");
         continue;
       }
 
@@ -1969,17 +2028,14 @@ export class TopicCommands {
       try {
         const topicName = basename(config.working_directory);
         const threadId = await this.ctx.createForumTopic(topicName);
-        config.topic_id = threadId;
-        configChanged = true;
-        this.ctx.logger.info({ name, topicId: config.topic_id, topicName }, "Auto-created Telegram topic");
+        pending.set(name, threadId);
+        this.ctx.logger.info({ name, topicId: threadId, topicName }, "Auto-created topic");
       } catch (err) {
         this.ctx.logger.warn({ name, err }, "Failed to auto-create topic");
       }
     }
 
-    if (configChanged) {
-      this.ctx.saveFleetConfig();
-    }
+    return pending;
   }
 
   /**

@@ -77,15 +77,19 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
       if (realAudit) return realAudit.append(tx, record);
       sql(tx).prepare("INSERT INTO audit_rows VALUES(?)").run(JSON.stringify(record));
       audits.push(record);
+      if (record.contentRef && contents.has(record.contentRef)) bound.add(record.contentRef);
     },
     async read() { return []; },
     async readContent(): Promise<never> { throw new Error("not in this rig"); },
   };
   const contents = new Map<string, { question?: string; answer?: string }>();
+  // M-4809: as the real store, a post's text is readable only once an audit record (contentRef) or bindMessage binds
+  // it. Unbound text reads as nothing, so a path that forgets to bind fails here too, not only on a real Hub.
+  const bound = new Set<string>();
   const content = {
     put(tx: HubTx, payload: { question?: string; answer?: string }) { if (realAudit) return realAudit.content.put(tx, payload); sql(tx); const ref = randomBytes(16).toString("hex"); contents.set(ref, { ...payload }); return ref; },
-    get(ref: string) { if (realAudit) return realAudit.content.get(ref); const v = contents.get(ref); return v ? { ...v } : undefined; },
-    bindMessage(tx: HubTx, ref: string, messageId: string) { realAudit?.content.bindMessage(tx,ref,messageId); },
+    get(ref: string) { if (realAudit) return realAudit.content.get(ref); const v = bound.has(ref) ? contents.get(ref) : undefined; return v ? { ...v } : undefined; },
+    bindMessage(tx: HubTx, ref: string, messageId: string) { if (realAudit) return realAudit.content.bindMessage(tx,ref,messageId); if (contents.has(ref)) bound.add(ref); },
     ...(realAudit ? { removeMessage: realAudit.content.removeMessage.bind(realAudit.content), removeContent: realAudit.content.removeContent.bind(realAudit.content), redactRoomContext: realAudit.content.redactRoomContext.bind(realAudit.content) } : {}),
   };
   let floor = 0;
@@ -98,8 +102,9 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
   let directoryCalls = 0;
   const directory: HubDirectory = opts.directory ?? {
     realm: "corp",
-    async signIn(login, password) {
+    async signIn(login, password, beforePasswordBind) {
       const p = [...people.values()].find((x) => x.login.toLowerCase() === login.toLowerCase());
+      if (p && beforePasswordBind && !beforePasswordBind(p.key)) return { ok: false, reason: "backpressure" };
       if (!p || p.password !== password) return { ok: false, reason: "invalid-credentials" };
       if (!p.eligible) return { ok: false, reason: "not-eligible" };
       return { ok: true, person: { key: p.key, login: p.login, dn: "private", displayName: p.name, groups: [] } };
@@ -128,7 +133,7 @@ export async function s3bRig(opts: { directory?: HubDirectory; now?: () => numbe
   const config = Object.freeze({ hubId, name: "Team Hub", memberOrigin: "https://127.0.0.1:9", webOrigin, administrator: admin });
   const httpDeps: Parameters<typeof createHubHttp>[0] = { versionRegistry: opts.versionRegistry, uow, audit, directory, pairing, store, config, issuer, content, ...(attachments ? { attachments } : {}), ...(opts.preview ? { preview: opts.preview } : {}), ...(opts.groupHttp ? { groupHttp: opts.groupHttp } : {}), ...(opts.hubSettings ? { hubSettings: opts.hubSettings } : {}), ...(opts.selfUpdate ? { selfUpdate: opts.selfUpdate } : {}), ...(opts.management ? { management: opts.management } : {}), ...(opts.roleAdmin ? { roleAdmin: opts.roleAdmin } : {}), ...(opts.roomOffice ? { roomOffice: true } : {}), ...(opts.peopleIndex ? { peopleIndex: opts.peopleIndex } : {}),
     transport: () => (transportOn && enabled ? transport : null), refreshAuthorization: () => {},
-    current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), now: opts.now, ...(opts.log ? { log: opts.log } : {}) };
+    current: () => ({ serverEnabled: () => enabled, memberEnabled: () => false, epoch: () => 0 }), now: opts.now, signInClock: opts.now, ...(opts.log ? { log: opts.log } : {}) };
   let http = createHubHttp(httpDeps, sql);
 
   const server: Server = createServer((req, res) => { if (!http.handle(req, res)) { res.writeHead(404); res.end("fleet-404"); } });

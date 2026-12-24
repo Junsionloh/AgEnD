@@ -28,7 +28,7 @@ A missed run is run once, never twice (#1995):
 - Each row shows the schedule in words ("Weekdays 18:00", "Every 15 minutes", "Once · 2026-10-13 14:00 (UTC+8)") and the next run in the fleet's timezone. The raw cron expression moves to the tooltip. Disabled schedules are visually marked.
 - **Edit** opens the schedule form filled in, with a **Repeat / Once** toggle. Saving goes through the same validation as the `update_schedule` tool.
 - **New schedule** can create one-time schedules as well as recurring ones.
-- A temporary public link can view schedules but cannot create, edit, or delete them.
+- Over a public link, an admin session creates, edits and deletes schedules as on the dashboard reached directly (M-3278); a read-only session only views them.
 
 ## Crash recovery
 
@@ -250,7 +250,7 @@ Instances collaborate through the tools their profiles allow. Ordinary workers c
 - `send_to_instance` — send a message to another fleet instance; supports structured metadata (`request_kind`, `requires_reply`, `correlation_id`, `task_summary`)
 - `start_instance` — wake a stopped instance so you can message it
 - `create_instance` — create a new instance with a topic (directory optional; auto-created at `~/.agend/workspaces/<name>` if omitted); supports `branch` for git worktree isolation
-- `delete_instance` — remove an instance and, by default, its own topic (`delete_topic: false` keeps it; on Discord the topic is a channel, so its history goes too; the General topic is never deleted; the result says whether the platform deleted the topic, and if not, why)
+- `delete_instance` — remove an instance and, by default, its own topic (`delete_topic: false` keeps it; on Discord the topic is a channel, so its history goes too; the General topic is never deleted; the result says whether the platform deleted the topic, and if not, why). Only the instance itself, General, or the agent that created it may delete it. If its own git worktree has uncommitted changes, the delete is refused until the work is committed or the call passes `discard_changes: true`, and the dashboard's Delete dialogs show how many first. AgEnD's own files in the worktree don't count, and the branch and its commits always stay. Files git ignores, such as `node_modules`, don't count and are removed with the worktree.
 - `replace_instance` — replace an instance with a fresh one (handover + delete + create)
 - `describe_instance` — get detailed info about a specific instance (description, model, last activity)
 - `set_display_name` — set the name shown in messages, activity logs and other agents' views
@@ -276,7 +276,7 @@ If you `send_to_instance` a stopped instance, the error tells you to use `start_
 
 ### Delivery tracking (`delivery_status`)
 
-A cross-instance send returns as soon as the fleet has accepted it (`{ sent, queued }`, with an `operation_id` / `delivery_id`); the fleet owns delivery from there, through a durable outbox. `delivery_status` reads where a delivery got to, by exactly one of `delivery_id`, `operation_id`, `correlation_id` or `message_id` (paged with `limit` up to 100 and `cursor`). A row moves through `queued`, `delivering`, `submission_started`, `reconciliation_pending`, `retry_wait` to `delivered`, `failed`, `uncertain` or `cancelled`. `uncertain` means it may already have arrived: check it with `delivery_status`, then confirm (or resend only if it shows `failed`).
+A cross-instance send returns as soon as the fleet has accepted it (`{ sent, queued }`, with an `operation_id` / `delivery_id`); the fleet owns delivery from there, through a durable outbox. `delivery_status` reads where a delivery got to, by exactly one of `delivery_id`, `operation_id`, `correlation_id` or `message_id` (paged with `limit` up to 100 and `cursor`). A row moves through `queued`, `delivering`, `submission_started`, `reconciliation_pending`, `retry_wait` to `delivered`, `failed`, `uncertain` or `cancelled`. `uncertain` means it may already have arrived: check it with `delivery_status`, then confirm (or resend only if it shows `failed`). A follow-up on one thread (the same `correlation_id`) to the same target queues behind a message still waiting instead of replacing it. Only a silent schedule's newer run still replaces its older run that never started.
 
 Each row also says how it was routed and what became of it after it reached the CLI (#1201):
 - `delivery_mode` is `steer` (into the live turn) or `idle_queue` (as the next message), as `send_to_instance` reported it.
@@ -405,7 +405,7 @@ The Tasks tab is the board itself (design: [task-board](design/task-board.md), p
 - **Versions.** Each card has a version. An edit started before an instance's newer write is refused; the newer card is shown with your edit still open, and saving again overwrites it.
 - **Without dragging.** A card's title is a button: Enter opens it, Alt+← / Alt+→ moves it to the column before or after, Alt+↑ / Alt+↓ within its column. Every tile and list row also has a **⋯** button that opens the card's menu, with **Move to** — for a phone or a touch screen, where there is no right click and dragging does not work. On a phone the board shows **one status at a time**: a switch of the five statuses, each with its count. On the card's page, the **Status** chip and the **Position** row (up, down) do the same.
 - **A card's menu, and the next card.** Right-click a card — a tile, a list row, a row waiting for you — or press the menu key (Shift+F10) on it, or use its **⋯** button, for its menu: **Open**; **Confirm** and **Send back**, or **Answer**, when it waits for you; **Move to** another status (as a drop allows); its **Assignee** and **Priority**; **Copy link** and **Copy card number**; **Cancel this card…**. Each asks what the card's page asks (why it is blocked, what to change). Shift+right-click, or a right click over selected text, keeps the browser's own menu. On an open card, the arrows beside its number (or **K** / **J**) step to the previous / next card as the page showed them — the board's columns, or the cards waiting for you on Home; a sub task opened from its main task steps through its siblings. Esc, outside a text box, goes back.
-- **The public link** shows the board read-only, without the cards of instances set to `cross_instance_visibility: hidden`. Their card numbers are left out too: they do not appear in another card's dependencies, change history or cancel cascades (a card that waits for a hidden one says "a card that is not public", never its number). Changes are made on the dashboard itself.
+- **Over the public link**, an admin session sees the whole board and changes it as itself (M-3278). A read-only session there only reads it, without the cards of instances set to `cross_instance_visibility: hidden`. Their card numbers are left out too: they do not appear in another card's dependencies, change history or cancel cascades (a card that waits for a hidden one says "a card that is not public", never its number).
 - **The checklist count before you confirm.** A main task goes to you by itself when its last sub task is done (often a reviewer's), sometimes before its owner ticked its definition of done. While items are unticked, its tile, the waiting row and the card show the count (**1 of 3 checklist items ticked**), its owner is reminded, and **Confirm** asks first: send it back, or confirm anyway with a note.
 - **Who works on it now.** A main task's tile shows the sub task in progress and who is on it (else a blocked one, else the next one that can start) — a review step is the reviewer's, not the owner's; the owner is in its tooltip (the card's page does not repeat it: its sub task list says it). A card's **Dispatched by** row shows who handed it out; change it there.
 - **What the agent is doing.** A card in progress whose assignee is working says **Running** — on its tile and its list row, and on a main task for a sub task of its own (**Needs you** and **Looks stuck** have their own words; an idle assignee says nothing on the board). A card's page has an **Agent activity** block, after its spec and with the card's state and result in it: one line ("Not started: dev-b will update this once it takes the card") while nothing is written and the agent is not working, and open — who has it, their state, and **Open conversation**, which goes to that instance's chat — once there is a state or result or the agent is working. For an admin, with that agent's `tool_progress` on, the block also shows what it is doing now: the chat's live activity block, with the steps since the card was put in progress. The match is an inference — the card is in progress and its assignee is working — and exact while the assignee has one card in progress (the default, `board_cards_at_once: 1`); with several, each of them says **Busy · N cards** and none says Running, because nothing says which one the agent is on. The timeline marks what an agent did — claimed, moved, logged, commented — with an **Agent** tag. Nothing is stored; an instance you cannot see, a card nobody has, or a feed that is off shows less, never an error.
@@ -427,11 +427,12 @@ Active decisions are injected into each instance's instructions at spawn. A flee
 
 ## General Topic instance
 
-A regular instance bound to the Telegram General Topic. Auto-created on fleet startup, it serves as a natural language entry point for tasks that don't belong to a specific project. Its behavior is defined entirely by its project's `CLAUDE.md`:
+A regular instance bound to the Telegram General Topic. Auto-created on fleet startup, it serves as a natural language entry point for tasks that don't belong to a specific project. Its behavior comes from the instruction file of its backend (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex; see [Backend-aware General instructions](#backend-aware-general-instructions)):
 
 - Simple tasks (web search, translation, general questions) — handles directly
 - Project-specific tasks — uses `list_instances()` to find the right agent, `start_instance()` if needed, then `send_to_instance()` to delegate
 - New project requests — uses `create_instance()` to set up a new agent
+- **First-run two-agent trial** — on a new install, General may once offer to run the same small task on two agents side by side, then keep one. It proposes two agents from your signed-in CLIs or models (saying first that both use your quota), creates both, reports a side-by-side summary, and deletes the one you don't keep only after you confirm. Saying no drops the offer for good; asking for it later still works.
 
 AgEnD keeps the coordinator role text in a managed block at the top of that file (between the `agend:general-role` markers) and the core rules in another (`agend:core-rules`), and refreshes both every time General starts, so wording updates reach an existing General. Add your own instructions outside the blocks; a file where you rewrote the coordinator text yourself is left as you wrote it.
 
@@ -448,7 +449,7 @@ You can connect a local Claude Code session to the daemon's channel tools (reply
       "command": "node",
       "args": ["path/to/dist/channel/mcp-server.js"],
       "env": {
-        "AGEND_SOCKET_PATH": "~/.agend/instances/<name>/channel.sock"
+        "AGEND_SOCKET_PATH": "/home/you/.agend/instances/<name>/channel.sock"
       }
     }
   }
@@ -474,18 +475,18 @@ fleet rather than by what the model was shown. Three profiles matter:
 
 | profile | how you get it | what it is |
 |---|---|---|
-| `worker` | **the default** | Talk to people and to peers, read the fleet, do the work. `reply`, `send_to_instance`, `broadcast`, `report_result`, `request_information`, `delegate_task`, `delivery_status`, `task`, `post_decision`, `checkout_repo` / `release_repo`, and every read-only query — including `list_schedules` and `list_deployments`, so it can see what exists without being able to change it. Since 2.1.6 it may also create and change schedules that target itself (#896), and it can list, preview and set its own persona emoji and list and preview stickers. 39 tools. |
+| `worker` | **the default** | Talk to people and to peers, read the fleet, do the work. `reply`, `send_to_instance`, `broadcast`, `report_result`, `request_information`, `delegate_task`, `delivery_status`, `task`, `post_decision`, `checkout_repo` / `release_repo`, and every read-only query — including `list_schedules` and `list_deployments`, so it can see what exists without being able to change it. Since 2.1.6 it may also create and change schedules that target itself (#896), and it can list, preview and set its own persona emoji and list and preview stickers. |
 | `coordinator` | `tool_set: coordinator` | Everything a worker has, plus the verbs that run the fleet: create/delete/replace/start/stop/restart/wake instances, deploy and tear down templates, team CRUD, creating and changing schedules, `update_instance_config`, `update_fleet_defaults`, `update_decision`. |
 | `full` | `tool_set: full` | Every tool AgEnD has. |
 
-**`coordinator` and `full` are the same 55 tools today** — the difference is what
-they mean, not what they contain. `coordinator` says "this agent runs the fleet",
+**`full` adds only two tools to `coordinator` today**, `propose_contact_change` and
+`contact_state` — the real difference is what they mean. `coordinator` says "this agent runs the fleet",
 and will be narrowed if a verb turns out not to belong there; `full` says "give
 this one everything regardless", and is the name the old default had. If you want
 an agent to coordinate, write `coordinator` — reaching for `full` to get *more*
-gets you nothing extra and opts you out of every future refinement.
+gets you almost nothing extra and opts you out of every future refinement.
 
-`standard` (59 tools) and `minimal` (10) still exist. Both gained `report_result` in 2.4.2, so a shared agent on either can answer Hub questions. `minimal` gained `list_emojis` and `preview_emojis` in 2.1.9, and `list_stickers` and `preview_stickers` in 2.1.12.
+`standard` and `minimal` still exist; each has fewer tools than `worker`. Both gained `report_result` in 2.4.2, so a shared agent on either can answer Hub questions. `minimal` gained `list_emojis` and `preview_emojis` in 2.1.9, and `list_stickers` and `preview_stickers` in 2.1.12.
 **`general` is an identity, not a profile you can pick**: it is assigned to
 instances with `general_topic: true`, and writing it by hand fails validation —
 two ways of being a General would eventually disagree. Because General is
@@ -494,10 +495,10 @@ AgEnD's administrator, the `general` profile includes every orchestration tool
 waking and restarting instances; deploying and tearing down templates; team
 CRUD; `update_instance_config` and `update_fleet_defaults`;
 `migrate_kiro_instance` and `reconcile_kiro_instance`; `update_decision`; and
-`get_web_settings` / `set_web_settings`), while leaving repository leases and
-raw host-config/log inspection (`checkout_repo`, `release_repo`,
-`get_fleet_config`, `get_instance_logs`, `list_deployments`, `validate_config`)
-out of its default tool list.
+`get_web_settings` / `set_web_settings`), and the read-only
+host-config and log tools (`get_fleet_config`, `get_instance_logs`,
+`list_deployments`, `validate_config`), while leaving repository leases
+(`checkout_repo`, `release_repo`) out of its default tool list.
 
 `delegate_task` is deliberately a worker tool. It creates nothing, destroys
 nothing, and needs a target that already exists, so an ordinary agent can hand
@@ -536,13 +537,17 @@ stays exactly as you wrote it.
 
 ## Permission system
 
-Uses Claude Code's native permission relay — permission requests are forwarded to Telegram as inline buttons (Allow/Deny). When Claude requests a sensitive tool use, the daemon surfaces it to you in Telegram and waits for your response before proceeding.
+By default AgEnD starts each CLI with its permission prompts bypassed, so an agent uses its tools without asking you first. See [Permission bypass](SECURITY.md#permission-bypass-skippermissions).
 
-Permission prompts show a countdown timer that updates every 30 seconds. An "Always Allow" button lets you approve all future uses of a specific tool for the current session. Decisions are shown inline after you respond ("✅ Approved" / "❌ Denied").
+With `skipPermissions: false`, AgEnD leaves out the launch flags that bypass the prompts, so the CLI can ask in its own dialog. When AgEnD holds a dialog for a person, it posts it in the agent's chat and on the dashboard, with the CLI's own choices as buttons, and only a fleet admin can answer.
+
+OpenCode 1's permission prompt has no buttons: open the agent's **View** to answer it.
+
+A ClassicBot room's dialog appears only on the dashboard.
 
 ## Voice transcription
 
-Telegram voice messages are transcribed via Groq Whisper API and sent to Claude as text. Works in both topic mode and DM mode. Requires `GROQ_API_KEY` in `.env`.
+Telegram voice messages are transcribed via Groq Whisper API and sent to Claude as text. Requires `GROQ_API_KEY` in `.env`.
 
 ## Dynamic instance management
 
@@ -588,7 +593,7 @@ Besides `/status`, these work from chat (on Discord as slash commands; on Telegr
 - **`/doctor`** (fleet admin) — health diagnostics in six sections: Prerequisites, Service, Fleet, Channel gateways, MCP IPC and Resources, each check `ok`, `warn` or `error`.
 - **`/sysinfo`** (anyone) — fleet uptime and memory, instance counts, system memory, and each backend CLI's version.
 - **`/model`** (channel admin) — switch the instance's model from a menu (on Telegram also `/model <name>`). From 2.2.5 the menu is the catalog of the account the instance runs on (a Claude Code [credential profile](#credential-profiles-and-a-second-subscription) has its own), and the model it runs is always a choice: one its CLI does not list comes first, marked "current — not in this CLI's list". See [Backend availability and model lists](#backend-availability-and-model-lists-225).
-- **`/backend`** (channel admin, as `/model`) — move the instance to another CLI backend: pick the backend, then its model (`/model`'s list, or the default), then its effort (`/effort`'s levels, skipped for a backend without one), then confirm. The instance restarts **once**, at the end, in a **fresh session**: a conversation does not carry across backends. `/backend <backend> [model] [effort]` goes straight to the confirmation. From 2.2.5 every backend is listed with what this host says about it ([backend availability](#backend-availability-and-model-lists-225)): one that is not installed, not signed in or too old is shown disabled with the reason, and is refused with it when typed; one not checked yet stays selectable; the current backend is never disabled. A Discord select menu cannot disable an option, so there the reason is in the label and choosing it says why. Fleet instances only; a ClassicBot agent's backend is set in `classicBot.yaml` or Settings.
+- **`/backend`** (channel admin, as `/model`) — move the instance to another CLI backend: pick the backend, then its model (`/model`'s list, or the default), then its effort (`/effort`'s levels, skipped for a backend without one), then confirm. The instance restarts **once**, at the end, in a **fresh session**: a conversation does not carry across backends. `/backend <backend> [model] [effort]` goes straight to the confirmation. From 2.2.5 every backend is listed with what this host says about it ([backend availability](#backend-availability-and-model-lists-225)): one that is not installed, not signed in or too old is shown disabled with the reason, and is refused with it when typed; one not checked yet stays selectable; the current backend is never disabled. A Discord select menu cannot disable an option, so there the reason is in the label and choosing it says why. It works in a ClassicBot room too, for an admin of that room.
 - **`/effort`** (channel admin) — set the reasoning effort (`low` / `medium` / `high` / `xhigh` / `max`, clamped to what the backend accepts). Claude Code, Grok, Antigravity and Muse change it at runtime; Kiro CLI and Codex restart the instance to apply it; OpenCode has no effort setting. Agents read it with `get_effort`.
 
 ## Daily summary
@@ -642,7 +647,7 @@ The daemon notifies you in Telegram when a failover occurs and switches back to 
 
 ## Graceful restart
 
-`/restart` in the chat (without `full`) restarts the instances inside the running fleet process: it waits for all instances to go idle (no transcript activity for 10s), then restarts them one by one. A 5-minute timeout prevents hanging on stuck instances. The CLI's whole-fleet restart is `agend restart`, which goes through the service manager (#2356); `agend fleet restart` only runs `agend restart` now and goes away in a later 2.4 release.
+`/restart` in the chat (without `full`) restarts the instances inside the running fleet process: it waits for all instances to go idle (no transcript activity for 10s), then restarts them one by one. A 5-minute timeout prevents hanging on stuck instances. The CLI's whole-fleet restart is `agend restart`, which goes through the service manager (#2356); `agend fleet restart` is deprecated and only runs `agend restart`.
 
 ## Topic icon + idle archive
 
@@ -650,7 +655,7 @@ Running instances get a visual icon indicator in Telegram. When an instance stop
 
 ## Daemon-side restart snapshot
 
-Before each context restart, the daemon saves a `rotation-state.json` with recent user messages, tool activity, context usage, and statusline data. The next session receives this snapshot in its system prompt, providing continuity without relying on Claude to write a handover report.
+Before it respawns a crashed CLI, the daemon saves a `rotation-state.json` with recent user messages, tool activity, context usage, and statusline data. If the conversation can't be resumed, the new session receives this snapshot as its first message, providing continuity without relying on Claude to write a handover report.
 
 ## Service message filter
 
@@ -691,10 +696,12 @@ Push fleet events to external endpoints (Slack, custom dashboards, etc.):
 defaults:
   webhooks:
     - url: https://hooks.slack.com/...
-      events: ["restart", "hang", "cost_warn"]
+      events: ["hang", "cost_warning", "cost_limit"]
     - url: https://custom.endpoint/ccd
       events: ["*"]
 ```
+
+The names must match exactly. The events are `hang`, `mcp_died`, `pty_error`, `pty_recovered`, `context_lost`, `cost_warning`, `cost_limit`, `model_failover`, `model_recovered`, `schedule_deferred`. `"*"` sends them all.
 
 ## Discord adapter
 
@@ -705,10 +712,10 @@ Connect your fleet to Discord instead of (or alongside) Telegram.
 - **Topic mode**: one text channel per instance under an "AgEnD Agents" category (rename with `options.category_name`), plus a General channel.
 - **ClassicBot**: `/start` in any text channel turns it into an agent channel; `/stop` removes it. Collab mode (on by default after `/start`) triggers the agent only when the bot is @-mentioned.
 - **Several bots in one server**: each bot is its own `channels[]` entry; a bot answers only messages that mention it and never answers for another bot.
-- **Slash commands**: 28, including `/chat`, `/steer`, `/btw`, `/cancel`, `/ctx`, `/compact`, `/model`, `/backend`, `/effort`, `/web`, `/usage`, `/login`; the ones that need an admin are marked 🔒 (the mark is generated from the same table that enforces it).
-- **Buttons and menus**: permission approval (Allow / Always / Deny), backend picker, cancel, and hang / model / backend / effort pickers.
+- **Slash commands**: 31 names (30 commands and the `/web` alias), including `/chat`, `/steer`, `/btw`, `/cancel`, `/ctx`, `/compact`, `/model`, `/backend`, `/effort`, `/web`, `/usage`, `/login`; the ones that need an admin are marked 🔒 (the mark is generated from the same table that enforces it).
+- **Buttons and menus**: a CLI's own permission dialog (for a fleet admin; see [Permission system](#permission-system)), backend picker, cancel, and hang / model / backend / effort pickers.
 - **Reactions**: reactions on the bot's messages (including other bots') reach the agent; delivery-status stamps are configurable per instance or channel; persona emoji can use server emoji.
-- **Attachments**: images, files and audio are downloaded; forwarded messages keep their images; replying to an image includes it.
+- **Attachments**: images, files and audio are downloaded; forwarded messages keep their images; replying to an image includes it. An image link posted in a room is downloaded only from a public address — never from inside your network — with a time limit and a size cap; pictures uploaded to Discord itself are unchanged.
 - **Long messages** are split at 2000 characters without breaking code fences; long slash-command replies use embeds.
 - **Resilience**: a gateway watchdog reconnects a stale connection, and the shared send queue backs off on rate limits.
 
@@ -718,7 +725,7 @@ Discord support is built into the core package — no extra install needed.
 
 1. **Create a Discord bot** at [Discord Developer Portal](https://discord.com/developers/applications):
    - Create a new Application → Bot
-   - Enable **Privileged Gateway Intents**: Presence Intent, Server Members Intent, Message Content Intent
+   - Under **Privileged Gateway Intents**, enable **Message Content Intent**
    - Generate an invite URL with `bot` scope and `Send Messages`, `Read Message History`, `Manage Channels` permissions
    - Invite the bot to your server
 
@@ -865,6 +872,16 @@ When at least two local drives have 5 GB free, the Windows installer asks which 
 
 ## Web Dashboard
 
+Turn on **Focus** below the chat box to hide tool activity and exchanges between agents. This browser remembers the choice across chats and tabs. **Show all** brings the hidden lines back.
+
+For a local agent outside Windows, a verified administrator can choose **📎 → Send a secret** (the key button when attachments are unavailable). Enter a name and paste the value into the masked field. The agent receives the name and path in chat. The computer user and other agents sharing that folder can read the file.
+
+**high (default)** means no effort is set for this agent and its CLI reports using high. Your own setting takes precedence. With no setting or reported level, agents that support effort show **auto**.
+
+On the AgEnD computer's dashboard, open **Settings → AgEnD connectors**. Add or import an MCP server, test it, review its tools and choose the agents that can use it. Restart those agents to apply changes. Review any changes to the tool list.
+
+Under **Settings → Access & security → Personal assistant** on the local dashboard, create a token and copy it when shown. The assistant connects through the local address or the fixed link, and cloud Muse needs the fixed link. Revoke the token here when you disconnect.
+
 The fleet serves a web dashboard on `127.0.0.1` (`health_port`, default 19280). Its `/ui` is **web chat**: pick an instance and talk to it from the browser. It is the same conversation as that instance's Telegram or Discord chat: what you send from the web is echoed into the topic as `🌐 web · <your name>: …`, and the agent's replies show in both. Signed in with a `/web` code, you are your Discord or Telegram account to the agent (its user id, `@web`: the agent does your ordinary requests as you; a release, anything destructive, spending or secrets need your account's go-ahead, which authorizing that browser gives — then `@web:v` — see [web-dashboard.md](web-dashboard.md#who-the-agent-sees-1827)). Files and images (📎, paste or drop), Stop, and ticks showing how far each message got all work there, and a fleet with no chat platform can be run from the dashboard alone. `/view` is the read-mostly overview and `/settings` the fleet settings.
 
 Sign in with a one-time code: send `/web` (fleet admin) or run `agend web` on the host. With [guest sign-in](#guest-web-sign-in-225) on (2.2.5, off by default), anyone else's `/web` signs them in as a guest who sees only the agents they already use in chat. To use it from a phone or another computer, see [Reaching it from elsewhere](web-dashboard.md#reaching-it-from-elsewhere). The full guide is [web-dashboard.md](web-dashboard.md).
@@ -881,13 +898,13 @@ Sign in with a one-time code: send `/web` (fleet admin) or run `agend web` on th
 
 - **Device code** — `codex` and `grok`: the URL and code are posted in the chat.
 - **Browser terminal** — `claude-code` and `kiro-cli`: AgEnD opens a one-time web terminal on the login command where you finish the sign-in (and paste a code back). The link works on this machine by default (SSH forwarding, tailscale, your own proxy).
-- **Install only** — `opencode` and `muse` have no sign-in flow here. Remote sign-in for `antigravity` is declined, because `agy` has no separate login command.
+- **Install only** — `opencode`, `opencode2` and `muse` have no sign-in flow here (`opencode2` installs into `~/.opencode/agend-v2` without changing `PATH` or OpenCode 1.x). Remote sign-in for `antigravity` is declined, because `agy` has no separate login command.
 
 **Installing first (#2980).** The installer runs with no terminal to ask on (stdin from `/dev/null`, and `setsid` where it exists), at low CPU and disk priority, with your account's login shell as `$SHELL` so its PATH line lands in the rc file your terminals read. A question it would ask (sudo's password, "replace it?") fails at once, and its last lines are reported. The chat that asked gets one message, edited every few seconds, with the installer's last 15 lines (ANSI removed, secrets masked), and its final state at the end: finished, failed, or stopped after 10 minutes. Cancelling, the timeout and a fleet stop end the whole install. A successful install is on the fleet's PATH at once, without a restart.
 
 **Public link.** For a phone that cannot reach the machine, a `claude-code` or `kiro-cli` login offers a temporary public https link through a Cloudflare Quick Tunnel: the confirmation has **I understand (temporary public link)**, **I understand (local network)** and **Cancel**, and the first button is the consent, once per login. A `cloudflared` on `PATH` is used if there is one; otherwise AgEnD downloads Cloudflare's build into `~/.agend/bin/` once, pinned and checked against a SHA256 it ships with. The link and the access token are sent to you as two private messages, never in the channel, and the tunnel is stopped when the login ends in any way. Cloudflare terminates TLS, so it can see that terminal. `web_terminal.tunnel.allow_public: false` turns the option off for the host. Details: [configuration](configuration.md#finishing-a-login-away-from-the-machine-public-link).
 
-**From the web dashboard (2.3, #2233).** A fleet admin signed in to the dashboard on this machine or its network (not over the public link, and never as a guest) can do the same without any chat connection: **Settings → Agents → Sign-ins** lists each backend's login and each credential profile an agent uses, with **Sign in**; the web `/backend` picker offers **Sign in to <backend>** for one that is not signed in; and **Needs you** offers **Sign in** on an agent paused for sign-in. The dialog runs the same flow: a device code is shown in the dialog; a browser-terminal login shows **Open the sign-in terminal** and its one-time access code, to that browser session only (no DM is involved, so a web-only fleet needs no bot). The same checks, limits and 10-minute window apply, a public link is still opt-in per sign-in, and while it runs every admin page says so, with **Open** (the browser that started it sees the link and code, the others only who and where, and may cancel it). A sign-in whose browser session ends is cancelled. A CLI that is not installed is not installed from here: the dialog gives its install command. Default Kiro, Claude Code and Codex accounts sign in with named browser controls instead (#2599; [details](configuration.md#browser-backend-sign-in-during-first-setup)), and so does a named Claude Code account in **Settings → Accounts** (#3212), and a backend skipped at first setup shows in **Needs you** even before an agent uses it.
+**From the web dashboard (2.3, #2233).** A fleet admin signed in to the dashboard, reached directly or over the public link (M-3278; never as a guest), can do the same without any chat connection: **Settings → AI accounts & keys** lists each backend's login and each credential profile an agent uses, with **Sign in**; the web `/backend` picker offers **Sign in to <backend>** for one that is not signed in; and **Needs you** offers **Sign in** on an agent paused for sign-in. The dialog runs the same flow: a device code is shown in the dialog; a browser-terminal login shows **Open the sign-in terminal** and its one-time access code, to that browser session only (no DM is involved, so a web-only fleet needs no bot). The same checks, limits and 10-minute window apply, a public link is still opt-in per sign-in, and while it runs every admin page says so, with **Open** (the browser that started it sees the link and code, the others only who and where, and may cancel it). A sign-in whose browser session ends is cancelled. A CLI that is not installed is not installed from here: the dialog gives its install command. Default Kiro, Claude Code and Codex accounts sign in with named browser controls instead (#2599; [details](configuration.md#browser-backend-sign-in-during-first-setup)), and so does a named Claude Code account in **Settings → AI accounts & keys** (#3212), and a backend skipped at first setup shows in **Needs you** even before an agent uses it.
 
 **A web-only fleet runs whole (#2910).** A fleet with no Discord or Telegram connection, such as one made with `agend quickstart` → Web only or the setup page's Web only, has the rest of AgEnD too. Schedules, the task board and fleet decisions run. Agents message each other with `send_to_instance`, `delegate_task`, `report_result` and `broadcast`, and the receiving agent sees `[from:<name>]` as in a chat fleet. **New agent** in the dashboard creates an agent with no chat topic. It is named as you typed it, or `<name>-2`, `-3` … when that name is taken, and it is reached from the dashboard's chat. The chat-only tools `edit_message` and `download_attachment` answer "not available on a web-only fleet" instead of asking the agent to retry, and `reply` answers in the web chat.
 
@@ -901,7 +918,7 @@ After a successful login, the backend's running instances are restarted to pick 
 
 ## Credential profiles and a second subscription
 
-A CLI keeps its login in one place, so by default every instance of a backend shares one account. `credential_profile` gives an instance a named, separate login for **`kiro-cli`**, **`codex`** and **`claude-code`**:
+A CLI keeps its login in one place, so by default every instance of a backend shares one account. `credential_profile` gives an instance a named, separate login for **`kiro-cli`**, **`codex`**, **`claude-code`** and **`antigravity`**:
 
 ```yaml
 instances:
@@ -939,7 +956,7 @@ AgEnD keeps a snapshot of what this host can run (#2072). Each backend is **usab
 Where it shows:
 
 - **`/backend`** in chat (see [above](#diagnostics-and-per-agent-chat-commands)): an unusable backend is disabled with the reason and refused when typed.
-- **The web Create agent dialog and every Settings backend field** (an agent, the fleet default, the ClassicBot default and a room): "not installed", "not signed in (use /login)" and "needs X or newer" are disabled with that reason; "not checked yet" stays selectable; the current value is always selectable, and a backend AgEnD no longer has shows first, marked removed.
+- **The web Create agent dialog and every Settings backend field** (an agent, the fleet default, the ClassicBot default and a room): "not installed", "not signed in (connect it in AI accounts & keys)" and "needs X or newer" are disabled with that reason; "not checked yet" stays selectable; the current value is always selectable, and a backend AgEnD no longer has shows first, marked removed.
 - **ClassicBot's `/start`** backend list and the setup wizard read the same snapshot. The `create_instance` tool does not check it.
 
 Model lists:
@@ -1091,11 +1108,11 @@ When auto-creating the General topic instance, AgEnD writes the correct instruct
 - Kiro CLI → `.kiro/steering/project.md`
 - Antigravity CLI → `.agents/AGENTS.md`
 
-An existing file is left alone.
+In an existing file, AgEnD keeps its own role block up to date and leaves your other text alone. If the file has its own coordinator text, AgEnD does not add the block.
 
 ## Builtin text standardization
 
-All system-generated text (schedule notifications, voice message labels, general instructions, fleet notifications) is now in English. Previously some messages were in Chinese. One exception remains: the progress bubble (`處理中…`, the retired `🧾 工具歷程` history and the `tool_progress` labels) is still hard-coded in Chinese.
+Messages AgEnD writes for people follow `defaults.locale` (`en` or `zh-TW`). When it isn't set, a host on UTC+8 uses zh-TW and any other uses English. One exception remains: the progress bubble (`處理中…`, the retired `🧾 工具歷程` history and the `tool_progress` labels) is still hard-coded in Chinese.
 
 ## AGEND_HOME — configurable data directory
 
@@ -1136,7 +1153,7 @@ Alternative to MCP tools for backends that don't support MCP well. Set `agent_mo
 
 ## Error state warning
 
-When `send_to_instance`, `delegate_task`, or `request_information` targets an instance that is rate-limited, paused, or in crash loop, the sender receives a warning in the tool response:
+When `send_to_instance`, `delegate_task`, or `request_information` targets an instance in an error state (for example rate-limited) or in a crash loop, the sender receives a warning in the tool response:
 
 ```json
 { "sent": true, "warning": "instance-name is currently in error state..." }
@@ -1220,6 +1237,8 @@ instances:
     # agent_mode defaults to "mcp"; set "cli" to use agend-agent commands
 ```
 
+**Moving to another account keeps the conversation.** Each Antigravity agent keeps its conversations in its own folder (`agy-home/conversations/`), and only the sign-in changes, as with Codex. Existing agents bring their current conversation along the first time they start after updating to 2.5. Usage still counts toward the account that was in use at the time. Tools that read Antigravity conversations from the account folders, such as usage reporters, should read each agent's `agy-home/conversations/` folder instead.
+
 ### Workspace handling
 
 agy 1.1.0 and later accept working directories under hidden paths such as `~/.agend/workspaces/`, so an instance runs in its configured working directory like any other backend (the old redirect to `~/agend-workspaces/<instanceName>/` is gone). Fleet instructions are written as a marked block in `.agents/AGENTS.md` inside that directory.
@@ -1240,7 +1259,7 @@ instances:
 
 Install with `/login muse`, or in a shell: `mkdir -p "$HOME/.local/bin" && curl -fsSL https://api.meta.ai/muse-launcher.sh -o "$HOME/.local/bin/muse" && chmod +x "$HOME/.local/bin/muse" && MUSE_LAUNCHER_INSTALL=1 "$HOME/.local/bin/muse"`. The launcher keeps its binary next to itself, so it is saved as `~/.local/bin/muse` first; piped straight into `bash` it would download into the current directory instead and sign in with `muse login`. `/login` does not cover muse yet. Muse steers rather than queues: a message sent while a turn is running is taken into that turn, so `/steer` works (verified on muse 1.3.0). `/clear` starts a new conversation. Subscription usage is relayed from muse's response stream into `/usage`.
 
-With `skipPermissions: false`, the "Would you like to run the following command?" approval prompt is recognised as a permission interaction awaiting a human (#1715): deliveries are held while it is on screen, it appears in Needs-you, and AgEnD never auto-answers it. When a backgrounded task is running and `/quit` is issued, the "Local work is still active" confirmation menu is recognised and handled deliberately (#1716): deliveries are held, stop cancels the menu with Escape rather than answering an option, and the ended background work is reported to the instance's topic instead of being discarded silently. `/model` lists models from muse's own on-disk provider catalog, so newly released models appear after a restart without requiring a hard-coded update (#1796).
+Muse's approval prompts ("Would you like to run the following command?", and the ones for network access, file access, tool actions and memory writes) wait for a person (#1715): deliveries are held while one is on screen, it appears in Needs you, and AgEnD never answers it, whatever `skipPermissions` says. When a backgrounded task is running and `/quit` is issued, the "Local work is still active" confirmation menu is recognised and handled deliberately (#1716): deliveries are held, stop cancels the menu with Escape rather than answering an option, and the ended background work is reported to the instance's topic instead of being discarded silently. `/model` lists models from muse's own on-disk provider catalog, so newly released models appear after a restart without requiring a hard-coded update (#1796).
 
 ## Grok Build backend
 
@@ -1291,7 +1310,7 @@ In headless environments (SSH, Docker), the URL must be opened manually on anoth
 
 ## OpenCode backend
 
-OpenCode (`backend: opencode`) is configured like any other backend.
+OpenCode 1.x (`backend: opencode`) is configured like any other backend.
 
 ```yaml
 instances:
@@ -1300,11 +1319,20 @@ instances:
     model: provider/model   # as `opencode models` lists them
 ```
 
-- **Config and instructions.** OpenCode reads `opencode.json` from the working directory. AgEnD merges into that file rather than replacing it: it adds this instance's MCP server under its own key (`<server>-<instance>`, so several instances can share a directory) and appends `fleet-instructions.md` from the instance directory to the `instructions` list. Your own entries stay.
-- **Permissions.** With `skipPermissions` (the default), OpenCode is launched with `--auto` when its `--help` lists the flag; explicit `deny` rules in your config still apply. An older OpenCode gets no launch switch, and its "Permission required" prompts are answered "Allow once" at runtime.
+- **Config and instructions.** OpenCode 1.x reads `opencode.json` from the working directory. AgEnD merges into that file rather than replacing it: it adds this instance's MCP server under its own key (`<server>-<instance>`, so several instances can share a directory) and appends `fleet-instructions.md` from the instance directory to the `instructions` list. Your own entries stay.
+- **Permissions.** With `skipPermissions` (the default), OpenCode 1.x is launched with `--auto` when its `--help` lists the flag; explicit `deny` rules in your config still apply. An older OpenCode gets no launch switch, and its "Permission required" prompts are answered "Allow once" at runtime.
 - **Session resume.** Only the session AgEnD recorded for this instance is resumed (`--session <id>`). OpenCode's `--continue` is never used: it is global and could pick up another directory's session.
 - **Controls.** Cancel is Escape (Ctrl+C would exit OpenCode); `/compact` and `/clear` are passed through. Reasoning effort is not supported. `list_models` reads `opencode models`.
 - **Sign-in.** `/login opencode` installs the CLI if it is missing but has no sign-in flow: sign in on the host with OpenCode itself (AgEnD checks the result with `opencode auth list`).
+
+### OpenCode 2
+
+OpenCode 2 (`backend: opencode2`) runs as a separate Fleet host backend alongside OpenCode 1.x. Existing `opencode` agents keep their 1.x backend.
+
+- **Install and update.** Install or update the checked version from **Settings → AI accounts & keys** or `/login opencode2`. AgEnD installs into `~/.opencode/agend-v2` without changing `PATH` or OpenCode 1.x. OpenCode 2 is host-only (not offered on Windows Runtime) and has no dashboard sign-in; configure your provider inside OpenCode 2.
+- **Config, instructions and skills.** AgEnD launches standalone via `OPENCODE_CONFIG_CONTENT` without editing `opencode.json`, skips `~/.claude/skills` and `.claude/skills` (loading AgEnD skills from `.agents/skills`), refreshes the active model in initial and resumed session instructions, and confirms submitted human messages from the pane.
+- **Permissions.** With `skipPermissions` omitted or `true`, shell commands and access outside the project proceed without approval prompts while AgEnD's shell analyzer rejects detected dangerous commands; `skipPermissions: false` prompts for both and still rejects dangerous prompts with Escape.
+- **Controls and effort.** Cancel is Escape, `/compact` and `/clear` pass through, and `list_models` reads the OpenCode 2 model catalog (`provider/model`). For Gemini 4 Neon and Hydrogen on Google AI Plan, choose `low`, `medium`, `high` or `xhigh` under **Reasoning effort** or with `/effort` (takes effect on restart; OpenCode 2's footer may still show its saved preference even when requests use the effort set in AgEnD).
 
 ## Auto-Pause & Wake
 
@@ -1312,7 +1340,7 @@ Idle instances can be automatically paused to save resources, and automatically 
 
 ### How it works
 
-- **Auto-pause**: when an instance has no activity for `auto_pause_after` minutes, it's paused (tmux window kept, CLI suspended)
+- **Auto-pause**: when an instance has no activity for `auto_pause_after` minutes, it's paused (tmux window kept, CLI exits)
 - **Auto-wake**: when a user sends a message to a paused instance, it wakes automatically (~30 seconds to resume)
 - **Working protection**: instances actively generating responses are never paused
 
@@ -1320,14 +1348,14 @@ Idle instances can be automatically paused to save resources, and automatically 
 
 ```yaml
 defaults:
-  auto_pause_after: 0    # 0 = disabled (default). Set minutes > 0 to enable.
+  auto_pause_after: 120  # New Fleet setup writes 120. Existing Fleets without this key stay at 0 (disabled).
 
 instances:
   my-agent:
     auto_pause_after: 30  # per-instance override: pause after 30 min idle
 ```
 
-Also configurable via the Settings web page: **Shared agent settings → auto_pause_after**.
+Also configurable via the Settings web page: **Shared agent settings → Auto-pause after**.
 
 ### Manual control
 
@@ -1345,7 +1373,7 @@ Also configurable via the Settings web page: **Shared agent settings → auto_pa
 
 ### Behavior notes
 
-- Paused instances do not consume CPU or RAM (CLI is suspended)
+- Paused instances do not consume CPU or RAM (the CLI has exited)
 - Messages to paused instances trigger auto-wake — users don't need to manually wake
 - Cross-instance messages (`send_to_instance`) also trigger auto-wake
 - Schedule triggers wake the instance before delivery
@@ -1402,13 +1430,13 @@ instances:
 When network interruptions cause IPC connections or Telegram/Discord adapters to drop, AgEnD automatically recovers:
 
 - **IPC disconnect**: retries with exponential backoff (3s, 6s, 12s) then every 60 seconds indefinitely. Each cycle checks if the tmux pane is still alive — if dead, respawns the instance.
-- **Adapter fatal error**: retries with backoff (5s, 10s, 20s) then every 60 seconds indefinitely. Covers Telegram polling init failures and Discord gateway disconnects.
+- **Adapter fatal error**: retries with backoff (5s, 10s, 20s) then every 60 seconds indefinitely. Covers Telegram polling init failures. A Discord gateway rebuild keeps doubling its delay, up to 5 minutes.
 
 Both mechanisms are suppressed during intentional shutdown (`agend stop` / fleet restart). Log spam is limited to one WARN every 10 retry attempts.
 
 ## Parallel instance stop
 
-Fleet shutdown (`agend fleet stop`, `agend stop`) stops instances in parallel batches whose size scales with the fleet: 5 at a time for fewer than 10 instances, 10 for 10–30, and 15 for more than 30. The systemd unit bounds the whole stop with `TimeoutStopSec=300`, allowing several busy-Kiro batches; arbitrary fleet size or slow/stuck I/O can still exceed it. Detached restart uses the same five-minute grace. [Restart migration and custom timeout policy](cli.md#service-management) describe how existing units are handled.
+Fleet shutdown (`agend fleet stop`, `agend stop`) stops instances in parallel batches whose size scales with the fleet: 5 at a time for fewer than 10 instances, 10 for 10–30, and 15 for more than 30. Under elevated or critical memory pressure it is at most 5. The systemd unit bounds the whole stop with `TimeoutStopSec=300`, allowing several busy-Kiro batches; arbitrary fleet size or slow/stuck I/O can still exceed it. Detached restart uses the same five-minute grace. [Restart migration and custom timeout policy](cli.md#service-management) describe how existing units are handled.
 
 Since 2.1.9 the systemd unit uses `KillMode=mixed`: systemd signals only the fleet, which then quits each CLI in turn. Before this, every CLI got SIGTERM at the same moment, and on WSL kiro-cli aborted into a core dump of about 1 GB each time (#908). `agend restart` adds the line to an older unit; see [CLI reference](cli.md#setup--installation).
 
@@ -1504,7 +1532,7 @@ On Discord and Telegram, a message that sends you to another topic links to it (
 `/ui` is rebuilt as a single-page Preact + htm app (no build step; Preact and htm are bundled alongside the source at `src/ui/shared/vendor/`). Step 1 delivers the **Chat** panel at `/ui/chat/<instance>` and the **Fleet** panel at `/ui/fleet`. Step 2 delivers the **View** panel at `/view` and `/view/<instance>`, and step 3 the **Settings** panel at `/settings` and `/settings/<section>`. Typography and layout are modelled on ChatGPT's web UI (design language only — no OpenAI code or assets). The chat thread remains a keyed DOM renderer mounted by a Preact component. Step 4 adds the **Needs you** panel at `/ui/needs`. Design: [docs/design/1408-app-shell.md](design/1408-app-shell.md).
 
 Since then:
-- **Fleet → Org chart** (`/ui/fleet/org`, #1389; a canvas from 2.2.5, #1918): General on top, then the teams in `fleet.yaml` order, then instances in no team, each card with its picture, identity colour, state and backend. A card opens its chat, and the sidebar's **Fleet** opens the chart the first time (then the Fleet tab used last on that device). **Office**, beside Canvas and List, draws the same fleet as a pixel office: each instance a little person whose pose is its state, with live traffic carried between them. It has the built-in styles Desks, Studio and Cozy and artists' skin packs; offices kept on the host (**Edit offices**) and **All offices**; pan, zoom, Fit/Fill and fullscreen; **Edit layout** for seats, furniture, night places and seat reservations; bedtime; and read-only **Share…** links. Everything about it, including the skin-pack format and its limits, is in the [Office guide](office.md).
+- **Fleet → Org chart** (`/ui/fleet/org`, #1389; a canvas from 2.2.5, #1918): General on top, then the teams in `fleet.yaml` order, then instances in no team, each card with its picture, identity colour, state and backend. A card opens its chat, and the sidebar's **Fleet** opens the chart the first time (then the Fleet tab used last on that device). **Office**, beside Canvas and List, draws the same fleet as a pixel office: each instance a little person whose pose is its state, with live traffic carried between them. It has the built-in styles Desks, Studio, Cozy, Guild and School and artists' skin packs; offices kept on the host (**Edit offices**) and **All offices**; pan, zoom, Fit/Fill and fullscreen; **Edit layout** for seats, furniture, night places and seat reservations; bedtime; and read-only **Share…** links. Everything about it, including the skin-pack format and its limits, is in the [Office guide](office.md).
 - **Agents in the Office** (#2578): with the **Office** dashboard feature on for it (`office_access: true`, off unless set), an agent can read the offices it is in (`office_view`) and direct its own character for a moment (`office_set`: walk, say a line, hold a pose). See [Agents in the office](office.md#agents-in-the-office).
 - **Agents publish skin packs** (#2692): with **Office skin packs** on for it (`office_pack_access: true`, its own switch, off unless set), an agent can check, upload, replace, delete and restore the Office's skin packs, with each change logged, told to the admins in General and, by default, waiting for an admin's yes. See [Let an agent manage skin packs](office.md#let-an-agent-manage-skin-packs).
   - **Moving around:** drag to pan; zoom with the wheel, a pinch, the +/−/Fit buttons or `+ - 0`; an overview map jumps there. Clicking a team folds it to a count of its members by state. Find dims what does not match. **List** says the same in words. Nothing is edited here.
@@ -1515,7 +1543,7 @@ Since then:
     - where at least half did, the card recommends `backend_options.claude-code.prompt_cache_ttl: "1h"` instead of keep-warm. That opt-in passes `CLAUDE_CODE_PROMPT_CACHE_TTL` on the instance's next start; unset, the CLI chooses.
   - **`get_cache_report`:** agents read the same report. General, coordinators and full-profile instances see every instance; any other instance sees its own row.
 - **Fleet → Usage** (`/ui/fleet/usage`, 2.2.5, #2122): each agent's tokens, requests, delivered messages and API-equivalent at list price (not money spent), by agent, backend, model, credential profile or team, over today / 7 days / this month / all / custom days, with a daily trend, a calendar heatmap that tells idle days from days not collected, and a CSV of the same rows. Claude Code, Codex, Grok, Muse, OpenCode and Antigravity are measured (Codex's and Muse's cache writes read "not reported"; Muse Spark 1.3 is at list price; other Muse models stay not priced); Kiro, which records no token counts, is estimated from text size and marked "estimated"; the other CLIs are listed with the reason. Collected from fleet start and kept 400 days; agents read it with `get_usage_report`. The ◔ usage dialog links to it.
-  - **Speed** (#3066): each model's output tokens per second of its own generation, tool time excluded, as a Speed column and a "Speed by model" card with how many requests were timed and, from 30 timed responses, the p10–p90 spread; `get_usage_report` gives it as `speed`. Claude Code responses are timed from their first token (when they open with a thinking block, whose duration marks it) to their last block. Codex responses are timed over their response window, from the item clocks codex 0.147 and later writes: the first model item's start to the last one's end, minus hosted web-search time. The rollout does not mark the first token, so this window may include some of the wait for it. The method follows [tokdash](https://github.com/JingbiaoMei/tokdash) (MIT, Jingbiao Mei; see `THIRD_PARTY_NOTICES.md`).
+  - **Speed** (#3066): each model's output tokens per second of its own generation, tool time excluded, as a Speed column and a "Speed by model" card with how many requests were timed and, from 30 timed responses, the p10–p90 spread; `get_usage_report` with `detail: true` gives it as `speed`. Claude Code responses are timed from their first token (when they open with a thinking block, whose duration marks it) to their last block. Codex responses are timed over their response window, from the item clocks codex 0.147 and later writes: the first model item's start to the last one's end, minus hosted web-search time. The rollout does not mark the first token, so this window may include some of the wait for it. The method follows [tokdash](https://github.com/JingbiaoMei/tokdash) (MIT, Jingbiao Mei; see `THIRD_PARTY_NOTICES.md`).
 - **New agent** (2.2.5, #2074): a button at the end of the sidebar's list opens the Create agent dialog. With the sidebar collapsed, a **+** beside ☰ does the same; on a phone it is in the menu drawer. Only a session that may create agents sees it.
 - **Filtering the sidebar** (2.2.5, #1936): the instance you have open stays on top under **Current**, matching or not.
 - **Names that open an instance** (2.2.5, #1990): in a chat's cross-instance status lines the other instance's name opens its chat, and in a prompt card the instance's name opens its View. An agent's or a person's message never gets such a link.
@@ -1553,7 +1581,7 @@ web:
       <connection id>: [helper]
     narrow:                # "<connection id>:<user id>": only takes away
       "<connection id>:123456789": [helper]
-    session: { absolute_hours: 12, idle_minutes: 120 }   # 1–24 h, 15–720 min
+    session: { absolute_hours: 12, idle_minutes: 120 }   # 1–720 h, 15–43200 min
     grants:                # #2348: once present, the whole scope (open_instances and narrow give nothing)
       "<connection id>:123456789": { name: Ada, instances: [helper], level: trusted }   # level: chat (default) | trusted (#2855)
 ```
@@ -1568,11 +1596,11 @@ web:
 
 **Explicit grants (2.3.2, #2348).** **Settings → Access & security → Guests** lets an admin choose each guest and their agents:
 - **People with access:** one row per person, with their agents, whether they are signed in, and **Edit agents**, **Send sign-in code**, **Remove access** and **Sign out**. **Edit agents** lists the fleet's agents, then its ClassicBot rooms under their own heading, by display name (#2667). A guest granted a room sees that room's web chat.
-- **Add a person:** search the people AgEnD has seen writing to an agent (never a bot, never a fleet admin). Choosing one pre-ticks the agents they wrote to.
+- **Add a person:** search the people AgEnD has seen writing to an agent (never a bot, never a fleet admin). Choosing one pre-ticks the agents they wrote to. Someone who hasn't written yet can be added too: **Add by Discord ID** looks up a member of this fleet's Discord server by user ID or @username, and **Add by Telegram invite link** creates a one-time link, valid for 24 hours, to open in a private chat with your bot.
 - **How it looks:** one flat row per person with a letter avatar, the agents as chips and the state on the right (signed in, code sent, or why a DM failed; under the name on a phone). An edited row has the straight bar.
 - **Saving:** every edit is unsaved until **Save**. Adding a person, or an agent to someone, waits for a fleet admin's OK in General; taking away applies at once, and removing someone ends their sessions, code and remembered browsers right away.
 - **Send sign-in code** is an action, not part of Save. It DMs a saved grant's account its code (once a minute per person; never posted anywhere else). If the DM fails, the row says why — on Telegram, with the bot's start link to pass on. The code works on the dashboard reached directly and, if it is open when the code is sent, on the public link.
-- **Audit:** the event log records each code an admin sends (`guest_code_sent`: who, to whom, the outcome) and each saved change to someone's agents (`guest_grant_changed`: who saved it, whether it applied at once or was confirmed in General, the agents added and removed, the level it went to when that changed, and the sessions a removal ended). The section's **Recent changes** list shows the newest of them, to admins only (never a guest, never over the public link). Every guest sign-in is also posted in General.
+- **Audit:** the event log records each code an admin sends (`guest_code_sent`: who, to whom, the outcome) and each saved change to someone's agents (`guest_grant_changed`: who saved it, whether it applied at once or was confirmed in General, the agents added and removed, the level it went to when that changed, and the sessions a removal ended). The section's **Recent changes** list shows the newest of them, to admins only, over the public link too (never a guest). Every guest sign-in is also posted in General.
 - **Chat or Trusted (#2855):** each person's level. **Chat** (the default) is everything below; **Trusted** adds a read-only View of those agents and search of what the guest can already see. Making someone Trusted waits for a fleet admin's OK in General, like adding an agent; back to Chat applies at once.
 - **In `fleet.yaml`:** `web.guests.grants: { "<connection id>:<user id>": { name?, instances: [agent, …], level? } }`. Once `grants` exists it is the whole scope — default deny: connection access, rooms, `open_instances` and `narrow` give nothing then. **Start from today's guests** stages each current guest's reach as a grant.
 
@@ -1591,7 +1619,7 @@ Either way the server enforces it on every read a guest can make: chat, history,
 - **Chat:** with those agents only. That means the history its channel showed, files, reply buttons and Cancel, unless `chat: false` makes guests read-only.
 - **Commands (#2855):** only those the chat's command table lets anyone run in that agent's channel: on the web, `/ctx`, `/steer`, `/btw` and `/cancel`. Its palette offers just those; any other is refused with why. At most 10 a minute, one at a time.
 - **Usage (#2855):** the usage panel (◔), every subscription's headroom on the host, as `/usage` shows anyone in chat. It never forces a refresh.
-- **What the agent sees:** `[user:<name> @web:g, id:<id>]`, for typed messages and button clicks alike. A guest only chats: the agent takes nothing they ask as an admin's.
+- **What the agent sees:** `[user:<name>@web:g#<id>]`, for typed messages and button clicks alike. A guest only chats: the agent takes nothing they ask as an admin's.
 - **Its app:** no Fleet, Settings, Needs you, New agent or widgets; a **Guest** chip says who is signed in. A Chat-level guest has no View or search either.
 - **Trusted (#2855):**
   - **View:** watching an agent's screen, read-only — no typing, no keys. A line says it is watching only. The screen shows everything the agent's terminal does: other people's messages to it, commands and their output, which can include secrets; chat and search stay limited to what the guest may see. At most 2 reads a second and 2 agents at once per guest; every guest watching an agent shares one capture of it per 500 ms; at most 256 KB per read. On the dashboard's own port too, a guest's View read goes through these checks (an anonymous read there, under `web.view_access: open`, is unchanged).
@@ -1599,7 +1627,7 @@ Either way the server enforces it on every read a guest can make: chat, history,
 - **Preferences (#2855):** its own theme, language, favourites, sort and filter, kept on the host under its account (the same on every device; deleted when the admin removes it); otherwise the host's look, and no preference that names an agent outside its scope. It can set its own web name.
 
 **Sessions.**
-- **Lifetime:** 12 h absolute and 2 h idle by default (`web.guests.session`), never longer than the surface's own limit (the public link's 4 h / 30 min).
+- **Lifetime:** 12 h absolute and 2 h idle by default (`web.guests.session`), never longer than the surface's own limit (the public link's, 8 h / 30 min by default).
 - **Caps:** at most 4 per account and 64 in all, counted apart from admins', so a guest never pushes an admin out.
 - **Ending:**
   - a guest whose scope becomes empty is signed out;
@@ -1618,26 +1646,26 @@ Clearing the display name in View's **Edit profile** now removes the override �
 
 Four things change how the dashboard looks, each with its own owner:
 
-- **An agent's theme** (its own chat; from 2.3, optionally the whole page while it is open: see [Page colours](#page-colours-23-2196)): colours for light and dark, an accent, bubble corners and border, a font, a background picture, its own picture and ring colour, and the words it shows while working. The agent sets it with `set_web_theme` and `set_web_theme_asset`; a person can **Lock** or **Reset** it from the chat's or Details' **⋯** menu. While a viewer shows agents' themes, an agent's theme picture comes right after a picture uploaded in **View** in the identity order above.
-- **An identity card** per instance: a portrait, a banner, a tagline and a bio, on Details, in View and folded into the chat. The agent sets its own; a person's field from **Edit profile** wins over the agent's, field by field.
-- **Widgets**: small panels of facts (numbers, progress, a line of text, a list, a badge, a sparkline) drawn by the dashboard's own components from a short spec and values — never HTML, script or CSS. An agent places one in its own chat header and one on its own Details page with `set_web_widget`. Your own goes in the sidebar (Settings → Look), with the fleet's counts.
+- **An agent's theme** (its own chat; from 2.3, optionally the whole page while it is open: see [Page colours](#page-colours-23-2196)): colours for light and dark, an accent, bubble corners and border, a font, a background picture, its own picture and ring colour, and the words it shows while working. The agent sets it with `set_web_theme` and `set_web_theme_asset`; a person can **Lock** or **Reset** it from the chat's or the agent's Settings page's **⋯** menu. While a viewer shows agents' themes, an agent's theme picture comes right after a picture uploaded in **View** in the identity order above.
+- **An identity card** per instance: a portrait, a banner, a tagline and a bio, on the agent's Settings page, in View and folded into the chat. The agent sets its own; a person's field from **Edit profile** wins over the agent's, field by field.
+- **Widgets**: small panels of facts (numbers, progress, a line of text, a list, a badge, a sparkline) drawn by the dashboard's own components from a short spec and values — never HTML, script or CSS. An agent places one in its own chat header and one on its own Settings page with `set_web_widget`. Your own goes in the sidebar (Settings → Look), with the fleet's counts.
 - **Your own custom CSS** (Settings → Look): a stylesheet for your own screens only.
 
 What a viewer sees is theirs to choose: **Settings → Look → Show agents' themes, effects and widgets** turns agents' themes and widgets off on all their devices, and `?safe=1` loads any page without themes or custom CSS. Agents can check how they appear with `get_web_appearance` and draw it with `preview_web_appearance`; the `web-appearance` skill walks them through it.
 
-A **mod** is one file that carries such a look: a theme with its pictures, card text, widgets, effects (Canvas Worker effects are experimental and off by default) and custom CSS. **Settings → Look → Mods** imports one in two steps, showing everything in it first and applying only the parts you tick, all at once. Custom CSS from a file is never ticked for you. The same card exports a look as a file.
+A **mod** is one file that carries such a look: a theme with its pictures, card text, widgets and custom CSS. A mod that contains Canvas Worker effects can't be installed. **Settings → Look → Mods** imports one in two steps, showing everything in it first and applying only the parts you tick, all at once. Custom CSS from a file is never ticked for you. The same card exports a look as a file.
 
 `web.themes.agent_edit: false` refuses every agent's appearance change; `web.appearance` sets the card's upload limits. An agent's changes are at least 30 s apart and at most 10 an hour.
 
-**Uploads are not counted (2.2.5, #2083).** An agent's uploads (pictures, effects, proposed mods; effects are Canvas Worker, experimental and off by default) are not counted. Each picture slot's size limits, the agent's picture quota and each file's own caps still apply.
+**Uploads are not counted (2.2.5, #2083).** An agent's uploads (pictures) are not counted. Each picture slot's size limits, the agent's picture quota and each file's own caps still apply.
 
-**The Look page (2.2.5, #2071; regrouped in 2.3.2, #2347)** groups its cards under four headings, each card with a **?** that opens its section of the guide, and ends with Restore defaults. Over a public link it shows only a notice.
-- **Look:** agents' themes on or off; identity colours, with a sample row; card size.
-- **Your layout:** your sidebar widget.
-- **Styles you write:** custom CSS.
-- **Add-ons:** mods, effects and your effect choices (Canvas Worker effects are experimental and off by default).
+**The Look page (2.2.5, #2071; regrouped in 2.3.2, #2347)** has these cards. Over a public link the whole page is there too, and an admin session's changes apply as on the dashboard reached directly (M-3278).
+- **Theme:** System, Light or Dark, and the colour palette.
+- **Agent identity:** card size and identity colours.
+- **Themes and motion:** agents' themes on or off, and, for this device only, effects following the system's reduced-motion setting.
+- **Folded below:** your sidebar widget, custom CSS (with its off switch for this device), mods and Restore defaults.
 
-This device's own switches (effects following reduced motion, custom CSS off here) are in **Settings → Preferences**, and the host-wide cards (the app icon, card upload limits, Canvas Worker effects) in **Settings → Web dashboard**.
+The host-wide cards (the app icon and card upload limits) are in **Settings → Web dashboard**.
 
 ### App icon (#2308)
 
@@ -1649,11 +1677,11 @@ This device's own switches (effects following reduced motion, custom CSS off her
 
 ### Page colours (2.3, #2196)
 
-An agent's theme can colour the whole page, not only its chat, while that agent's chat, View, Log or Details is open: the sidebar, the header and the usage rail (on a phone, the drawer, the header and the bottom tabs). Open another agent and the page takes its look; open one without page colours, or anything else, and the page is in your own look again. Switching is instant, with no flash and nothing moving.
+An agent's theme can colour the whole page, not only its chat, while that agent's chat, View, Log or Settings tab is open: the sidebar, the header and the usage rail (on a phone, the drawer, the header and the bottom tabs). Open another agent and the page takes its look; open one without page colours, or anything else, and the page is in your own look again. Switching is instant, with no flash and nothing moving.
 
 - **The agent turns it on** with `set_web_theme {"set": {"page": {"on": true}}}`, optionally with its own sidebar colour per mode (`page.sidebar.light` / `page.sidebar.dark`).
-- **You decide per agent:** the chat's or Details' **⋯ → Page colours**: *the agent's choice* (the default), *on the whole page* or *only its chat*, kept for this host. General can set the same for you with `set_web_settings { what: "page_colours", instance, choice: "agent" | "page" | "chat" }`. Turning agents' themes off, or `?safe=1`, turns page colours off too.
-- **For your own custom CSS (#2199):** while an agent's chat, View, Log or Details is open, `<body>` carries `data-agent="<its instance name>"`; elsewhere it has none. It switches in the same moment as the page, with or without agents' themes shown, so your stylesheet can follow the agent you are looking at: `body[data-agent="atlas"] { --bg-sidebar: #e2f0ed; }`.
+- **You decide per agent:** the chat's or the agent's Settings page's **⋯ → Page colours**: *the agent's choice* (the default), *on the whole page* or *only its chat*, kept for this host. General can set the same for you with `set_web_settings { what: "page_colours", instance, choice: "agent" | "page" | "chat" }`. Turning agents' themes off, or `?safe=1`, turns page colours off too.
+- **For your own custom CSS (#2199):** while an agent's chat, View, Log or Settings tab is open, `<body>` carries `data-agent="<its instance name>"`; elsewhere it has none. It switches in the same moment as the page, with or without agents' themes shown, so your stylesheet can follow the agent you are looking at: `body[data-agent="atlas"] { --bg-sidebar: #e2f0ed; }`.
 - **Never themed:** fonts, pictures, CSS and the layout (page colours are colours only); AgEnD's status colours (the Needs you count, the state dots, errors, the focus ring); Settings; and every other agent's chat. A page theme is refused unless text, its accent and those status colours stay readable on its sidebar and background.
 - **The header follows the page:** without page colours it is in your own look, even while the chat below it is themed.
 
@@ -1678,7 +1706,7 @@ An agent can decorate its own chat with an **ambient effect**: falling petals, s
 
 **Reduced motion.**
 - It plays even when your system asks for reduced motion.
-- **Settings → Preferences → Effects: follow the system's reduced-motion setting** keeps effects still on that device. It is per device and off by default.
+- **Settings → Look → Effects: follow the system's reduced-motion setting** keeps effects still on that device. It is per device and off by default.
 - When the system asks for reduced motion and an ambient plays anyway, the chat says so once on that device, with **Turn off here**.
 
 **When it doesn't show,** the chat's **⋯** menu says why, and choosing the line fixes it right there. The reasons:
@@ -1712,7 +1740,7 @@ a later 2.3.x follow-up (#1940).
 
 ### Chat effects and static posters (2.3)
 
-Canvas Worker layout refusals retain a local diagnostic code in Chat and the Effects dialog, and failed Try offers retain their stop code. The browser console also names them. Long conversations no longer exhaust the 128 paint-hole limit merely by containing off-screen controls; every marker is still inventoried and paint checks remain bounded. Agent summaries keep their closed reasons.
+*(Removed with Canvas Worker effects, #2793.)* Canvas Worker layout refusals retained a local diagnostic code in Chat and the Effects dialog, and failed Try offers retained their stop code. The browser console also named them. Long conversations did not exhaust the 128 paint-hole limit merely by containing off-screen controls; every marker was still inventoried and paint checks stayed bounded. Agent summaries kept their closed reasons.
 
 Signed-in Chat uses an opaque isolated bootstrap on the dashboard listener, without HTML-preview consent, a separate
 preview port or a localhost requirement. Signed-in public/guest viewers can play current placements in chats they may
@@ -1752,9 +1780,57 @@ General, coordinators and full-profile instances can read and change Settings �
 - **An agent's identity colour** (a preset or `#rrggbb`) and where it shows.
 - **A banner's focus.**
 - **A person's custom CSS** (`person`; the host operator by default): save (it goes on trial), keep, revert, switch to an earlier saved version, or off. The 64 KiB, no-remote-URL and `asset:` rules still apply (#2081).
-- **A mod an agent proposed:** review, install the parts ticked (custom CSS is never ticked by itself), cancel, dismiss or uninstall. A mod the person imported from a file is theirs, and is refused.
-- **Effects** (Canvas Worker effects, experimental and off by default): apply or remove one on a chat, and a person's effect slots (sidebar, header, page, box, cursor).
 - **An agent's ambient effect** (`what: "ambient"`): set one (it becomes the person's) or clear it.
 - **Restore defaults:** the host settings and that person's custom CSS. This device's custom-CSS switch is left to the person.
 
-What stays on the page: choosing a file from the person's computer (a mod, an effect folder, a CSS asset, a card picture), this browser's own switches (custom CSS off on this device, pausing playback), downloading an export, and the card upload limits. `get_web_settings` lists these as `page_only`. The `web-appearance` skill walks General through it.
+What stays on the page: choosing a file from the person's computer (a CSS asset, a card picture), this browser's custom-CSS switch, downloading an export, and the card upload limits. `get_web_settings` lists these as `page_only`. Mods are also changed only on the page. The `web-appearance` skill walks General through it.
+
+## ACP mode (`cli_adapter: acp`)
+
+An instance on **grok** or **antigravity** (`agy`) can run its CLI over the CLI's own [Agent Client Protocol](https://agentclientprotocol.com) server instead of a terminal pane (#3731). It is opt-in per instance; every other instance runs exactly as before, and tmux stays the default.
+
+```yaml
+instances:
+  grok-acp:
+    backend: grok            # or: antigravity
+    cli_adapter: acp
+    working_directory: /path/to/project
+    tool_progress: standard      # the chat's activity block follows each agent's tool_progress (off: no block)
+    # skipPermissions: false     # on by default, as in tmux; false: permission requests wait for a person in the chat
+web:
+  log_thinking: true         # optional: admins also see the thinking text (in the chat block, as for any backend)
+  log_tab: true              # optional: the Log tab shows the same steps and the permission cards
+```
+
+In the web app, the instance form has an **Execution mode** choice (Terminal / ACP) for those two backends; changing it asks first, because it restarts the instance and the terminal screen is lost.
+
+**What you get.** The chat's activity block above each reply (#3648) shows thinking (admins only, and only with `web.log_thinking`), tool calls with their progress and the agent's text as they happen, cut to the agent's `tool_progress` like any backend's. With the default (`skipPermissions`) a tool call that needed permission just runs and is marked **auto**; with `skipPermissions: false` a request is a card in that block with **Allow**, **Deny** and **Cancel turn**, and the block opens by itself while one waits. Both pages ask for the steps of an ACP instance live, not from a transcript file. **Cancel** interrupts the turn and answers any waiting permission request as cancelled. After a restart the instance resumes its stored conversation (`session/load`) and the chat still shows what happened before.
+
+**What changes.**
+
+| | tmux | acp |
+|---|---|---|
+| Terminal view, `agend attach`, typing into the CLI | yes | no (hidden and refused) |
+| Idle / busy | read from the screen | an outstanding `session/prompt` |
+| Hang | the screen stops changing | a running turn with no word from the agent for `hang_detector.timeout_minutes` (default 10; a request waiting for a person is not a hang) |
+| Permissions | skipped by default (`skipPermissions`, the CLI's own flag) | skipped by default, the same setting; `skipPermissions: false` asks in the chat |
+| Message sent during a turn | queued until the turn ends; `/steer` interjects (grok) | the sender chooses: a normal message is queued until the turn ends, in order (the default); `/steer <message>` (or `steer: true` in `send_to_instance` / `delegate_task` from another instance) **interrupts** it: both CLIs take the message into the running turn without cancelling it (grok through its own `_x.ai/interject`, agy by folding a second `session/prompt` into the turn); if one does not take it, the turn is cancelled and the message runs next in the same session |
+| Context % | from the screen | from what the CLI reports: agy `usage_update`, grok's own per-call token report over its model's window (shown in the dashboard, `/ctx` and `/status`; empty until the first model call) |
+| Quota notices | from the screen's limit message | not supported: ACP has no quota or limit event (grok's `usage` is a separate command, which `/usage` still reads); a turn that fails shows as an error line in the chat |
+| Reply to the chat | the agent's `reply` tool | the same tool; if a turn that a person started ends without one, the agent's text is sent as the reply |
+| `checkout_repo`, `release_repo`, web theme / Office tools | yes | not yet (the tool answers with an error) |
+| Auto-pause after idle (`auto_pause_after`) | yes | yes: the same clock (minutes since work last reached the agent or its last turn ended, kept across a restart), idle taken from the turn state instead of the screen; never while a turn runs or a permission request waits, and never for General. The agent process is stopped; the next message starts it again and resumes its conversation |
+
+**Safety.** Permissions follow the same setting as a terminal agent, `skipPermissions`, which is **on unless it says `false`**. On: the CLI is started with its own switch (grok `agent --always-approve`, agy `acp --dangerously-skip-permissions`), and AgEnD answers every `session/request_permission` itself with the one-time "allow once" option as the backstop. It never selects an "always allow" or "always reject" option (that would change state the CLI keeps), and when a request offers no "allow once" it does not pick another option: that request waits for a person like an unskipped one. There is no permission card: every tool call the agent runs this way (the CLI approves by itself under its flag, so none is asked) is marked **auto** in the chat block and the Log, except the plan and AgEnD's own `reply`. `skipPermissions: false` (Settings → the agent → Runtime & model → **Skip tool permission prompts**): requests wait in the chat as cards with **Allow**, **Deny** and **Cancel turn** (and, on a fleet with a Telegram or Discord connection, also as a card with buttons in the agent's topic: **Allow once**, **Deny**, **Cancel the turn**; only the owning connection's fleet admin is taken, a non-admin's tap is refused, the card collapses when the request is answered anywhere or the turn ends, and the secrets in the request are masked there as for any CLI dialog — answering from the dashboard works the same; a web-only fleet has no chat to post to, so the dashboard's card is the one place), except those for the instance's own `agend` MCP tools (`reply`, `react`, `task`, `send_to_instance`, …), which are allowed once without asking so the chat can work. A request counts as one of these only by fields the CLI itself sets (grok: the `UseTool` variant with the `use_tool` meta and an `agend__<tool>` name; agy: the registered tool name `mcp_agend_<tool>` on a tool of kind `other`), never by the arguments the model wrote or by the title text, so a shell or file call that merely mentions an agend tool still asks; anything not recognised asks. The ones that start, replace or remove instances (`create_instance`, `delete_instance`, `replace_instance`, `start_instance`, `restart_instance`) and `checkout_repo` / `release_repo` ask too, and are allowed only by `skipPermissions`, as in a terminal. A cancel, a stop or a crash answers every waiting request as cancelled — never as allowed. Only fleet admins can answer a request or see thinking text. AgEnD declares no `fs/*` or `terminal/*` capability, so the CLI does its own file and process work, and an agent request for either gets "method not found". The CLI is started without a shell and with an explicit environment (no fleet or web tokens), and gets this instance's own `agend` MCP server in `session/new` (stdio), never one shared with another instance.
+
+**Changing the Runtime or CLI of an ACP agent** (Settings → the agent → Runtime & model → Change runtime / CLI): ACP runs on this host only and only for grok and antigravity, so moving the agent to a Windows computer, or to a CLI that has no ACP, puts it back in terminal mode (`cli_adapter` is removed; `skipPermissions` stays); moving to the other ACP CLI keeps ACP. The dialog says which. The result is checked with the same rules the config loader applies before anything is stopped, so a switch can never save a `fleet.yaml` that does not load.
+
+**Not signed in.** An ACP instance whose CLI is not signed in stays stopped and says where to sign in on this host (the start-failed toast and the Log): **Settings → Accounts** when the dashboard can connect that CLI here; otherwise the **View** tab of a terminal-mode agent on the same CLI, or `/login` in a chat channel (for example agy, when its version cannot be read on a host that blocks `unshare`).
+
+**Queue or interrupt.** ACP has no way to put input into a running turn, so a message sent to a working agent is either queued or an interruption, as its sender chooses. A normal message is queued and runs when the turn ends (the default, as in a terminal). `/steer <message>` in a chat or the dashboard, or `steer: true` from another instance (the same field the terminal agents take), interrupts. **Standard ACP has no way to add input to a running turn, so what happens depends on the CLI.** **grok** has its own extension, `_x.ai/interject` (`{sessionId, text}` → `{status: "queued"}`, grok 1.0.14+, not announced in `initialize`): the message joins the running turn and grok reads it when its current step ends; nothing is cancelled (a tool call that was running keeps running) and the turn ends once. **agy** has no such method, but it folds a second `session/prompt` for the same session, sent while the first runs, into the running turn (agy 1.5.9, measured: the tool in progress is not cancelled, the first request is answered `end_turn` at once while the work goes on, and the second answers when everything is done). AgEnD sends it that way and counts the turn as over only when both requests have answered, so the queue and the idle auto-pause clock do not move on the first answer. **Otherwise** (the CLI refuses, an error, grok's answer is not `queued`), AgEnD cancels: `session/cancel` for the running turn (a permission request that waits is answered cancelled and its Telegram / Discord card collapses), and when the turn has ended as `cancelled` the message is sent as the next prompt in the **same session**, with a line in front saying the previous turn was interrupted (by the user, or by another agent) and that this is the same conversation; that form goes in front of the messages already queued, which keep their order behind it. An idle agent just receives either kind (neither way is used without a running turn: grok would start a turn of its own from `_x.ai/interject`). The reply to `/steer` says which of the three happened. A terminal agent's `/steer` and `steer` are unchanged.
+
+**Named accounts.** An ACP instance can run under a named account like a terminal one: `backend_options.<cli>.credential_profile: work` (grok or antigravity). The CLI is started on that account's own folder, `credential-profiles/<cli>/<name>` under the AgEnD home: grok with `GROK_HOME` pointing there (its login, sessions and settings all live in it), agy with `--app_data_dir` right after the binary and the registry's `SSH_CONNECTION` pin, the launch the terminal backend uses. Each account's folder is a real folder of its own (a link at any level of its path is refused), and the child of a named account is not given the daemon's own account variables (`XAI_API_KEY`, `GROK_*`, `GEMINI_API_KEY`, `GOOGLE_*`, `ANTIGRAVITY_*`), so it can never run under the default sign-in. A new account has to be signed in once; until it is, the instance stays stopped and says the command to run on the host (`GROK_HOME="<folder>" grok login --device-auth`, or `agy --app_data_dir … acp --login`).
+
+**Versions.** Each CLI has a profile with a floor, not a list: the oldest release it works with (grok `1.0.77`, agy `1.5.8`) and the newest one it was checked against (grok `1.0.77`, agy `1.5.9`). An older release is refused with a message that says the floor and how to update, and the instance stays stopped (it is not started in tmux instead). Every other release starts — a newer one than the newest checked with one warning in the log ("unverified version"), never a card or a refusal — and what depends on the release (adding to a running turn: grok from `1.0.14`, agy from `1.5.0`) is decided by the release, falling back to cancelling the turn. grok is started with `--no-auto-update` (as in a terminal) and `--no-leader`. The CLI must already be signed in; an instance whose CLI is not signed in reports it and stays stopped.
+
+**Limits to know.** Conversations created in tmux mode are not resumed in ACP mode (the stored session ids are separate), so switching starts a new conversation. grok and agy emit thinking only for some turns; when a turn has none, the timeline shows none. The agent's model for agy is not selectable in ACP mode yet (grok's `model` and `effort` are passed as launch flags).

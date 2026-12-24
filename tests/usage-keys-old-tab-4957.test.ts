@@ -4,18 +4,18 @@
  * not send it one: a read without `?keys=N` (a page from before #4957) gets the newer references dropped and shows the
  * row's own text. Both payload shapes: the error row (no numbers kept) and the last known numbers with the error as the hint.
  * The current page reads with `?keys=<USAGE_KEYS>` and keeps them; its renderer also falls back on a key it lacks.
- * The second reader of the same snapshot, Settings → Accounts (/ui/accounts: a stale row's `usageStaleInfo`, drawn by
+ * The second reader of the same snapshot, Settings → AI accounts & keys (/ui/accounts: a stale row's `usageStaleInfo`, drawn by
  * usage-pool.js staleParts through the same usageText), gets the same treatment (#4957 review 6234158513).
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   getUsageSnapshot, handleUsageRequest, setUsageFetcherForTests, setUsageLastGoodFileForTests, usageKeysGeneration,
-  usagePayloadForKeys, USAGE_KEYS_GENERATION, type UsageApiContext, type UsagePayload,
-} from "../src/usage/usage-api.js";
-import type { ProviderUsage } from "../src/usage/providers.js";
+  usagePayloadForKeys, USAGE_KEYS_GENERATION, type UsageApiContext, type UsagePayload, QUIET_FAILURE_MS, setUsageMonoClockForTests } from "../src/usage/usage-api.js";
+import { setUsageProvidersForTests, type ProviderUsage } from "../src/usage/providers.js";
 import { USAGE_I18N_KEYS } from "../src/usage/i18n-keys.js";
 import { accountUsage, accountsViewForKeys, type AccountsView } from "../src/accounts-view.js";
 import { installDom } from "./helpers/mini-dom.js";
@@ -58,7 +58,7 @@ async function oldPage(): Promise<(fallback: unknown, ref: unknown) => string> {
 const shown = (text: (f: unknown, r: unknown) => string, p: ProviderUsage) =>
   p.status === "error" ? text(p.error || "Usage unavailable", p.errorI18n) : text(p.hint, p.hintI18n);
 
-afterEach(async () => { vi.useRealTimers(); setUsageFetcherForTests(null); await setUsageLastGoodFileForTests(null); });
+afterEach(async () => { vi.useRealTimers(); setUsageMonoClockForTests(null); setUsageFetcherForTests(null); await setUsageLastGoodFileForTests(null); });
 
 describe("#4957: a tab from before the new usage keys still reads the row", () => {
   it("the generation map names only registered keys, and the page sends the server's generation", () => {
@@ -68,6 +68,42 @@ describe("#4957: a tab from before the new usage keys still reads the row", () =
     expect(dialog).toContain("lease.fetch(`/api/ai-usage?keys=${USAGE_KEYS}${force ? \"&force=1\" : \"\"}`)");
     expect([usageKeysGeneration(new URL("http://x/api/ai-usage")), usageKeysGeneration(new URL("http://x/api/ai-usage?keys=1&force=1")),
       usageKeysGeneration(new URL("http://x/api/ai-usage?keys=x"))]).toEqual([0, 1, 0]);
+  });
+
+  it("gives older tabs the subscription error text without an unknown reference", () => {
+    const row: ProviderUsage = { ...rejected(), id: "antigravity", error: "A subscription is required.",
+      errorI18n: { key: "usage.error.agy_subscription_required" } };
+    const payload = { providers: [row] };
+    expect(usagePayloadForKeys(payload, 1).providers[0]!.errorI18n).toBeUndefined();
+    expect(usagePayloadForKeys(payload, 1).providers[0]!.error).toBe(row.error);
+    expect(usagePayloadForKeys(payload, 2).providers[0]!.errorI18n).toEqual(row.errorI18n);
+  });
+
+  it.each(["HTTP 403", "NETWORK_RESTRICTED", "ACCESS_EXPIRED"])("keeps a denial beside cached quota (%s)", async reason => {
+    vi.useFakeTimers({ now: Date.UTC(2030, 0, 1, 6, 0) });
+    // Keep one login across both reads and let the provider bind the reading to it.
+    const home = mkdtempSync(join(tmpdir(), "agy-old-tab-"));
+    onTestFinished(() => {
+      setUsageProvidersForTests(null);
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    });
+    vi.stubEnv("GEMINI_HOME", home);
+    mkdirSync(join(home, "antigravity-cli"));
+    writeFileSync(join(home, "antigravity-cli", "antigravity-oauth-token"), "fixture");
+    let next: Omit<ProviderUsage, "id" | "name"> = { status: "ok", metrics: good().metrics };
+    setUsageFetcherForTests(null);
+    setUsageProvidersForTests([{ id: "antigravity", name: "Antigravity", fetch: async () => next }]);
+    await getUsageSnapshot();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    next = { ...next, status: "error", metrics: [], error: `Google denied access (${reason}).`,
+      errorI18n: { key: "usage.error.agy_access_denied", args: [reason] } };
+    const kept = await getUsageSnapshot();
+    expect(usagePayloadForKeys(kept, 2).providers[0]).toMatchObject({ staleCause: "error", hintI18n: next.errorI18n, metrics: [{ used: 40 }] });
+    const old = usagePayloadForKeys(kept, 1).providers[0]!;
+    expect(old.metrics[0]?.used).toBe(40);
+    expect(old.hintI18n).toBeUndefined();
+    expect(old.hint).toBe(next.error);
   });
 
   it("the error row: an old read gets the English text, never the raw key; the current read keeps the key", async () => {
@@ -121,8 +157,11 @@ describe("#4957: a tab from before the new usage keys still reads the row", () =
     } finally { dom.restore(); }
   });
 
-  it("Settings → Accounts: a stale row's hint reference is dropped for an old page, kept for the current one", async () => {
+  it("Settings → AI accounts & keys: a stale row's hint reference is dropped for an old page, kept for the current one", async () => {
     vi.useFakeTimers({ now: Date.UTC(2030, 0, 1, 6, 0) });
+    // #5714: the marked row, as shown once the failure is past its quiet window.
+    let mono = 0;
+    setUsageMonoClockForTests(() => (mono += QUIET_FAILURE_MS));
     const s = { next: good() };
     setUsageFetcherForTests(async () => ({ fetchedAt: iso(Date.now()), providers: [s.next] }));
     await getUsageSnapshot();

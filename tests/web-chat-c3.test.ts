@@ -148,9 +148,10 @@ describe("FleetManager: delivery reports for web messages", () => {
     fm.reactMessageStatus("w", "-100", "web-a", "queued");          // late: no event
     fm.finishDeliveryStatus("w", "-100", "web-a", "delivered");
     fm.reactMessageStatus("w", "-100", "web-a", "received");        // not a web state
-    expect(events.filter(e => e.event === "delivery").map(e => e.data)).toEqual([
+    // (a message that waited also says when it was handed over: `sentAt`, AGEND-279)
+    expect(events.filter(e => e.event === "delivery").map(e => e.data)).toMatchObject([
       { instance: "w", messageId: "web-a", delivery: "queued" },
-      { instance: "w", messageId: "web-a", delivery: "processing" },
+      { instance: "w", messageId: "web-a", delivery: "processing", sentAt: expect.any(String) },
       { instance: "w", messageId: "web-a", delivery: "delivered" },
     ]);
     expect(fm.webChatHistory.list("w")[0]!.delivery).toBe("delivered");
@@ -767,7 +768,7 @@ describe("the chat panel (the real page modules)", () => {
     Object.assign(sc, { scrollTop: 1500, clientHeight: 500, scrollHeight: 2000 });
     fire(sc, "scroll");                                            // at the bottom…
     sc.scrollTop = 0; fire(sc, "scroll");                          // …then the reader scrolled up
-    const jump = () => c.p.root.querySelector(".jump-latest");
+    const jump = () => c.p.root.querySelector(".jump-latest:not(.is-hidden)");   // #5500: shown (always mounted)
     c.stream.emit("message", msg(1, "w", "one"));
     await settle();
     expect(sc.scrollTop, "it was not at the bottom: stays").toBe(0);
@@ -798,7 +799,7 @@ describe("the chat panel (the real page modules)", () => {
     fire(sc, "scroll");
     sc.scrollTop = 0; fire(sc, "scroll");                          // scrolled up: 最新 shows
     await settle();
-    const jump = () => c.p.root.querySelector(".jump-latest");
+    const jump = () => c.p.root.querySelector(".jump-latest:not(.is-hidden)");   // #5500: shown (always mounted)
     const idle = () => jump().classList.contains("is-idle");
     const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
     expect([!!jump(), idle()], "while scrolling: shown").toEqual([true, false]);
@@ -814,7 +815,7 @@ describe("the chat panel (the real page modules)", () => {
     const { JUMP_IDLE_MS } = await import("/ui/js/panel-chat.js" as string);
     c.stream.emit("status", frame(inst("w"), inst("x")));
     const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-    const jump = () => c.p.root.querySelector(".jump-latest");
+    const jump = () => c.p.root.querySelector(".jump-latest:not(.is-hidden)");   // #5500: shown (always mounted)
     const scrollUp = async () => {
       const sc = c.p.root.querySelector(".scroller");
       Object.assign(sc, { scrollTop: 1500, clientHeight: 500, scrollHeight: 2000 }); fire(sc, "scroll");
@@ -1000,7 +1001,7 @@ describe("the chat panel (the real page modules)", () => {
       await c.mount("w");
       const sc = c.p.root.querySelector(".scroller");
       const grow = (h: number) => { sc.scrollHeight = h; for (const o of observers) if (!o.off) o.cb(); };
-      const jump = () => c.p.root.querySelector(".jump-latest");
+      const jump = () => c.p.root.querySelector(".jump-latest:not(.is-hidden)");   // #5500: shown (always mounted)
       expect(observers.some((o) => !o.off && o.targets.includes(sc) && o.targets.includes(c.p.root.querySelector(".thread")))).toBe(true);
       Object.assign(sc, { scrollTop: 1500, clientHeight: 500, scrollHeight: 2000 });
       fire(sc, "scroll");                                          // at the bottom
@@ -1052,7 +1053,7 @@ describe("the chat panel (the real page modules)", () => {
       await c.mount("w");
       const sc = c.p.root.querySelector(".scroller");
       const resize = () => { for (const o of observers) if (!o.off) o.cb(); };
-      const jump = () => c.p.root.querySelector(".jump-latest");
+      const jump = () => c.p.root.querySelector(".jump-latest:not(.is-hidden)");   // #5500: shown (always mounted)
       Object.assign(sc, { scrollTop: 1500, clientHeight: 500, scrollHeight: 2000 });
       fire(sc, "scroll");                                          // at the bottom: pinned
       sc.clientHeight = 468;                                       // the working line appeared under the thread (32 px)

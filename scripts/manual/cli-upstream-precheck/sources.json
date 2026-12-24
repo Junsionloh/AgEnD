@@ -12,6 +12,10 @@
     "`embedded` marks text the CLI keeps where the stdlib-only precheck cannot read (kiro's zstd-framed tui.js and engine):",
     "its plain copy going is listed (EMBEDDED ONLY), not a finding. Same keys and forms as `retired`."
   ],
+  "channels": {
+    "opencode": { "package": "opencode-ai", "backend": "opencode" },
+    "opencode2": { "package": "@opencode/cli", "backend": "opencode" }
+  },
   "backends": {
     "claude": [
       { "file": "src/backend/claude-code.ts",
@@ -26,13 +30,17 @@
           "CLAUDE_BACKGROUND_WORK_EXIT": "exit", "quitBlockedByDialog": "exit", "CLAUDE_LIVE_TAIL": "idle-busy" },
         "retired": { "COLD_RESUME_SUMMARY_DESCRIPTION": "2.1.330" } },
       { "file": "src/selection-card.ts", "symbols": ["SHELL_TITLE"], "surfaces": { "SHELL_TITLE": "approval" } },
+      { "file": "src/backend/claude-effort-picker.ts", "symbols": ["CLAUDE_EFFORT_PICKER_SESSION_ONLY", "CLAUDE_EFFORT_PICKER_ADJUST"],
+        "surfaces": { "CLAUDE_EFFORT_PICKER_SESSION_ONLY": "dialog", "CLAUDE_EFFORT_PICKER_ADJUST": "dialog" } },
       { "file": "src/claude-model-minimum.ts", "symbols": ["CLAUDE_MINIMUM_ERROR"], "surfaces": { "CLAUDE_MINIMUM_ERROR": "error" } },
       { "file": "src/daemon.ts", "symbols": ["detectMalformedClaudeToolCall"], "surfaces": { "detectMalformedClaudeToolCall": "error" } },
       { "file": "src/login-flows.ts", "symbols": ["claude-code"], "surfaces": { "claude-code": "onboarding" } },
       { "file": "src/backend/claude-transcript-errors.ts",
         "surfaces": { "CLAUDE_MODEL_USAGE_LIMIT": "error", "CLAUDE_USAGE_LIMIT_PAUSE": "error", "CLAUDE_CREDIT_BALANCE_LOW": "error" } },
       { "file": "src/backend/claude-usage-credits.ts", "symbols": ["FOOTER", "TITLE", "FIRST", "claudeUsageCreditsPrompt"],
-        "surfaces": { "FOOTER": "dialog", "TITLE": "dialog", "FIRST": "dialog", "claudeUsageCreditsPrompt": "dialog" } }
+        "surfaces": { "FOOTER": "dialog", "TITLE": "dialog", "FIRST": "dialog", "claudeUsageCreditsPrompt": "dialog" } },
+      { "file": "src/structured-signin.ts", "symbols": ["menu", "structuredSignInPrompt", "CLAUDE_BOXED_CODE_FIELD"],
+        "surfaces": { "menu": "onboarding", "structuredSignInPrompt": "onboarding", "CLAUDE_BOXED_CODE_FIELD": "onboarding" } }
     ],
     "codex": [
       { "file": "src/backend/codex-policy-recourse.ts", "symbols": ["CODEX_POLICY_RECOURSE_TITLE", "codexPolicyRecourseVisible"],
@@ -99,6 +107,8 @@
           "KiroBackend": { "using tool": "tui.js", "Completed in": "tui.js", "bearer token": "engine tar" } } },
       { "file": "src/login-flows.ts", "symbols": ["KIRO_EXPIRED_LOGIN_SCREEN", "KIRO_LOGIN_REQUIRED_SCREEN", "KIRO_LOGIN_SCREEN", "kiro-cli"],
         "surfaces": { "KIRO_EXPIRED_LOGIN_SCREEN": "onboarding", "KIRO_LOGIN_REQUIRED_SCREEN": "onboarding", "KIRO_LOGIN_SCREEN": "onboarding", "kiro-cli": "onboarding" } },
+      { "file": "src/structured-signin.ts", "symbols": ["menu", "structuredSignInPrompt"],
+        "surfaces": { "menu": "onboarding", "structuredSignInPrompt": "onboarding" } },
       { "file": "src/daemon.ts", "symbols": ["LEGACY_NO_CONVERSATION"], "surfaces": { "LEGACY_NO_CONVERSATION": "resume" } },
       { "file": "src/context-percent.ts", "symbols": ["parseContextPercent"], "surfaces": { "parseContextPercent": "idle-busy" } }
     ],
@@ -107,6 +117,8 @@
       { "file": "src/backend/grok.ts", "exclude": ["parseGrokModelsOutput", "buildCommand", "writeConfig", "probeCLIEnv", "listModels"],
         "surfaces": { "grokWeeklyLimitDialog": "error", "grokSignInDialog": "onboarding", "getReadyPattern": "idle-busy", "getBusyPattern": "idle-busy",
           "getStartupDialogs": "onboarding", "getRuntimeDialogs": "approval" } },
+      { "file": "src/backend/grok-permission.ts", "surfaces": { "FOCUSED": "approval", "UNFOCUSED": "approval", "ONCE": "approval", "REJECT": "approval",
+          "CHOICE": "approval", "grokTrust": "trust" } },
       { "file": "src/login-flows.ts", "symbols": ["grok"], "surfaces": { "grok": "onboarding" } },
       { "file": "src/daemon.ts", "symbols": ["LEGACY_NO_CONVERSATION"], "surfaces": { "LEGACY_NO_CONVERSATION": "resume" } },
       { "file": "src/context-percent.ts", "symbols": ["parseTokenContextRatio"], "surfaces": { "parseTokenContextRatio": "idle-busy" } }
@@ -115,7 +127,7 @@
       { "file": "src/backend/agy-model-switch.ts", "symbols": ["answers"], "surfaces": { "answers": "other" } },
       { "file": "src/backend/agy-onboarding.ts", "surfaces": { "agyOnboardingState": "onboarding", "agyOnboardingDialogs": "onboarding" } },
       { "file": "src/backend/antigravity.ts",
-        "exclude": ["parseAgyEffortLevels", "parseAntigravityModelsOutput", "enableStatusLine", "writeMcpEnvWrapper", "ensureGlobalMcpLauncher",
+        "exclude": ["AGY_EAGER_TOOLS", "warnIfInstructionsOverBudgetOrShared", "parseAgyEffortLevels", "parseAntigravityModelsOutput", "enableStatusLine", "writeMcpEnvWrapper", "ensureGlobalMcpLauncher",
           "buildCommand", "writeConfig", "probeCLIEnv", "listModels"],
         "surfaces": { "AGY_LEGACY_BUSY_ROW": "idle-busy", "AGY_WORKING_ROW_ABOVE_COMPOSER": "idle-busy", "getReadyPattern": "idle-busy",
           "getBusyPattern": "idle-busy", "getStartupDialogs": "trust", "getRuntimeDialogs": "dialog" } },

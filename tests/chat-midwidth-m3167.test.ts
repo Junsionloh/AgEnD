@@ -43,7 +43,7 @@ function windowOf(width: number) {
   };
   return { mm, resize(w: number) { width = w; for (const [q, e] of queries) { const now = matches(q, w); if (now !== e.matches) { e.matches = now; for (const f of e.listeners) f(); } } } };
 }
-async function app(width: number) {
+async function app(width: number, inst: Record<string, unknown> = {}) {
   const win = windowOf(width);
   const pg = page({ url: "http://127.0.0.1:19280/ui/chat/web-dev", storage: { agend_tour_done: "1" } });
   mounted.push(pg);
@@ -53,7 +53,7 @@ async function app(width: number) {
   const { applyStatus } = await import("/assets/app-store.js");
   const { Shell } = await import("/assets/app-shell.js");
   startRouter(pg.window);
-  applyStatus({ instances: [{ ...base }] });
+  applyStatus({ instances: [{ ...base, ...inst }] });
   await pg.mount(h(Shell, { panels: PANELS(), onNewInstance() {} }));
   await settle(8);
   return { pg, win };
@@ -61,10 +61,31 @@ async function app(width: number) {
 const $ = (pg: AppPage, sel: string) => pg.root.querySelector(`.p-chat ${sel}`) as any;
 
 describe("M-3167: one composer between a phone and a wide desk", () => {
+  it("keeps the grouped CLI controls out of split and pop-out headers", () => {
+    const css = readFileSync(join(process.cwd(), "src/ui/shared/model-picker.css"), "utf8");
+    expect(css).toContain(".ws-pane-head .panel-sub .chat-cli { display: none; }");
+    const selectors = css.split("\n").filter(line => line.includes(".chat-cli") && !line.startsWith(".ws-pane-head"));
+    expect(selectors.length).toBeGreaterThan(0);
+    for (const selector of selectors) expect(selector).toContain(".panel-head:not(.ws-pane-head)");
+  });
+
+  // M-5467: in `ch` they were two numbers, as the name's letters are larger than the row's — a few pixels too much, under the tabs.
+  it("the least the name keeps is what the rest of the row leaves free for it, in a unit no element's own font changes", () => {
+    const css = readFileSync(join(process.cwd(), "src/ui/shared/model-picker.css"), "utf8"), at = (sel: string) => css.slice(css.indexOf(sel)).split("}")[0]!;
+    expect(at(".panel-title:has(.chat-cli) h1 {")).toContain("min-width: var(--hd-name-min);"); expect(at(".panel-title .panel-sub:has(.chat-cli) {")).toContain("max-width: calc(100% - var(--hd-name-min) - var(--s-3));");
+    const set = /--hd-name-min: ([^;]+);/.exec(css)![1]!; expect(set).toContain("var(--fs-lg)"); expect(set).not.toMatch(/\d(ch|em|ex)\b/); expect(css.match(/--hd-name-min:/g)).toHaveLength(1);
+  });
+
   it("at 920 px: the ring and the short model chip (the full name its title); ", async () => {
     const { pg } = await app(920);
     expect([$(pg, ".composer-tools .ctx-ring") !== null, $(pg, ".composer-pick b")?.textContent, $(pg, ".composer-pick")?.getAttribute("title")])
       .toEqual([true, "Opus 5.5", expect.stringContaining("claude-opus-5-5")]);
+  });
+  it("M-4428 PR2: the ring's tooltip adds the window and the tokens in use, then where it last compacted on its own (its name stays the share)", async () => {
+    const { pg } = await app(920, { context_window: 1_000_000, context_used: 560_000, autocompact_seen: 967_000 });
+    const ring = $(pg, ".composer-tools .ctx-ring");
+    expect(ring.getAttribute("title")).toBe("Context 56% used\nContext window 1M · about 560k used\nLast compacted automatically at about 967k");
+    expect(ring.getAttribute("aria-label")).toBe("Context 56% used");
   });
   it("at 1600 px: no ring or chip in the composer (the header has the model)", async () => {
     const { pg } = await app(1600);

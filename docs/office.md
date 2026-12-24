@@ -44,6 +44,8 @@ Now and then a person says a short line for their state in a speech bubble. A bu
 
 **Hover and click.** Hover over a person for their name, state and backend. Click (or tap) them, or press Enter on their entry in the desk list, to open their [profile card](#the-profile-card). Double-click a person to open their chat directly. **Find** dims everyone who doesn't match.
 
+In the whole-fleet auto desk layout, reports sit near their manager within the same room when `reports_to` is set. An admin can see the direct manager on the profile card when both agents are visible in the current Office. Stored and reserved seats keep their existing placement. Anonymous share links omit reporting lines.
+
 **The Office bar** is one row. On the left is what you're looking at; on the right are the actions (**Edit offices**, **Share…**) and **⚙ Display options**. On a phone, **⋯** opens all of it in a sheet, in the same order, with a **Display options** heading. A Hub room's office opens the same Display options from the gear under its zoom buttons.
 
 | Control | What it does | Kept |
@@ -446,7 +448,7 @@ An agent can check, upload, replace, delete and restore skin packs itself, for e
 
 The same panel lists which agents may change packs, the changes waiting for your yes, and the recent changes.
 
-**Records and limits.** Every upload, replace, delete and restore is logged in `~/.agend/web-office-skins/.agent-changes.log` (who, when, which pack, file count, bytes, and the sha256 of the manifest and each picture, so a restore can be matched to a version). The fleet's admins are told in General in one short message. Each agent may send at most 20 batches and 200 MiB an hour. One call is one batch of up to 16 packs and 100 MiB of pictures; refusals and checks don't count. Checks have their own allowance: 60 batches and 1 GiB as sent an hour per agent. Every check counts, whether it passes or not. On disk the packs may take 640 MiB in all: 16 full packs and a previous version of each.
+**Records and limits.** Every upload, replace, delete and restore is logged in `~/.agend/web-office-skins/.agent-changes.log` (who, when, which pack, file count, bytes, and the sha256 of the manifest and each picture, so a restore can be matched to a version). The fleet's admins are told in General in one short message. Each agent may send at most 20 batches and 200 MiB an hour. One call is one batch of up to 16 packs and 100 MiB of pictures; refusals and checks don't count. Checks have their own allowance: 60 batches and 1 GiB as sent an hour per agent. Every check counts, whether it passes or not. On disk the packs may take 1344 MiB in all: 16 full packs and a previous version of each.
 
 Also on the command line: `agend-agent office packs`, `pack-check <dir>`, `pack-upload <dir>… [--drop-invalid-overrides]`, `pack-delete <id> [--keep-previous]`, `pack-restore <id>`, `style <office> <pack>`.
 
@@ -534,7 +536,7 @@ To use the same titles in every office without editing each pack, set them once 
 | Edit offices, Edit layout | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Upload or delete skin packs | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Level titles for every office | ✅ | ✅ | ❌ | ❌ | ❌ |
-| Approve agents' pack changes | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Approve agents' pack changes | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Share… and Revoke | ✅ | ✅ | ❌ | ❌ | ❌ |
 
 A fleet admin can also approve a pending pack change with **Approve** on its notice in General.

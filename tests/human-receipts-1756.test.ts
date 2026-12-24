@@ -1,3 +1,4 @@
+import { OpenCode2Backend } from "../src/backend/opencode2.js";
 import {randomUUID} from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -106,6 +107,27 @@ async function deliver(h: ReturnType<typeof harness>, origin: HumanOrigin | null
 }
 
 describe("owned human receipt production (#1756)", () => {
+  it.each(["worker", "standard", "general", "disabled"])("#5444 the %s setup hint follows live permissions and team settings", async tool_set => {
+    const h = harness();
+    h.fm.dataDir = h.root;
+    h.fm.fleetConfig = { instances: { leader: tool_set === "disabled" ? { tool_set: "general", dashboard: { web_settings: false } } : { tool_set } }, teams: { Ops: { members: ["leader"] } } };
+    const send = async () => {
+      const payload = { type: "fleet_inbound", content: "hello", meta: { source: "web", user: "person", user_id: "42" } };
+      await h.fm.deliverHumanToInstance("leader", payload, webHumanOrigin(), "hello");
+      await vi.advanceTimersByTimeAsync(60000);
+      const p = h.fm.instanceIpcClients.get("leader").send.mock.calls.at(-1)[0];
+      return h.outbox.getHumanReceipt(p.meta.human_receipt_id)!;
+    };
+    const first = await send();
+    expect(first.wire_body).toContain("no quick replies");
+    expect(first.wire_body).toContain(tool_set === "general" ? "quick_replies" : "settings");
+    if (tool_set !== "general") expect(first.wire_body).not.toContain("quick_replies");
+    expect(first.original_body).toBe("hello");
+    expect(h.fm.webPrefs.updateReplies("team:Ops", ["status?"]).ok).toBe(true);
+    h.daemon.resetInboundPresentation();
+    h.state.pane = codexIdle;
+    expect((await send()).wire_body).not.toContain("no quick replies");
+  });
   it.each(["idle", "native"] as const)("%s uses the real unique-ID judge; immutable raw body differs from contextual wire", async mode => {
     const h = harness(mode);
     const r = await deliver(h, person, "fleet_inbound", "[Chat log]\nold text\n[User message]\nReset only resource A", "Reset only resource A");
@@ -330,6 +352,101 @@ describe("human receipt settlement and ACL", () => {
 });
 
 
+// OpenCode 2.5.1, 120×40 tmux capture. Substitute only the synthetic user bubble.
+function oc2Busy(wire: string, gap: string[] = []) {
+  return [" ⠙ Local", "  ┃", ...wire.split("\n").map(line => line ? "  ┃  " + line : "  ┃"),
+    "  ┃", ...gap, "  ┃", "  ┃", "  ┃", "  ┃  Build · Probe Local", "  ╹" + "▀".repeat(115),
+    "   ⬝⬝⬝⬝⬝■■■ esc interrupt                    shift+tab agents  ctrl+p commands"].join("\n");
+}
+function oc2Harness(render = oc2Busy) {
+  const h = harness("idle", "output");
+  h.daemon.backend = new OpenCode2Backend(h.dir);
+  h.daemon.config.backend = "opencode2";
+  h.daemon.inboundCompatibilityPending = true;
+  h.tmux.sendSpecialKey.mockImplementation(async () => { h.state.pane = render(h.state.wire); return true; });
+  return h;
+}
+describe("OpenCode 2 human receipts (M-4519)", () => {
+  it("accepts an empty viewport gap between a wrapped submission and the composer", async () => {
+    const h = oc2Harness(wire => oc2Busy(wire, Array(17).fill(""))
+      .replace("Human headers", "Human\n  ┃  headers"));
+    const { row } = await deliver(h);
+    expect(row?.proof_tag).toBe("unique-id-pane");
+  });
+
+  it("retires compatibility after the first proof and reminds after ten proofs and reset", async () => {
+    const h = oc2Harness();
+    for (let i = 1; i <= 12; i++) {
+      h.state.pane = "/tmp/work  shift+tab agents  ctrl+p commands";
+      if (i === 12) h.daemon.resetInboundPresentation();
+      const { row } = await deliver(h);
+      expect(row?.proof_tag).toBe("unique-id-pane");
+      expect(row?.wire_body?.includes("[system:headers]")).toBe(i === 1);
+      expect(row?.wire_body?.includes("(Answer with the reply tool")).toBe([1, 11, 12].includes(i));
+      expect(row?.wire_body?.startsWith("[hid:")).toBe(i !== 1);
+    }
+  });
+
+  it.each(["stale baseline", "different attempt marker", "durable retry"])(
+    "leaves a matching busy bubble uncertain for a %s", async reason => {
+      const h = oc2Harness();
+      const reader = vi.spyOn(h.daemon.backend, "confirmsHumanSubmission");
+      if (reason === "durable retry") {
+        // Exercise the shared write boundary with a retried outbox attempt.
+        // Stub its write-ahead permits only. Keep the human receipt in SQLite.
+        const write = h.daemon.writeMessageToPane.bind(h.daemon);
+        h.daemon.writeMessageToPane = (...args: unknown[]) => {
+          args[6] = { deliveryId: randomUUID(), attemptNo: 2, submissionMode: "idle_submit" };
+          return write(...args);
+        };
+        h.daemon.beginDurableDelivery = vi.fn(() => true);
+        h.daemon.deliveryOutbox = { markEnterStarted: vi.fn(() => true) };
+      } else {
+        const attempt = h.daemon.humanReceiptAttempt.bind(h.daemon);
+        h.daemon.humanReceiptAttempt = (...args: unknown[]) => {
+          const current = attempt(...args);
+          if (current) {
+            if (reason === "stale baseline") h.state.pane = oc2Busy(args[1] as string);
+            else current.marker = "[agend-human-id:hmsg-" + randomUUID() + "]";
+          }
+          return current;
+        };
+      }
+      const { row } = await deliver(h);
+      expect(h.tmux.sendSpecialKey).toHaveBeenCalledOnce();
+      expect(OpenCode2Backend.prototype.confirmsHumanSubmission(h.state.pane, h.state.wire)).toBe(true);
+      expect(reader).not.toHaveBeenCalled();
+      expect(row).toMatchObject({ state: "uncertain", proof_tag: null });
+      expect(h.daemon.inboundCompatibilityPending).toBe(true);
+    },
+  );
+
+  it.each([
+    ["clipped echo", (wire: string) => oc2Busy(wire.slice(0, -8))],
+    ["missing padding", (wire: string) => oc2Busy(wire).replace("  ┃\n", "")],
+    ["three bare rows", (wire: string) => oc2Busy(wire).replace("  ┃\n  ┃  Build", "  ┃  Build")],
+    // Leave the text after column five intact so equality alone cannot reject the quote.
+    ["quoted marker followed by unframed text", (wire: string) =>
+      oc2Busy(wire).replace("  ┃  [system:headers]", "     [system:headers]")],
+    ["quoted output", (wire: string) => wire + "\n" + oc2Busy("other")],
+    ["older bubble above a gap without a spinner", (wire: string) =>
+      oc2Busy(wire, Array(17).fill("")).replace("⬝⬝⬝⬝⬝■■■ esc interrupt", "/tmp/work")],
+    ["quoted output above a gap", (wire: string) =>
+      oc2Busy("other").replace("  ┃  other", "  ┃  other\n  ┃\n" + wire + "\n".repeat(17))],
+    ["intervening output", (wire: string) => oc2Busy(wire, ["", "  assistant output", ""])],
+    ["older bubble", (wire: string) => oc2Busy(wire) + "\n" + oc2Busy("other")],
+    ["draft", (wire: string) => oc2Busy(wire).replace("  ┃\n  ┃  Build", "  ┃  draft\n  ┃  Build")],
+    ["no spinner", (wire: string) => oc2Busy(wire).replace("⬝⬝⬝⬝⬝■■■ esc interrupt", "/tmp/work")],
+    ["changed body", (wire: string) => oc2Busy(wire + " extra")],
+  ] as const)("keeps %s unproven and preserves the reminder", async (_, render) => {
+    const h = oc2Harness(render);
+    const { row } = await deliver(h);
+    expect(row).toMatchObject({ state: "uncertain", proof_tag: null });
+    expect(h.daemon.inboundCompatibilityPending).toBe(true);
+    expect(h.daemon.humanReminders.prepare("next").replyHint).toBe(true);
+  });
+});
+
 describe("compact owned human presentation (#3074)", () => {
   it.each(["idle", "native", "steer"] as const)("%s retains owned proof with the compact marker", async mode => {
     const h = harness(mode); h.daemon.installCompactInboundInstructions();
@@ -437,16 +554,22 @@ describe("compact owned human presentation (#3074)", () => {
     expect(h.daemon.humanReminders.prepare("next").replyHint).toBe(written);
   });
 
-  it("uses the real FM binder and unique marker proof across the ten-message cadence", async () => {
-    const h = harness(); h.daemon.installCompactInboundInstructions();
+  it.each(["fresh", "resumed", "legacy"])("keeps the ten-message cadence across proven %s deliveries and reset", async context => {
+    const h = harness();
+    if (context === "fresh") h.daemon.installCompactInboundInstructions();
+    if (context === "resumed") h.daemon.inboundCompatibilityPending = true;
+    // A legacy pane without a pending notice stays on the old grammar even after proof.
     const reminders: number[] = [];
     for (let n = 1; n <= 12; n++) {
       h.state.pane = codexIdle; // the previous mock-model turn has ended
       const r = await deliver(h);
       expect(r.row?.state, `human message ${n}`).toBe("delivered");
-      expect(r.row?.wire_body).toMatch(/^\[hid:hmsg-/);
-      expect(r.row?.wire_body).toContain("[user:person@tg#42]");
-      expect(r.row?.wire_body?.split(r.row.message_id)).toHaveLength(2);
+      const notice = context === "resumed" && n === 1;
+      const legacy = context === "legacy" || notice;
+      expect(r.row?.wire_body?.includes("[system:headers]")).toBe(notice);
+      expect(r.row?.wire_body).toMatch(legacy ? /^\[agend-human-id:hmsg-/ : /^\[hid:hmsg-/);
+      expect(r.row?.wire_body).toContain(legacy ? "[user:person via telegram, id:42]" : "[user:person@tg#42]");
+      expect(r.row?.wire_body?.split(r.row.message_id)).toHaveLength(legacy ? 3 : 2);
       if (r.row?.wire_body?.includes("Answer with the reply tool")) reminders.push(n);
     }
     expect(reminders).toEqual([1, 11]);

@@ -1,12 +1,14 @@
-import { dirname, join, resolve } from "node:path";
+import { emptyOpenCodeComposer } from "./opencode-composer.js";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { execFile } from "../child-process.js";
 import { promisify } from "node:util";
-import { chmodSync, existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { statSync, chmodSync, existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { atomicWriteFileSync } from "../atomic-write.js";
 import { ensureInstanceDir } from "../private-dir.js";
 import { LAUNCH_TOKEN_ENV } from "../channel/launch-token.js";
-import { type CliBackend, type CliBackendConfig, type ErrorPattern, type StartupDialog, type RuntimeDialog, resolveBinary, shellQuote, validateModel, warnIfModelMismatch } from "./types.js";
+import { t } from "../locale.js";
+import { UnsupportedCliError, type CliBackend, type CliBackendConfig, type ErrorPattern, type StartupDialog, type RuntimeDialog, resolveBinary, shellQuote, validateModel, warnIfModelMismatch } from "./types.js";
 import {
   cachedOpencodeAutoSupport,
   opencodeAlwaysConfirmActive,
@@ -18,7 +20,7 @@ import {
 
 /** M-4232: this instance's connector wrapper (0700, in its own directory), as Kiro, Grok and Muse use. */
 export const opencodeWrapperPath = (instanceDir: string, server: string): string => join(instanceDir, `mcp-wrapper-${server}.sh`);
-function writeOpencodeMcpWrapper(config: CliBackendConfig, name: string, entry: CliBackendConfig["mcpServers"][string]): string {
+export function writeOpencodeMcpWrapper(config: CliBackendConfig, name: string, entry: CliBackendConfig["mcpServers"][string]): string {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error("OpenCode MCP: invalid managed server name");
   ensureInstanceDir(config.instanceDir);
   const env = { ...entry.env, AGEND_INSTANCE_NAME: config.instanceName };
@@ -53,6 +55,8 @@ function scrubLaunchTokens(mcp: Record<string, unknown>, instanceDir: string): v
 
 export class OpenCodeBackend implements CliBackend {
   readonly binaryName = "opencode";
+  /** The saved id is a session of this folder made after a launch: another agent of the folder may have made it. */
+  launchedConversation(): "folder" | "fresh" { return this.launchedSessionId ? "folder" : "fresh"; }
   private binaryPath: string;
   /** cwd of the last spawn — getSessionId matches OpenCode's session rows by directory. */
   private workingDirectory: string | null = null;
@@ -76,16 +80,52 @@ export class OpenCodeBackend implements CliBackend {
     this.binaryPath = resolveBinary("opencode");
   }
 
+  // A v2 install can replace ~/.opencode/bin/opencode between launches.
+  // Refuse before --help or workspace writes. Fence replacement during preparation too.
+  private admittedBinary: string | null | undefined;
+  private binaryIdentity(): string | null {
+    if (!isAbsolute(this.binaryPath)) return null;
+    try {
+      const s = statSync(this.binaryPath, { bigint: true });
+      return s.isFile() ? [s.dev, s.ino, s.size, s.ctimeNs].join(":") : null;
+    } catch { return null; }
+  }
+
+  async assertLaunchSupported(): Promise<void> {
+    this.admittedBinary = null;
+    const identity = this.binaryIdentity();
+    const { openCodeLaunchMajor } = await import("../backend-availability.js");
+    const major = identity && await openCodeLaunchMajor(this.binaryPath).catch(() => null);
+    if (major === 2) throw new UnsupportedCliError(t("opencode.installed2"));
+    // Non-npm installations on macOS and Linux without a user scope
+    // can have no safe version probe. Preserve legacy launches in that
+    // case, still pinning the same file across preparation.
+    if (!identity || identity !== this.binaryIdentity()) throw new UnsupportedCliError(t("opencode.unverified"));
+    this.admittedBinary = identity;
+  }
+
+  private checkAdmittedBinary(): void {
+    if (this.admittedBinary !== undefined && (!this.admittedBinary || this.admittedBinary !== this.binaryIdentity())) {
+      throw new UnsupportedCliError(t("opencode.unverified"));
+    }
+  }
+
   /**
    * Find out, off the event loop, whether this binary's TUI takes `--auto` (cached per binary
    * generation). The daemon awaits it before it builds the launch command; `buildCommand` itself
    * only reads the answer.
    */
   async prepareLaunch(): Promise<void> {
+    this.checkAdmittedBinary();
     await probeOpencodeAutoSupport(this.binaryPath);
   }
 
+  /** M-5231: this launch skips permission prompts. False until a launch says so: an unknown launch never auto-approves. */
+  private skipsPermissions = false;
+
   buildCommand(config: CliBackendConfig): string {
+    this.checkAdmittedBinary();
+    this.skipsPermissions = config.skipPermissions !== false;
     // Use per-instance config via OPENCODE_CONFIG env (set in writeConfig)
     let cmd = this.binaryPath;
     // Every other backend runs with its skip-permissions switch; OpenCode asks before it touches a
@@ -124,6 +164,7 @@ export class OpenCodeBackend implements CliBackend {
   }
 
   writeConfig(config: CliBackendConfig): void {
+    this.checkAdmittedBinary();
     // OpenCode reads opencode.json from the working directory.
     // Use instance-specific MCP server key name to avoid conflicts when
     // multiple instances share the same working directory.
@@ -164,6 +205,10 @@ export class OpenCodeBackend implements CliBackend {
 
     writeFileSync(configPath, JSON.stringify(oc, null, 2));
   }
+
+  workingSessionId(): string | null { return this.launchedSessionId; }
+  emptyRecoveryInput(pane: string): boolean { return emptyOpenCodeComposer(pane); }
+  emptyRecoveryInputProvesSent(): boolean { return true; }
 
   getReadyPattern(): RegExp {
     return /Ask anything|ctrl\+p commands/m;
@@ -329,6 +374,17 @@ export class OpenCodeBackend implements CliBackend {
     // Right+Enter = "Allow always", an implicit and wider grant.) Both are structural, not a
     // viewport grep: a transcript that quotes the prompt has the idle prompt below it and is not
     // answered, and while a real one is up the pane takes no delivery and is not "stuck".
+    // M-5231 (decision e836a515): that net is for a launch that skips prompts. In manual mode, or when the launch is
+    // unknown, both pages wait for a person. No buttons: the pane's text doesn't show which choice is highlighted.
+    if (!this.skipsPermissions) {
+      const held = { keys: [], holdOnly: true, blocksDelivery: true, inputBlocked: true, interactionKind: "permission" } as const;
+      return [
+        { ...held, keys: [], pattern: /Permission required/i, isActive: opencodePermissionPromptActive, requestIdentity: opencodePermissionRequest,
+          description: "OpenCode is asking for permission — waiting for a person" },
+        { ...held, keys: [], pattern: /Always allow/i, isActive: opencodeAlwaysConfirmActive, requestIdentity: opencodeAlwaysRequest,
+          description: "OpenCode 'Always allow' confirmation — waiting for a person" },
+      ];
+    }
     return [
       {
         pattern: /Permission required/i,

@@ -1,3 +1,10 @@
+import { HUB_SECRET_CAPABILITY } from "./protocol.js";
+import type { SecretResult, SecretPacket } from "./secret-transfer.js";
+import type { SecretSnapshot } from "./secret-authority.js";
+import { HUB_ROOM_FILE_COUNT_CAPABILITY } from "./room-file-count-model.js";
+import { HUB_ROOM_REPLIED_FILES_CAPABILITY } from "./room-replied-files-model.js";
+import { HUB_ROOM_POST_FILES_CAPABILITY } from "./room-post-files-model.js";
+import { HUB_QUESTION_WITHDRAW_CAPABILITY } from "./question-withdraw-model.js";
 import { HUB_SHARING_WAIT_CAPABILITY } from "./sharing-wait-model.js";
 import {HUB_ROOM_HISTORY_CAPABILITY} from "./room-history-model.js";
 import { HUB_ROOM_REACT_ACK_CAPABILITY } from "./room-react-ack-model.js";
@@ -10,14 +17,13 @@ import {HUB_ROOM_MEMBERS_CAPABILITY} from "./room-members-model.js";
 import {HUB_ROOM_BRIEF_CAPABILITY} from "./room-brief-model.js";
 import {HUB_AGENT_INTRO_CAPABILITY} from "./agent-intro-model.js";
 import { HUB_AGENT_CHARACTERS_CAPABILITY, HUB_AGENT_PICTURES_CAPABILITY } from "./agent-pictures-model.js";
-import { HUB_EXPOSURE_REQUEST_CAPABILITY } from "./agent-catalog-model.js";
 import { HUB_ROOM_MENTION_FEEDBACK_CAPABILITY } from "./room-mention-feedback-model.js";
 import { HUB_ROOM_CONTEXT_CAPABILITY } from "./room-context-model.js";
 import { HUB_OWNER_MANAGE_CAPABILITY, OWNER_REQUEST_TIMEOUT_MS } from "./owner-manage-model.js";
 /** Outbound-only pinned member connection. Reconnect reconciles; it never repeats an input/tool operation. */
 import { WebSocket } from "ws";
 import { randomUUID } from "node:crypto";
-import { HUB_PAIRING_NOTICE_REVIEW_CAPABILITY, HUB_RESTART_NOTICE_CAPABILITY, HUB_ASKER_NAME_CAPABILITY, HUB_FLEET_UPDATE_CAPABILITY, HUB_WELCOME_WIDE_CAPABILITY, HUB_HELLO_MAX, HUB_CAPABILITIES, HUB_LIMITS, HUB_REVOCATION_FLOOR_HEADER, HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_BUTTONS_CAPABILITY, HUB_ROOM_POST_CAPABILITY, HUB_ROOM_REACT_CAPABILITY, HUB_PATHS, parseServerFrame, encodeMemberFrame } from "./protocol.js";
+import { HUB_PAIRING_NOTICE_REVIEW_CAPABILITY, HUB_ACCESS_NOTICE_CAPABILITY, HUB_RESTART_NOTICE_CAPABILITY, HUB_ASKER_NAME_CAPABILITY, HUB_FLEET_UPDATE_CAPABILITY, HUB_WELCOME_WIDE_CAPABILITY, HUB_HELLO_MAX, HUB_CAPABILITIES, HUB_LIMITS, HUB_REVOCATION_FLOOR_HEADER, HUB_FEATURES_HEADER, HUB_HEADER_FEATURES, assertHubHeaderFeatures, HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_BUTTONS_CAPABILITY, HUB_ROOM_POST_CAPABILITY, HUB_ROOM_REACT_CAPABILITY, HUB_PATHS, parseServerFrame, encodeMemberFrame } from "./protocol.js";
 import { HubSocket } from "./socket.js";
 import { HUB_RECOMMENDATION_CAPABILITY } from "./recommendation-model.js";
 import { HUB_FLEET_INFO_CAPABILITY } from "./fleet-info.js";
@@ -49,11 +55,20 @@ export interface HubMemberLink {
   exchange(frame: HubMemberFrame, responseType: HubServerFrame["type"]): Promise<HubServerFrame>;
 }
 interface Pending { expected: HubServerFrame["type"]; resolve(frame: HubServerFrame): void; reject(error: Error): void; timer: NodeJS.Timeout }
+interface SecretEndpoint {
+  generation: string;
+  sync(snapshot: SecretSnapshot): boolean;
+  receive(id: string, packet: SecretPacket): SecretResult;
+  close(): void;
+}
 export interface HubClientOptions {
+  secrets?(link: HubMemberLink): SecretEndpoint;
   /** A mounted Fleet owns reconnects: a retryable first outage leaves it mounted offline. Direct callers still await a ready link. */
   allowOfflineStart?: boolean;
   log?(level: "info" | "warn", message: string, meta?: Record<string, unknown>): void;
   receiveRecommendations?: boolean;
+  /** Features sent on the connect header, not in the hello (default HUB_HEADER_FEATURES; tests name their own). */
+  headerFeatures?: readonly string[];
   /** Explicit opt-in without another hello capability name. */
   roomContext?: boolean;
   agentIntro?: boolean;
@@ -94,6 +109,7 @@ export class HubMemberClient implements HubMemberTransport {
   private link: HubSocket<HubServerFrame, HubMemberFrame> | null = null;
   private view: HubMemberLink | null = null;
   private pending = new Map<string, Pending>();
+  private secrets?: SecretEndpoint;
   private deferred: HubServerFrame[] = [];
   private deferredBytes = 0;
   private workTail = Promise.resolve();
@@ -119,6 +135,9 @@ export class HubMemberClient implements HubMemberTransport {
     // M-3942: the hello carries at most 32 names (protocol.ts); a longer offer would fail every connect, so fail at mount.
     const hello = HUB_CAPABILITIES.length + (options.capabilities ?? HUB_OPTIONAL_CAPABILITIES).length;
     if (hello > HUB_HELLO_MAX) throw new Error(`Hub hello capabilities: ${hello} names, a Hub reads at most ${HUB_HELLO_MAX}`);
+    // M-5430: one-time secrets take a hello slot at connect; a full list used to drop them without a word.
+    if (options.secrets && (options.capabilities ?? HUB_OPTIONAL_CAPABILITIES).includes("welcome-caps-v1") && hello + 1 > HUB_HELLO_MAX) throw new Error("Hub hello capabilities: no slot left for one-time secrets; add new features to HUB_HEADER_FEATURES");
+    assertHubHeaderFeatures(options.headerFeatures ?? HUB_HEADER_FEATURES, options.capabilities ?? HUB_OPTIONAL_CAPABILITIES);
     // This computer's clock jumped (a time sync, a suspend) since the upgrade measured the Hub's: end the link, so the next
     // upgrade measures again. Until then this computer's own clock judges (src/hub/clock.ts).
     options.clock?.onJump(() => {
@@ -144,7 +163,8 @@ export class HubMemberClient implements HubMemberTransport {
     if (!this.current() || !this.profile || this.connecting) return;
     this.connecting = true; this.ready = false; this.deferred = []; this.deferredBytes = 0;
     const profile = this.profile, handshake = randomUUID();
-    const offered = [...(this.options.capabilities ?? HUB_OPTIONAL_CAPABILITIES)].filter(c => !this.legacyHello || c !== HUB_FLEET_UPDATE_CAPABILITY && c !== HUB_ASKER_NAME_CAPABILITY && c !== HUB_DIRECT_POST_CAPABILITY && c !== HUB_QUESTION_CLOSE_CAPABILITY && c !== HUB_ROOM_ASKER_IDENTITY_CAPABILITY && c !== HUB_WELCOME_WIDE_CAPABILITY && c !== HUB_NO_REPLY_RECEIPT_CAPABILITY && c !== HUB_SHARING_WAIT_CAPABILITY && c !== HUB_PAIRING_NOTICE_REVIEW_CAPABILITY && c !== HUB_RESTART_NOTICE_CAPABILITY);
+    const offered = [...(this.options.capabilities ?? HUB_OPTIONAL_CAPABILITIES)].filter(c => !this.legacyHello || c !== HUB_FLEET_UPDATE_CAPABILITY && c !== HUB_QUESTION_WITHDRAW_CAPABILITY && c !== HUB_ASKER_NAME_CAPABILITY && c !== HUB_DIRECT_POST_CAPABILITY && c !== HUB_QUESTION_CLOSE_CAPABILITY && c !== HUB_ROOM_ASKER_IDENTITY_CAPABILITY && c !== HUB_WELCOME_WIDE_CAPABILITY && c !== HUB_NO_REPLY_RECEIPT_CAPABILITY && c !== HUB_SHARING_WAIT_CAPABILITY && c !== HUB_PAIRING_NOTICE_REVIEW_CAPABILITY && c !== HUB_ACCESS_NOTICE_CAPABILITY && c !== HUB_RESTART_NOTICE_CAPABILITY && c !== HUB_ROOM_FILE_COUNT_CAPABILITY && c !== HUB_ROOM_REPLIED_FILES_CAPABILITY && c !== HUB_ROOM_POST_FILES_CAPABILITY);
+    if (this.options.secrets && !this.legacyHello && offered.includes("welcome-caps-v1") && offered.length + HUB_CAPABILITIES.length < HUB_HELLO_MAX) offered.push(HUB_SECRET_CAPABILITY);
     const origins = this.options.dial ? this.options.dial() : [profile.hub.memberOrigin];
     if (!origins.length) {                                       // a relocation state that does not verify: fail closed
       this.connecting = false; this.stopped = true; this.options.hold("key-changed");
@@ -155,7 +175,10 @@ export class HubMemberClient implements HubMemberTransport {
     const agent = pinnedHubAgent({ memberOrigin: origin, spkiSha256: profile.hub.spkiSha256 }, () => this.current());
     // M-3205: the durable floor rides on the upgrade so a restored Hub can catch up; an older Hub ignores the header.
     let floor = this.revocation; try { floor = Math.max(floor, this.options.revocationFloor?.() ?? 0); } catch { /* the journal answers on the next attempt */ }
-    const headers: Record<string, string> = { Authorization: `Bearer ${profile.credential}`, ...(Number.isSafeInteger(floor) && floor > 0 ? { [HUB_REVOCATION_FLOOR_HEADER]: String(floor) } : {}) };
+    // M-5430: features past the full hello, for a member that reads the wide welcome; never on the legacy retry.
+    const extra = !this.legacyHello && offered.includes("welcome-caps-v1") && offered.includes(HUB_WELCOME_WIDE_CAPABILITY) ? this.options.headerFeatures ?? HUB_HEADER_FEATURES : [];
+    const headers: Record<string, string> = { Authorization: `Bearer ${profile.credential}`, ...(Number.isSafeInteger(floor) && floor > 0 ? { [HUB_REVOCATION_FLOOR_HEADER]: String(floor) } : {}),
+      ...(extra.length ? { [HUB_FEATURES_HEADER]: extra.join(",") } : {}) };
     const ws = new WebSocket(endpoint, { headers, agent,
       followRedirects: false, handshakeTimeout: HUB_LIMITS.rpcTimeout, maxPayload: HUB_LIMITS.frame, perMessageDeflate: false });
     this.opening = ws;
@@ -204,10 +227,12 @@ export class HubMemberClient implements HubMemberTransport {
             // names, asker identity or direct posts) until it drops; the retry line above says only that it was tried.
             if (this.legacyHello) try { this.options.log?.("warn", "Hub link is on a legacy capability offer", { phase: "legacy-link" }); } catch { /* diagnostics only */ }
           }
-          return this.receive(frame, link, handshake, handshakeTimer, origin, offered); }, closed: code => {
+          return this.receive(frame, link, handshake, handshakeTimer, origin, offered, extra); }, closed: code => {
           clearTimeout(handshakeTimer); const wasStopped = this.stopped, usable = this.ready;
           if (code === "replaced" || code === "revoked") this.stopped = true;
           if (this.link !== link) return;
+          this.secrets?.close();
+          this.secrets = undefined;
           this.link = null; this.view = null; this.ready = false; this.deferred = []; this.deferredBytes = 0;
           this.cancelQuestionWork();
           // M-3940: the legacy offer lasts one connection run. A welcomed link that drops (a Hub restart or update) offers
@@ -230,7 +255,7 @@ export class HubMemberClient implements HubMemberTransport {
         payload: { supportedVersions: [1], capabilities: [...HUB_CAPABILITIES, ...offered], memberBootId: this.bootId } }).catch(() => link.end());
     });
   }
-  private async receive(frame: HubServerFrame, link: HubSocket<HubServerFrame, HubMemberFrame>, handshake: string, timeout: NodeJS.Timeout, endpoint: string, offered: readonly string[]): Promise<void> {
+  private async receive(frame: HubServerFrame, link: HubSocket<HubServerFrame, HubMemberFrame>, handshake: string, timeout: NodeJS.Timeout, endpoint: string, offered: readonly string[], extra: readonly string[]): Promise<void> {
     if (!link.current()) return;
     if (!this.view) {
       if (frame.type === "welcome" && frame.requestId === handshake && frame.payload.hubId !== this.profile!.hub.hubId) {
@@ -243,7 +268,7 @@ export class HubMemberClient implements HubMemberTransport {
       const self = this;
       const canReportInfo = offered.includes("welcome-caps-v1") && frame.payload.capabilities?.includes(HUB_FLEET_INFO_CAPABILITY) === true;
       const canReceiveRecommendation = canReportInfo && !!this.options.fleetInfo && this.options.receiveRecommendations === true && frame.payload.capabilities?.includes(HUB_RECOMMENDATION_CAPABILITY) === true;
-      const features = new Set(offered.includes("welcome-caps-v1") ? offered.filter(c => frame.payload.capabilities?.includes(c)) : []);
+      const features = new Set(offered.includes("welcome-caps-v1") ? [...offered, ...extra].filter(c => frame.payload.capabilities?.includes(c)) : []);
       if(!features.has("welcome-caps-v1")||!features.has(HUB_ROOM_ASK_CAPABILITY))features.delete(HUB_ROOM_ASKER_IDENTITY_CAPABILITY);
       if(this.options.agentIntro && features.has("welcome-caps-v1") && frame.payload.capabilities?.includes(HUB_AGENT_INTRO_CAPABILITY))features.add(HUB_AGENT_INTRO_CAPABILITY);
       if (this.options.agentPictures && features.has("welcome-caps-v1") && frame.payload.capabilities?.includes(HUB_AGENT_PICTURES_CAPABILITY)) features.add(HUB_AGENT_PICTURES_CAPABILITY);
@@ -267,7 +292,6 @@ export class HubMemberClient implements HubMemberTransport {
           if (value.type === "owner.request" && !features.has(HUB_OWNER_MANAGE_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if ((value.type === "agent.pictures" || value.type === "agent.picture") && !features.has(HUB_AGENT_PICTURES_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if (value.type === "agent.catalog") return Promise.reject(new HubProtocolError("incompatible"));   // S-345: never negotiated
-          if ((value.type === "exposure.request-result" || value.type === "exposure.undo") && !features.has(HUB_EXPOSURE_REQUEST_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if(value.type==="room.answer"&&value.payload.notAnswered&&!features.has(HUB_ROOM_ANSWER_STATUS_CAPABILITY))return Promise.reject(new HubProtocolError("incompatible"));
           if(value.type==="room.history"&&!features.has(HUB_ROOM_HISTORY_CAPABILITY))return Promise.reject(new HubProtocolError("incompatible"));
           if(value.type==="room.members"&&value.payload.v2&&!features.has(HUB_ROOM_MEMBERS_CAPABILITY))return Promise.reject(new HubProtocolError("incompatible"));
@@ -285,7 +309,7 @@ export class HubMemberClient implements HubMemberTransport {
           if (value.type === "room.answer" && value.payload.buttons && !features.has(HUB_ROOM_BUTTONS_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if (value.type === "room.react" && value.payload.acknowledge && !features.has(HUB_ROOM_REACT_ACK_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
           if (value.type === "room.react" && (!features.has(HUB_ROOM_REACT_CAPABILITY) || !features.has(HUB_ROOM_ASK_CAPABILITY))) return Promise.reject(new HubProtocolError("incompatible"));
-          if (value.type === "room.post" && (value.payload.direct || value.payload.attachments) && !features.has(HUB_DIRECT_POST_CAPABILITY)) return Promise.reject(new HubProtocolError("incompatible"));
+          if (value.type === "room.post" && (value.payload.direct ? !features.has(HUB_DIRECT_POST_CAPABILITY) : value.payload.attachments && !features.has(HUB_ROOM_POST_FILES_CAPABILITY))) return Promise.reject(new HubProtocolError("incompatible"));
           if ((value.type === "room.history" || value.type === "room.list" || value.type === "room.post" || value.type === "room.members" || value.type === "people.search" || value.type === "room.post-answer-ack") && (!features.has(HUB_ROOM_POST_CAPABILITY) || !features.has(HUB_ROOM_ASK_CAPABILITY) || !features.has("welcome-caps-v1"))) return Promise.reject(new HubProtocolError("incompatible"));
           return link.send(value);
         },
@@ -300,6 +324,10 @@ export class HubMemberClient implements HubMemberTransport {
       }).then(async () => {
         if (!view.current()) return;
         this.ready = true; this.attempt = 0; this.dialIndex = 0; this.firstResolve?.(); this.firstReject = this.firstResolve = null;
+        if (features.has(HUB_SECRET_CAPABILITY) && this.options.secrets) {
+          this.secrets = this.options.secrets(view);
+          await view.send({ v: 1, type: "secret.ready", requestId: randomUUID(), linkEpoch: epoch, payload: { generation: this.secrets.generation, now: Date.now() } });
+        }
         const queued = this.deferred.splice(0); this.deferredBytes = 0;
         for (const waiting of queued) { if (!view.current()) return; await this.dispatch(waiting, view); }
       }).catch(error => link.end(error instanceof HubProtocolError && error.code === "backpressure" ? "backpressure" : "unavailable"));
@@ -307,17 +335,36 @@ export class HubMemberClient implements HubMemberTransport {
     }
     const view = this.view;
     if (frame.type === "welcome" || frame.linkEpoch !== this.epoch) throw new HubProtocolError("stale");
+    // Never defer, log, or pass a paste through general request or question handling.
+    if (frame.type === "secret.request" || frame.type === "secret.sync") {
+      const endpoint = this.secrets;
+      if (!this.ready || !view.current() || !view.features.has(HUB_SECRET_CAPABILITY) || !endpoint) throw new HubProtocolError("incompatible");
+      if (frame.type === "secret.sync") {
+        if (frame.payload.grants.some(t => t.fleet !== view.profile.fleetId || t.issuer !== view.profile.hub.hubId) ||
+            !endpoint.sync(frame.payload)) throw new HubProtocolError("stale");
+        return;
+      }
+      const t = frame.payload.target;
+      if (t.fleet !== view.profile.fleetId || t.issuer !== view.profile.hub.hubId || frame.payload.link !== endpoint.generation) throw new HubProtocolError("stale");
+      let payload: SecretResult;
+      try { payload = endpoint.receive(frame.requestId, frame.payload); }
+      catch { payload = { state: "unknown" }; }
+      await view.send({ v: 1, type: "secret.result", requestId: frame.requestId, linkEpoch: view.linkEpoch, payload });
+      return;
+    }
     // Negotiation is checked before resolving RPCs as well as before dispatching unsolicited work.
-    if ((frame.type === "exposure.request" || frame.type === "exposure.request-ack" || frame.type === "exposure.undo-result")
-      && !view.features.has(HUB_EXPOSURE_REQUEST_CAPABILITY)) throw new HubProtocolError("incompatible");
     if(frame.type === "agent.intro-result" && !view.features.has(HUB_AGENT_INTRO_CAPABILITY))throw new HubProtocolError("incompatible");
     if (frame.type === "owner.result" && !view.features.has(HUB_OWNER_MANAGE_CAPABILITY)) throw new HubProtocolError("incompatible");
     if ((frame.type === "agent.pictures-result" || frame.type === "agent.picture-result") && !view.features.has(HUB_AGENT_PICTURES_CAPABILITY)) throw new HubProtocolError("incompatible");
     if (frame.type === "room.react-result" && (!view.features.has(HUB_ROOM_REACT_CAPABILITY) || !view.features.has(HUB_ROOM_ASK_CAPABILITY) || frame.payload.acknowledged && !view.features.has(HUB_ROOM_REACT_ACK_CAPABILITY))) throw new HubProtocolError("incompatible");
     if(frame.type==="room.history-result"&&!view.features.has(HUB_ROOM_HISTORY_CAPABILITY))throw new HubProtocolError("incompatible");
+    if (!view.features.has(HUB_ROOM_FILE_COUNT_CAPABILITY) && (
+      frame.type === "room.ask" && frame.payload.context.some(row => row.fileCount !== undefined)
+      || frame.type === "room.history-result" && frame.payload.ok && frame.payload.messages.some(row => row.fileCount !== undefined)
+    )) throw new HubProtocolError("incompatible");
+    if (frame.type === "room.ask" && frame.payload.repliedFiles && !view.features.has(HUB_ROOM_REPLIED_FILES_CAPABILITY)) throw new HubProtocolError("incompatible");
     const pending = this.pending.get(frame.requestId);
-    // The Hub can retry its request while our result waits for an ACK with the same operation id.
-    if (pending && !(frame.type === "exposure.request" && pending.expected === "exposure.request-ack")) {
+    if (pending) {
       if (frame.type !== pending.expected) throw new HubProtocolError();
       clearTimeout(pending.timer); this.pending.delete(frame.requestId); pending.resolve(frame); return;
     }
@@ -341,11 +388,12 @@ export class HubMemberClient implements HubMemberTransport {
     if ((frame.type === "room.context-state-result" || frame.type === "room.context-input-result"
       || frame.type === "room.ask" && !!frame.payload.contextState) && !view.features.has(HUB_ROOM_CONTEXT_CAPABILITY)) throw new HubProtocolError("incompatible");
     if (frame.type === "agent.catalog-refresh") throw new HubProtocolError("incompatible");   // S-345: agent-catalog-v1 is never negotiated
-    if (frame.type === "exposure.request" && !view.features.has(HUB_EXPOSURE_REQUEST_CAPABILITY)) throw new HubProtocolError("incompatible");
     if (frame.type === "pairing.notice" && (!view.features.has("pairing-notices-v1") || !view.features.has("welcome-caps-v1"))) throw new HubProtocolError("incompatible");
     if (frame.type === "pairing.notice-v2" && (!view.features.has("pairing-notices-v2") || !view.features.has("pairing-notices-v1") || !view.features.has("welcome-caps-v1"))) throw new HubProtocolError("incompatible");
     if (frame.type === "pairing.notice-reviewed" && !view.features.has(HUB_PAIRING_NOTICE_REVIEW_CAPABILITY)) throw new HubProtocolError("incompatible");
+    if (frame.type === "access.pending" && !view.features.has(HUB_ACCESS_NOTICE_CAPABILITY)) throw new HubProtocolError("incompatible");
     if (frame.type === "hub.restarting" && !view.features.has(HUB_RESTART_NOTICE_CAPABILITY)) throw new HubProtocolError("incompatible");
+    if (frame.type === "question.withdraw" && !view.features.has(HUB_QUESTION_WITHDRAW_CAPABILITY)) throw new HubProtocolError("incompatible");   // M-4399
     if (frame.type === "pairing.notice-v3" && (!view.features.has("pairing-notices-v3") || !view.features.has("pairing-notices-v1") || !view.features.has("welcome-caps-v1"))) throw new HubProtocolError("incompatible");
     if ((frame.type === "fleet.update" || frame.type === "fleet.update-cancel" || frame.type === "fleet.update-status-ack") && !view.features.has(HUB_FLEET_UPDATE_CAPABILITY)) throw new HubProtocolError("incompatible");
     if (frame.type === "fleet.recommendation" && !view.features.has(HUB_RECOMMENDATION_CAPABILITY)) throw new HubProtocolError("incompatible");
@@ -354,19 +402,14 @@ export class HubMemberClient implements HubMemberTransport {
     if (frame.type === "room.react-result" && (!view.features.has(HUB_ROOM_REACT_CAPABILITY) || !view.features.has(HUB_ROOM_ASK_CAPABILITY))) throw new HubProtocolError("incompatible");
     if(!view.features.has(HUB_DIRECT_POST_CAPABILITY)&&((frame.type==="room.list-result"&&frame.payload.ok&&frame.payload.rooms.some(r=>r.kind))||(frame.type==="room.post-result"&&frame.payload.message)))throw new HubProtocolError("incompatible");
     if ((frame.type === "room.history-result" || frame.type === "room.list-result" || frame.type === "room.post-result" || frame.type === "room.members-result" || frame.type === "people.search-result" || frame.type === "room.post-answer") && (!view.features.has(HUB_ROOM_POST_CAPABILITY) || !view.features.has(HUB_ROOM_ASK_CAPABILITY) || !view.features.has("welcome-caps-v1"))) throw new HubProtocolError("incompatible");
-    if (frame.type === "revoke") {
-      if (frame.payload.revocationVersion < this.revocation) throw new HubProtocolError("stale");
-      this.revocation = frame.payload.revocationVersion;
-      this.cancelQuestionWork();
-    }
     if (frame.type === "question") {
       if (frame.payload.identity.issuer !== view.profile.hub.hubId || frame.payload.identity.issuerKeyId !== view.profile.issuerKeyId) {
         this.fence(); this.options.hold("key-changed"); return;
       }
     }
     if (frame.type === "question" || frame.type === "room.ask") {
-      // Admission awaits authorize() on this very socket. Queue work separately so its reply (or a
-      // revocation) can be processed; never block the control receive queue behind external work.
+      // Admission awaits authorize() on this very socket. Queue work separately so its reply
+      // can be processed; never block the control receive queue behind external work.
       const bytes = Buffer.byteLength(JSON.stringify(frame));
       if (this.queuedWork + this.deferred.length >= HUB_LIMITS.pending || this.queuedWorkBytes + this.deferredBytes + bytes > HUB_LIMITS.sendQueue) throw new HubProtocolError("backpressure");
       this.queuedWork++; this.queuedWorkBytes += bytes;

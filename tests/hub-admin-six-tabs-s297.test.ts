@@ -7,7 +7,9 @@
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { changelogEntry } from "./helpers/changelog-entry.js";
 import { page, h, settle, type AppPage } from "./helpers/app-harness.js";
+import { fire } from "./helpers/mini-dom.js";
 
 let panel: any, clients: any, words: any;
 const pages: AppPage[] = [];
@@ -93,6 +95,23 @@ describe("S-297 each card on the tab that owns it", () => {
     expect(a.p.root.querySelector("#hub-admin-fleets")).toBeNull();
     expect(a.c.adminOverview).not.toHaveBeenCalled();
   });
+  it.each(["features", "ai-apps"])("#5877: ?view=%s opens Features; ?view=ai-apps brings the AI apps card into view", async (view) => {
+    const a = await admin({ view });
+    expect(a.tabs().find(([, on]) => on)).toEqual(["Features", true]);
+    await until(() => a.p.root.querySelector("#hub-admin-ai-apps"));
+    if (view === "ai-apps") { await until(() => a.scrolled.includes("hub-admin-ai-apps")); expect(a.scrolled).toContain("hub-admin-ai-apps"); }
+    else { await settle(80); expect(a.scrolled).not.toContain("hub-admin-ai-apps"); }
+  });
+  it("#5877: the card is brought back while the cards above it load and push it away, until the person does something", async () => {
+    const a = await admin({ view: "ai-apps" }), times = () => a.scrolled.filter((id) => id === "hub-admin-ai-apps").length;
+    await until(() => times() === 1); await new Promise((r) => setTimeout(r, 120));
+    expect(times(), "it stays put: once").toBe(1);
+    const el = a.p.root.querySelector("#hub-admin-ai-apps") as any; let top = 300;
+    el.getBoundingClientRect = () => ({ top }); el.scrollIntoView = () => { a.scrolled.push("hub-admin-ai-apps"); top = 0; };
+    await until(() => times() === 2); expect(times(), "pushed down: once more").toBe(2);
+    fire(a.p.document as any, "wheel"); top = 500; await new Promise((r) => setTimeout(r, 200));
+    expect(times(), "the person scrolled: left alone").toBe(2);
+  });
   it.each(["this-hub", "email"])("This Hub (?view=%s): the Hub, how long a sign-in lasts and email; ?view=email brings Email into view", async (view) => {
     const a = await admin({ view });
     await until(() => called(a.c, ["thisHub", "sessionLimits", "emailAdmin"]).length === 3);
@@ -152,10 +171,14 @@ describe("S-297 leader copy fixes (pins)", () => {
     ["src/ui/hub-admin-rooms-strings.js", "角色權限請到「權限」分頁管理。", "角色權限請至「角色」管理。"],
     ["src/ui/hub-people-index.js", "名單只保存姓名、帳號、Email、部門和目錄 ID", "索引只保存"],
     ["src/ui/hub-owner-strings.js", "Manage who may connect a Fleet, and the Fleets that are connected.", "Manage who may connect and see connected Fleets."],
-    ["changes/4821-hub-admin-six-tabs.zh-TW.md", "登入多久有效", "登入可以維持多久"],
   ])("%s says %s", (path, now, before) => {
     const text = read(path);
     expect(text).toContain(now);
     expect(text).not.toContain(before);
+  });
+  it("keeps the six-tab wording in the 2.4.2 release notes", () => {
+    const entry = changelogEntry("2.4.2", "「管理」分成六個分頁", "docs/CHANGELOG.zh-TW.md");
+    expect(entry).toContain("登入多久有效");
+    expect(entry).not.toContain("登入可以維持多久");
   });
 });

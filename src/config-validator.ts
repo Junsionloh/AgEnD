@@ -1,3 +1,4 @@
+import { AGENT_CPU_PRIORITIES } from "./agent-priority.js";
 import { monitoringProblem } from "./host-monitoring-config.js";
 import { t } from "./locale.js";
 import { quotaNoticeProblem } from "./quota-notice-config.js";
@@ -23,8 +24,12 @@ import { CROSS_INSTANCE_VISIBILITY_MODES, isCrossInstanceVisibility } from "./cr
 import { dashboardAccessProblem } from "./dashboard-permissions.js";
 import { validWindowsAgentId, validWindowsDirectory } from "./windows-cli-worker.js";
 import { isNativeProviderId, nativeProvider } from "./windows-cli-providers.js";
+import { linuxMode, linuxSelection } from "./linux-runtime-config.js";
+import { acpAccountProblem, cliAdapterProblem, runtimeProblem, windowsAdapterProblem } from "./adapters/config.js";
 import { updatesProblems } from "./update-settings.js";
 import { connectorConfigProblems } from "./connector-registry.js";
+import { reportingLines } from "./reporting-lines.js";
+import { generalByName } from "./general-instance.js";
 
 /**
  * Shared config validation for fleet.yaml and classicBot.yaml.
@@ -41,7 +46,7 @@ export interface ValidationIssue {
 
 /** Every key `web:` takes (WebConfig, checked both ways at compile time): anything else is a typo or a guess, ignored. */
 const WEB_KEYS = ["experimental", "public_link", "echo_to_channel", "usage_panel", "usage_report_on_public_link", "log_tab", "log_thinking", "provider_secrets", "allowed_hosts", "view_access",
-  "notify_login", "notice_delivery", "session", "preview", "preview_port", "preview_origin", "preview_on_public_link", "preview_cdn", "themes", "appearance", "upload_max_file_mb", "upload_max_total_mb", "guests", "verified_authority", "search", "chat_archive", "office_share", "page_share", "office_levels", "login_qr"] as const satisfies ReadonlyArray<keyof WebConfig>;
+  "notify_login", "notice_delivery", "session", "preview", "preview_port", "preview_origin", "preview_on_public_link", "preview_cdn", "themes", "appearance", "upload_max_file_mb", "upload_max_total_mb", "guests", "verified_authority", "search", "chat_archive", "office_share", "page_share", "office_levels", "login_qr", "chat_copy"] as const satisfies ReadonlyArray<keyof WebConfig>;
 const WEB_KEYS_COMPLETE: Exclude<keyof WebConfig, typeof WEB_KEYS[number]> extends never ? true : never = true;
 void WEB_KEYS_COMPLETE;
 
@@ -52,7 +57,7 @@ export interface ValidationResult {
 }
 
 /** Backends the factory can instantiate (keep in sync with backend/factory.ts). */
-export const KNOWN_BACKENDS = ["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse", "mock"];
+export const KNOWN_BACKENDS = ["claude-code", "codex", "opencode", "opencode2", "kiro-cli", "antigravity", "grok", "muse", "mock"];
 
 /**
  * The error for a backend field: a removed backend names its replacement (#1280); anything else unknown lists the
@@ -163,6 +168,7 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     } else if (value.kiro_ui !== undefined && !["legacy", "tui"].includes(String(value.kiro_ui))) {
       err(`${path}.kiro_ui`, "must be legacy or tui");
     }
+    if (value.cpu_priority !== undefined && !(AGENT_CPU_PRIORITIES as readonly unknown[]).includes(value.cpu_priority)) err(`${path}.cpu_priority`, "must be low or normal");
     if (value.agent_mode !== undefined && value.agent_mode !== "mcp" && value.agent_mode !== "cli") err(`${path}.agent_mode`, "must be mcp or cli");
     // `general` stays out on purpose: it is an identity, assigned from
     // `general_topic`, not a profile anyone picks. Everything else that a
@@ -252,6 +258,9 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     }
     if (value.board_cards_at_once !== undefined && !(Number.isInteger(value.board_cards_at_once) && (value.board_cards_at_once as number) >= 1)) {
       err(`${path}.board_cards_at_once`, "must be a whole number of at least 1");
+    }
+    if (value.reread_soul_after_compact !== undefined && typeof value.reread_soul_after_compact !== "boolean") {
+      err(`${path}.reread_soul_after_compact`, "must be a boolean");
     }
     if (value.office_access !== undefined && value.office_access !== null && typeof value.office_access !== "boolean") err(`${path}.office_access`, "must be a boolean");
     if (value.office_pack_access !== undefined && value.office_pack_access !== null && typeof value.office_pack_access !== "boolean") err(`${path}.office_pack_access`, "must be a boolean");
@@ -486,11 +495,14 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
     if (config.web.office_levels !== undefined && typeof config.web.office_levels !== "boolean") {
       err("web.office_levels", "must be a boolean");
     }
-    if (config.web.log_tab !== undefined && typeof config.web.log_tab !== "boolean") {
-      err("web.log_tab", "must be a boolean");
+    if (config.web.chat_copy !== undefined && typeof config.web.chat_copy !== "boolean") {
+      err("web.chat_copy", "must be a boolean");
     }
     if (config.web.log_thinking !== undefined && typeof config.web.log_thinking !== "boolean") {
       err("web.log_thinking", "must be a boolean");
+    }
+    if (config.web.log_tab !== undefined && typeof config.web.log_tab !== "boolean") {
+      err("web.log_tab", "must be a boolean");
     }
     // #2293: the global search's index.
     if (config.web.search !== undefined) {
@@ -605,9 +617,13 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
   if (config.defaults !== undefined && !isObj(config.defaults)) {
     err("defaults", "must be a mapping");
   } else if (isObj(config.defaults)) {
+    const runtimeError = runtimeProblem(config.defaults.runtime);
+    if (runtimeError) err("defaults.runtime", runtimeError);
     const b = config.defaults.backend;
     const problem = backendProblem(b);
     if (problem) err("defaults.backend", problem);
+    const adapterProblem = cliAdapterProblem(config.defaults.cli_adapter, undefined);
+    if (adapterProblem) err("defaults.cli_adapter", adapterProblem);
     validateAutoPause(config.defaults.auto_pause_after, "defaults.auto_pause_after");
     validateDeliveryWorker(config.defaults.delivery_worker, "defaults.delivery_worker");
     if (config.defaults.warm_overflow !== undefined && (!Number.isInteger(config.defaults.warm_overflow) || (config.defaults.warm_overflow as number) < 0)) {
@@ -696,12 +712,22 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
   }
 
   // ── Instances ─────────────────────────────────────────────
+  // M-4553 (Carbon Review #5313): each agent's own switch; a default would turn it on for every agent unseen.
+  if (isObj(config.defaults) && Object.hasOwn(config.defaults, "reread_soul_after_compact")) err("defaults.reread_soul_after_compact", "belongs under an instance");
+  if (isObj(config.defaults) && Object.hasOwn(config.defaults, "reports_to")) {
+    err("defaults.reports_to", "belongs under an instance");
+  }
   let generalCount = 0;
   const nativeOwners = new Map<string,string>();
   if (config.instances !== undefined && !isObj(config.instances)) {
     err("instances", "must be a mapping");
   } else if (isObj(config.instances)) {
-    for (const [name, inst] of Object.entries(config.instances)) {
+    const instances = config.instances;
+    reportingLines(instances, name => {
+      const instance = instances[name];
+      return isObj(instance) && (instance.general_topic === true || generalByName(name, instance));
+    }, err);
+    for (const [name, inst] of Object.entries(instances)) {
       if (!isObj(inst)) { err(`instances.${name}`, "must be a mapping"); continue; }
       if (inst.general_topic === true) generalCount++;
       // channel_id must reference a real channel id.
@@ -717,11 +743,28 @@ export function validateFleetConfig(config: unknown, opts: { rooms?: Iterable<st
       const b = inst.backend;
       const problem = backendProblem(b, name);
       if (problem) err(`instances.${name}.backend`, problem);
+      const adapterProblem = cliAdapterProblem(inst.cli_adapter, (typeof inst.backend === "string" ? inst.backend : undefined) ?? (isObj(config.defaults) && typeof config.defaults.backend === "string" ? config.defaults.backend : undefined) ?? "claude-code");
+      if (adapterProblem) err(`instances.${name}.cli_adapter`, adapterProblem);
+      else {
+        const instBackend = (typeof inst.backend === "string" ? inst.backend : undefined) ?? (isObj(config.defaults) && typeof config.defaults.backend === "string" ? config.defaults.backend : undefined) ?? "claude-code";
+        const accountProblem = acpAccountProblem(inst, instBackend);
+        if (accountProblem) err(`instances.${name}.cli_adapter`, accountProblem);
+      }
       if (inst.working_directory !== undefined && typeof inst.working_directory !== "string") {
         err(`instances.${name}.working_directory`, "must be a string path");
       }
-      if (inst.runtime !== undefined && inst.runtime !== "wsl" && inst.runtime !== "windows") err(`instances.${name}.runtime`, "must be wsl or windows");
-      if (inst.runtime === "windows") {
+      const paired = inst.runtime === "linux" || inst.linux_location !== undefined;
+      const runtimeError = paired ? linuxMode() === "exec" && linuxSelection(name, inst)
+        ? null : "Invalid paired Linux assignment" : runtimeProblem(inst.runtime);
+      if (runtimeError) err(`instances.${name}.runtime`, runtimeError);
+      if (paired) {
+        if (typeof inst.native_agent_id === "string") {
+          if (nativeOwners.has(inst.native_agent_id)) err(`instances.${name}.native_agent_id`, "Invalid paired Linux assignment");
+          nativeOwners.set(inst.native_agent_id,name);
+        }
+      } else if (inst.runtime === "windows") {
+        const noAdapter = windowsAdapterProblem(inst);
+        if (noAdapter) err(`instances.${name}.${noAdapter.key}`, noAdapter.message);
         if (inst.native_adapter !== undefined && inst.native_adapter !== "exec" && inst.native_adapter !== "pane") err(`instances.${name}.native_adapter`, "must be exec or pane");
         if (inst.native_general_binding !== undefined && (!validWindowsAgentId(inst.native_general_binding) || inst.general_topic !== true || inst.native_adapter !== "pane" || !validWindowsAgentId(inst.machine_id))) err(`instances.${name}.native_general_binding`, "requires a paired persistent General pane and a binding UUID");
         if (inst.native_adapter === "pane" && inst.backend !== "codex" && inst.backend !== "claude-code") err(`instances.${name}.native_adapter`, "persistent panes require codex or claude-code");

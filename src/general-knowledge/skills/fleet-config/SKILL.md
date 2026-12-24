@@ -18,6 +18,15 @@ instances:        # Per-instance config (topic_id, working_directory, etc.)
 templates:        # Reusable fleet deployment templates
 ```
 
+`instances.<name>.reports_to` is an optional instance name used in the dashboard's Org chart, Custom sidebar and
+Office. Use the exact key of an existing fleet instance. General stays a root; self-references and cycles are invalid.
+Set this on the instance in fleet.yaml or Settings → Advanced. A reporting-only edit takes effect without restarting
+agents. Reopen Org chart to refresh its structure. When an instance is deleted through AgEnD, its direct reports
+return to their existing groups. Team membership and message routing have their own settings.
+An agent other than General that calls `create_instance` or `deploy_template` becomes the new agents' `reports_to`
+by default (General's creations stay top-level). Pass
+`reports_to` with another instance's name to choose the parent, or `null` for none.
+
 **classicBot.yaml** — manages classic bot channels (separate from fleet.yaml):
 - `defaults.allowed_guilds` — Discord server whitelist
 - `defaults.allowed_groups` — Telegram group whitelist
@@ -41,7 +50,7 @@ Set a new agent's profile directly, without a confirmation card. Any creator may
 update_instance_config({ name: "worker", config: { tool_set: "worker" } }) // General only
 create_instance({ topic_name: "new-worker", tool_set: "worker" })
 ```
-Writable values: `full`, `standard`, `worker`, `coordinator`, `minimal`. `general` is assigned by role and cannot be written. Both tools refuse `skipPermissions` for everyone, including General; do not pass it. Sensitive Settings changes (tokens, access and admin membership) still use their existing confirmation. An explicitly narrowed General remains narrowed. Nobody can change their own `tool_set` through a create that resolves to the existing agent, or through General's own update; a person may still change it in Settings or fleet.yaml. This direct path covers portable/local agents only. Native Windows keeps its separate admin request for creation and for display name, description or model changes; set its `tool_set` in Settings on the host.
+Writable values: `full`, `standard`, `worker`, `coordinator`, `minimal`. `general` is assigned by role and cannot be written. Both tools refuse `skipPermissions` for everyone, including General; do not pass it. Sensitive Settings changes (tokens, access and admin membership) still use their existing confirmation. An explicitly narrowed General remains narrowed. Nobody can change their own `tool_set` through a create that resolves to the existing agent, or through General's own update; a person may still change it in Settings or fleet.yaml. This direct path covers native Windows agents too: General's create_instance and update_instance_config (display name, description, model, `tool_set`) for one apply at once, with no admin confirmation. Another agent's Windows request still waits for an admin, and can't set `tool_set`.
 
 ## kiro-cli UI mode (kiro_ui)
 
@@ -57,6 +66,23 @@ instances:
 kiro-cli 3.0 drops the classic engine. Never change `kiro_ui` by hand to move an instance: that starts it on an
 empty conversation. An existing classic instance moves with its conversation through `migrate_kiro_instance`
 (the kiro-engine-migration skill). Ignored by other backends.
+
+## Running grok or agy over ACP (cli_adapter)
+
+`cli_adapter: acp` runs a `backend: grok` (grok 1.0.77+) or `backend: antigravity` (agy 1.5.8+) agent over the CLI's own
+Agent Client Protocol instead of a terminal; unset (or `tmux`) is the terminal, as before. Any other backend with `acp` is
+refused and that agent stays stopped. It can be chosen in the web dashboard when creating or editing a `grok` or `antigravity`
+agent (switching an existing agent asks for confirmation and starts a new conversation), or set per agent in fleet.yaml and restarted:
+```yaml
+instances:
+  my-grok:
+    backend: grok
+    cli_adapter: acp
+```
+An ACP agent has no View tab or `agend attach`; `/raw`, `/compact`, `/clear` and `/save` are not available, `/model` and
+`/effort` are. It runs on the CLI's own sign-in (no `credential_profile`). With `skipPermissions: false` a fleet admin answers
+each tool request under Needs you or in the chat card; agy 1.5.24 and later never ask over ACP, so such an agy agent does not
+start and says why. It takes no Hub questions. A sub-topic of an ACP agent is ACP too.
 
 ## Reply completion guard
 
@@ -116,7 +142,7 @@ Fix all errors before `agend reload`; warnings are advisory.
 - `channel.mode` left out → it is `topic` (say so explicitly if you mean another mode)
 - Wrong indentation (YAML is indent-sensitive)
 - `topic_id` as string vs number (both work, but be consistent)
-- `backend` typo (valid: `claude-code`, `codex`, `opencode`, `kiro-cli`, `antigravity`, `grok`, `muse`); `gemini-cli` was removed in 2.1.12 — use `antigravity`
+- `backend` typo (valid: `claude-code`, `codex`, `opencode`, `opencode2`, `kiro-cli`, `antigravity`, `grok`, `muse`); `gemini-cli` was removed in 2.1.12 — use `antigravity`
 - `model` using wrong format for the backend
 - YAML anchors/aliases (`&x` … `*x`) are fine, but a Settings or tool edit of one place gives that place its own
   value; the others keep theirs (#2208). To change every place, edit fleet.yaml itself.
@@ -128,6 +154,6 @@ Fix all errors before `agend reload`; warnings are advisory.
 
 **After editing config:**
 ```bash
-agend reload              # hot-reload (SIGHUP) — behavior switches apply without restart
+agend reload              # hot-reload (SIGHUP) — creates missing topics for new agents in topic mode and applies behavior switches without restart
 agend restart             # if channel or other cold defaults changed (--yes from a fleet session)
 ```

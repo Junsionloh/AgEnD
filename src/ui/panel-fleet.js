@@ -1,3 +1,5 @@
+import { LinuxChoice, LinuxLocationDialog } from "./linux-location.js";
+import { QuickSettings } from "./quick-replies.js";
 // #1408 step 1: the Fleet panel (/ui/fleet[/<tab>]) — tasks (the task board: fleet-tasks.js), schedules, teams, the org
 // chart, cache and usage (#2347 §10: its config tab moved to Settings) — and the "New instance" dialog. Behind the
 // session gate (/ui/js/), loaded the first time it is opened.
@@ -33,22 +35,12 @@ import { labelOf } from "/assets/instance-nav.js";
 import { CacheReport } from "./fleet-cache.js";
 import { UsageTab } from "./fleet-usage.js";
 import { BackendSelect, ModelSelect } from "./settings-dialogs.js";
+import { ExecutionModeFields, adaptersOf, effectiveMode } from "./adapter-mode.js";
 import { TaskBoardTab } from "./fleet-tasks.js";
 import { dateTimeText } from "/assets/clock-text.js";
 
-/** #2015: one of the largest processes as text: "python3 18.1 GB (dev-a)". */
-export function memoryHogText(p) {
-  const size = p.rssBytes >= 1024 ** 3 ? `${(p.rssBytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(p.rssBytes / 1024 ** 2)} MB`;
-  const owner = p.owner === "instance" && p.instance ? p.instance
-    : t(p.owner === "fleet" ? "fleet.hostMemory_ownerFleet" : p.owner === "tmux" ? "fleet.hostMemory_ownerTmux" : "fleet.hostMemory_ownerOther");
-  return `${p.name} ${size} (${owner})`;
-}
-
 register("fleet", {
   en: {
-    hostMemory_elevated: "Host memory pressure: elevated — new agents start one at a time, at least 5 s apart",
-    hostMemory_critical: "Host memory pressure: critical — new agents wait for memory to recover",
-    hostMemory_top: "Largest: {0}", hostMemory_ownerFleet: "the fleet", hostMemory_ownerTmux: "tmux", hostMemory_ownerOther: "not an instance",
     title: "Fleet", tasks: "Tasks", schedules: "Schedules", teams: "Teams", org: "Org chart", cache: "Cache", usage: "Usage", "host-health": "Host health",
     docs: "Docs", docsNewTab: "Docs (opens in a new tab)",
     newSchedule: "New schedule", newTeam: "New team",
@@ -71,12 +63,9 @@ register("fleet", {
     newInstance: "New instance", directory: "Directory", directoryHint: "Optional — a workspace is created if empty", topic: "Name", topicHint: "From the directory name",
     topicRequired: "Name is required when Directory is empty", description: "Description", descriptionHint: "What this instance does", model: "Model", modelHint: "e.g. sonnet, opus, gpt-5",
     branch: "Branch (git worktree)", branchHint: "e.g. feature-x", tags: "Tags", tagsHint: "comma-separated, e.g. dev, review", systemPrompt: "Agent instructions", systemPromptHint: "Custom instructions for this instance (formerly “System prompt”)",
-    fleetDefault: "Use the fleet default", notInstalled: "(not installed)", notSignedIn: "(not signed in — use /login)", tooOld: "(needs {0} or newer)", unchecked: "(not checked yet)", deprecated: "(deprecated)", instanceCreated: "Instance created",
+    fleetDefault: "Use the fleet default", notInstalled: "(not installed)", notSignedIn: "(not signed in — connect it in Settings → AI accounts & keys)", nativeNotSignedIn: "(not signed in — sign in on that computer)", tooOld: "(needs {0} or newer)", unchecked: "(not checked yet)", deprecated: "(deprecated)", instanceCreated: "Instance created",
   },
   "zh-TW": {
-    hostMemory_elevated: "主機記憶體壓力偏高：新的 agent 一次啟動一個，至少間隔 5 秒",
-    hostMemory_critical: "主機記憶體壓力嚴重：新的 agent 會等記憶體恢復再啟動",
-    hostMemory_top: "最大：{0}", hostMemory_ownerFleet: "fleet 本身", hostMemory_ownerTmux: "tmux", hostMemory_ownerOther: "不屬於任何 Agent",
     title: "Fleet", tasks: "任務", schedules: "排程", teams: "團隊", org: "組織圖", cache: "快取", usage: "用量", "host-health": "主機狀態",
     docs: "文件", docsNewTab: "文件（在新分頁開啟）",
     newSchedule: "新增排程", newTeam: "新增團隊",
@@ -98,7 +87,7 @@ register("fleet", {
     newInstance: "新增 Agent", directory: "目錄", directoryHint: "可留空——留空會自動建立工作區", topic: "名稱", topicHint: "預設取自目錄名稱",
     topicRequired: "目錄留空時必須填寫名稱", description: "說明", descriptionHint: "這個 Agent 做什麼", model: "模型", modelHint: "例如 sonnet、opus、gpt-5",
     branch: "分支（git worktree）", branchHint: "例如 feature-x", tags: "標籤", tagsHint: "以逗號分隔，例如 dev, review", systemPrompt: "Agent 指示", systemPromptHint: "這個 Agent 的自訂指示（以前叫「System prompt」）",
-    fleetDefault: "使用 fleet 預設", notInstalled: "（未安裝）", notSignedIn: "（未登入，請用 /login）", tooOld: "（需要 {0} 以上版本）", unchecked: "（尚未檢查）", deprecated: "（已淘汰）", instanceCreated: "Agent 已建立",
+    fleetDefault: "使用 Fleet 預設", notInstalled: "（未安裝）", notSignedIn: "（未登入，請到「設定 → AI 帳號與金鑰」連接）", nativeNotSignedIn: "（未登入，請在那台電腦上登入）", tooOld: "（需要 {0} 以上版本）", unchecked: "（尚未檢查）", deprecated: "（已淘汰）", instanceCreated: "Agent 已建立",
   },
 });
 
@@ -109,7 +98,7 @@ export function docsUrl(language = lang()) {
 }
 // M-3722: one icon each (a phone's tabs are icons only): Cache, Usage and Host health no longer share "chart" (fleet-tab-icons.js).
 const ICONS = { tasks: "tasks", schedules: "clock", teams: "team", org: "org", cache: "database", usage: "gauge", authorizations: "key", "host-health": "pulse" };
-const BACKENDS = ["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse"];
+const BACKENDS = ["claude-code", "codex", "opencode", "opencode2", "kiro-cli", "antigravity", "grok", "muse"];
 
 async function api(method, path, body, lease) {
   const o = { method, headers: { "Content-Type": "application/json" } };
@@ -145,8 +134,7 @@ function useLoad(lease, path, version) {
 
 /**
  * M-2542: whether the tab row goes in the header. Not on a phone (app.css's breakpoint — the query app-shell's narrow()
- * asks). On a desktop only when the header's row holds everything at its natural width: the title (with any host
- * memory warning), all six tabs and the header's tools. Otherwise the tabs are the row under the header, as before —
+ * asks). On a desktop only when the header's row holds everything at its natural width: the title, tabs and the header's tools. Otherwise the tabs are the row under the header, as before —
  * never clipped, never squeezed. The natural widths are the same in either place, so the answer does not flip-flop.
  */
 const NARROW = "(max-width: 899px), (pointer: coarse) and (max-height: 500px) and (max-width: 1023px)";
@@ -165,7 +153,7 @@ export function measureTabsFit(root) {
   const others = [...head.children].filter(el => el !== title && el !== nav && w(el) > 0);   // tools, sidebar buttons
   return tabsFit({
     room: w(head) - px(hs.paddingLeft) - px(hs.paddingRight),
-    // The warning is deliberately capped; its hidden process text must not keep the tabs on a separate row.
+    // Older panels can still present a capped memory chip in the title.
     title: sum(parts, el => el.querySelector?.(".host-mem") ? w(el) : natural(el)) + px(getComputedStyle(title).columnGap) * Math.max(0, parts.length - 1),
     tabs: sum(items, w) + px(getComputedStyle(nav).columnGap) * Math.max(0, items.length - 1),
     tools: sum(others, w),
@@ -189,16 +177,7 @@ function useTabsInHeader(rootRef) {
   const [inHeader, setInHeader] = useState(() => !(mq()?.matches ?? false));
   const check = () => setInHeader(!(mq()?.matches ?? false) && measureTabsFit(rootRef.current));
   useLayoutEffect(() => {
-    check();   // every render: the title's warning can come and go
-    // A lazy panel can meet app.css cached before this fix. Re-link once, using the existing same-origin policy.
-    const warning = rootRef.current?.querySelector(".host-mem");
-    if (!warning || typeof getComputedStyle !== "function" || !document.head || document.getElementById("fleet-memory-css")) return;
-    const rev = getComputedStyle(warning).getPropertyValue?.("--fleet-memory-header");
-    if (rev === undefined || rev.trim() === "1") return;
-    const link = document.createElement("link"); link.id = "fleet-memory-css"; link.rel = "stylesheet";
-    link.href = "/assets/app.css?fleet-memory=1";
-    link.addEventListener("load", () => { if (rootRef.current) check(); }, { once: true });
-    document.head.appendChild(link);
+    check();
   });
   useEffect(() => {
     const m = mq();
@@ -219,11 +198,6 @@ export function FleetPanel({ route, navKey }) {
   const admin=useCanCreate();
   const visibleTabs=FLEET_TABS.filter(k=>k!=="host-health"||admin);
   const Body = { tasks: TaskBoardTab, schedules: Schedules, teams: Teams, org: Org, cache: Cache, usage: UsageTab, authorizations: ContactAuthorizations, "host-health":admin?LazyHostHealth:HostAdminRequired }[tab] || TaskBoardTab;
-  // #1685: host memory pressure slowing or holding new agents — shown here, where macOS's routine "elevated" is not a chat notice.
-  const { hostMemory, hostMemoryTop } = useStore(appStore);
-  // #2015: and which processes hold the most, and whose — text only (never chat, #1712).
-  const top = hostMemory && hostMemoryTop?.length ? t("fleet.hostMemory_top", hostMemoryTop.map(memoryHogText).join(" · ")) : "";
-  const sub = hostMemory ? html`<span class=${`status host-mem ${hostMemory}`} role="status"><span class=${`dot ${hostMemory === "critical" ? "bad" : "warn"}`} aria-hidden="true"></span>${t(`fleet.hostMemory_${hostMemory}`)}${top ? html`<span class="host-mem-top" title=${top}>${top}</span>` : null}</span>` : null;
   const root = useRef(null);
   const wide = useTabsInHeader(root), phone = usePhoneWidth();
   // Keep the active tab visible after async administrator-only tabs arrive, on either tab row.
@@ -238,7 +212,7 @@ export function FleetPanel({ route, navKey }) {
     aria-current=${k === tab ? "page" : undefined}><${TabIcon} name=${ICONS[k]} size=${16} /><span>${t(`fleet.${k}`)}</span></a>`)}</nav>`;
   return html`<div ref=${root} data-effect-panel="fleet" class="panel p-fleet">
     ${/* M-2542: the tabs share the title row (PanelHeader's nav slot, as the instance tabs do) when everything fits
-         there (useTabsInHeader), saving a line; otherwise — a phone, a narrow window, a long host memory warning — they
+         there (useTabsInHeader), saving a line; otherwise — a phone, a narrow window — they
          stay the row under the header they always were (.seg, the same markup as before). Not ".seg" in the header,
          and chosen here rather than by CSS: a previous release's app.css, cached in an open tab, has no rule for the
          header slot — this way either stylesheet lays both out (smoke-2542 SKEW). */ ""}
@@ -246,7 +220,7 @@ export function FleetPanel({ route, navKey }) {
          tabs; the title, search, docs and text size give way: app.css), then the page's own tools.
          M-3722: eight tabs no longer fit beside ☰ at 390 px (Authorizations, Host health). On a phone the header is ☰ and
          this page's name, then every tab as an icon, each a whole touch target (app.css): nothing scrolls off. */ ""}
-    <${PanelHeader} title=${phone && !wide ? t(`fleet.${tab}`) : t("fleet.title")} sub=${sub} nav=${wide ? tabs("fleet-tabs") : phone ? tabs("seg fleet-phone-tabs") : null}><${DocsLink} /><${HeaderTools} navKey=${navKey} /></${PanelHeader}>
+    <${PanelHeader} title=${phone && !wide ? t(`fleet.${tab}`) : t("fleet.title")} nav=${wide ? tabs("fleet-tabs") : phone ? tabs("seg fleet-phone-tabs") : null}><${DocsLink} /><${HeaderTools} navKey=${navKey} /></${PanelHeader}>
     ${wide || phone ? null : tabs("seg fleet-tabs-row")}
     <div data-trust="panel-content" class="panel-body"><div class=${`col${tab === "tasks" || tab === "org" || tab === "cache" || tab === "usage" || tab === "authorizations" || tab === "host-health" ? " col-wide" : ""}`}><${Body} lease=${lease} /></div></div>
   </div>`;
@@ -520,6 +494,7 @@ function CreateTeam({ onClose, onDone, team = null }) {
     } };
   return html`<${FormDialog} title=${team ? t("fleet.editTeam") : t("fleet.newTeam")} onClose=${onClose} submit=${submit}>
     ${field(`${t("fleet.teamName")} *`, html`<input value=${f.name} readOnly=${!!team} aria-readonly=${team ? "true" : undefined} onInput=${(e) => { const v = e.target.value; setF((cur) => ({ ...cur, name: v })); }} />`)}
+    ${team ? html`<${QuickSettings} scope=${"team:" + team.name} />` : null}
     ${team ? html`<p class="note">${t("fleet.teamNoRename")}</p>` : null}
     ${field(t("fleet.taskDesc"), html`<input value=${f.desc} onInput=${(e) => { const v = e.target.value; setF((cur) => ({ ...cur, desc: v })); }} />`)}
     <fieldset class="field"><legend>${t("fleet.members")} *</legend><div class="checks">${names.map(n => html`<label key=${n} class="check">
@@ -537,6 +512,7 @@ export function CreateInstanceDialog({ onClose }) {
   const [nativeAdapter,setNativeAdapter]=useState("exec");
   // A Claude account on the chosen computer, by name ("" = that computer's own sign-in); never a folder.
   const [credentialProfile,setCredentialProfile]=useState("");
+  const [linuxTarget,setLinuxTarget] = useState(null);
   const machineCatalog = useRuntimeCatalog();
   // A computer paired a moment ago must show up: ask for a fresh list whenever the dialog opens (the hook then keeps polling).
   useEffect(() => { void machineCatalog.refresh(); },[]);
@@ -550,7 +526,10 @@ export function CreateInstanceDialog({ onClose }) {
   const windows = runtime === "windows";
   // The backend "fleet default" means (#2098 review P3-3): its models are the ones the model list offers then.
   const [defaultBackend, setDefaultBackend] = useState("claude-code");
-  const [f, setF] = useState({ dir: "", topic: "", desc: "", backend: "", model: "", branch: "", tags: "", prompt: "" });
+  const [f, setF] = useState({ dir: "", topic: "", desc: "", backend: "", model: "", branch: "", tags: "", prompt: "", mode: "tmux" });
+  // #3731: the modes the chosen backend can run (the backend "fleet default" means counts as that backend).
+  const adapters = adaptersOf(backends, f.backend || defaultBackend);
+  const mode = effectiveMode(f.mode, adapters);
   useEffect(() => {
     heading.current?.focus({ preventScroll:true });
     heading.current?.closest(".dlg-body")?.scrollTo?.({ top:0 });
@@ -589,7 +568,8 @@ export function CreateInstanceDialog({ onClose }) {
   // This host (WSL / Linux): the account the new agent starts under, for a CLI with named accounts — the same field as the Agent dialog's.
   const hostBackend = f.backend || defaultBackend;
   const hostAccount = !!runtime && !windows && !!capsOf(hostBackend)?.namedAccounts;
-  const nativeChoices = (native?.clis || []).filter(cli => cli.path && cli.supports?.execution !== false && cli.supports?.resume !== false).map(cli => ({value:cli.id,label:productLabel(cli.id),disabled:!cli.runnable,description:cli.authenticated === false ? t("fleet.notSignedIn") : cli.version || "Windows"}));
+  // M-5222: a paired computer's CLI may have no sign-in or row in the dashboard (Codex there): its own words, true for each.
+  const nativeChoices = (native?.clis || []).filter(cli => cli.path && cli.supports?.execution !== false && cli.supports?.resume !== false).map(cli => ({value:cli.id,label:productLabel(cli.id),disabled:!cli.runnable,description:cli.authenticated === false ? t("fleet.nativeNotSignedIn") : cli.version || "Windows"}));
   useEffect(() => {
     if(nativeAdapter==="pane"&&!['codex','claude-code'].includes(f.backend))setNativeAdapter("exec");
     if (windows && native && !nativeChoices.some(choice => choice.value === f.backend)) {
@@ -615,6 +595,7 @@ export function CreateInstanceDialog({ onClose }) {
     const tags = f.tags.split(",").map(x => x.trim()).filter(Boolean); if (tags.length) body.tags = tags;
     if (f.prompt.trim()) body.systemPrompt = f.prompt.trim();
     if (hostAccount && credentialProfile) body.credentialProfile = credentialProfile;
+    if (mode === "acp") body.cli_adapter = "acp";
     return body;
   } };
   const canNext = !!runtime && (!machineId || machine?.status === "online") && (windows ? nativeCli?.runnable === true : backends !== null);
@@ -634,6 +615,7 @@ export function CreateInstanceDialog({ onClose }) {
   const actions = ({busy,go}) => step === 3 ? html`<button type="button" class="btn" onClick=${onClose}>${tr("finish")}</button><button type="button" class="btn btn-primary" onClick=${() => { onClose(); navigate(destination || "/settings/agents"); }}>${tr(destination ? "openChat" : "viewAgents")}<${Icon} name="forward" size=${16} /></button>`
     : html`<button type="button" class="btn" disabled=${busy || assistBusy} onClick=${step === 1 ? onClose : () => setStep(1)}>${step === 1 ? t("fleet.cancel") : tr("back")}</button>
       <button type="button" class="btn btn-primary" disabled=${busy || (step === 1 ? !canNext : !canCreate)} onClick=${step === 1 ? advance : go}>${step === 1 ? tr("next") : busy ? t("fleet.creating") : t("fleet.create")}${step === 1 ? html`<${Icon} name="forward" size=${16} />` : null}</button>`;
+  if (linuxTarget) return html`<${LinuxLocationDialog} target=${linuxTarget} catalog=${machineCatalog} back=${()=>setLinuxTarget(null)} onClose=${onClose} done=${result=>{ setLinuxTarget(null); setCreated(result); setStep(3); }} />`;
   return html`<${FormDialog} title=${tr("title")} onClose=${onClose} submit=${submit} ready=${canCreate} wide=${true} renderActions=${actions}
     onSubmit=${({busy,go}) => { if (!busy) { if (step === 1) advance(); else if (step === 2) go(); } }}
     onCreated=${result => { setCreated(result); setStep(3); }}>
@@ -641,6 +623,7 @@ export function CreateInstanceDialog({ onClose }) {
     <ol class="agent-create-steps" aria-label=${tr("progress")}>${["runtimeStep","configureStep","doneStep"].map((label,index) => html`<li key=${label} class=${index+1 === step ? "current" : index+1 < step ? "complete" : ""} aria-current=${index+1 === step ? "step" : undefined}><span class="agent-create-step-number">${index+1 < step ? html`<${Icon} name="check" size=${13} />` : index+1}</span><span>${tr(label)}</span></li>`)}</ol>
     ${step === 1 ? html`<section class="agent-create-stage"><h3 ref=${heading} tabindex="-1">${tr("where")}</h3><p class="note">${tr("runtimeLead")}</p>
       <${RuntimePicker} value=${runtime} onChange=${chooseRuntime} windowsEnabled=${windowsCli} legend=${tr("environment")} machineId=${machineId} machines=${machines} onMachineChange=${id => chooseRuntime("windows",id)} onRefresh=${machineCatalog.refresh} loaded=${!!machineCatalog.data && !machineCatalog.error} />
+      <${LinuxChoice} catalog=${machineCatalog} onPick=${setLinuxTarget} />
       ${machineCatalog.loading && !machineCatalog.data ? html`<${Skeleton} variant="rows" lines=${2} label=${tr("machineLoading")} />` : null}
       ${machineCatalog.error ? html`<p class="note" role="alert">${tr("machineFailed")}</p>` : null}
       <a class="note runtime-manage-link" href="/settings/runtimes">${tr("manage")}</a>
@@ -653,12 +636,14 @@ export function CreateInstanceDialog({ onClose }) {
     ${field(`${t("fleet.topic")}${f.dir.trim() ? "" : " *"}`, html`<input value=${f.topic} onInput=${set("topic")} placeholder=${windows ? tr("nameHint") : t("fleet.topicHint")} />`)}
     ${field(t("fleet.description"), html`<input value=${f.desc} onInput=${set("desc")} placeholder=${t("fleet.descriptionHint")} />`)}
     ${windows ? html`${field(tr("adapter"),html`<select id="native-create-adapter" value=${nativeAdapter} onChange=${e=>setNativeAdapter(e.target.value)}><option value="exec">${tr("adapterExec")}</option><option value="pane" disabled=${!["codex","claude-code"].includes(f.backend)}>${tr("adapterPane")}</option></select>`)}<p class="note">${tr(nativeAdapter==="pane"?"paneTopic":"execTopic")}</p>${field(t("fleet.model"),html`<${ModelSelect} key=${`${targetKey}:${f.backend}`} value=${f.model} onChange=${value => setF(x => ({...x,model:value}))} backend=${f.backend} runtime="windows" machineId=${machineId} profile=${credentialProfile} inherit=${tr("model")} />`)}${field(tr("access"),html`<select id="native-create-sandbox" value=${sandbox} onChange=${e => setSandbox(e.target.value)}><option value="read-only" disabled=${nativeCli?.readOnlySupport === false}>${tr("read")}</option><option value="workspace-write">${tr("write")}</option></select>`)}<p class="note">${!permissionReady ? tr("noReadOnly") : sandbox === "workspace-write" ? tr(nativeAdapter==="pane"?"panePolicy":nativeCli?.id === "claude-code" ? "nativePolicyClaude" : "nativePolicy") : ""}</p><${NativeAgendToolsHint} cli=${nativeCli} sandbox=${sandbox} />` : html`
+      <${ExecutionModeFields} id="ci-mode" adapters=${adapters} mode=${f.mode} 
+        onMode=${(v) => setF(x => ({ ...x, mode: v }))} />
       ${field(t("fleet.model"), html`<${ModelSelect} value=${f.model} onChange=${(v) => setF(x => ({ ...x, model: v }))} backend=${f.backend || defaultBackend} inherit=${t("fleet.fleetDefault")} />`)}
       ${field(t("fleet.branch"), html`<input value=${f.branch} onInput=${set("branch")} placeholder=${t("fleet.branchHint")} />`)}
       ${field(t("fleet.tags"), html`<input value=${f.tags} onInput=${set("tags")} placeholder=${t("fleet.tagsHint")} />`)}
     `}
     ${field(t("fleet.systemPrompt"), html`<textarea rows="3" value=${f.prompt} onInput=${set("prompt")} placeholder=${t("fleet.systemPromptHint")}></textarea>`)}
-    </fieldset></section>` : html`<section class="agent-create-stage agent-create-success"><span class="agent-create-success-icon"><${Icon} name="check" size=${28} /></span><h3 ref=${heading} tabindex="-1">${tr("success")}</h3><p class="note">${tr("successLead")}</p><dl><dt>${t("fleet.topic")}</dt><dd>${createdName}</dd><dt>Runtime</dt><dd>${runtimeLabel} · ${cliLabel}</dd><dt>${t("fleet.directory")}</dt><dd><code>${created?.agent?.cwd || created?.worktree_path || f.dir || tr("autoWorkspace")}</code></dd></dl></section>`}
+    </fieldset></section>` : html`<section class="agent-create-stage agent-create-success"><span class="agent-create-success-icon"><${Icon} name="check" size=${28} /></span><h3 ref=${heading} tabindex="-1">${tr("success")}</h3><p class="note">${tr("successLead")}</p><dl><dt>${t("fleet.topic")}</dt><dd>${createdName}</dd><dt>Runtime</dt><dd>${created?.location || runtimeLabel} · ${created?.cli || cliLabel}</dd><dt>${t("fleet.directory")}</dt><dd><code>${created?.workspace || created?.agent?.cwd || created?.worktree_path || f.dir || tr("autoWorkspace")}</code></dd></dl></section>`}
     </div>
   </${FormDialog}>`;
 }

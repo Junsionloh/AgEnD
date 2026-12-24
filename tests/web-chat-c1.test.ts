@@ -20,7 +20,7 @@ interface Render {
   renderMarkdown(text: unknown): string;
   escapeHtml(text: unknown): string;
   mergeMessages(existing: unknown[] | undefined, incoming: unknown[], cap?: number): Array<{ id: number }>;
-  composerKey(ev: unknown, opts?: { touch?: boolean }): "send" | "newline" | "none";
+  composerKey(ev: unknown, opts?: { touch?: boolean; steer?: boolean }): "send" | "newline" | "none" | "steer";
 }
 const SRC = readFileSync(join(process.cwd(), "src", "ui", "shared", "chat-render.js"), "utf8");
 function asScript(): Render { const c = vm.createContext({}); vm.runInContext(SRC, c); return (c as { AgendChatRender: Render }).AgendChatRender; }
@@ -280,6 +280,19 @@ describe.each([["a classic script", asScript], ["a CommonJS module", asModule]])
     it.each([
       [{ key: "Enter" }, "newline"], [{ key: "Enter", shiftKey: true }, "newline"], [{ key: "Enter", isComposing: true }, "none"], [{ key: "a" }, "none"],
     ])("touch: %j → %s", (ev, expected) => { expect(composerKey(ev, { touch: true })).toBe(expected); });
+    // AGEND-279: a composer that interjects (`steer`) reads Ctrl+Enter / ⌘+Enter as "steer"; every other key, and every composer that does not ask, is as before.
+    it.each([
+      [{ key: "Enter", ctrlKey: true }, "steer"], [{ key: "Enter", metaKey: true }, "steer"],
+      [{ key: "Enter" }, "send"], [{ key: "Enter", shiftKey: true }, "newline"], [{ key: "Enter", altKey: true }, "newline"],
+      [{ key: "Enter", ctrlKey: true, shiftKey: true }, "newline"], [{ key: "Enter", ctrlKey: true, altKey: true }, "newline"],
+      [{ key: "Enter", ctrlKey: true, isComposing: true }, "none"], [{ key: "Enter", ctrlKey: true, keyCode: 229 }, "none"], [{ key: "a", ctrlKey: true }, "none"],
+    ])("steer: %j → %s", (ev, expected) => { expect(composerKey(ev, { steer: true })).toBe(expected); });
+    it("a composer that does not ask for it (the Hub's, a caller passing only `touch`) keeps Ctrl+Enter / ⌘+Enter as a new line: it is never a steer", () => {
+      for (const opts of [undefined, {}, { touch: false }, { steer: false }, { touch: false, steer: undefined }]) {
+        expect([composerKey({ key: "Enter", ctrlKey: true }, opts), composerKey({ key: "Enter", metaKey: true }, opts)], JSON.stringify(opts)).toEqual(["newline", "newline"]);
+      }
+    });
+    it("a touch screen has no Ctrl+Enter: Return is a new line there even for a composer that interjects", () => { expect(composerKey({ key: "Enter", ctrlKey: true }, { touch: true, steer: true })).toBe("newline"); });
     it("no touch flag: as before", () => { expect([composerKey({ key: "Enter" }, {}), composerKey({ key: "Enter" }, { touch: false })]).toEqual(["send", "send"]); });
   });
 });
@@ -538,10 +551,10 @@ describe("FleetManager.emitSseEvent", () => {
       const any = fm as unknown as Record<string, any>;
       fm.webChatHistory.record({ instance: "w", sender: "u", text: "secret plan", ts: "t" });
       fm.webChatHistory.record({ instance: "keep", sender: "u", text: "other", ts: "t" });
-      any.lifecycle = { daemons: new Map(), remove: async () => { throw new Error("lifecycle refused"); } };
+      any.lifecycle = { refuseUncommittedWork: async () => {}, daemons: new Map(), remove: async () => { throw new Error("lifecycle refused"); } };
       await expect(fm.removeInstance("w", authorizeExplicitInstanceRemoval("dashboard-confirmed"))).rejects.toThrow("lifecycle refused");
       expect(fm.webChatHistory.list("w").map(m => m.text), "a failed removal keeps the history").toEqual(["secret plan"]);
-      any.lifecycle = { daemons: new Map(), remove: async () => {} };
+      any.lifecycle = { refuseUncommittedWork: async () => {}, daemons: new Map(), remove: async () => {} };
       any.statuslineWatcher = { unwatch() {} };
       await fm.removeInstance("w", authorizeExplicitInstanceRemoval("dashboard-confirmed"));
       expect(fm.webChatHistory.list("w")).toEqual([]);
@@ -552,10 +565,10 @@ describe("FleetManager.emitSseEvent", () => {
   it("the places the fleet pushes chat text no longer cut it at 2000 characters", () => {
     const src = readFileSync(join(process.cwd(), "src", "fleet-manager.ts"), "utf8");
     expect(src).not.toMatch(/\.slice\(0, 2000\)/);
-    // A person's platform message (inbound General, inbound instance and ClassicBot inbound #1592 — one helper since
-    // #1920 step 2a), a routed reply, a web-only fleet's daemon status line (C4).
+    // All four inbound paths use the same text limit, including receiveChildText for Discord sub-topics.
+    // The other two cuts are a routed reply and a web-only fleet's daemon status line (C4).
     expect(src.match(/slice\(0, WEB_CHAT_TEXT_MAX\)/g)).toHaveLength(3);
-    expect(src.match(/this\.emitPlatformInbound\(/g), "General, an instance's topic, a ClassicBot room").toHaveLength(3);
+    expect(src.match(/this\.emitPlatformInbound\(/g), "General, an instance's topic, a ClassicBot room, a Discord sub-topic").toHaveLength(4);
   });
 });
 
@@ -619,7 +632,11 @@ describe("chat-thread.js renders message text only through the renderer", () => 
     // #1630: the same rule, written as a flag; the emoji lookup is the page's own (never message text).
     // #2053: through the memo, with the same arguments (cards from the role; the page's own emoji and mention lookups).
     // M-3092: + a Hub room's mention labels. + the task cards a person's message or an agent's reply names (role "user" or "agent" only; HTML cards stay the agent's alone).
-    expect(thread).toContain('renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, opts.mentionLabels?.(), x.role === "user" || x.role === "agent" ? opts.taskRefs : undefined)');
+    // M-4849 W2-10: opts.mentionLabels?.() is hoisted once per render pass and threaded into msgHtml/outgoingHtml.
+    expect(thread).toContain("const mentionLabels = opts.mentionLabels?.();");
+    expect(thread).toContain("const html = msgHtml(x, mentionLabels);");
+    expect(thread).toContain("if (x.outgoing) return outgoingHtml(x, mentionLabels);");
+    expect(thread).toContain('renderedMarkdown(x.text, x.role === "agent", opts.emojis, opts.mentions, mentionLabels, x.role === "user" || x.role === "agent" ? opts.taskRefs : undefined)');
     expect(thread).toContain("R().renderMarkdown(src, { htmlCards: cards, emojis, mentions })");
     for (const file of [join("shared", "chat-thread.js"), "chat-store.js", "panel-chat.js", join("shared", "chat-composer.js")]) {
       const src = readFileSync(join(process.cwd(), "src", "ui", file), "utf8");
@@ -655,7 +672,7 @@ describe("chat page: the composer and the history", () => {
     expect(panel).toContain("<${ComposerInput} inputRef=${input}");
     expect(composer).toMatch(/<textarea id=\$\{ids\.msgIn \|\| "msgIn"\}/);
     expect(composer).not.toMatch(/<input id="msgIn"/);
-    expect(panel).toContain("R().composerKey(e, { touch: touchScreen() })");
+    expect(panel).toContain("R().composerKey(e, { touch: touchScreen(), steer: true })");
     expect(panel).toContain("store.openHistory(name, lease, ac?.signal)");   // #2188: aborted when the chat is left before it answers
     const store = readFileSync(join(process.cwd(), "src", "ui", "chat-store.js"), "utf8");
     expect(store).toContain("R().mergeMessages(");
@@ -677,7 +694,7 @@ describe("chat page: the composer and the history", () => {
     const store = readFileSync(join(process.cwd(), "src", "ui", "chat-store.js"), "utf8");
     // A send never writes into a composer: the composer is emptied when it goes, and a failed text stays in its bubble —
     // back in the composer only by the person's Put back (putBackOutgoing, the one writer).
-    const sendFn = store.slice(store.indexOf("  function send(target) {"), store.indexOf("  /** Take this chat's waiting sends"));
+    const sendFn = store.slice(store.indexOf("  function send(target, opts = {}) {"), store.indexOf("  /** Take this chat's waiting sends"));
     const putBack = store.slice(store.indexOf("  function putBackOutgoing("), store.indexOf("  function addFiles("));
     expect([sendFn.match(/s\.drafts\[target\] = [^;]+;/g), /s\.drafts\[target\] = (txt|e\.text)/.test(store.replace(putBack, "")), /s\.drafts\[target\] = e\.text/.test(putBack)])
       .toEqual([['s.drafts[target] = "";'], false, true]);

@@ -42,6 +42,14 @@ export function isProbeableRouteTarget(target: RouteTarget): boolean {
  * FleetManager implements this and passes `this` to extracted handlers.
  */
 export interface FleetContext {
+  /**
+   * M-4553: an id to have the daemon report the /compact's write by (raw_paste_written), when the fleet follows this agent's
+   * /compact up itself (a backend whose compactions it can't see) and the caller brought none (16 hex digits, as the daemon
+   * takes); null: no follow-up.
+   */
+  compactFollowId?(instanceName: string, backend: string): string | null;
+  /** M-4553: an AgEnD /compact was sent to this agent's CLI (its backend), reported by `writtenId` when it has one. */
+  onCompactSent?(instanceName: string, backend: string, writtenId: string | null): void;
   readonly adapter: ChannelAdapter | null;
   readonly adapters?: Map<string, ChannelAdapter>;
   readonly fleetConfig: FleetConfig | null;
@@ -56,6 +64,8 @@ export interface FleetContext {
 
   /** A read-only, bounded pane capture tied to the current daemon/launch. */
   getPaneContextSource?(name: string): PaneContextSource | null;
+  /** The context an ACP agent reports itself (it has no screen to read), or null: not an ACP agent, or nothing reported yet. */
+  reportedContext?(name: string): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null;
   getSysInfo(): SysInfo;
   hostHealthSnapshot?():import('./host-monitoring.js').HostHealthSnapshot;
   /** Read cached CLI versions without triggering a probe. */

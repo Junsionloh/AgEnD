@@ -3,8 +3,9 @@ import { RequestContextControlDecisionSchema, RequestContextControlViewSchema, t
 import {parseHostAlertSettings,type HostAlertSettings} from './host-monitoring-alert-settings.js';
 import { applyUpdatesPatch } from "./update-settings.js";
 import { monitoringConfig, parseMonitoringSettings } from "./host-monitoring-config.js";
-import { officeInputPatch } from "./dashboard-permissions.js";
+import { clearReportingParent } from "./reporting-lines.js";
 import { addsSecondGeneral, generalNames, isWebOnlyFleetConfig } from "./web-only-fleet.js";
+import { createInstanceAdapterFields } from "./adapters/create-fields.js";
 
 /**
  * #3008 G1 / #3021 review: a change that leaves a fleet with no chat connection with more Generals than one (or than it
@@ -19,7 +20,7 @@ function assertOneGeneral(before: unknown, after: unknown): void {
 }
 import { setNoticeMode } from "./notice-delivery.js";
 import { PUBLIC_TUNNEL_SECRET_ID } from "./public-tunnel-config.js";
-import { normalizeSettingsInstancePatch } from "./settings-instance-patch.js";
+import { normalizeSettingsDefaultsPatch, normalizeSettingsInstancePatch } from "./settings-instance-patch.js";
 import { basename } from "node:path";
 import { agentConflict, draftQuickstart, draftWebOnly, newConnectionConflict, planQuickstart, validateWizardInput, webOnlyConflict, withExistingAgent, withWorkingDirectory, wizardChannels, type WizardPlanInput } from "./quickstart-api.js";
 import type { FleetConfig } from "./types.js";
@@ -42,7 +43,7 @@ import { settingsSummary, summaryLine, summaryMessage, translatedSummary, type S
 import { isConnectorMutation } from "./connector-settings.js";
 import { hostUpdateAckError, hostUpdatePlan } from "./web-host-install.js";
 import { LATEST_ACK_FIELD } from "./cli-audited.js";
-import { runtimeFacts } from "./cli-registry.js";
+import { hostFacts, runtimeFacts } from "./cli-registry.js";
 import { INSTALLABLE_CLIS, isInstallableCli } from "./runtime-cli-install.js";
 import { pilotTrustChoice } from "./hub/join/certificate-trust.js";
 import { ENROLMENT_CODE, parseCompanyAddress } from "./hub/join/descriptor.js";
@@ -236,18 +237,21 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     return { diff: { ...diff, section: "access", fingerprint: settingsFingerprint([operation, input]),
       ...settingsSummary([plan.target === null ? translatedSummary("host_cli.update_latest", input.backend) : translatedSummary("host_cli.update", input.backend, plan.target)]), affectedConnections: [], authority: HUB_AUTHORITY } };
   }
-  // M-3307 (#4146): switching an npm-global Claude Code to Claude's native install, and then (a separate held change) removing the npm copy. Claude Code only; the request is
-  // exactly `{ backend: "claude-code" }`. Which release (the audited one) and which npm copy are the server's; whether the install is npm-global (or native, for the removal) is
-  // checked again when it runs.
+  // Switching the Fleet to a native Claude or standalone Codex install and removing the old npm copy are separate held changes.
+  // The server chooses the audited release and rechecks which install is active before applying either change.
   if (path === "/ui/host-native-switch" || path === "/ui/host-npm-remove") {
     if (method !== "POST") throw new SettingsConfirmationError(404, "unavailable");
     const b = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
-    if (!b || b.backend !== "claude-code" || Object.keys(b).length !== 1) throw new SettingsConfirmationError(400, "install_args");
-    const plan = hostUpdatePlan("claude-code");
+    const migration = hostFacts(b?.backend, "update")?.nativeMigration;
+    if (!b || typeof b.backend !== "string" || !migration || Object.keys(b).length !== 1) throw new SettingsConfirmationError(400, "install_args");
+    const plan = hostUpdatePlan(b.backend);
     if (path === "/ui/host-native-switch" && (!plan || plan.target === null)) throw new SettingsConfirmationError(400, "unsupported");
-    const input = { backend: "claude-code", ...(path === "/ui/host-native-switch" ? { target: plan!.target } : {}) }, diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    const input = { backend: b.backend, ...(path === "/ui/host-native-switch" ? { target: plan!.target } : {}) }, diff = settingsChangeDiff({}, {}, { operation, force: true })!;
+    const summary = migration === "select"
+      ? path === "/ui/host-native-switch" ? translatedSummary("host_cli.codex_switch", plan!.target!) : translatedSummary("host_cli.codex_npm_remove")
+      : path === "/ui/host-native-switch" ? translatedSummary("host_cli.native_switch", plan!.target!) : translatedSummary("host_cli.npm_remove");
     return { diff: { ...diff, section: "access", fingerprint: settingsFingerprint([operation, input]),
-      ...settingsSummary([path === "/ui/host-native-switch" ? translatedSummary("host_cli.native_switch", plan!.target!) : translatedSummary("host_cli.npm_remove")]), affectedConnections: [], authority: HUB_AUTHORITY } };
+      ...settingsSummary([summary]), affectedConnections: [], authority: HUB_AUTHORITY } };
   }
   if (isRuntimeCliInstallPath(path)) {
     if (method !== "POST") throw new SettingsConfirmationError(404, "unavailable");
@@ -321,8 +325,9 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     let plan: { summary: SettingsSummaryLine[]; fingerprint: unknown; stdioCommand?: true };
     try { plan = context.connectorChange(method, path, body, binding); }
     catch (err) {
-      const e = err as { status?: number; code?: string };
-      throw new SettingsConfirmationError(typeof e.status === "number" ? e.status : 400, typeof e.code === "string" ? e.code : "invalid_connector_change");
+      const e = err as { status?: number; code?: string; problems?: unknown };
+      const problems = Array.isArray(e?.problems) && e.problems.every((p): p is string => typeof p === "string") && e.problems.length ? [...e.problems] : undefined;
+      throw new SettingsConfirmationError(typeof e?.status === "number" ? e.status : 400, typeof e?.code === "string" ? e.code : "invalid_connector_change", undefined, problems);
     }
     const diff = settingsChangeDiff({}, {}, { operation, force: true })!;
     return { diff: { ...diff, fingerprint: settingsFingerprint([operation, plan.fingerprint]), ...settingsSummary(plan.summary),
@@ -436,7 +441,7 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     return { diff: scoped({ ...diff, affectedConnections: connection ? [target] : [] },
       settingsSecretAuthority(cfg, connection ? target : undefined, proof.key)), proof };
   }
-  let force = false;
+  let force = false, discarding: string | undefined;
   if (path === "/api/settings/fleet/channels") {
     if (!cfg || !Array.isArray(body)) throw new SettingsConfirmationError(400, "invalid_channels");
     after.fleet.channels = body.map((item: unknown) => {
@@ -448,7 +453,7 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     before.fleet.channels = cfg.channels ?? (cfg.channel ? [cfg.channel] : []); delete before.fleet.channel;
   } else if (path === "/api/settings/fleet/defaults") {
     if (!cfg) throw new SettingsConfirmationError(503, "fleet_unavailable");
-    after.fleet.defaults = { ...cfg.defaults, ...officeInputPatch(record(body)) };
+    after.fleet.defaults = { ...cfg.defaults, ...normalizeSettingsDefaultsPatch(record(body)) };
     if (typeof record(body).tips === "boolean" || record(body).tips === "dm") setNoticeMode(after.fleet, "tips", record(body).tips);
     if (after.fleet.defaults.locale === null || after.fleet.defaults.locale === "") delete after.fleet.defaults.locale;
     if (after.fleet.defaults.tool_set === null || after.fleet.defaults.tool_set === "") delete after.fleet.defaults.tool_set;
@@ -592,6 +597,8 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     }
     const name = payload.topic_name ?? (typeof payload.directory === "string" ? basename(payload.directory) : null);
     if (typeof name !== "string" || !name) throw new SettingsConfirmationError(400, "invalid_instance_name");
+    const adapterFields = createInstanceAdapterFields(payload, cfg?.defaults?.backend);
+    if (!adapterFields.ok) throw new SettingsConfirmationError(400, adapterFields.error);
     const draft = { topic_name: name, directory: payload.directory,
       channels: channels.slice(0, 1).map((item, index) => ({ id: item.id ?? item.type ?? `channel-${index}`, type: item.type, group_id: item.group_id })),
       ...Object.fromEntries(Object.entries(payload).filter(([key]) => !["topic_name", "directory"].includes(key))) };
@@ -605,7 +612,13 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
     const name = path === "/ui/instances" || path === "/api/settings/fleet/instances" ? typeof payload.name === "string" ? payload.name.trim() : payload.name : decodeURIComponent(path.startsWith("/ui/") ? pieces[3] : pieces.at(-1)!);
     if (typeof name !== "string" || !name) throw new SettingsConfirmationError(400, "invalid_instance_name");
     const exists = Object.hasOwn(cfg.instances, name);
-    if (method === "DELETE" || path.endsWith("/delete")) { delete after.fleet.instances[name]; force = true; }
+    if (method === "DELETE" || path.endsWith("/delete")) {
+      delete after.fleet.instances[name];
+      clearReportingParent(after.fleet.instances, name);
+      force = true;
+      // M-4350: the person chose to discard the worktree's uncommitted work: the confirmer is shown that, too.
+      if (record(body).discard_changes === true) discarding = name;
+    }
     else {
       const patch = { ...payload }; delete patch.name;
       if (path === "/ui/instances") {
@@ -621,5 +634,8 @@ export function prepareSettingsEffect(method: string, path: string, body: unknow
   if (after.fleet) assertOneGeneral(before.fleet, after.fleet);
   if (after.fleet && !validateFleetConfig(after.fleet).valid && validateFleetConfig(before.fleet).valid) throw new SettingsConfirmationError(400, "invalid_settings_effect");
   if (!validateClassicBotConfig(after.classic).valid && validateClassicBotConfig(before.classic).valid) throw new SettingsConfirmationError(400, "invalid_classic_effect");
-  return { diff: scoped(settingsChangeDiff(before, after, { operation, force })) };
+  const diff = scoped(settingsChangeDiff(before, after, { operation, force, ...(discarding ? { discarding } : {}) }));
+  // A fresh Save has a fresh request key but can still coalesce with a pending effect. Only reuse the same preview.
+  if (diff && discarding) return { diff: { ...diff, fingerprint: settingsFingerprint([diff.fingerprint, record(body).worktree_preview]) } };
+  return { diff };
 }

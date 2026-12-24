@@ -10,6 +10,7 @@
  * - anything else (an update or recovery holds fleet.lock, the fleet doesn't answer): no readiness result — selection
  *   keeps today's updater, and says why.
  */
+import { tForLocale, type Locale } from "./locale.js";
 import { timingSafeEqual } from "node:crypto";
 import type { UpdatePreflight } from "./update-readiness.js";
 import { isWebUpdateTarget } from "./web-update.js";
@@ -31,12 +32,12 @@ export type SelectionPreflight =
   | { source: "fleet" | "no-fleet"; preflight: UpdatePreflight }
   | { source: "none"; reason: string };
 
-export async function selectionPreflight(target: string, d: SelectionPreflightDeps): Promise<SelectionPreflight> {
+export async function selectionPreflight(target: string, d: SelectionPreflightDeps, locale: Locale = "en"): Promise<SelectionPreflight> {
   const rec = d.readLock();
   if (!rec || !d.alive(rec.pid)) return { source: "no-fleet", preflight: await d.runLocal({ target, noFleet: true }) };
-  if ((rec.role ?? "fleet") !== "fleet") return { source: "none", reason: `fleet.lock is held by ${rec.role} (pid ${rec.pid})` };
+  if ((rec.role ?? "fleet") !== "fleet") return { source: "none", reason: tForLocale(locale, "update.terminal.held", String(rec.role), rec.pid) };
   const answer = await d.askFleet(target);
-  return answer ? { source: "fleet", preflight: answer } : { source: "none", reason: `the running fleet (pid ${rec.pid}) didn't answer the readiness check` };
+  return answer ? { source: "fleet", preflight: answer } : { source: "none", reason: tForLocale(locale, "update.terminal.silent", rec.pid) };
 }
 
 /** The class selection reads: a missing result is a stop (today's updater runs). */
@@ -50,11 +51,13 @@ export function selectionClass(r: SelectionPreflight): UpdatePreflight["class"] 
  * a body that isn't a preflight — is no answer. The bound covers the fleet's own run (its npm ping is bounded at 90 s).
  */
 export async function askFleetPreflight(port: number, token: string, target: string,
-  fetchImpl: typeof fetch = fetch, timeoutMs = 120_000, launchKey?: string): Promise<UpdatePreflight | null> {
+  fetchImpl: typeof fetch = fetch, timeoutMs = 120_000, launchKey?: string, homeLockToken?: string): Promise<UpdatePreflight | null> {
   if (!EXACT_VERSION.test(target) || !token) return null;
   try {
     const resp = await fetchImpl(`http://127.0.0.1:${port}/update/preflight?target=${encodeURIComponent(target)}`, {
-      headers: { "X-Agend-Token": token, ...(launchKey ? { "X-Agend-Update-Launch": launchKey } : {}) }, signal: AbortSignal.timeout(timeoutMs),
+      headers: { "X-Agend-Token": token, ...(launchKey ? { "X-Agend-Update-Launch": launchKey } : {}), ...(homeLockToken ? { "X-Agend-Update-Home-Lock": homeLockToken } : {}) }, signal: AbortSignal.timeout(timeoutMs),
+      // Prism #5177: the home-lock token goes to this loopback endpoint only — a redirect is an error, never followed.
+      redirect: "error",
     });
     if (resp.status !== 200) return null;
     const body = await resp.json() as { preflight?: Partial<UpdatePreflight> };
@@ -134,6 +137,20 @@ export const UPDATE_LAUNCH_RECEIPT_ENV = "AGEND_UPDATE_LAUNCH_RECEIPT";
 /** Prism #4896 P2-1: set by the fleet on a web Go back's updater — the set-aside items the person confirmed (a JSON array). */
 export const GO_BACK_SET_ASIDE_ENV = "AGEND_GO_BACK_SET_ASIDE";
 
+/**
+ * M-5314: set by the fleet on the updater of an update nobody is waiting on (Update when idle, a picked time, a Hub request
+ * started by the idle queue, an automatic one): that one waits for an idle fleet. Without it the update is a person's own
+ * start and never waits for working agents.
+ */
+export const UPDATE_WAIT_IDLE_ENV = "AGEND_UPDATE_WAIT_IDLE";
+
+/**
+ * Whose start a launch is. "press": a person's, now (it never waits for agents). "press-when-idle": a person's Update when
+ * idle (their press to the pre-flight, but it waits). "unattended": nobody's (a picked time, the idle queue, an automatic
+ * update); it waits too.
+ */
+export type UpdateLaunchKind = "press" | "press-when-idle" | "unattended";
+
 /** The confirmed items, or "invalid" when the variable is there but isn't a list of names (a Go back then refuses). */
 function setAsideOf(raw: string | undefined): string[] | "invalid" | undefined {
   if (raw === undefined) return undefined;
@@ -143,16 +160,18 @@ function setAsideOf(raw: string | undefined): string[] | "invalid" | undefined {
   } catch { return "invalid"; }
 }
 
-/** Take the launch key, the chat mark and the Go back receipt out of `env` (Prism #4854 r2: no npm or other subprocess inherits them). */
-export function takeUpdateLaunch(env: NodeJS.ProcessEnv = process.env): { key: string | undefined; chat: boolean; receipt?: number; setAside?: string[] | "invalid" } {
+/** Take the launch key, the chat mark, the Go back receipt and the idle mark out of `env` (Prism #4854 r2: no npm or other subprocess inherits them). */
+export function takeUpdateLaunch(env: NodeJS.ProcessEnv = process.env): { key: string | undefined; chat: boolean; receipt?: number; setAside?: string[] | "invalid"; waitIdle?: true } {
   const key = env[UPDATE_LAUNCH_KEY_ENV], chat = env[UPDATE_CHAT_LAUNCH_ENV] === "1", raw = env[UPDATE_LAUNCH_RECEIPT_ENV];
   const setAside = setAsideOf(env[GO_BACK_SET_ASIDE_ENV]);
   delete env[UPDATE_LAUNCH_KEY_ENV];
   delete env[UPDATE_CHAT_LAUNCH_ENV];
   delete env[UPDATE_LAUNCH_RECEIPT_ENV];
+  const waitIdle = env[UPDATE_WAIT_IDLE_ENV] === "1";
   delete env[GO_BACK_SET_ASIDE_ENV];
+  delete env[UPDATE_WAIT_IDLE_ENV];
   const receipt = raw !== undefined && /^\d{1,16}$/.test(raw) ? Number(raw) : null;
-  return { key: key || undefined, chat, ...(receipt !== null && Number.isSafeInteger(receipt) ? { receipt } : {}), ...(setAside !== undefined ? { setAside } : {}) };
+  return { key: key || undefined, chat, ...(receipt !== null && Number.isSafeInteger(receipt) ? { receipt } : {}), ...(setAside !== undefined ? { setAside } : {}), ...(waitIdle ? { waitIdle } : {}) };
 }
 
 /**

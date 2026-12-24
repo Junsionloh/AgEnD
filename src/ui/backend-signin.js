@@ -1,3 +1,5 @@
+import { TopNotice } from "/assets/top-notice.js";
+import { stripText } from "/assets/strip-text.js";
 // #2233: signing a backend in from the dashboard — the dialog, the line every admin page shows while a sign-in runs,
 // and the list Settings → Agents shows. Behind the session gate (/ui/js/); a guest's page never loads it.
 //
@@ -110,7 +112,7 @@ register("signin", {
     open: "開啟",
     expired: "等太久了——請重新開始。",
     notHere: "公開連結上不能連接 AI 帳號。請在執行 AgEnD 的機器上開啟儀表板，或在聊天裡用 /login。",
-    notAdmin: "只有在這台機器或它的網路上登入的 fleet 管理員，才能連接 AI 帳號。",
+    notAdmin: "只有在這台機器或它的網路上登入的 Fleet 管理員，才能連接 AI 帳號。",
     notOffered: "這次授權不提供公開連結。",
     failed: "沒有成功。",
     listTitle: "AI 帳號",
@@ -165,7 +167,7 @@ register("signin", {
 });
 const tn = (k, ...v) => t(`signin.${k}`, ...v);
 // M-4298: `usage` — the profile's usage-only sign-in, never its agents' own.
-const shownOf = (backend, profile, usage = false) => (profile ? tn(usage ? "profileUsage" : "profile", cliLabel(backend), profile) : cliLabel(backend));
+const shownOf = (backend, profile, usage = false) => (profile ? tn(usage ? "profileUsage" : "profile", cliLabel(backend), usage && profile.startsWith("@default-") ? tn("defaultAccount") : profile) : cliLabel(backend));
 /** An agent by the name the person sees (its display name). */
 const agentLabel = (n) => { const it = (appStore.get().instances || []).find((i) => i && i.name === n); return (it && typeof it.display_name === "string" && it.display_name.trim()) || n; };
 /**
@@ -232,7 +234,7 @@ export function installerSignInBackends(search) {
  * dialog, which says what to run on the machine (or, where the host signs it in from the dashboard, runs it in the web terminal).
  */
 /** One named account's sign-in controls on this host (the same endpoint as the default account's, addressed by `?backend=&profile=`). */
-export const profileSignInEndpoint = (backend, profile) => `/ui/browser-backend-signins?backend=${encodeURIComponent(backend)}&profile=${encodeURIComponent(profile)}`;
+export const profileSignInEndpoint = (backend, profile, usage = false) => `/ui/browser-backend-signins?backend=${encodeURIComponent(backend)}&profile=${encodeURIComponent(profile)}${usage ? "&usage=1" : ""}`;
 
 /** Open the dialog for one login (a backend's default one, or a credential profile): the same dialog for both. */
 export function openSignIn({ backend, profile, method, machine, subscription = false }) {
@@ -242,8 +244,11 @@ export function openSignIn({ backend, profile, method, machine, subscription = f
   else showDialog(SignInDialog, { backend, ...(profile ? { profile } : {}) });
 }
 
-/** M-4298: sign in a setup-token profile's usage-only Claude login (its own folder; the agents are not touched). */
-export function openUsageSignIn(profile) { showDialog(SignInDialog, { backend: "claude-code", profile, usage: true }); }
+/**
+ * M-4298: sign in a setup-token profile's usage-only Claude login (its own folder; the agents are not touched). M-4464: with the same controls as adding an account
+ * (open Claude's page, paste the code back), not the web-terminal window and its temporary public link.
+ */
+export function openUsageSignIn(profile) { showDialog(BrowserSignInDialog, { backend: "claude-code", profile, usage: true }); }
 
 /** Open the dialog on the running sign-in (its starter's view, or the cancel-only one). */
 function openRunning(login) { showDialog(SignInDialog, { backend: login.backend, ...(login.profile ? { profile: login.profile, ...(login.usage === true ? { usage: true } : {}) } : {}), resume: true }); }
@@ -309,12 +314,12 @@ function Running({ login }) {
  * `backends` (the installer's `?backend_signins=` list) is the setup page's own list, drawn as it was.
  * Shared pieces only: Dialog, `.btn`, `.note`, the in-app confirmation (ui-confirm.js).
  */
-export function BrowserSignInDialog({ backend, profile, backends, onClose }) {
+export function BrowserSignInDialog({ backend, profile, usage = false, backends, onClose }) {
   const root = useRef(null), close = onClose || closeDialog, cardsRef = useRef(null);
   const [running, setRunning] = useState(false);   // M-3238: a sign-in of this account runs: its Cancel is in the footer
   // The id of the run THIS dialog started (a named account's): closing the dialog ends exactly that run — never one another session or another tab started.
   const run = useRef(null);
-  const endpoint = profile ? profileSignInEndpoint(backend, profile) : "/ui/browser-backend-signins";
+  const endpoint = profile ? profileSignInEndpoint(backend, profile, usage) : "/ui/browser-backend-signins";
   const single = !backends;
   useEffect(() => {
     let cards, last = "";
@@ -344,7 +349,7 @@ export function BrowserSignInDialog({ backend, profile, backends, onClose }) {
       // multi-backend list keeps its runs: that page is where they are meant to continue.
       if ((profile || single) && run.current) void post(endpoint, { operation: "cancel", id: run.current }).then(() => refreshSignIn());   // that run only; nothing to end once it is over: the server answers with what is there
     };
-  }, [backend, profile, backends]);
+  }, [backend, profile, usage, backends]);
   const fallback = async (chosen = backend) => {
     // Awaited: the older dialog opens only once the sign-in is ended and the host's login window is free, so its Sign in cannot meet "another sign-in is running". A named
     // account's: only the run this dialog started is ended (none started here: nothing to end, and one another tab runs is left alone); the default account's, as before.
@@ -361,11 +366,13 @@ export function BrowserSignInDialog({ backend, profile, backends, onClose }) {
     ${single && running ? html`<button type="button" class="btn danger" onClick=${() => cardsRef.current && cardsRef.current.cancel()}>${tn("cancelSignIn")}</button><span class="dlg-spacer"></span>` : null}
     ${backends ? backends.filter(b => capsOf(b)?.chatSignIn).map(b => html`<button type="button" class="btn" onClick=${() => fallback(b)}>${b} · ${tn("consoleFallback")}</button>`) : null}
     <button type="button" class="btn" onClick=${close}>${tn("close")}</button></div>`;
-  const account = backend ? `${cliLabel(backend)} · ${profile || tn("defaultAccount")}` : "";
+  const account = backend ? (usage && profile ? shownOf(backend, profile, true) : `${cliLabel(backend)} · ${profile || tn("defaultAccount")}`) : "";
+  // M-4464: the usage sign-in has no terminal fallback (that window signs the account's own login in, not its usage folder).
+  const terminalFallback = single && !usage && capsOf(backend)?.chatSignIn;
   return html`<${Dialog} title=${backends ? tn("listTitle") : tn("title", account)} onClose=${close} actions=${actions}>
     <div class=${`signin-browser${single ? " is-single" : ""}`} ref=${root}></div>
-    ${single && capsOf(backend)?.chatSignIn ? html`<p class="note"><button type="button" class="btn btn-sm btn-ghost" onClick=${() => fallback(backend)}>${tn("consoleFallback")}</button></p>` : null}
-    ${single && capsOf(backend)?.chatSignIn ? html`<p class="note" data-signin-console-note>${tn("consoleFallbackNote")}</p>` : null}
+    ${terminalFallback ? html`<p class="note"><button type="button" class="btn btn-sm btn-ghost" onClick=${() => fallback(backend)}>${tn("consoleFallback")}</button></p>` : null}
+    ${terminalFallback ? html`<p class="note" data-signin-console-note>${tn("consoleFallbackNote")}</p>` : null}
   </${Dialog}>`;
 }
 
@@ -487,13 +494,10 @@ export function SignInLine() {
   const { login, structured } = useStore(signInStore);
   const active = structured?.login;
   if ((!login || login.phase !== "running") && active && active.phase !== "done" && !(active.phase === "failed" && active.reason)) {
-    return html`<div data-trust="status" class="conn op-line signin-line" role="status"><span>${tn("browserRunning", cliLabel(active.backend))}</span>
-      <button type="button" class="btn btn-sm" onClick=${() => openSignIn({ backend: active.backend })}>${tn("open")}</button></div>`;
+    return html`<${TopNotice} cls="conn op-line signin-line" summary=${stripText("browserRunning", cliLabel(active.backend))} actions=${html`<button type="button" class="btn btn-sm" onClick=${() => openSignIn({ backend: active.backend })}>${tn("open")}</button>`}><span>${tn("browserRunning", cliLabel(active.backend))}</span></${TopNotice}>`;
   }
   if (!login || login.phase !== "running") return null;
-  return html`<div data-trust="status" class="conn op-line signin-line" role="status">
-    <span>${tn("running", shownOf(login.backend, login.profile, login.usage === true), login.startedOn)}</span>
-    <button type="button" class="btn btn-sm" onClick=${() => openRunning(login)}>${tn("open")}</button></div>`;
+  return html`<${TopNotice} cls="conn op-line signin-line" summary=${stripText("running", cliLabel(login.backend))} actions=${html`<button type="button" class="btn btn-sm" onClick=${() => openRunning(login)}>${tn("open")}</button>`}><span>${tn("running", shownOf(login.backend, login.profile, login.usage === true), login.startedOn)}</span></${TopNotice}>`;
 }
 
 /** Which account a Claude Code sign-in is (masked e-mail and plan, as the host's own `claude auth status` said). An older server sends none: then nothing is shown. */

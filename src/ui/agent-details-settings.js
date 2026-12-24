@@ -1,3 +1,4 @@
+import { QuickSettings } from "./quick-replies.js";
 // one agent's "Details & settings" page — the Details tab with its settings beside the read-only facts.
 // Categories on the left (a tab row in the middle, a list on a phone), each one a group of the agent's settings, with the
 // read-only Overview first. The fields are the ones the Settings dialogs always had (settings-dialogs.js: useAgentForm /
@@ -25,11 +26,14 @@ import "./agent-page-strings.js";
 import { pt } from "./agent-page-strings.js";
 import { operationActive, startOperation, takeLeftover } from "./settings-apply.js";
 import { batchImpact, impactOf, shortName } from "./settings-model.js";
+import { askModeConfirm, isModeConfirm, modeConfirms } from "./adapter-mode.js";
+import { discardQuery, discardWarning, worktreeChangesOf } from "./worktree-delete.js";
 import { stagedChangeCount } from "./settings-change-count.js";
 import { AGENT_CATEGORIES, AgentFields, CLASSIC_CATEGORIES, ClassicFields, ask, useAgentForm, useClassicForm } from "./settings-dialogs.js";
 import { NATIVE_CATEGORIES, NativeFields, useNativeForm } from "./native-instance-settings.js";
 import { ca } from "./contact-auth-strings.js";
 import { wc } from "./agent-who-can-use-strings.js";
+import { SubTopicSettingsNote } from "./sub-topics.js";   // M-4350 PR 2: a sub-topic takes its settings from its parent (D9)
 
 const tn = (k, ...v) => t(`settings.${k}`, ...v);
 
@@ -55,9 +59,9 @@ export const categoryPath = (name, cat) => (cat ? `${detailsPath(name)}?cat=${ca
 const AGENT_KEYS = {
   basic: ["display_name", "description", "systemPrompt", "operations", "tags"],
   runtime: ["backend", "model", "model_failover", "backend_options"],
-  work: ["working_directory", "auto_pause_after", "hang_detector", "agent_mode", "tool_set", "reply_completion_guard", "lightweight", "mcp_servers_in_hub_answers", "only_agend_connectors"],
+  work: ["working_directory", "auto_pause_after", "hang_detector", "agent_mode", "tool_set", "reply_completion_guard", "lightweight", "mcp_servers_in_hub_answers", "only_agend_connectors", "reread_soul_after_compact"],
   channel: ["channel_id", "general_topic", "tool_progress", "cross_instance_visibility", "status_emojis"],
-  adv: ["log_level", "resume_interrupted_work", "mcp_proxy_reply", "board_cards_at_once", "dashboard", "office_access", "office_pack_access", "scene_access"],
+  adv: ["log_level", "resume_interrupted_work", "mcp_proxy_reply", "board_cards_at_once", "dashboard", "office_access", "office_pack_access", "scene_access", "reports_to"],
 };
 const NATIVE_KEYS = { basic: ["display_name", "description", "tags"], runtime: ["model"], work: ["native_sandbox"], adv: ["systemPrompt", "operations"] };
 const CLASSIC_KEYS = { runtime: ["backend", "model", "auto_pause_after", "backend_options"], channel: ["tool_progress", "reply_completion_guard", "reply_triggers", "collab", "web_echo", "context_lines"] };
@@ -143,7 +147,8 @@ export function useAgentSettings({ name, lease, enabled, navKey }) {
       return false;
     }
     const mine = ++gen.current;
-    const next = await m.loadAll(lease);
+    let next;
+    try { next = await m.loadAll(lease); } catch { next = { error: true }; }   // a dropped connection: said below, never a wait without end
     if (!next || mine !== gen.current || !lease.current()) return;
     setMod(m);
     // A read that fails after a failed Save keeps what was read before: the forms (and the draft in them) stay.
@@ -238,7 +243,7 @@ export function useAgentSettings({ name, lease, enabled, navKey }) {
     try {
       for (const c of [...stagedRef.current.values()]) {
         for (const k of c.confirms || []) {
-          const yes = await ask(k.includes(".") ? t(k) : tn(k));
+          const yes = isModeConfirm(k) ? await askModeConfirm(k) : await ask(k.includes(".") ? t(k) : tn(k));
           if (!lease.current()) return;
           if (!yes) { toast(tn("accessChangeCancelled"), false); return; }
         }
@@ -301,12 +306,14 @@ function AgentForms({ name, kind, cat, sess, inst, room, onDirty, onDelete, dele
     if (!Object.keys(patch).length) { sess.unstage(key); return; }
     const change = changeFor(ctx, kind, name, inst, room, patch);
     // Turning the MCP proxy reply on is asked about first (it can post raw screen text to a channel): the Save asks.
-    const confirms = patch.mcp_proxy_reply === true ? ["agentPage.confirmMcpProxy"] : undefined;
-    sess.stage(key, { ...change, ...(confirms ? { confirms } : {}), ...(ready ? {} : { invalid: true }) });
+    // An execution-mode change restarts the agent: the Save asks, the same question the Settings page's agent dialog asks.
+    const confirms = [...(patch.mcp_proxy_reply === true ? ["agentPage.confirmMcpProxy"] : []), ...(kind === "fleet" ? modeConfirms(shortName(name, inst), patch) : [])];
+    sess.stage(key, { ...change, ...(confirms.length ? { confirms } : {}), ...(ready ? {} : { invalid: true }) });
   }, [patchJson, ready, deleting]);
   const cats = categoriesOf(kind).slice(1).filter((c) => c !== "permissions" && c !== "access");
   const Fields = kind === "classic" ? ClassicFields : kind === "native" ? NativeFields : AgentFields;
   return cats.map((c) => html`<div key=${c} class="ap-panel" id=${pane ? `pane-${pane.id}-ap-panel-${c}` : `ap-panel-${c}`} hidden=${c !== cat}>
+    ${c === cats[0] ? html`<${QuickSettings} scope=${"agent:" + name} />` : null}
     <${Fields} m=${form} cat=${c} idPrefix=${pane ? `pane-${pane.id}-` : ""} onDelete=${kind === "fleet" && c === "adv" ? onDelete : undefined} /></div>`);
 }
 
@@ -329,12 +336,18 @@ export function AgentSettingsPanels({ name, kind, cat, sess, onDirty }) {
   if (!inst && !room) return html`<p class="note">${pt("notConfigured")}</p>`;
   // A deletion is staged on the same key as this agent's edits: say so, and stop staging edits over it.
   const onDelete = async () => {
-    if (!(await ask(tn("deleteAgent", name), { confirmLabel: tn("deleteAgentMenu"), danger: true }))) return;
     const native = inst.runtime === "windows";
+    // M-4350: the agent's own worktree is asked first; the question says what the delete would discard.
+    const worktree = native ? null : await worktreeChangesOf(name);
+    const warning = discardWarning(worktree);
+    if (!(await ask(warning ? `${tn("deleteAgent", name)} ${warning}` : tn("deleteAgent", name), { confirmLabel: tn("deleteAgentMenu"), danger: true }))) return;
     stage(`agent:${name}`, { label: tn("deleteAgentLabel", name), impact: native ? "now" : impactOf(ctx.schema, "instance.delete"),
-      request: { method: "DELETE", url: native ? `/ui/instances/${encodeURIComponent(name)}` : `/api/settings/fleet/instances/${encodeURIComponent(name)}` } }, false);
+      // #5149: a Windows agent goes through the same settings route (the public gateway routes no bare DELETE); 2.5's
+      // discard-changes choice is for a worktree, which a Windows agent never had.
+      request: { method: "DELETE", url: `/api/settings/fleet/instances/${encodeURIComponent(name)}${discardQuery(worktree)}` } }, false);
   };
   return html`${kind === "classic" ? html`<p class="s-info"><span aria-hidden="true">ⓘ</span><span>${pt("classicNote")}</span></p>` : null}
+    ${kind === "fleet" ? html`<${SubTopicSettingsNote} name=${name} />` : null}
     ${deleting ? html`<p class="feedback warning" role="status">${tn("deleteAgentLabel", name)}</p>` : null}
     <${AgentForms} key=${sess.epoch} name=${name} kind=${kind} cat=${cat} sess=${sess} inst=${inst} room=${room} onDirty=${onDirty} onDelete=${onDelete} deleting=${deleting} />`;
 }

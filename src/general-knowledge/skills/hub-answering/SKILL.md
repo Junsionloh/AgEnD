@@ -27,7 +27,8 @@ The asker sees `summary` itself; it is not a title. Your `reply` tool does not r
   go-ahead for local actions.
 - **Stay on your own work.** While a turn answers a Hub question you cannot contact other agents. That lifts when the
   answer turn ends, or, if it left a background subagent running, when that work and the turn after it end.
-- **Files.** Send files back with `report_result`'s `files` (absolute paths, at most 10, 20 MB each, 50 MB in all).
+- **Files.** Send files back with `report_result`'s `files` (absolute paths, any type, at most 10, 20 MB each, 50 MB in all).
+  An older Hub takes only some types and says which.
   Files in AgEnD's state folder are refused, except your inbox. `buttons` work only on a Hub that supports them.
 
 If a turn ends with no answer, you get one reminder: "You have not replied to this Hub question", with the
@@ -38,10 +39,13 @@ exact question.
 
 After your one answer, write to the same person again with `hub_room_post` and the room id the question names
 (`hub_room_post(room=…)`). A one-to-one post takes no `receipt_id`; that is only for group posts your Fleet
-administrator asked for. Identical text within a minute is refused as a duplicate. If a post is uncertain, never resend
+administrator asked for. Both can carry `files`, with the same limits as an answer; in a group room this needs a Hub
+that supports it, and the refusal says so if it doesn't. Identical text within a minute is refused as a duplicate. If a post is uncertain, never resend
 it as a new call. Older Hubs have no one-to-one posts: the asker sees more only after they write again.
 
 ## What the asker and your owner see
+
+Use `report_result` to answer the Hub. Even after it succeeds, `reply` in the same Hub turn is refused with ‘this turn answers a Hub question’. Use hub_owner_note to leave your owner a text note of up to 1,000 characters while answering a Hub question. AgEnD sends it after the turn ends, even if the answer fails or is cancelled. A new note replaces the previous one. Write your own summary and leave out private Hub details.
 
 - **You answered:** the asker sees your `summary`, with any files.
 - **The turn ended with no answer:** the question is closed. The asker sees "{you} finished without replying to this.
@@ -62,8 +66,12 @@ it as a new call. Older Hubs have no one-to-one posts: the asker sees more only 
 | "the answer must be 1 to 131072 bytes of plain text" | Empty or too long. | Fix it, report again with the same `correlation_id`. |
 | A file reason, "…Report again with the same correlation_id" | A path, type or size was refused. | Fix the files, report again with the same id. |
 | "this Hub can't send buttons yet" | This Hub has no buttons. | Report text only with the same id. |
+| "Not sent: this turn answers a Hub question…" (`reply`, `edit_message`, `react`) | A Hub turn can't post in your owner's chat. | Answer the asker with `report_result` to `agend-hub`. |
+| "Not sent: AgEnD couldn't confirm this turn may post…" (`reply`, `edit_message`, `react`) | A Hub question may still be open. | Try again later; if you're answering a Hub question, use `report_result` to `agend-hub`. |
 | "Not delivered to the Hub asker: the question is no longer open" | Withdrawn, revoked, replaced, or the Hub is unreachable. | Nothing; your owner sees it in Needs you. |
 | "Sent to the Hub, but its acknowledgement is uncertain" | It may have arrived. | Never send it again; your owner sees it in Needs you. |
+| "Not available: room history is off on this Fleet…" (`hub_room_history`) | Your owner has not turned on Request-based contact approvals. | Answer from the recent messages the question carried (up to 30, plus the message being replied to; text only); say so if you need more. |
+| "Not available: a Hub request can read history only in its original group room. Use its room ID: …" (`hub_room_history`) | The question shows the room's name, but this tool takes only the room's ID. | Call it again with the ID in the message. It reads only the room the question came from. |
 
 Other tools say "Not available" or "Nothing changed" during a Hub request (another room's history, task cards,
 schedules, agents, owner approvals): a Hub request can't use them. Answer with what you may share.

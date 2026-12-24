@@ -81,6 +81,8 @@ export interface AccountUsage { groups: AccountUsageGroup[]; stale?: true; stale
 export interface AccountRow {
   credential?: ClaudeCredentialMetadata;
   credentialUnavailable?: boolean;
+  envSetupToken?: true;
+  usageSubscription?: "connected" | "ended" | "missing";
   /** M-4298: a setup-token profile's usage-only sign-in (claude-usage-signin.ts): its state, never a token. */
   usageSignin?: import("./usage/claude-usage-signin.js").UsageSigninView;
   scope: AccountScope;
@@ -100,6 +102,7 @@ export interface AccountRow {
   version?: string;
   /** AGEND-136: where that version stands against AgEnD's audited release (cli-audited.ts), and whether the dashboard can update it (`button`). `via`: "dashboard", or "self" for a CLI that updates itself. */
   cliUpdate?: CliUpdateInfo;
+  codexInstall?: { activePath?: string; switch?: true; removeNpm?: true };
   /**
    * M-3307 (#4146): the host's Claude Code is an npm-global install. The page offers "Switch to Claude's native install" (the audited release through
    * claude.ai/install.sh), and afterwards a separate removal of this npm copy. `npmPackageDir` is what that removal deletes. Only on the host's default claude-code row.
@@ -196,6 +199,7 @@ export interface AccountsInput {
   versions?: ReadonlyMap<string, string | null>;
   /** M-3307: the kind of the host's Claude Code install (claude-install-kind.ts), read from the real path of the `claude` the fleet resolves. Absent: not read. */
   claudeInstall?: ClaudeInstall | null;
+  codexInstall?: AccountRow["codexInstall"];
 }
 
 const key = (backend: string, profile: string | null) => `${backend}\0${profile ?? ""}`;
@@ -274,6 +278,7 @@ export function buildAccountsView(input: AccountsInput): AccountsView {
     const updateFacts = hostFacts(backend, "update"), canUpdate = updateFacts !== null;
     const updateView = installed ? cliUpdateView(backend, printed, canUpdate, updateFacts?.release === "latest-unaudited") : null;
     const cliUpdate: CliUpdateInfo | null = updateView ? { ...updateView, via: canUpdate ? "dashboard" : "self" } : null;
+    const codexInstall = backend === "codex" && installed ? input.codexInstall : undefined;
     const hostRelevant = installOnly ? installable || (installed && !!cliUpdate) || (input.installShown === backend && !!def) : installed || installable || agents.length > 0 || classic.length > 0 || input.installShown === backend;
     if (!hostRelevant && !machineBlocks.length) continue;
     const rows: AccountRow[] = [];
@@ -290,6 +295,7 @@ export function buildAccountsView(input: AccountsInput): AccountsView {
       ...(def?.identity ? { identity: def.identity } : {}), ...(def?.hostCommand ? { hostCommand: def.hostCommand } : {}),
       ...(def?.install ? { install: def.install } : {}), ...(def?.update ? { update: def.update } : {}), ...(def?.reconnect ? { reconnect: true as const } : {}),
       ...(installed && versionOf(printed) ? { version: versionOf(printed)! } : {}), ...(cliUpdate ? { cliUpdate } : {}),
+      ...(codexInstall ? { codexInstall } : {}),
       ...(backend === "claude-code" && installed && input.claudeInstall?.kind === "npm-global" && input.claudeInstall.npmPackageDir ? { nativeSwitch: { npmPackageDir: input.claudeInstall.npmPackageDir } } : {}),
       ...(backend === "claude-code" && installed && input.claudeInstall?.kind === "native" && input.claudeInstall.npmLeftover ? { npmLeftover: { dir: input.claudeInstall.npmLeftover } } : {}),
       usedBy: usedBy(null), ...usageOf(null), ...keepAlive(null),
@@ -376,13 +382,14 @@ const resetElapsed = (m: Record<string, unknown>, now: number): boolean => typeo
  *  - `kind` is `usageWindowKind`: what cli-capability.ts calls the kinds of window, which `host.usage.windows` lists for the CLI. tests/cli-registry-usage-shape.test.ts holds real payloads to it.
  * The percent is rounded and kept within 0–100. Undefined when the payload has no such window.
  */
-export function accountUsage(backend: string, provider: { metrics?: ReadonlyArray<Record<string, unknown>>; stale?: boolean; staleCause?: unknown; cachedAt?: unknown; hint?: unknown; hintI18n?: unknown } | undefined, now: number = Date.now()): AccountUsage | undefined {
+export function accountUsage(backend: string, provider: { metrics?: ReadonlyArray<Record<string, unknown>>; stale?: boolean; quietFailure?: unknown; staleCause?: unknown; cachedAt?: unknown; hint?: unknown; hintI18n?: unknown } | undefined, now: number = Date.now(), includeModels = false): AccountUsage | undefined {
   if (!provider || !Array.isArray(provider.metrics)) return undefined;
   const several = hostFacts(backend, "usage")?.pools === "several";
   const groups = new Map<string, AccountUsageGroup>();
   for (const m of provider.metrics) {
-    if (!m || m.scope === "model" || m.type !== "percent" || typeof m.used !== "number" || !Number.isFinite(m.used)) continue;
-    const pool = several ? poolOf(m) : undefined;
+    if (!m || (!includeModels && m.scope === "model") || m.type !== "percent" || typeof m.used !== "number" || !Number.isFinite(m.used)) continue;
+    const pool = includeModels && m.scope === "model" ? poolOf({ pool: { label: m.label } }) : several ? poolOf(m) : undefined;
+    if (m.scope === "model" && !pool) continue;
     const name = pool?.label ?? "";
     let group = groups.get(name);
     if (!group) { group = { ...(pool ? { pool } : {}), windows: [] }; groups.set(name, group); }
@@ -393,8 +400,10 @@ export function accountUsage(backend: string, provider: { metrics?: ReadonlyArra
       ...(resetsAt ? { resetsAt } : {}), ...(m.resetPassed === true || resetElapsed(m, now) ? { resetPassed: true as const } : {}),
     });
   }
-  const staleInfo = provider.stale ? staleInfoOf(provider) : undefined;
-  return groups.size ? { groups: [...groups.values()], ...(provider.stale ? { stale: true as const } : {}), ...(staleInfo ? { staleInfo } : {}) } : undefined;
+  // #5714: a quiet failure (an account's first 15 minutes of failures) shows its numbers unmarked.
+  const marked = provider.stale && !provider.quietFailure;
+  const staleInfo = marked ? staleInfoOf(provider) : undefined;
+  return groups.size ? { groups: [...groups.values()], ...(marked ? { stale: true as const } : {}), ...(staleInfo ? { staleInfo } : {}) } : undefined;
 }
 
 /** #4957: the view as a page of key `generation` reads it (see usage/key-generation.ts): a stale row's reference that page has no

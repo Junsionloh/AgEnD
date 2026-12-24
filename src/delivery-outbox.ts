@@ -17,6 +17,18 @@ import { RequestContextMigrationShadow, type RequestMigrationHost } from "./requ
 import { RequestContactGate, type RequestContactGateHost } from "./request-contact-gate.js";
 import { WorkingRecoveryStore, WORKING_RECOVERY_KIND, type RecoveryEpisode } from "./working-recovery.js";
 import { initializeSeenPeople, isSeenPerson, listSeenPeople, noteSeenPerson, pruneSeenPeople, SEEN_PEOPLE_KEEP_DAYS, type SeenPerson } from "./guest-seen-people.js";
+import {
+  createGuestTelegramInviteRow,
+  initializeGuestTelegramInvites,
+  isRedeemedTelegramGuest,
+  listGuestTelegramInviteRows,
+  pruneGuestTelegramInvites,
+  redeemedTelegramGuestInfo,
+  redeemGuestTelegramInviteRow,
+  revokeGuestTelegramInviteRow,
+  type CreateGuestTelegramInviteResult,
+  type GuestTelegramInviteView,
+} from "./guest-telegram-invites.js";
 import { measureSyncWork } from "./sync-work-attribution.js";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
@@ -26,13 +38,14 @@ import { dirname } from "node:path";
 import { t } from "./locale.js";
 import type { QueueResumePolicy } from "./delivery-queue-evidence.js";
 import { ContactAuthStore } from "./contact-auth-store.js";
+import { FleetDoorOperationStore } from "./fleet-door-operations.js";
 import { RequestContextStore, requestContextDigest, requestContextJson } from "./request-context-store.js";
 import { RequestContextRecoveryStore } from "./request-context-recovery.js";
 import { RequestOperationBindingV1Schema, type RequestContextV1, type RequestOperationBindingV1 } from "./request-context-protocol.js";
 import { registerRequestContextDispatcher, assertRequestContextCompatibility, activateRequestContextBarrier, type RequestContextCompatibilityOptions, type RequestContextDispatchVersion } from "./request-context-compatibility.js";
 import { validateRuntimeTranscriptReference, type RuntimeTranscriptReference } from "./runtime-pane-transcript-protocol.js";
 import { WorkingStateJournal, type WorkingStateSnapshot, type WorkingStateReference } from "./working-state-journal.js";
-import { steerInboundEnvelope, btwInboundEnvelope, initializeHumanReceipts, createHumanReceipt, getHumanReceipt, bindHumanReceipt, settleHumanReceipt, queryHumanReceipt, maxWebAuthorityEpoch, deliveredMessageHours, pruneMessageHours,
+import { steerInboundEnvelope, btwInboundEnvelope, initializeHumanReceipts, createHumanReceipt, getHumanReceipt, bindHumanReceipt, rebindUnwrittenHumanReceipt, settleHumanReceipt, queryHumanReceipt, maxWebAuthorityEpoch, deliveredMessageHours, pruneMessageHours,
   type HumanOrigin, type HumanReceiptRow, type HumanReceiptProof } from "./human-delivery-receipts.js";
 
 export const DURABLE_DELIVERY_MAX_ATTEMPTS = 8;
@@ -41,6 +54,7 @@ export const DURABLE_DELIVERY_ABORT_BACKOFF_MS = 5_000;
 export const DEFAULT_REPLY_OBLIGATION_TTL_MS = 24 * 60 * 60_000;
 
 export interface DaemonDeliveryPort {
+  clearTurnAttention?(deliveryId: string, targetBootId: string, attemptNo: number): void;
   begin(deliveryId: string, targetBootId: string, attemptNo: number, evidence?: DeliveryAttemptEvidence): "begun" | "duplicate" | "stale";
   markEnterStarted(deliveryId: string, targetBootId: string, attemptNo: number): boolean;
   abort(deliveryId: string, targetBootId: string, attemptNo: number, reason: string): boolean;
@@ -54,10 +68,12 @@ export interface DaemonDeliveryPort {
    * Optional — the concrete DeliveryOutbox already satisfies it via get().
    */
   get?(deliveryId: string): { state: OutboxState } | undefined;
+  /** M-5325: the interruption's one receipt, written before anything but the coordinator tells the agent to go on. */
+  settleInterruptedWork?(instance: string, bootId: string, reason: string): "settled" | "already" | "none";
   /** #1201: the CLI's transcript shows this attempt's delivery consumed (see DeliveryOutbox.markConsumed). */
   markConsumed?(deliveryId: string, targetBootId: string, attemptNo: number, via: ConsumedVia, evidence: string): MarkConsumedResult;
   /** M-4293: a delivered message the CLI swallowed (its sign-in had ended) and could not send again in time. */
-  markNotDelivered?(deliveryId: string, targetInstance: string, reason: string): boolean;
+  markNotDelivered?(deliveryId: string, targetInstance: string, reason: string, opts?: { closeObligation?: boolean }): boolean;
 }
 
 /** #1201: how the CLI took the delivery — as its own turn, or absorbed into the running turn at a tool boundary. */
@@ -371,10 +387,24 @@ function readRuntimeAttemptReference(text: string | null, evidence: RuntimeAttem
  * (source `agend-system`: reply reminders, delivery-outcome and quota notices) and broadcasts (information sent to
  * many, nothing to answer) are left out; the agent-to-agent and human messages stay, failed or unconfirmed.
  */
+// #5553: a later reverse message answers the same thread at admission (as for
+// reply obligations). Read it here so old rows and replies racing complete()
+// work too. Keep both lookups indexed and filter before the per-digest limit.
 export const NEEDS_ATTENTION_SQL = `
   SELECT delivery_id, state, source_instance, target_instance, kind, finished_at, last_error
   FROM deliveries INDEXED BY idx_delivery_attention
   WHERE state IN ('uncertain','failed') AND acknowledged_at IS NULL AND finished_at >= ?
+    AND (state = 'failed' OR (
+      (turn_settled_at IS NULL OR COALESCE(last_error, '') NOT IN ('post-submit-proof:unproven','post-submit-proof:unverifiable'))
+      AND NOT (kind IN ('fleet_inbound','steer') AND correlation_id IS NOT NULL AND correlation_id <> ''
+        AND source_instance <> target_instance AND EXISTS (
+          SELECT 1 FROM deliveries AS answer INDEXED BY idx_delivery_correlation_seq
+          WHERE answer.correlation_id=deliveries.correlation_id AND answer.created_seq>deliveries.created_seq
+            AND answer.created_at>=COALESCE(deliveries.submitted_at,deliveries.created_at)
+            AND answer.source_instance=deliveries.target_instance AND answer.target_instance=deliveries.source_instance
+            AND answer.kind IN ('fleet_inbound','steer')
+        ))
+    ))
     AND NOT (kind = 'raw_paste' AND source_key LIKE 'schedule:%')
     AND source_instance <> 'agend-system' AND kind <> 'broadcast'
   ORDER BY finished_at DESC LIMIT ?`;
@@ -383,13 +413,14 @@ export const NEEDS_ATTENTION_SQL = `
  * M-3963: an earlier unscoped uncertain delivery with no second party — an agent's own schedule or a send to itself — or
  * one of AgEnD's own operational notices is no contact between agents, so it never holds the first On of request-based
  * contact approvals. Scoped rows, schedules aimed at another agent and broadcasts still do. Used against `deliveries d`.
- * Fable #4638: only the agend-system notices listed here are AgEnD's own (a delivery outcome, working recovery, a Kiro or
+ * Fable #4638: only the agend-system notices listed here are AgEnD's own (a delivery outcome, working recovery, background
+ * jobs a restart ended (M-5443), a Kiro or
  * MCP problem, and M-4097's Hub question held until the owner saves a sharing policy); any other agend-system row — a
  * task-board notice quoting another agent, a reply reminder, a contact outcome, poll results, human control, or a notice
  * added later — still holds the On.
  */
 export const REQUEST_CONTEXT_UNCERTAIN_NO_CONTACT_SQL = "(d.source_instance=d.target_instance OR d.source_instance='agend-system' AND ("
-  + ["failure-notice:", "working-recovery:", "kiro-incompat:", "mcp-missing:", "hub-policy-hold:"].map(prefix => `substr(d.source_key,1,${prefix.length})='${prefix}'`).join(" OR ") + "))";
+  + ["failure-notice:", "working-recovery:", "background-ended:", "kiro-incompat:", "mcp-missing:", "hub-policy-hold:"].map(prefix => `substr(d.source_key,1,${prefix.length})='${prefix}'`).join(" OR ") + "))";
 
 /** A silent schedule's raw paste (fleet-manager admits it as `raw_paste` under a `schedule:` source key). */
 export function isSilentScheduleDelivery(row: { kind: string; sourceKey: string | null }): boolean {
@@ -690,6 +721,12 @@ export class DeliveryOutbox extends EventEmitter {
   private contactAuthStore?: ContactAuthStore;
   /** Shares the outbox transaction: approval cannot commit without its exact delivery. */
   get contactAuthorizations(): ContactAuthStore { return this.contactAuthStore ??= new ContactAuthStore(this.db); }
+  private fleetDoorStore?: FleetDoorOperationStore;
+  /** M-4349: a Fleet door start_agent operation and its first task's admission settle in one outbox transaction. */
+  get fleetDoorOperations(): FleetDoorOperationStore {
+    return this.fleetDoorStore ??= new FleetDoorOperationStore(this.db,
+      task => ({ deliveryId: this.admit(task as unknown as NewOutboxDelivery).delivery.deliveryId }));
+  }
   /** A stale contact approval may drop only work whose input submission never began. */
   cancelUnsubmittedContact(deliveryId: string, reason: string): boolean {
     const changed = this.db.transaction(() => {
@@ -720,6 +757,14 @@ export class DeliveryOutbox extends EventEmitter {
     return changed;
   }
   get workingRecovery(): WorkingRecoveryStore { return this.recoveryStore ??= new WorkingRecoveryStore(this.db); }
+
+  /** The agent's last request came from outside its owner (the durable pointer request context keeps for a restart). */
+  heldRequestContext(instance: string): boolean { return new RequestContextRecoveryStore(this.db, () => {}).pointer(instance) !== null; }
+
+  settleInterruptedWork(instance: string, bootId: string, reason: string): "settled" | "already" | "none" {
+    this.workingStateJournal ??= new WorkingStateJournal(this.db);
+    return this.workingRecovery.settleElsewhere(instance, bootId, reason);
+  }
 
   admitWorkingRecovery(episode: RecoveryEpisode, content: string, advisory = false): boolean {
     const inserted = this.workingRecovery.admit(episode, () => this.insertInternalNotice(episode.instance, `working-recovery:${episode.key}`, content, new Date(), undefined, WORKING_RECOVERY_KIND), advisory);
@@ -1062,6 +1107,7 @@ export class DeliveryOutbox extends EventEmitter {
     this.migrateReplyObligationExpiry();
     initializeHumanReceipts(this.db);
     initializeSeenPeople(this.db);                                  // #2348: Settings → Guests' people (after the receipts: its backfill reads them)
+    initializeGuestTelegramInvites(this.db);                        // #5582: Settings → Guests' one-time Telegram start-link invites
     // Additive migration: existing Phase 1 databases keep their row identities,
     // foreign keys, and WAL while gaining reconciliation evidence columns.
     this.ensureColumn("deliveries", "reconciliation_pending", "INTEGER NOT NULL DEFAULT 0");
@@ -1115,6 +1161,8 @@ export class DeliveryOutbox extends EventEmitter {
     // bounds needsAttention()'s scan to the recent, unacknowledged rows — required there with INDEXED BY.
     this.ensureColumn("deliveries", "acknowledged_at", "TEXT");
     this.ensureColumn("deliveries", "acknowledged_by", "TEXT");
+    // #5553: separate from operator acknowledgement, consumption and request-context authority.
+    this.ensureColumn("deliveries", "turn_settled_at", "TEXT");
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_delivery_attention ON deliveries(finished_at)
       WHERE state IN ('uncertain','failed') AND acknowledged_at IS NULL`);
     // S-349, additive: expireStale filters waiting rows by created_at; the pump finds each target's lane from the index
@@ -1320,6 +1368,42 @@ export class DeliveryOutbox extends EventEmitter {
       SELECT * FROM reply_obligations WHERE owner_instance=? AND state='open' ORDER BY opened_at, correlation_id
     `).all(ownerInstance) as ReplyObligationRow[];
     return rows.map(mapObligation);
+  }
+
+  /** Liveness needs both delivered reply obligations and admitted requests still waiting to reach their target. */
+  requestLivenessWaits(): Array<{ sender: string; target: string; deliveredAt: number | null }> {
+    const hasReturns = hasTable(this.db, REQUEST_CONTEXT_RETURNS_TABLE);
+    const legacyOnly = hasReturns
+      ? `AND NOT EXISTS (SELECT 1 FROM ${REQUEST_CONTEXT_RETURNS_TABLE} r WHERE r.request_delivery_id=d.delivery_id)` : "";
+    const kinds = REPLY_OBLIGATION_KINDS.map(() => "?").join(",");
+    const pending = DELIVERY_ON_ITS_WAY_STATES.map(() => "?").join(",");
+    const rows = this.db.prepare(`
+      SELECT sender,target,MIN(delivered_at) AS delivered_at FROM (
+        SELECT o.requester_instance AS sender,o.owner_instance AS target,o.last_asked_at AS delivered_at
+        FROM reply_obligations o JOIN deliveries d ON d.delivery_id=o.request_delivery_id
+        WHERE o.state='open' ${legacyOnly}
+        UNION ALL
+        SELECT d.source_instance,d.target_instance,NULL
+        FROM deliveries d WHERE d.state IN (${pending}) AND d.kind IN (${kinds})
+          AND d.correlation_id IS NOT NULL AND json_extract(d.payload_json,'$.meta.requires_reply')='true'
+          ${legacyOnly}
+          AND NOT EXISTS (
+            SELECT 1 FROM deliveries a WHERE a.correlation_id=d.correlation_id AND a.created_seq>d.created_seq
+              AND a.source_instance=d.target_instance AND a.target_instance=d.source_instance AND a.kind IN (${kinds})
+          )
+        ${hasReturns ? `UNION ALL
+        SELECT d.source_instance,d.target_instance,
+          CASE WHEN d.state='delivered' THEN d.finished_at END
+        FROM ${REQUEST_CONTEXT_RETURNS_TABLE} r JOIN deliveries d ON d.delivery_id=r.request_delivery_id
+        WHERE r.state='open' AND r.requester_instance=d.source_instance AND r.responder_instance=d.target_instance
+          AND (d.state='delivered' OR d.state IN (${pending}))
+          AND json_extract(d.payload_json,'$.meta.requires_reply')='true'` : ""}
+      ) WHERE sender<>target GROUP BY sender,target
+    `).all(...DELIVERY_ON_ITS_WAY_STATES, ...REPLY_OBLIGATION_KINDS, ...REPLY_OBLIGATION_KINDS,
+      ...(hasReturns ? DELIVERY_ON_ITS_WAY_STATES : [])) as Array<{ sender: string; target: string; delivered_at: string | null }>;
+    return rows.map(({ sender, target, delivered_at }) => ({
+      sender, target, deliveredAt: delivered_at ? Date.parse(delivered_at) || null : null,
+    }));
   }
 
   getReplyObligation(correlationId: string, requesterInstance: string, ownerInstance: string): ReplyObligation | undefined {
@@ -1580,6 +1664,19 @@ export class DeliveryOutbox extends EventEmitter {
     return admitted;
   }
 
+  /**
+   * S-406 (Fable #5307): admit, and in the same SQLite transaction `then` — what this admission brings with it (the target's
+   * inherited contact origin, whose store shares this database). Both or neither: a `then` that throws rolls the admission
+   * back, so a delivery never goes out without it; a refused admission runs no `then`. Otherwise exactly admit().
+   */
+  admitWith(input: NewOutboxDelivery, then: (admitted: { delivery: OutboxDelivery; inserted: boolean }) => void): { delivery: OutboxDelivery; inserted: boolean } {
+    // A legacy admission (scoped false): it keeps admit()'s guard against reusing a request-context operation's identity
+    // (s222), and its working-reference notes (Fable #5307).
+    const admitted = this.db.transaction(() => { const a = this.admitInternal(input, false); then(a); return a; })();
+    if (admitted.inserted) this.emit("request_context_admitted");
+    return admitted;
+  }
+
   private admitInternal(input: NewOutboxDelivery, scoped: boolean): { delivery: OutboxDelivery; inserted: boolean } {
     // M-3770 part 3 (Fable (a)): the update's trial admits nothing durable; the source retries after the commit.
     if (this.admissionsRefused()) throw updateTrialRefusal();
@@ -1643,12 +1740,15 @@ export class DeliveryOutbox extends EventEmitter {
       // authenticated sender can explicitly disclose a grant it already owns.
       const acl = deliveryVisibility(this.db, "d", input.sourceInstance);
       const pendingForward = "Forwarded message verification is pending delivery confirmation; check delivery_status and retry this forward after it is delivered. Do not resend the original message.";
+      const uncertainForward = "Forwarded message verification is unavailable: that receipt was never confirmed as delivered (state uncertain), so it cannot be forwarded. Check it with delivery_status, and forward a receipt that shows delivered.";
       const references = forwards.map(messageId => {
         if (messageId.startsWith("hmsg-")) {
           const page = queryHumanReceipt(this.db, input.sourceInstance, { messageId });
           // Classify only after row-scoped visibility: hidden and missing receipts
           // must remain indistinguishable, and pending never grants an edge.
           if (page?.items.length === 1 && page.items[0].state === "queued") throw new Error(pendingForward);
+          // M-4442: one the sender can already read as uncertain (delivery_status) says so and what to do, never a bare refusal.
+          if (page?.items.length === 1 && page.items[0].state === "uncertain") throw new Error(uncertainForward);
           if (!page || page.items.length !== 1 || page.items[0].state !== "delivered") {
             throw new Error("Forwarded message verification is unavailable");
           }
@@ -1725,6 +1825,19 @@ export class DeliveryOutbox extends EventEmitter {
   /** #2348: the people seen in chat, for Settings → Guests (admin only), and whether one was. */
   seenPeople(limit?: number): SeenPerson[] { return listSeenPeople(this.db, limit); }
   isSeenPerson(adapterId: string, userId: string): boolean { return isSeenPerson(this.db, adapterId, userId); }
+  /** #5582: one-time Telegram guest invites (only sha256(token) persisted; raw token returned once on creation). */
+  createGuestTelegramInvite(input: { adapterId: string; label?: string | null; createdBy: string; now?: number; ttlMs?: number }): CreateGuestTelegramInviteResult {
+    return createGuestTelegramInviteRow(this.db, input);
+  }
+  redeemGuestTelegramInvite(input: { adapterId: string; rawToken: string; userId: string; username: string | null; displayName: string; now?: number }): GuestTelegramInviteView | null {
+    return redeemGuestTelegramInviteRow(this.db, input);
+  }
+  revokeGuestTelegramInvite(id: string, now?: number): boolean { return revokeGuestTelegramInviteRow(this.db, id, now); }
+  listGuestTelegramInvites(now?: number, limit?: number): GuestTelegramInviteView[] { return listGuestTelegramInviteRows(this.db, now, limit); }
+  isRedeemedTelegramGuest(adapterId: string, userId: string): boolean { return isRedeemedTelegramGuest(this.db, adapterId, userId); }
+  redeemedTelegramGuestInfo(adapterId: string, userId: string): { username: string | null; displayName: string } | null {
+    return redeemedTelegramGuestInfo(this.db, adapterId, userId);
+  }
   /** #1939 §10: the highest epoch a stored receipt carries (authority-state.ts must not be behind it). */
   maxWebAuthorityEpoch(): number { return maxWebAuthorityEpoch(this.db); }
   /** #2122: delivered messages per instance and UTC hour in [from, to). */
@@ -1737,6 +1850,10 @@ export class DeliveryOutbox extends EventEmitter {
   getHumanReceipt(id: string): HumanReceiptRow | undefined { return getHumanReceipt(this.db, id); }
   bindHumanReceipt(id: string, target: string, ownerKey: string, wire: string, managerBootId: string): HumanReceiptRow {
     return bindHumanReceipt(this.db, id, target, ownerKey, wire, managerBootId);
+  }
+  /** M-5142: a kept, never-written message's receipt moves to the next CLI's write (human-delivery-receipts.ts). */
+  rebindUnwrittenHumanReceipt(id: string, target: string, ownerKey: string, wire: string, managerBootId: string): HumanReceiptRow {
+    return rebindUnwrittenHumanReceipt(this.db, id, target, ownerKey, wire, managerBootId);
   }
   /** Composed exec owner only. The pane IPC settlement can never settle this run owner. */
   prepareRequestContextNativeHumanInput(input:Parameters<typeof prepareRequestNativeHumanInput>[2]){
@@ -1857,7 +1974,17 @@ export class DeliveryOutbox extends EventEmitter {
     return new Set(rows.map(row => row.target_instance));
   }
 
-  /** Rows addressed to `target` in any of `states` (indexed: target_instance, state). */
+  /** The first uninterrupted turn after one idle Enter can settle before complete().
+   * Only an ambiguous post-submit result may use this signal in Needs you. */
+  clearTurnAttention(deliveryId: string, targetBootId: string, attemptNo: number): void {
+    this.db.prepare(`
+      UPDATE deliveries SET turn_settled_at=?
+      WHERE delivery_id=? AND target_daemon_boot_id=? AND attempt_no=?
+        AND state IN ('submission_started','uncertain') AND turn_settled_at IS NULL
+        AND kind='fleet_inbound'
+    `).run(new Date().toISOString(), deliveryId, targetBootId, attemptNo);
+  }
+
   /**
    * #1386: the deliveries an operator should look at — `uncertain` or `failed`, not acknowledged, finished at or
    * after `sinceIso` — newest first, at most `limit`. Acknowledged rows are excluded before the cap, and the scan
@@ -1916,6 +2043,7 @@ export class DeliveryOutbox extends EventEmitter {
     })();
   }
 
+  /** Rows addressed to `target` in any of `states` (indexed: target_instance, state). */
   countForTarget(target: string, states: readonly OutboxState[]): number {
     if (states.length === 0) return 0;
     const row = this.db.prepare(`
@@ -1951,7 +2079,7 @@ export class DeliveryOutbox extends EventEmitter {
     }
     const now = new Date().toISOString();
     // S-349: only each target lane's head is read (and only a head is ever parsed): the oldest waiting row per target,
-    // through idx_delivery_target_state_seq, one row per state. A head that a newer row of its own thread replaces is
+    // through idx_delivery_target_state_seq, one row per state. A head that a newer tick of its own schedule replaces (#2815) is
     // cancelled first and the lane's next row becomes its head, so lanes are ordered by the heads that remain — the
     // order the whole-queue scan gave. A non-head row of an overtaken thread waits until it reaches the head.
     const lanes = this.db.prepare(`
@@ -2024,35 +2152,29 @@ export class DeliveryOutbox extends EventEmitter {
   }
 
   /**
-   * #2785 (b): a message still waiting while a newer one from the same sender to the same target on the same thread
-   * (correlation_id) waits behind it is not delivered — the newer one replaces it (a review round for an older PR head, a
-   * CI result since overtaken). Only agents' messages (fleet_inbound, steer) that never began: a row with any attempt
-   * other than an aborted one keeps its place. The dropped row is `cancelled`, its reason naming the newer delivery, and
-   * stays readable (delivery_status, Fleet traffic). A reply obligation opens only on delivery, from the delivered row's own
-   * payload: a row that requires a reply is replaced only by one that requires one too, else it keeps its place (#2797
-   * review — an update without requires_reply must not swallow the request it follows).
-   *
    * #2815: a silent schedule's ticks are one thread per schedule. Each tick is a `raw_paste` with its own correlation id
    * (`schedule:<id>:<run>`), so ticks queued while the target was stuck were all pasted back to back once it was free;
-   * now a newer tick of the same schedule replaces the older ones that never began, by the same rule.
+   * a newer tick of the same schedule replaces the older ones that never began (a row with any attempt other than an
+   * aborted one keeps its place). The dropped row is `cancelled`, its reason naming the newer delivery, and stays readable.
+   *
+   * M-4561 (user decision 12-15): agents' messages (fleet_inbound, steer) are never replaced here. A newer message from
+   * the same sender to the same target on the same correlation_id queues behind the older one and both are delivered,
+   * in order — #2785 (b) used to cancel the older one, which also made the steer "queued behind it" notice untrue.
    */
   private supersedeHead(row: OutboxRow, now: string): boolean {
+    const scheduleOf = (item: OutboxRow) => item.kind === "raw_paste" && item.correlation_id
+      ? /^schedule:([^:]+):/.exec(item.correlation_id)?.[1] : undefined;
     const keyOf = (item: OutboxRow) => {
-      if (!item.correlation_id) return null;
-      if (item.kind === "fleet_inbound" || item.kind === "steer") return `${item.source_instance}\u0000${item.target_instance}\u0000${item.correlation_id}`;
-      const schedule = item.kind === "raw_paste" ? /^schedule:([^:]+):/.exec(item.correlation_id)?.[1] : undefined;
+      const schedule = scheduleOf(item);
       return schedule ? `schedule\u0000${item.source_instance}\u0000${item.target_instance}\u0000${schedule}` : null;
     };
     const key = keyOf(row);
     if (!key) return false;
-    // S-349: the newest waiting row of this one thread (a thread lives in one target lane), read through the
-    // correlation index: the same correlation id, or one schedule's `schedule:<id>:` range.
-    const schedule = row.kind === "raw_paste" ? /^schedule:([^:]+):/.exec(row.correlation_id!)?.[1] : undefined;
-    const thread = (schedule === undefined
-      ? this.db.prepare(`SELECT * FROM deliveries WHERE correlation_id=? AND target_instance=? AND state IN ('queued','retry_wait')
-          ORDER BY created_seq DESC`).all(row.correlation_id, row.target_instance)
-      : this.db.prepare(`SELECT * FROM deliveries WHERE correlation_id>=? AND correlation_id<? AND target_instance=? AND state IN ('queued','retry_wait')
-          ORDER BY created_seq DESC`).all(`schedule:${schedule}:`, `schedule:${schedule};`, row.target_instance)) as OutboxRow[];
+    // S-349: the newest waiting row of this one schedule (a thread lives in one target lane), read through the
+    // correlation index: one schedule's `schedule:<id>:` range.
+    const schedule = scheduleOf(row)!;
+    const thread = this.db.prepare(`SELECT * FROM deliveries WHERE correlation_id>=? AND correlation_id<? AND target_instance=? AND state IN ('queued','retry_wait')
+          ORDER BY created_seq DESC`).all(`schedule:${schedule}:`, `schedule:${schedule};`, row.target_instance) as OutboxRow[];
     const members = thread.filter(item => keyOf(item) === key);
     const newest = members[0];
     if (!newest || newest.delivery_id === row.delivery_id) return false;
@@ -2128,7 +2250,7 @@ export class DeliveryOutbox extends EventEmitter {
         runtimeTranscript,
       );
       this.db.prepare(`
-        UPDATE deliveries SET state='submission_started', submitted_at=?, updated_at=?
+        UPDATE deliveries SET state='submission_started', turn_settled_at=NULL, submitted_at=?, updated_at=?
         WHERE delivery_id=? AND state='delivering'
       `).run(now, now, deliveryId);
       return { outcome: "begun", failed: false, mismatch };
@@ -2248,7 +2370,7 @@ export class DeliveryOutbox extends EventEmitter {
    * not be sent again within the age limit: delivered → failed, with the sender's notice. Only this target's own
    * delivered row moves; any other state (already failed, cancelled, another target) is left as it is.
    */
-  markNotDelivered(deliveryId: string, targetInstance: string, reason: string): boolean {
+  markNotDelivered(deliveryId: string, targetInstance: string, reason: string, opts: { closeObligation?: boolean } = {}): boolean {
     const now = new Date().toISOString();
     const text = reason.slice(0, 300);
     const changed = this.db.transaction((): boolean => {
@@ -2260,6 +2382,10 @@ export class DeliveryOutbox extends EventEmitter {
       `).run(now, now, text, deliveryId, targetInstance);
       if (moved.changes !== 1) return false;
       this.insertFailureNotice(row, "failed", text, now);
+      // S-406 (M-4547 P2-2): a final "not delivered" ends this ask's open reply obligation in the same transaction, so no
+      // reminder follows for a message the owner never got. A later delivered re-ask reopens the tuple as before.
+      if (opts.closeObligation) this.db.prepare("UPDATE reply_obligations SET state='expired',expired_at=? WHERE request_delivery_id=? AND state='open'")
+        .run(now, deliveryId);
       return true;
     })();
     if (changed) this.emit("state", { deliveryId, state: "failed" });
@@ -2732,6 +2858,7 @@ export class DeliveryOutbox extends EventEmitter {
     pruneMessageHours(this.db, Date.now() - 400 * 24 * 60 * 60_000);
     // #2348: the people seen in chat, the same 400 days since last seen.
     try { pruneSeenPeople(this.db, new Date(Date.now() - SEEN_PEOPLE_KEEP_DAYS * 24 * 60 * 60_000).toISOString()); } catch { /* next pass */ }
+    try { pruneGuestTelegramInvites(this.db); } catch { /* next pass */ }
     // Human rows are evidence only: retention never schedules or retries them.
     for (;;) {
       if (!this.db.open) break;

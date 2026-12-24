@@ -1,3 +1,16 @@
+import { SUB_TOPIC_TITLE_MAX, SUB_TOPIC_BRIEF_MAX } from "../../sub-topic.js";
+import { DiscordSubTopic } from "./discord-sub-topic.js";
+import { downloadEmbedImage } from "../embed-download.js";
+import {
+  BACKEND_SELECT_CALLBACK_PREFIX,
+  CLASSIC_START_BACKEND_SELECT_ID,
+  DASHBOARD_CALLBACK_PREFIX,
+  DISCORD_PROMPT_SELECT_PREFIX,
+  MODEL_SELECT_CALLBACK_PREFIX,
+  SECRET_ASK_BUTTON_PREFIX,
+  SECRET_ASK_MODAL_PREFIX,
+  promptCallbackPattern,
+} from "../../prompts/registry.js";
 import { nativeHumanOrigin } from "../../human-delivery-receipts.js";
 import { EventEmitter } from "node:events";
 import { CPU_PROFILE_MAX_SECONDS } from "../../cpu-profile.js";
@@ -21,11 +34,9 @@ import {
   StringSelectMenuBuilder,
   ApplicationCommandOptionType,
   ChannelType,
+  ComponentType,
   PermissionFlagsBits,
   MessageFlags,
-  ModalBuilder,
-  TextInputBuilder,
-  TextInputStyle,
   MessageType,
   MessageReferenceType,
   Events,
@@ -44,11 +55,10 @@ import {
 } from "discord.js";
 import type {
   ChannelAdapter,
-  ApprovalHandle,
+  DiscordGuildMemberMatch,
   SendOpts,
   ReplyButtonsOutcome,
   SentMessage,
-  PermissionPrompt,
   Choice,
   AlertData,
   AdapterHealthSnapshot,
@@ -61,10 +71,12 @@ import type {
 import { downloadStickerImage } from "../sticker-download.js";
 import type { AccessManager } from "../access-manager.js";
 import { MessageQueue } from "../message-queue.js";
-import { splitTextFenceAware, truncatePreview, fenceBlock } from "../markdown-chunk.js";
+import { splitTextFenceAware, truncatePreview } from "../markdown-chunk.js";
+import { isDiscordSnowflake } from "../../provider-probe.js";
 import { stripPlaceRefs } from "../../topic-link.js";
 import { CROSS_INSTANCE_VISIBILITY_MODES } from "../../cross-instance-notice.js";
 import { POLL_STATUS_CALLBACK, type PollRender } from "../../reply-polls.js";
+import { replyButtonStatus } from "../reply-button-status.js";
 import { protectDiscordClientRetirement, retireDiscordClient } from "./discord-client-retirement.js";
 import { ReplyTargetGoneError, StrictReplyRefusedError } from "../message-edit-errors.js";
 
@@ -107,12 +119,12 @@ export const DISCORD_START_BACKEND_CHOICES = [
   { name: "Kiro CLI", value: "kiro-cli" },
   { name: "Codex", value: "codex" },
   { name: "OpenCode", value: "opencode" },
+  { name: "OpenCode 2", value: "opencode2" },
   { name: "Antigravity", value: "antigravity" },
   { name: "Grok Build", value: "grok" },
   { name: "Meta Muse Code", value: "muse" },
 ] as const;
 
-const CLASSIC_START_BACKEND_SELECT_ID = "classic-start-backend";
 
 export interface DiscordAdapterOptions {
   id: string;
@@ -128,6 +140,7 @@ export interface DiscordAdapterOptions {
   /** Test seams; production callers leave these unset. */
   clientFactory?: () => Client;
   now?: () => number;
+  fetchImpl?: typeof fetch;
   watchdogIntervalMs?: number;
   staleThresholdMs?: number;
   reconnectBaseDelayMs?: number;
@@ -160,8 +173,6 @@ export function buttonRows(choices: ReadonlyArray<{ id: string; label: string }>
 }
 
 /** M-4302 P2: an ask-for-a-secret's button, and its form (the ask's id follows each prefix). */
-export const SECRET_ASK_BUTTON_PREFIX = "sr:";
-export const SECRET_ASK_MODAL_PREFIX = "srm:";
 
 /** #1823: the deadline line under a poll's text, and how a closed poll's line is found again. */
 function discordPollLine(deadline: number): string {
@@ -202,6 +213,14 @@ function privateNotice(interaction: { followUp(options: { content: string; flags
   };
 }
 
+function selectRows(choices: Choice[]): ActionRowBuilder<StringSelectMenuBuilder>[] {
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(CLASSIC_START_BACKEND_SELECT_ID)
+    .setPlaceholder("Choose a backend")
+    .addOptions(choices.map(choice => ({ label: choice.label.slice(0, 100), value: choice.id.slice(0, 100) })));
+  return [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select)];
+}
+
 /**
  * What a click on a component needs when its message is private. An ephemeral message cannot be fetched from its
  * channel (10008 Unknown Message), so the only way to edit it is through an interaction: the click's own (its token is
@@ -210,9 +229,10 @@ function privateNotice(interaction: { followUp(options: { content: string; flags
 function privateComponentReplies(interaction: {
   message: { flags?: { has(flag: MessageFlags): boolean } | null };
   channelId: string | null;
-  editReply(options: { content?: string; components: [] | ReturnType<typeof buttonRows>; allowedMentions?: { parse: [] }; message?: string }): Promise<unknown>;
+  editReply(options: { content?: string; components: ReturnType<typeof buttonRows> | ReturnType<typeof selectRows>; allowedMentions?: { parse: [] }; message?: string }): Promise<{ id: string }>;
   followUp(options: { content: string; flags: number; allowedMentions: { parse: [] }; components: ReturnType<typeof buttonRows> }): Promise<{ id: string }>;
 }, callbackData: string): {
+  editSelection?: (text: string, choices?: Choice[], format?: "select" | "buttons") => Promise<string>;
   editClicked?: (text: string) => Promise<void>;
   replaceClickedButtons?: (choices: Choice[]) => Promise<void>;
   respondPrivate?: (text: string, choices?: Choice[]) => Promise<SentMessage & { retire: (text: string) => Promise<void> }>;
@@ -223,10 +243,16 @@ function privateComponentReplies(interaction: {
   return {
     ...(interaction.message.flags?.has(MessageFlags.Ephemeral) ? {
       editClicked: (text: string) => edit(text),
+      ...((callbackData.startsWith(MODEL_SELECT_CALLBACK_PREFIX) || callbackData.startsWith(BACKEND_SELECT_CALLBACK_PREFIX)) ? {
+        editSelection: async (text: string, choices?: Choice[], format?: "select" | "buttons") => {
+          const components = !choices ? [] : format === "select" ? selectRows(choices) : buttonRows(choices);
+          return (await interaction.editReply({ content: truncatePreview(text, DISCORD_MAX_LENGTH), components, allowedMentions: { parse: [] } })).id;
+        },
+      } : {}),
       // #1610: only the buttons change — the content (a sign-in message) stays as it is.
       replaceClickedButtons: async (choices: Choice[]) => { await interaction.editReply({ components: buttonRows(choices) }); },
     } : {}),
-    ...(callbackData.startsWith("dashboard:") ? { respondPrivate: async (text: string, choices?: Choice[]) => {
+    ...(callbackData.startsWith(DASHBOARD_CALLBACK_PREFIX) ? { respondPrivate: async (text: string, choices?: Choice[]) => {
       const sent = await interaction.followUp({ content: text, flags: MessageFlags.Ephemeral | MessageFlags.SuppressEmbeds, allowedMentions: { parse: [] }, components: choices ? buttonRows(choices) : [] });
       return { chatId: interaction.channelId ?? "", messageId: sent.id, retire: (outcome: string) => edit(outcome, sent.id) };
     } } : {}),
@@ -286,7 +312,79 @@ export function withFleetLabel(description: string, label: string | undefined): 
   return description.length + suffix.length <= 100 ? description + suffix : `${description.slice(0, 100 - suffix.length - 1)}…${suffix}`;
 }
 
+const DISCORD_SNOWFLAKE = /^\d{5,25}$/;
+const DISCORD_AVATAR_HASH = /^(?:a_)?[0-9a-f]{16,64}$/i;
+const DISCORD_QUERY_FORBIDDEN = /[\s/?#\u0000-\u001f\u007f]/;
+const DISCORD_AVATAR_MAX_BYTES = 64 * 1024;
+const DISCORD_AVATAR_TIMEOUT_MS = 2_500;
+const AVATAR_MIME_BY_EXT: Record<StickerPreview["ext"], string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+/**
+ * #5582: classify an admin's Discord member lookup input into a snowflake ID or a guild-scoped @username query.
+ * Returns null for empty, overly long, or malformed queries before touching Discord REST.
+ */
+export function parseDiscordLookupQuery(raw: unknown): { kind: "id"; userId: string } | { kind: "search"; query: string } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (DISCORD_SNOWFLAKE.test(trimmed)) return { kind: "id", userId: trimmed };
+  const query = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
+  if (query.length < 2 || query.length > 32 || DISCORD_QUERY_FORBIDDEN.test(query)) return null;
+  return { kind: "search", query };
+}
+
+/**
+ * #5582: project a raw Discord REST Guild Member payload into a safe match object. Bots and malformed payloads
+ * return null. Avatar URLs are synthesized only from validated Discord IDs and hex hashes; `resolveGuildMember`
+ * converts them server-side to bounded `data:` URIs so the web dashboard's `img-src 'self' data: blob:` CSP holds.
+ */
+export function discordGuildMemberFromRaw(guildId: string, raw: unknown): DiscordGuildMemberMatch | null {
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as { nick?: unknown; avatar?: unknown; user?: { id?: unknown; username?: unknown; global_name?: unknown; avatar?: unknown; bot?: unknown } };
+  const u = m.user;
+  if (!u || typeof u !== "object" || u.bot === true) return null;
+  const userId = typeof u.id === "string" && DISCORD_SNOWFLAKE.test(u.id) ? u.id : null;
+  const username = typeof u.username === "string" ? u.username.trim() : "";
+  if (!userId || !username) return null;
+  const nick = typeof m.nick === "string" ? m.nick.trim() : "";
+  const globalName = typeof u.global_name === "string" ? u.global_name.trim() : "";
+  const displayName = (nick || globalName || username).slice(0, 100);
+  const guildHash = typeof m.avatar === "string" && DISCORD_AVATAR_HASH.test(m.avatar) ? m.avatar : null;
+  const userHash = typeof u.avatar === "string" && DISCORD_AVATAR_HASH.test(u.avatar) ? u.avatar : null;
+  const avatarUrl = guildHash && DISCORD_SNOWFLAKE.test(guildId)
+    ? `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${guildHash}.png?size=64`
+    : userHash
+      ? `https://cdn.discordapp.com/avatars/${userId}/${userHash}.png?size=64`
+      : null;
+  return { userId, username, displayName, avatarUrl };
+}
+
+/**
+ * #5582: fetch a validated Discord CDN avatar server-side and encode it as a bounded `data:` URI so the browser
+ * never loads external CDN URLs (`img-src 'self' data: blob:`). Returns null on any failure — never fails lookup.
+ */
+export async function fetchDiscordAvatarDataUrl(cdnUrl: string | null, fetchImpl?: typeof fetch): Promise<string | null> {
+  if (!cdnUrl || !cdnUrl.startsWith("https://cdn.discordapp.com/")) return null;
+  try {
+    const preview = await downloadStickerImage(cdnUrl, {
+      maxBytes: DISCORD_AVATAR_MAX_BYTES,
+      timeoutMs: DISCORD_AVATAR_TIMEOUT_MS,
+      fetchImpl,
+    });
+    const mime = AVATAR_MIME_BY_EXT[preview.ext];
+    return `data:${mime};base64,${preview.bytes.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
+
 export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
+  suggestReplies?: ChannelAdapter["suggestReplies"];
   readonly type = "discord";
   readonly topology = "channels" as const;
   readonly id: string;
@@ -294,6 +392,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   private client: Client;
   private readonly clientFactory: () => Client;
   private readonly now: () => number;
+  private readonly fetchImpl?: typeof fetch;
   private readonly watchdogIntervalMs: number;
   private readonly staleThresholdMs: number;
   private readonly reconnectBaseDelayMs: number;
@@ -349,6 +448,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     this.generalChannelId = opts.generalChannelId;
     this.registerCommands = opts.registerCommands !== false;
     this.fleetLabel = opts.fleetLabel;
+    this.fetchImpl = opts.fetchImpl;
 
     mkdirSync(this.inboxDir, { recursive: true, mode: 0o700 });
 
@@ -759,6 +859,8 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
         timestamp: msg.createdAt,
         isBotMessage,
         humanOriginalBody,
+        ...(humanOrigin && !msg.webhookId && !messageSnapshots?.size && !msg.reference?.type && msg.channel?.type === ChannelType.PublicThread
+          ? { discordThreadText: true } : {}),
         humanOrigin,
         attachments: attachments.length > 0 ? attachments : undefined,
         replyTo: replyReference?.messageId ?? undefined,
@@ -784,28 +886,25 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
           console.info(`[discord:${this.id}] ignored an interaction on a replaced gateway client`);
           return;
         }
+        if (interaction.isAutocomplete?.() && interaction.commandName === "q") {
+          const choices = interaction.guildId && !interaction.user.bot
+            ? this.suggestReplies?.(interaction.guildId, interaction.channelId, interaction.user.id) ?? [] : [];
+          const query = interaction.options.getFocused().toLowerCase();
+          await interaction.respond(choices.filter(c => c.name.toLowerCase().includes(query)));
+          return;
+        }
         // Buttons: acknowledge IMMEDIATELY, before any guild/channel filtering.
         // A button has a 3s ack window; any early return (unknown guild/channel)
         // or a downstream no-op (e.g. the cancel button was already cleared) would
         // otherwise leave it unacknowledged and Discord shows "interaction failed /
         // expired" right away. deferUpdate is a no-op edit, safe even if we then
         // decide not to act on it.
-        // M-4302 P2 (docs/design/agent-secrets.md §4.3): an agent's ask for a secret. Its button opens a form, which must
-        // be the click's first answer — so before the deferUpdate below. The fleet decides (in memory, at once) whether
-        // the clicker is the person asked; anyone else is told privately. The form's answer is taken here and handed
-        // only to the fleet's listener: never logged, never serialized (no field, component or value in any line).
+        // Secret buttons only point to the dashboard. Ignore fields from pre-upgrade modals.
         if (interaction.isButton() && typeof interaction.customId === "string" && interaction.customId.startsWith(SECRET_ASK_BUTTON_PREFIX)) {
           const id = interaction.customId.slice(SECRET_ASK_BUTTON_PREFIX.length);
           let answered = false;
           const heard = this.emitFromClient(client, generation, "secret_request_click", {
             id, userId: interaction.user.id,
-            showModal: (title: string, label: string) => {
-              answered = true;
-              void interaction.showModal(new ModalBuilder().setCustomId(`${SECRET_ASK_MODAL_PREFIX}${id}`).setTitle(title.slice(0, 45))
-                .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(new TextInputBuilder().setCustomId("value")
-                  .setLabel(label.slice(0, 45)).setStyle(TextInputStyle.Short).setRequired(true).setMinLength(1).setMaxLength(4000))))
-                .catch(() => { /* expired: Discord says the click failed */ });
-            },
             notice: (text: string) => {
               answered = true;
               void interaction.reply({ content: text, flags: MessageFlags.Ephemeral }).catch(() => {});
@@ -815,12 +914,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
           return;
         }
         if (typeof interaction.isModalSubmit === "function" && interaction.isModalSubmit() && typeof interaction.customId === "string" && interaction.customId.startsWith(SECRET_ASK_MODAL_PREFIX)) {
-          const id = interaction.customId.slice(SECRET_ASK_MODAL_PREFIX.length);
-          try { await interaction.deferReply({ flags: MessageFlags.Ephemeral }); } catch { return; }
-          let value = "";
-          try { value = interaction.fields.getTextInputValue("value"); } catch { value = ""; }
-          const done = (text: string) => { void interaction.editReply({ content: text }).catch(() => {}); };
-          if (!this.emitFromClient(client, generation, "secret_request_submit", { id, userId: interaction.user.id, value, done })) done(t("secret.ask_gone"));
+          await interaction.reply({ content: t("secret.ask_gone"), flags: MessageFlags.Ephemeral }).catch(() => {});
           return;
         }
         if (interaction.isButton()) {
@@ -831,7 +925,8 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
           // clickable. Fleet-manager checks those fail-closed — nonce, chat,
           // message and fleet admin. Anything else is dropped, with a log line.
           if (interaction.guildId !== this.guildId && !this.openChannels.has(interaction.channelId ?? "")
-            && !NONCE_BUTTON_ID.test(interaction.customId)) {
+            && !NONCE_BUTTON_ID.test(interaction.customId)
+            && !promptCallbackPattern(BACKEND_SELECT_CALLBACK_PREFIX, /[0-9a-f]{12}:[01]$/).test(interaction.customId)) {
             console.info(`[discord:${this.id}] ignored a button outside the primary guild (guild ${interaction.guildId ?? "none"}, channel ${interaction.channelId ?? "none"})`);
             return;
           }
@@ -842,6 +937,10 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
             chatId: interaction.guildId ? this.guildId : interaction.channelId,
             threadId: interaction.guildId ? interaction.channelId : undefined,
             messageId: interaction.message.id,
+            clickedText: interaction.message.content,
+            clickedButtonPresent: interaction.message.components?.some(row =>
+              row.type === ComponentType.ActionRow && row.components.some(button =>
+                button.type === ComponentType.Button && button.customId === interaction.customId)),
             userId: interaction.user.id,
             username: interaction.user.username,
             ack: privateNotice(interaction, this.id),
@@ -891,7 +990,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
           // /update progress must survive the fleet process restart. A public
           // bot message can be re-fetched and edited by the new process;
           // Discord ephemeral interaction replies cannot.
-          const ephemeral = interaction.commandName !== "chat" && interaction.commandName !== "update"
+          const ephemeral = interaction.commandName !== "chat" && interaction.commandName !== "q" && interaction.commandName !== "update"
             && !(interaction.commandName === "restart" && interaction.options.getString("mode") === "full");
           try {
             await interaction.deferReply(ephemeral ? { flags: MessageFlags.Ephemeral } : {});
@@ -923,6 +1022,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
             }
             this.emitFromClient(client, generation, "slash_command", {
               command: interaction.commandName,
+              ...(interaction.commandName === "subtopic" ? { guildText: interaction.channel?.type === ChannelType.GuildText } : {}),
               channelId: interaction.channelId,
               channelName,
               guildId: interaction.guildId ?? undefined,
@@ -943,16 +1043,8 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
                 await interaction.editReply({ content: truncatePreview(text, DISCORD_MAX_LENGTH), components: [], allowedMentions: { parse: [] } });
               },
               respondChoices: async (text: string, choices: Choice[]) => {
-                const select = new StringSelectMenuBuilder()
-                  .setCustomId(CLASSIC_START_BACKEND_SELECT_ID)
-                  .setPlaceholder("Choose a backend")
-                  .addOptions(choices.map(choice => ({
-                    label: choice.label.slice(0, 100),
-                    value: choice.id.slice(0, 100),
-                  })));
-                const row = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
                 try {
-                  const message = await interaction.editReply({ content: text, components: [row] });
+                  const message = await interaction.editReply({ content: text, components: selectRows(choices) });
                   return message.id;
                 } catch {
                   return undefined;
@@ -1116,6 +1208,8 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     this.reconnectPromise = reconnect;
     return reconnect;
   }
+
+  subTopicChannel(): DiscordSubTopic { return new DiscordSubTopic(() => this.readyClient(), this.guildId); }
 
   private async readyClient(): Promise<Client> {
     // A few focused unit tests install a minimal REST-only client stand-in. Real
@@ -1404,6 +1498,17 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
             name: "chat", description: slashLock("chat") + t("slash.chat"),
             options: [{ name: "message", description: t("slash.option.message"), type: 3, required: true }],
           },
+          {
+            name: "q", description: slashLock("q") + t("slash.q"),
+            options: [{ name: "message", description: t("slash.q_message"), type: 3, required: true, autocomplete: true }],
+          },
+          {
+            name: "subtopic", description: slashLock("subtopic") + t("slash.subtopic"),
+            options: [
+              { name: "title", description: t("slash.subtopic_title"), type: ApplicationCommandOptionType.String, required: true, maxLength: SUB_TOPIC_TITLE_MAX },
+              { name: "brief", description: t("slash.subtopic_brief"), type: ApplicationCommandOptionType.String, required: false, maxLength: SUB_TOPIC_BRIEF_MAX },
+            ],
+          },
           { name: "status", description: slashLock("status") + t("slash.status") },
           { name: "sysinfo", description: slashLock("sysinfo") + t("slash.sysinfo") },
           // #1569 / #2359: /web is the primary slash; /dashboard stays listed as deprecated (same options, same row).
@@ -1502,6 +1607,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
                   { name: "muse", value: "muse" },
                   { name: "antigravity", value: "antigravity" },
                   { name: "opencode", value: "opencode" },
+                  { name: "OpenCode 2", value: "opencode2" },
                 ],
               },
               // #1699 part 2: sign a credential profile in (claude-code), instead of the backend's default login.
@@ -1684,6 +1790,48 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   }
 
   /**
+   * #5582: look up a non-bot member strictly inside this adapter's configured guild (`this.guildId`).
+   * Uses REST `GET /guilds/{id}/members/{user}` (by ID) and `GET /guilds/{id}/members/search` (by @username),
+   * neither of which requires the `GUILD_MEMBERS` privileged intent (unlike `List Guild Members` or Gateway chunking).
+   */
+  async resolveGuildMember(rawQuery: string): Promise<DiscordGuildMemberMatch[]> {
+    const parsed = parseDiscordLookupQuery(rawQuery);
+    if (!parsed || !DISCORD_SNOWFLAKE.test(this.guildId)) return [];
+    const rest = ((await this.readyClient()) as unknown as { rest: { get(route: string, opts?: { query?: URLSearchParams }): Promise<unknown> } }).rest;
+    const inlineAvatars = async (items: DiscordGuildMemberMatch[]): Promise<DiscordGuildMemberMatch[]> => Promise.all(
+      items.map(async (m) => ({ ...m, avatarUrl: await fetchDiscordAvatarDataUrl(m.avatarUrl, this.fetchImpl) })),
+    );
+    if (parsed.kind === "id") {
+      try {
+        const raw = await rest.get(`/guilds/${this.guildId}/members/${parsed.userId}`);
+        const match = discordGuildMemberFromRaw(this.guildId, raw);
+        return match ? inlineAvatars([match]) : [];
+      } catch (err) {
+        const code = (err as { code?: unknown; status?: unknown })?.code;
+        const status = (err as { status?: unknown })?.status;
+        if (code === 10007 || code === 10013 || status === 404) return [];
+        throw err;
+      }
+    }
+    const rawList = await rest.get(`/guilds/${this.guildId}/members/search`, {
+      query: new URLSearchParams({ query: parsed.query, limit: "10" }),
+    });
+    if (!Array.isArray(rawList)) return [];
+    const needle = parsed.query.toLowerCase();
+    const matches: DiscordGuildMemberMatch[] = [];
+    for (const item of rawList) {
+      const m = discordGuildMemberFromRaw(this.guildId, item);
+      if (m) matches.push(m);
+    }
+    matches.sort((a, b) => {
+      const aExact = a.username.toLowerCase() === needle ? 0 : 1;
+      const bExact = b.username.toLowerCase() === needle ? 0 : 1;
+      return aExact - bExact;
+    });
+    return inlineAvatars(matches.slice(0, 10));
+  }
+
+  /**
    * #1920 §3.2: whether a user can read this room as on Discord — a member of the channel's guild (read from Discord,
    * force: never the member cache) with View Channel and Read Message History there (the web shows a room's history,
    * #2092 review). A private thread (a ClassicBot room can be one) also needs the user in it, or Manage Threads:
@@ -1730,7 +1878,9 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     let first: Awaited<ReturnType<typeof channel.send>> | undefined;
     let last: Awaited<ReturnType<typeof channel.send>> | undefined;
     // #1266: a reply's buttons go on the last part (built first: too many buttons is an error before anything is sent).
-    const replyRows = opts?.replyPoll ? discordPollRows(opts.replyPoll) : opts?.replyButtons?.length ? buttonRows(opts.replyButtons) : null;
+    const replyRows = opts?.replyPoll ? discordPollRows(opts.replyPoll) : opts?.replyButtons?.length ? buttonRows(opts.replyButtons)
+      : opts?.urlButtons?.length ? [new ActionRowBuilder<ButtonBuilder>().addComponents(
+        ...opts.urlButtons.map(b => new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(b.label).setURL(b.url)))] : null;
     // #2281: `replyTo` makes the first part a native reply (a Discord snowflake only). failIfNotExists: false — a reply
     // to a message deleted since is sent as a plain message by Discord itself.
     const replyTo = opts?.replyTo && /^\d{15,25}$/.test(opts.replyTo) ? opts.replyTo : undefined;
@@ -1771,20 +1921,14 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   /** #1266: this adapter puts a reply's buttons (message components) on its last message. */
   get supportsReplyButtons(): boolean { return true; }
 
-  /** #1266: the same buttons, all disabled; the chosen one is marked and names who chose it. */
-  async settleReplyButtons(chatId: string, messageId: string, threadId: string | undefined, labels: readonly string[], outcome: ReplyButtonsOutcome): Promise<void> {
+  /** The same final label as Telegram, using Discord's disabled state. */
+  async settleReplyButtons(chatId: string, messageId: string, threadId: string | undefined, labels: readonly string[], outcome: ReplyButtonsOutcome, setId?: string): Promise<void> {
     const channel = await this._fetchTextChannel(threadId ?? chatId);
     const msg = await channel.messages.fetch(messageId);
-    const rows: ActionRowBuilder<ButtonBuilder>[] = [];
-    for (let i = 0; i < labels.length; i += BUTTONS_PER_ROW) {
-      rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(labels.slice(i, i + BUTTONS_PER_ROW).map((label, j) => {
-        const chosen = "chosenIndex" in outcome && outcome.chosenIndex === i + j;
-        const text = chosen ? t("reply_buttons.chosen", label, (outcome as { by: string }).by) : label;
-        return new ButtonBuilder().setCustomId(`rb:closed:${i + j}`).setLabel(text.length > 80 ? `${text.slice(0, 79)}…` : text)
-          .setStyle(chosen ? ButtonStyle.Success : ButtonStyle.Secondary).setDisabled(true);
-      })));
-    }
-    await msg.edit({ components: rows });
+    const status = replyButtonStatus(labels, outcome, setId);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setCustomId(status.id)
+      .setLabel(status.label).setStyle(ButtonStyle.Secondary).setDisabled(true));
+    await msg.edit({ components: [row] });
   }
 
   /** #1823: polls — the options as buttons, a disabled status button, and a deadline line Discord counts down itself. */
@@ -1797,8 +1941,14 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     const channel = await this._fetchTextChannel(threadId ?? chatId);
     if (!poll.closed) { await channel.messages.edit(messageId, { components: discordPollRows(poll) }); return; }
     const msg = await channel.messages.fetch(messageId);
-    const content = msg.content.replace(DISCORD_POLL_LINE, `\n\n${t("poll.closed_line")}`);
+    const content = msg.content.replace(DISCORD_POLL_LINE, "");
     await msg.edit({ components: discordPollRows(poll), ...(content !== msg.content ? { content } : {}) });
+  }
+
+  async sendAssistantFile(chatId: string, threadId: string | undefined, caption: string, data: Buffer, name: string): Promise<SentMessage> {
+    const channel = await this._fetchTextChannel(threadId ?? chatId);
+    const msg = await channel.send({ content: caption, allowedMentions: { parse: [] }, files: [{ attachment: data, name }] });
+    return { messageId: msg.id, chatId, threadId };
   }
 
   async sendFile(chatId: string, filePath: string, opts?: SendOpts): Promise<SentMessage> {
@@ -1808,18 +1958,23 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     return { messageId: msg.id, chatId, threadId: opts?.threadId };
   }
 
-  /** #1651: `_opts.format` changes nothing here — Discord always renders Markdown (as sendText ignores it too). */
-  async editMessage(chatId: string, messageId: string, text: string, threadId?: string, _opts?: { format?: "html" | "markdown" }): Promise<void> {
+  /** #1651: `opts.format` changes nothing here — Discord always renders Markdown (as sendText ignores it too). */
+  async editMessage(chatId: string, messageId: string, text: string, threadId?: string, opts?: { format?: "html" | "markdown"; exactChannel?: boolean }): Promise<void> {
+    // General can omit a channel, but every lookup needs a valid message ID.
+    const channelId = this.checkedMessageChannel(threadId ?? chatId, messageId, opts?.exactChannel === true);
     text = stripPlaceRefs(text);
     // Prefer the exact channel (handles forum-topic threads, which a GuildText
     // scan misses). chatId is the guild id in the channels topology, so the
     // message actually lives in threadId (when set) or a specific text channel.
     try {
-      const channel = await this._fetchTextChannel(threadId ?? chatId);
+      const channel = await this._fetchTextChannel(channelId);
       const msg = await channel.messages.fetch(messageId);
       await msg.edit(truncatePreview(text, DISCORD_MAX_LENGTH));
       return;
-    } catch { /* not in that channel — fall through to scan */ }
+    } catch (err) {
+      // The room binding also limits where we may look for a message.
+      if (opts?.exactChannel) throw err;
+    }
     try {
       const guild = await (await this.readyClient()).guilds.fetch(this.guildId);
       const channels = guild.channels.cache.filter(
@@ -1897,7 +2052,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     try {
       const channel = await this._fetchTextChannel(threadId ?? chatId);
       const msg = await channel.messages.fetch(messageId);
-      await msg.edit({ content: truncatePreview(text, DISCORD_MAX_LENGTH), components: [] });
+      await msg.edit({ content: truncatePreview(text, DISCORD_MAX_LENGTH), components: [], allowedMentions: { parse: [] } });
       return;
     } catch (err) { exactError = err; /* not in that channel — fall through to scan */ }
     try {
@@ -1907,7 +2062,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
         try {
           const textCh = ch as TextChannel;
           const msg = await textCh.messages.fetch(messageId);
-          await msg.edit({ content: truncatePreview(text, DISCORD_MAX_LENGTH), components: [] });
+          await msg.edit({ content: truncatePreview(text, DISCORD_MAX_LENGTH), components: [], allowedMentions: { parse: [] } });
           return;
         } catch {
           continue;
@@ -2084,10 +2239,17 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     return [{ id: this.guildId, name: typeof primaryName === "string" ? primaryName : "", primary: true }, ...others];
   }
 
+  private checkedMessageChannel(channelId: string, messageId: string, requireChannel = true): string {
+    if (!isDiscordSnowflake(messageId) || (requireChannel && !isDiscordSnowflake(channelId))) {
+      throw new Error("Invalid Discord channel or message ID");
+    }
+    return channelId;
+  }
+
   async react(chatId: string, messageId: string, emoji: string, threadId?: string): Promise<void> {
     // A Discord thread is its own channel — a message posted in a topic thread
     // lives there, not in the parent channel, so react on threadId when given.
-    const channelId = threadId ?? chatId;
+    const channelId = this.checkedMessageChannel(threadId ?? chatId, messageId);
     const encoded = encodeURIComponent(emoji);
     try {
       // Direct REST call — single API request instead of 3 (fetchChannel → fetchMessage → react)
@@ -2118,7 +2280,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   async unreact(chatId: string, messageId: string, emoji: string, threadId?: string): Promise<void> {
     // Same routing as react: a thread is its own channel. Only the bot's OWN
     // reaction is removed (@me) — other users' and sibling bots' stay.
-    const channelId = threadId ?? chatId;
+    const channelId = this.checkedMessageChannel(threadId ?? chatId, messageId);
     const encoded = encodeURIComponent(emoji);
     try {
       await ((await this.readyClient()) as any).rest.delete(
@@ -2142,90 +2304,6 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
         );
       }
     }
-  }
-
-  // ── Approval ───────────────────────────────────────────────────────────
-
-  async sendApproval(
-    prompt: PermissionPrompt,
-    callback: (decision: "approve" | "approve_always" | "deny") => void,
-    signal?: AbortSignal,
-    threadId?: string,
-  ): Promise<ApprovalHandle> {
-    const nonce = randomBytes(5).toString("hex");
-    const approveData = `approval:approve:${nonce}`;
-    const alwaysData = `approval:approve_always:${nonce}`;
-    const denyData = `approval:deny:${nonce}`;
-
-    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder()
-        .setCustomId(approveData)
-        .setLabel("Allow")
-        .setStyle(ButtonStyle.Success),
-      new ButtonBuilder()
-        .setCustomId(alwaysData)
-        .setLabel("Always")
-        .setStyle(ButtonStyle.Success),
-      new ButtonBuilder()
-        .setCustomId(denyData)
-        .setLabel("Deny")
-        .setStyle(ButtonStyle.Danger),
-    );
-
-    let text = `⚠️ **Permission Request**\nTool: \`${prompt.tool_name}\``;
-    if (prompt.input_preview) {
-      // The preview is inside a fence. Choose a marker longer than any run in
-      // the tool input so embedded backticks cannot escape the permission block.
-      const preview = truncatePreview(prompt.input_preview, 200);
-      text += `\n${fenceBlock(preview)}`;
-    } else if (prompt.description) {
-      text += `\n${prompt.description}`;
-    }
-
-    const cleanup = () => {
-      this.off("callback_query", handler);
-    };
-
-    const handler = (query: { callbackData?: string; chatId?: string; threadId?: string; messageId?: string }) => {
-      if (!query.callbackData) return;
-      const isApprove = query.callbackData === approveData;
-      const isAlways = query.callbackData === alwaysData;
-      const isDeny = query.callbackData === denyData;
-      if (!isApprove && !isAlways && !isDeny) return;
-
-      cleanup();
-
-      // Update the message to show the decision
-      if (query.threadId && query.messageId) {
-        this._fetchTextChannel(query.threadId).then((ch) => {
-          ch.messages.fetch(query.messageId!).then((msg: Message) => {
-            const label = isDeny ? "❌ Denied" : isAlways ? "✅ Always Allowed" : "✅ Allowed";
-            msg.edit({
-              content: `${label}\nTool: \`${prompt.tool_name}\``,
-              components: [],
-            }).catch(() => {});
-          }).catch(() => {});
-        }).catch(() => {});
-      }
-
-      callback(isDeny ? "deny" : isAlways ? "approve_always" : "approve");
-    };
-
-    this.on("callback_query", handler);
-
-    if (signal) {
-      signal.addEventListener("abort", () => cleanup());
-    }
-
-    const channelId = threadId ?? this.generalChannelId;
-    if (channelId) {
-      const channel = await this._fetchTextChannel(channelId);
-      await channel.send({ content: text, components: [row] });
-    } else {
-      this.emit("approval_request", { prompt: text, components: [row], nonce });
-    }
-
-    return { cancel: cleanup };
   }
 
   // ── Chat ID management ──────────────────────────────────────────────────
@@ -2273,6 +2351,13 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
   async downloadAttachment(fileId: string): Promise<string> {
     const url = this.attachmentUrls.get(fileId);
     if (!url) throw new Error(`No URL for attachment: ${fileId}`);
+    // M-4556: an embed image's URL is the poster's host, not Discord's CDN — bounded (public hosts only, redirects checked
+    // by hand, a timeout and a byte cap, no partial file). Real attachments keep the CDN download below.
+    if (fileId.startsWith("embed-img-")) {
+      const localPath = join(this.inboxDir, inboxTempName(fileId, url.split("/").pop()?.split("?")[0] ?? "image"));
+      await downloadEmbedImage(url, localPath);
+      return localPath;
+    }
     const response = await fetch(url);
     if (!response.ok) throw new Error(`Download failed: ${response.status}`);
     // #2959: unique per download — the inbox is shared by every bot on the host.
@@ -2292,7 +2377,7 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
     const channel = await this._fetchTextChannel(channelId);
 
     const select = new StringSelectMenuBuilder()
-      .setCustomId(`prompt-${randomBytes(6).toString("hex")}`)
+      .setCustomId(`${DISCORD_PROMPT_SELECT_PREFIX}${randomBytes(6).toString("hex")}`)
       .setPlaceholder("Choose an option")
       .addOptions(choices.map(choice => ({
         label: choice.label.slice(0, 100),
@@ -2460,3 +2545,5 @@ export class DiscordAdapter extends EventEmitter implements ChannelAdapter {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
+
+export { SECRET_ASK_BUTTON_PREFIX, SECRET_ASK_MODAL_PREFIX } from "../../prompts/registry.js";

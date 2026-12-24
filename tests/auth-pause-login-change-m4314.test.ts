@@ -14,6 +14,7 @@ import {
 } from "../src/pause-marker.js";
 import { FleetManager } from "../src/fleet-manager.js";
 import { outboundHandlers, type OutboundContext } from "../src/outbound-handlers.js";
+import { fire } from "./helpers/mini-dom.js";
 import { page, settle, h, type AppPage } from "./helpers/app-harness.js";
 
 const dirs: string[] = [];
@@ -202,6 +203,25 @@ describe("the Connect dialog names its account and says when it is already conne
   const mount = async (profile?: string) => { await p.mount(h(C.ClaudeCredentialsDialog, { ...(profile ? { profile } : {}), initial: "subscription", onClose: () => {} })); await settle(12); };
   const text = () => p.root.textContent.replace(/\s+/g, " ");
 
+  it.each(["en", "zh-TW"])("starts subscription sign-in without replacing the agent token (%s)", async language => {
+    i18n.setLang(language, { store: false });
+    const start = vi.fn();
+    const request = vi.spyOn(globalThis, "fetch");
+    try {
+      row = { scope: { kind: "host" }, profile: null, state: "usable", envSetupToken: true };
+      await p.mount(h(C.ClaudeCredentialsDialog, { initial: "subscription", onClose: () => {}, continueSubscription: start }));
+      await settle(12);
+      expect(text()).toContain(language === "en" ? "Your agents keep using the setup-token" : "Agent 會繼續使用 setup-token");
+      expect(p.root.querySelector(".credential-connected")).toBeNull();
+      const button = p.root.querySelector(".btn-primary");
+      expect(button.disabled).toBe(false);
+      fire(button, "click");
+      await settle(12);
+      expect(start).toHaveBeenCalledOnce();
+      expect(request.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+    } finally { request.mockRestore(); }
+  });
+
   it.each([
     ["en", "Account: Default connection (this computer’s shared Claude login)", "Account: “teamlogin”", "This account is already connected as t***@example.com. Connect it again only to replace its sign-in.", "This account is already connected. Connect it again only to replace its sign-in."],
     ["zh-TW", "帳號: 預設連接（這台電腦共用的 Claude 登入）", "帳號: 「teamlogin」", "這個帳號已經以 t***@example.com 連接。只有要更換它的登入時，才需要重新連接。", "這個帳號已經連接。只有要更換它的登入時，才需要重新連接。"],
@@ -289,12 +309,12 @@ describe("(a) a setup-token sign-in whose save is refused says so, and names who
     const T = await import("/ui/js/claude-setup-token.js");
     i18n.setLang("en", { store: false });
     expect(T.saveRefusalText(null)).toBeNull();
-    expect(T.saveRefusalText({ code: "in-use", agent: "team-worker" })).toBe("You signed in, but the token was not saved: team-worker uses this account and is busy or paused. The account's connection is unchanged. Wait for it to finish or stop it, then try again.");
-    expect(T.saveRefusalText({ code: "in-use" })).toBe("You signed in, but the token was not saved: an agent that uses this account is busy or paused. The account's connection is unchanged. Wait for it to finish or stop it, then try again.");
+    expect(T.saveRefusalText({ code: "in-use", agent: "team-worker" })).toBe("You signed in, but the token was not saved: team-worker uses this account and is busy. The account's connection is unchanged. Wait for it to finish or stop it, then try again.");
+    expect(T.saveRefusalText({ code: "in-use" })).toBe("You signed in, but the token was not saved: an agent that uses this account is busy. The account's connection is unchanged. Wait for it to finish or stop it, then try again.");
     expect(T.saveRefusalText({ code: "conflict" })).toBe("You signed in, but the token was not saved: this account's settings changed while you were signing in. The account's connection is unchanged. Try again.");
     expect(T.saveRefusalText({ code: "unavailable" })).toBe("You signed in, but the token was not saved. The account's connection is unchanged. Try again, or paste a token below.");
     i18n.setLang("zh-TW", { store: false });
-    expect(T.saveRefusalText({ code: "in-use", agent: "team-worker" })).toBe("你已登入，但權杖沒有儲存：使用這個帳號的 team-worker 正在工作或已暫停。帳號原本的連接保持不變。請等它完成或先停止它，再試一次。");
+    expect(T.saveRefusalText({ code: "in-use", agent: "team-worker" })).toBe("你已登入，但權杖沒有儲存：使用這個帳號的 team-worker 正在工作。帳號原本的連接保持不變。請等它完成或先停止它，再試一次。");
     expect(T.saveRefusalText({ code: "conflict" })).toBe("你已登入，但權杖沒有儲存：你登入期間這個帳號的設定有了變更。帳號原本的連接保持不變。請再試一次。");
     i18n.setLang("en", { store: false });
   });

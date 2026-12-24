@@ -11,6 +11,7 @@ import { homedir, platform } from "node:os";
 import { canonicalCliEntry } from "./cli-entry.js";
 import { t } from "./locale.js";
 import { FLEET_STOP_TIMEOUT_MS } from "./fleet-stop-budget.js";
+import { stopFleetBeforeService } from "./fleet-pid-signal.js";
 import { launchdServiceDomain, launchdSessionType } from "./launchd-service-domain.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -454,7 +455,7 @@ export function installService(vars: ServiceVars): string {
   if (plat === "macos") {
     const plistPath = launchdPlistPath(vars.label);
     mkdirSync(dirname(plistPath), { recursive: true });
-    writeFileSync(plistPath, renderLaunchdPlist(vars));
+    writeIfChanged(plistPath, renderLaunchdPlist(vars));
     return plistPath;
   } else {
     const unitPath = join(
@@ -463,9 +464,21 @@ export function installService(vars: ServiceVars): string {
       `${vars.label}.service`,
     );
     mkdirSync(dirname(unitPath), { recursive: true });
-    writeFileSync(unitPath, renderSystemdUnit(vars));
+    writeIfChanged(unitPath, renderSystemdUnit(vars));
     return unitPath;
   }
+}
+
+/**
+ * S-261 (the #5177 proof run): a service definition already holding exactly these bytes is left untouched. A rewrite of
+ * identical bytes still gives the file a new mtime, and systemd then reports NeedDaemonReload=yes — so after every
+ * update the next one read "unit reload pending" (admin-only, today's updater) and was told to run daemon-reload.
+ * True: written; false: already identical.
+ */
+export function writeIfChanged(path: string, text: string): boolean {
+  try { if (readFileSync(path, "utf8") === text) return false; } catch { /* absent or unreadable: written */ }
+  writeFileSync(path, text);
+  return true;
 }
 
 /**
@@ -1170,18 +1183,7 @@ export function activateService(plistPath: string, pidPath: string, options: { p
   // Kill manually-running fleet if present
   // Hub callers have verified it idle and preserve the old record for the replacement's read-only drain check.
   if (!options.preservePidFile && !options.fleetStopped && existsSync(pidPath)) {
-    const pid = parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-    try {
-      process.kill(pid, "SIGTERM");
-      // Wait briefly for process to exit
-      for (let i = 0; i < 20; i++) {
-        try { process.kill(pid, 0); } catch { break; }
-        execSync("sleep 0.1");
-      }
-    } catch {
-      // Process already gone
-    }
-    try { unlinkSync(pidPath); } catch {}
+    stopFleetBeforeService(pidPath);   // M-5237: only a proven fleet is signalled; throws when it can't be proven
   }
 
   if (plat === "macos") {

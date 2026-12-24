@@ -1,15 +1,18 @@
+import { TopNotice } from "/assets/top-notice.js";
+import { stripText } from "/assets/strip-text.js";
 import { hj } from "./hub-company-join-strings.js";
 import { he } from "./hub-enrolment-code-strings.js";
 import { html, useEffect, useRef, useState } from "/assets/app-html.js";
 import { ErrorState, Skeleton } from "/assets/ui-states.js";
 import { confirmDialog } from "/assets/ui-confirm.js";
 import { Icon } from "/assets/ui-icons.js";
+import { Menu } from "/assets/ui-menu.js";
 import { lang } from "/assets/app-i18n.js";
 import { compareGroups, hubClient, safeWebOrigin } from "./hub-client.js";
 import { hq } from "./hub-quick-strings.js";
 import { hr } from "./hub-read-strings.js";
 import { linkHubCss } from "./hub-strings.js";
-import { linkHubOwnerCss } from "./hub-owner-strings.js";
+import { ho, linkHubOwnerCss } from "./hub-owner-strings.js";
 import { dateTimeText } from "/assets/clock-text.js";
 /** A member Settings reader opts into code rows only alongside this renderer. */
 export const pairingNoticesV3 = true;
@@ -135,7 +138,10 @@ function Notice({ notice, admin = false, memberOrigin = null, after = () => {}, 
     ${errorKey ? html`<p class="err" role="alert">${hq(errorKey)}</p>` : null}</div>`;
 }
 
-/** Narrowing remains available when current connect permission is denied or unknown. */
+/**
+ * M-5221: the ⋯ menu on a member's own Fleet row (My agents), with the administrator list's shape.
+ * Narrowing remains available when current connect permission is denied or unknown.
+ */
 export function OwnedFleetRevoke({ fleet, onRevoked }) {
   const [busy, setBusy] = useState(false), [error, setError] = useState(false);
   const live = useRef(true); useEffect(() => () => { live.current = false; }, []);
@@ -148,10 +154,11 @@ export function OwnedFleetRevoke({ fleet, onRevoked }) {
     if (!live.current) return;
     setBusy(false); if (r.ok) onRevoked(); else setError(true);
   };
-  return html`<button type="button" class="btn btn-sm btn-danger" disabled=${busy} onClick=${revoke}>${hq("revoke")}</button>
-    ${error ? html`<small class="err" role="alert">${hq("revokeFailed")}</small>` : null}`;
+  return html`${error ? html`<small class="err" role="alert">${hq("revokeFailed")}</small>` : null}
+    <${Menu} label=${ho("rowMenu", fleet.label || fleet.id)} disabled=${busy}
+      items=${[{ key: "revoke", label: hq("revoke"), icon: "trash", danger: true, onSelect: () => { void revoke(); } }]} />`;
 }
-export function PairingNotices({ admin = false, memberNotices = null, memberOrigin = null, empty = null, canReview = false, reviewMember = null }) {
+export function PairingNotices({ admin = false, memberNotices = null, memberOrigin = null, empty = null, canReview = false, reviewMember = null, pendingOnly = false }) {
   const c = hubClient(), live = useRef(true), epoch = useRef(0), acked = useRef(new Set());
   const [noticeError, setNoticeError] = useState(null);
   const [notices, setNotices] = useState(memberNotices || []);
@@ -231,14 +238,20 @@ export function PairingNotices({ admin = false, memberNotices = null, memberOrig
   }, [notices, target, memberNotices, historyOpen, historyCount]);
   // `empty`: what a page of its own shows with no notice (the Hub's Notices page, cid-hub-shell-parity); elsewhere nothing.
   if (!notices.length && !noticeError) return empty;
+  // M-4348: the card above every Fleet page shows only while a notice waits for review; the history stays in Settings → Hub
+  // and on the Hub's Notices page. Every hook above still runs, so a new notice brings the card back at once.
+  if (pendingOnly && !target && !noticeError) return empty;
   const historyLabel = hq("noticeHistory");
   const status = noticeError ? html`<p class="note" role="status" data-notices="retrying">${hr(noticeError)}</p>` : null;
-  return html`<aside class="card hub-security-notices" aria-label=${hq("notices")}><h3>${hq("notices")}</h3>${status}
+  const card = html`<aside class="card hub-security-notices" aria-label=${hq("notices")}><h3>${hq("notices")}</h3>${status}
     ${target ? html`<${Notice} key=${target.id} notice=${target} admin=${admin} memberOrigin=${memberOrigin} after=${load} onReview=${onReview} />` : null}
     ${older.length ? html`<details open=${historyOpen} onToggle=${e => setHistoryOpen(e.currentTarget.open)}><summary>${historyLabel === "hubQuick.noticeHistory" ? hq("previous") : historyLabel} (${older.length})</summary>
       ${older.slice(0, historyCount).map(n => html`<${Notice} key=${n.id} notice=${isReviewed(n) ? { ...n, reviewed: true } : n} admin=${admin} memberOrigin=${memberOrigin} after=${load} onReview=${onReview} />`)}
       ${historyCount < older.length ? html`<button type="button" class="btn btn-sm" onClick=${() => setHistoryCount(n => n + 100)}>${hq("more")}</button>` : null}</details>` : null}
   </aside>`;
+  if (!pendingOnly || !target || noticeError) return card;
+  const source = target.source === "manual" ? "manual-pair" : target.source === "code" ? "code" : "quick";
+  return html`<${TopNotice} key=${target.id} cls="conn hub-pairing-line" summary=${stripText(source)}>${card}</${TopNotice}>`;
 }
 
 /** Same private, visible-only member poll as the switcher; no notice payload enters the fleet-wide SSE/guest stream. */
@@ -253,6 +266,6 @@ export function MemberPairingNotices() {
     const off = c.subscribe(update); return () => { live = false; off(); };
   }, []);
   const origin = safeWebOrigin(pairing);
-  return origin && rows.length ? html`<${PairingNotices} key=${pairing.binding} memberNotices=${rows} memberOrigin=${origin}
+  return origin && rows.length ? html`<${PairingNotices} key=${pairing.binding} memberNotices=${rows} memberOrigin=${origin} pendingOnly=${true}
     reviewMember=${c.noticeReviewAvailable?.() ? id => c.reviewPairingNotice(id, pairing) : null} />` : null;
 }

@@ -102,8 +102,11 @@ export function resolveDeliveryWorkerMode(
 import type { QuotaNoticeRule, QuotaNoticeSettings } from "./quota-notice-config.js";
 
 export interface InstanceConfig {
+  /** Display-only parent, keyed by fleet instance name. */
+  reports_to?: string;
   /** Execution host. Unset preserves the existing Linux/WSL runtime. */
-  runtime?: "wsl" | "windows";
+  runtime?: "wsl" | "windows" | "linux";
+  linux_location?: { account:string; workspace:import("./linux-runtime-readiness.js").LinuxSelection["workspace"] };
   /** Paired execution machine. Unset keeps the existing local runtime and provider session. */
   machine_id?: string;
   /** Stable native conversation/profile identity; set only for Windows instances. */
@@ -117,6 +120,11 @@ export interface InstanceConfig {
   quota_notice?: QuotaNoticeRule;
   /** Proactive interrupted-work continuation; defaults true, inherited from fleet defaults. */
   resume_interrupted_work?: boolean;
+  /**
+   * How this instance runs its CLI (#3731). Absent means "tmux", today's pane-based execution. No other value is
+   * accepted yet; it is refused when the config loads.
+   */
+  cli_adapter?: import("./adapters/config.js").CliAdapterId;
   working_directory: string;
   /** Minutes an idle CLI may remain resident before auto-pause. 0 disables it. */
   auto_pause_after?: number;
@@ -159,6 +167,26 @@ export interface InstanceConfig {
   general_topic?: boolean;
   /** M-4283 (H2): the agent whose deploy_template made this instance. Written only by deploy_template, never from tool args. */
   deployed_by?: string;
+  /**
+   * M-4372: which agent created which (instance-provenance.ts). This agent's own nonce, and the agent that created it
+   * with that agent's nonce at the time. Written only at a create's commit; never from tool args or Settings.
+   */
+  agent_nonce?: string;
+  created_by?: string;
+  creator_nonce?: string;
+  /**
+   * M-4349: the Fleet door start_agent operation that made this instance ("<token id>:<operation id>"). Written only by
+   * handleCreate's exact-id path, never from tool args; the operation's settle and its first task require it.
+   */
+  door_operation?: string;
+  /**
+   * M-4350 PR 2 (sub-topic chats): this agent is a sub-topic of `parent`, a copy of it in its own web chat and folder
+   * (sub-topic.ts). Both written only by the Fleet; never from tool args or Settings (FLEET_WRITTEN_INSTANCE_KEYS).
+   */
+  parent?: string;
+  sub_topic?: import("./sub-topic.js").SubTopicRecord;
+  /** Phase 2 (sub-topic chats §4.1), reserved: the per-agent "card sub-chats" switch. Phase 1 reads it as off. */
+  card_sub_chats?: boolean;
   restart_policy: {
     max_retries: number;
     backoff: "exponential" | "linear";
@@ -205,6 +233,11 @@ export interface InstanceConfig {
    * question for someone it is shared with. Unset or false: off (the administrator's token is not usable by a Hub asker).
    */
   mcp_servers_in_hub_answers?: boolean;
+  /**
+   * M-4553 (#5301): after this agent's conversation is compacted, AgEnD tells it to read its soul.md before it continues.
+   * Unset or false: off. Read by the fleet when a compaction is seen (soul-after-compact.ts).
+   */
+  reread_soul_after_compact?: boolean;
   /**
    * Tool-progress detail shown in the channel processing bubble.
    * "standard" shows semantic labels with no shell arguments;
@@ -279,6 +312,11 @@ export interface InstanceConfig {
   workflow?: string | false;
   /** Total startup timeout in ms for CLI backend (split 60/40 between output detection and idle wait). Default: 25000 */
   startup_timeout_ms?: number;
+  /**
+   * M-5434: the CPU priority of the agent and everything it starts. "low" (default): below AgEnD's own, which only matters
+   * while the computer's cores are all taken. "normal": the same as AgEnD's, as before. Taken at the agent's next start.
+   */
+  cpu_priority?: import("./agent-priority.js").AgentCpuPriority;
   /** Agent communication mode: "mcp" (default) or "cli" (HTTP endpoint, no MCP server). */
   agent_mode?: "mcp" | "cli";
   /**
@@ -316,7 +354,7 @@ export interface WebhookConfig {
   headers?: Record<string, string>;
 }
 
-export interface FleetDefaults extends Partial<InstanceConfig> {
+export interface FleetDefaults extends Partial<Omit<InstanceConfig, "reports_to">> {
   quota_notice?: QuotaNoticeSettings;
   /** UI/notification language for user-facing text: "en" or "zh-TW". Auto-detects from timezone if unset. */
   locale?: string;
@@ -488,8 +526,10 @@ export interface WebConfig {
    * Read on each upload: `agend reload` applies a change; an open page uses the new limits after it reloads.
    */
   upload_max_file_mb?: number;
-  /** #1937: all files on one web chat message together, in MB (whole number, 1–500; default 100). At most 5 files. */
+  /** #1937: all files on one web chat message together, in MB (whole number, 1–500; default 100). At most 100 files. */
   upload_max_total_mb?: number;
+  /** M-5444: browsers may keep an encrypted copy of recent chats, so that a chat opens at once (default true). false: no key is given, and copies made before can't be read. */
+  chat_copy?: boolean;
   /**
    * #1218: the instance Log tab (紀錄) — each agent's steps (prompts, replies, tool calls and results, errors) read on
    * demand from its own transcript, secrets masked. Default false: off, it does no work at all. Turning it on is an
@@ -694,7 +734,7 @@ export interface WebTerminalConfig {
 }
 
 export interface FleetConfig {
-  /** M-3454: both options opt in explicitly; no monitoring work while disabled. */
+  /** Host monitoring defaults on. Agent footprint remains opt-in. */
   monitoring?: import("./host-monitoring-config.js").HostMonitoringConfig;
   channel?: ChannelConfig;
   channels?: ChannelConfig[];

@@ -1,4 +1,5 @@
 import {labelUnprovedRequest} from "../src/request-context-unproved-label.js";
+import {TOOLS} from "../src/channel/mcp-tools.js";
 import {randomUUID} from "node:crypto";
 import {expect,it,vi} from "vitest";
 import {FleetManager} from "../src/fleet-manager.js";
@@ -6,9 +7,9 @@ import {captureRequestContextCall,type RequestContextCallAdmission} from "../src
 import {assertSharingPolicyAnswer,assertRequestContextOperation,assertRequestHubContactImage,REQUEST_CONTEXT_POLICY_COPY,RequestContextPolicyError} from "../src/request-context-policy.js";
 import {requestContextDigest} from "../src/request-context-store.js";
 import type {RequestContextV1} from "../src/request-context-protocol.js";
-function fixture(ingress:RequestContextV1["ingress"]="hub",audience:"hub"|"room"="hub"){
+function fixture(ingress:RequestContextV1["ingress"]="hub",audience:"hub"|"room"="hub", derived=false){
  const id=randomUUID(),room=randomUUID();let live=true;
- const context:RequestContextV1={ref:{version:1,contextId:id,rootContextId:id},rootEvidenceRef:"fixture",ingress,initiatingActor:ingress==="hub"?{kind:"person",platform:"hub",hubId:"demo-hub",id:"directory/demo-person"}:{kind:"person",platform:"discord",userId:"demo-person"},source:{instance:"demo-source",incarnation:"v1"},sourceAudience:{kind:audience,ref:room}};
+ const context:RequestContextV1={ref:{version:1,contextId:derived ? randomUUID() : id,rootContextId:id,...(derived ? {parentContextId:id} : {})},rootEvidenceRef:"fixture",ingress,initiatingActor:ingress==="hub"?{kind:"person",platform:"hub",hubId:"demo-hub",id:"directory/demo-person"}:{kind:"person",platform:"discord",userId:"demo-person"},source:{instance:"demo-source",incarnation:"v1"},sourceAudience:{kind:audience,ref:room}};
  const lease=captureRequestContextCall({token:randomUUID(),inputId:"admitted",context,wireSha256:requestContextDigest("input"),owner:{instance:"demo-source",incarnation:"v1",workGeneration:"work",daemonBootId:"boot",spawnGeneration:1,launchFenceEpoch:0,deliveryEpoch:0}},()=>live);
  const admission:RequestContextCallAdmission={coverage:"covered",lease};
  return {context,room,admission,live:(value:boolean)=>{live=value;},call:(tool:string,args:Record<string,unknown>={})=>assertRequestContextOperation({instance:"demo-source",tool,args,admission})};
@@ -17,7 +18,8 @@ it.each(["send_to_instance","request_information","report_result"])("permits cov
 it.each(["create","update","move","done","attach","watch","unwatch","claim","release","upload","create_project","move_project"])("task %s refuses before any delayed work is made",action=>{const f=fixture();expect(()=>f.call("task",{action})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.tasks);});
 it.each(["list","get","mine","projects"])("task %s remains a role-checked read",action=>{expect(fixture().call("task",{action}).kind).toBe("read");});
 it.each(["create_schedule","update_schedule","delete_schedule","create_instance","deploy_template","create_team","post_decision","update_decision"])("%s cannot create a durable outside derivative",tool=>{expect(()=>fixture().call(tool)).toThrow(REQUEST_CONTEXT_POLICY_COPY.en[tool.endsWith("_schedule")?"schedules":["create_instance","deploy_template"].includes(tool)?"agents":tool==="create_team"?"teams":"decisions"]);});
-it.each(["set_web_settings","update_instance_config","update_fleet_defaults","restart_instance","set_display_name","reply","edit_message","hub_offer_policy","hub_set_intro","set_web_widget"])("Hub %s never gains owner authority from a contact release",tool=>{expect(()=>fixture().call(tool,{rootApproved:true,authority:"owner"})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);});
+it.each(["reply","edit_message"])("Hub %s says the turn answers a Hub question, even with a contact release (M-4356)",tool=>{expect(()=>fixture().call(tool,{rootApproved:true,authority:"owner"})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.hubturn);});
+it.each(["set_web_settings","update_instance_config","update_fleet_defaults","restart_instance","set_display_name","hub_offer_policy","hub_set_intro","set_web_widget"])("Hub %s never gains owner authority from a contact release",tool=>{expect(()=>fixture().call(tool,{rootApproved:true,authority:"owner"})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);});
 it("broadcast has its own plain refusal rather than a partial send loop",()=>{expect(()=>fixture().call("broadcast")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.broadcast);});
 it.each([{forwards:["old-owner-receipt"]},{meta:{forwards:"old-owner-receipt"}},{receiptId:"owner-receipt"}])("forwards cannot be hidden in another message shape",args=>{expect(()=>fixture().call("send_to_instance",args)).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.forwards);});
 it.each([{steer:true},{requestedKind:"steer"},{kind:"steer"},{type:"steer"}])("requested steering refuses even if a backend would downgrade",args=>{expect(()=>fixture().call("send_to_instance",args)).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.steer);});
@@ -71,6 +73,7 @@ it.each(["free-room","restricted-room","guest"] as const)("%s cannot borrow a ro
 it("unknown Hub recovery may request one peer approval, but keeps private-read, derivative, receipt and output refusals",()=>{
  const f=fixture(),context={...f.context,initiatingActor:{kind:"unknown"as const,reason:"unproved-recovery"as const},sourceAudience:{kind:"instance"as const,ref:f.context.ref.rootContextId},returnAudience:{kind:"instance"as const,ref:f.context.ref.rootContextId}},lease=captureRequestContextCall({...f.admission.lease.snapshot,context},()=>true);
  const call=(tool:string,args:Record<string,unknown>={})=>assertRequestContextOperation({instance:"demo-source",tool,args,admission:{coverage:"covered",lease}},"en");
+ expect(() => call("hub_owner_note", { text: "summary" })).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);
  expect(call("send_to_instance",{instance_name:"peer"}).kind).toBe("needs-approval");
  const oldAudience=captureRequestContextCall({...lease.snapshot,context:{...context,sourceAudience:f.context.sourceAudience,returnAudience:f.context.sourceAudience}},()=>true);
  expect(()=>assertRequestContextOperation({instance:"demo-source",tool:"send_to_instance",args:{instance_name:"peer"},admission:{coverage:"covered",lease:oldAudience}})).toThrow();
@@ -93,6 +96,17 @@ it('room history under Hub ingress stays in the original group room; owner reads
  expect(()=>assertRequestContextOperation({instance:'demo-source',tool:'hub_room_history',args:{room:room.room}})).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.uncovered);
 });
 
+it("M-5396: a Hub room request that names its room, or another one, is told its own room's ID and nothing about the other; a 1:1 request gets no ID",()=>{
+ const f=fixture('hub','room'),other=randomUUID();
+ const refusal=(call:()=>unknown)=>{try{call();}catch(error){return (error as Error).message;}throw Error("not refused");};
+ const en=`${REQUEST_CONTEXT_POLICY_COPY.en.room} Use its room ID: ${f.room}`;
+ for(const room of ["same-room-name",other,` ${f.room}`,f.room.toUpperCase()+"x"])expect(refusal(()=>f.call('hub_room_history',{room}))).toBe(en);
+ expect(refusal(()=>assertRequestContextOperation({instance:"demo-source",tool:"hub_room_history",args:{room:"same-room-name"},admission:f.admission},"zh-TW"))).toBe(`${REQUEST_CONTEXT_POLICY_COPY["zh-TW"].room}請用這個房間 ID：${f.room}`);
+ // The ID in the refusal is the one that works.
+ expect(f.call('hub_room_history',{room:en.slice(-36)}).kind).toBe('read');
+ expect(refusal(()=>fixture('hub').call('hub_room_history',{room:"same-room-name"}))).toBe(REQUEST_CONTEXT_POLICY_COPY.en.room);
+});
+
 it("unknown Hub recovery cannot use a read classification to borrow a room-history audience",()=>{
  const f=fixture("hub","room"),context={...f.context,initiatingActor:{kind:"unknown"as const,reason:"unproved-recovery"as const},sourceAudience:{kind:"instance"as const,ref:f.context.ref.rootContextId},returnAudience:{kind:"instance"as const,ref:f.context.ref.rootContextId}};
  const lease=captureRequestContextCall({...f.admission.lease.snapshot,context},()=>true);
@@ -109,4 +123,27 @@ it("a policy-bound answer can report only to the original Hub question", () => {
  for (const tool of ["reply", "task", "create_schedule", "send_to_instance", "hub_offer_policy"]) {
   expect(() => assertSharingPolicyAnswer(cid, tool, route)).toThrow();
  }
+});
+
+it("only a live root Hub request can leave an owner note under request-context policy", () => {
+  const hub = fixture();
+  expect(hub.call("hub_owner_note", { text: "summary" }).kind).toBe("ordinary");
+  hub.live(false);
+  expect(() => hub.call("hub_owner_note")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.stale);
+  expect(() => fixture("owner").call("hub_owner_note")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);
+  expect(() => fixture("hub", "room", true).call("hub_owner_note")).toThrow(REQUEST_CONTEXT_POLICY_COPY.en.settings);
+});
+
+it.each(["hub-", "hub-room-"])("saved-policy %s turns allow only a deferred text note and the bound answer", prefix => {
+  const cid = prefix + randomUUID();
+  const check = (args: Record<string, unknown>) => assertSharingPolicyAnswer(cid, "hub_owner_note", args);
+  expect(() => check({ text: "summary" })).not.toThrow();
+  for (const args of [{}, { text: " " }, { text: "x".repeat(1001) }, { text: "x", forwards: ["receipt"] },
+    { text: "x", target_instance: "someone" }, { text: "x", files: ["file"] }]) {
+    expect(() => check(args)).toThrow();
+  }
+  for (const { name } of TOOLS) {
+    if (name === "hub_owner_note" || name === "report_result") continue;
+    expect(() => assertSharingPolicyAnswer(cid, name, { text: "x" }), name).toThrow();
+  }
 });

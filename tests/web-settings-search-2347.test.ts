@@ -42,6 +42,7 @@ const fakeFetch = async (path: string, init: { method?: string } = {}) => {
     if (path === "/ui/owner-css/state") return { active: null, pending: null, text: "", versions: [], assets: [], limits: { maxAssets: 16 } };
     // M-2738: an admin's page — Advanced draws its "Version and update" card (advanced.update).
     if (path === "/ui/update") return { admin: true, current: "2.4.0", offer: null, checked_at: null, check_failed: false, progress: null, now: Date.now() };
+    if (path === "/ui/chat-copy") return { offered: true, on: true, scope: "device" };   // M-5444: where a copy is offered, the switch is drawn
     if (path.startsWith("/ui/")) return {};
     return [];
   })();
@@ -49,7 +50,7 @@ const fakeFetch = async (path: string, init: { method?: string } = {}) => {
 };
 let nav: any, reg: any;
 beforeAll(async () => {
-  p = page({ url: "http://127.0.0.1:19285/settings", storage: { agend_tour_done: "1" } });
+  p = page({ url: "http://127.0.0.1:19285/settings", storage: { agend_tour_done: "1" } }); (globalThis as any).isSecureContext = true;   // as loopback is
   (globalThis as any).fetch = fakeFetch;
   (globalThis as any).AgendPreview = { optedIn: () => false, onChange: () => () => {}, setOptIn: () => {} };
   (globalThis as any).AgendAuth = { trialSession: async () => ({ localAdmin: true }) };
@@ -131,6 +132,14 @@ describe("#2347 §6: the registry is what Settings draws", () => {
 
 describe("#2347 §6: what a search finds", () => {
   const ids = (q: string) => reg.searchSettings(q).map((e: any) => e.id);
+  it("finds Personal assistant by either label and each example", () => {
+    for (const query of ["Personal assistant", "個人助理", "Muse", "Grok Bot", "Dot", "Claude Duet"]) {
+      const entry = reg.searchSettings(query).find((result: any) => result.id === "muse.access");
+      expect(entry, query).toMatchObject({ section: "access", target: "#museDoor" });
+      expect(reg.settingLabel(entry, "en")).toBe("Personal assistant");
+      expect(reg.settingLabel(entry, "zh-TW")).toBe("個人助理");
+    }
+  });
   it("\"token\": the Cloudflare token, a connection's bot token and the provider API keys", () => {
     expect(ids("token")).toEqual(expect.arrayContaining(["access.cloudflare-token", "chat.new-connection", "agents.provider-keys"]));
   });

@@ -10,6 +10,21 @@ import type { Logger } from "./logger.js";
 import type { TranscriptCheckpoint, TranscriptSource } from "./transcript-sources.js";
 import { validateRuntimeTranscriptReference, type RuntimeTranscriptReference } from "./runtime-pane-transcript-protocol.js";
 import { LOOKS_PER_POLL, isClaudeAssistantHead, lastLineBoundary, readNewLines, readWholeLine, resolveLongLines } from "./transcript-jsonl.js";
+import { StatuslineWindows, autocompactPointOf, type AutocompactPoint } from "./context-window.js";
+import { claudeCompactionOf } from "./compaction-divider.js";
+
+/** The main transcript identified by this Claude launch's status hook, including in rooms without a monitor. */
+export function claudeStatuslineBinding(instanceDir: string, launch: ClaudeModelLaunch): ClaudeTurnBinding | null {
+  try {
+    const path = join(instanceDir, "statusline.json");
+    if (statSync(path).size > 65536) return null;
+    const hook = JSON.parse(readFileSync(path, "utf8"));
+    if (hook._agendLaunchId !== launch.id || typeof hook.session_id !== "string"
+      || typeof hook.transcript_path !== "string"
+      || basename(hook.transcript_path) !== `${hook.session_id}.jsonl` || /[\\/]subagents[\\/]/.test(hook.transcript_path)) return null;
+    return { launchId: launch.id, startedAt: launch.startedAt, sessionId: hook.session_id, transcriptPath: hook.transcript_path };
+  } catch { return null; }
+}
 
 /**
  * How far before this monitor's attach boundary a record read from a file's start may still be this run's own: the CLI
@@ -121,11 +136,24 @@ export class TranscriptMonitor extends EventEmitter {
     this.emit("workspace_reset");
   }
 
+  /** M-4428: the statusline windows this monitor has read, to say which window an automatic compaction happened in. */
+  private statuslineWindows = new StatuslineWindows();
+  /**
+   * The window in force when a point was written, only when this monitor's statusline reads bracket it (a replayed point
+   * from before them, or one with a model switch around it, has none).
+   */
+  autocompactWindow(point: AutocompactPoint): number | null {
+    return this.statuslineWindows.at(point.sessionId, point.at);
+  }
+
   async resolveTranscriptPath(): Promise<string | null> {
     const statusFile = join(this.instanceDir, "statusline.json");
     if (existsSync(statusFile)) {
       try {
+        const writtenAt = statSync(statusFile).mtimeMs;
         const data = JSON.parse(readFileSync(statusFile, "utf-8"));
+        // M-4428: the window it reports and when it was written, when the read is not torn by a write in between.
+        if (statSync(statusFile).mtimeMs === writtenAt) this.statuslineWindows.observe(data, writtenAt, Date.now());
         const launch = this.modelLaunch?.();
         if (launch && data._agendLaunchId === launch.id && typeof data.session_id === "string"
           && typeof data.transcript_path === "string" && basename(data.transcript_path) === `${data.session_id}.jsonl`
@@ -288,7 +316,8 @@ export class TranscriptMonitor extends EventEmitter {
               let line = typeof item.record === "string" ? item.record : null;
               if (line === null && typeof item.record !== "string") line = await readWholeLine(current, item.at, item.record.bytes);
               if (generation !== this.generation || this.transcriptPath !== current) return;
-              if (line !== null) { try { const entry = JSON.parse(line); this.processModelEntry(entry); this.processClaudeTurnEntry(entry); } catch { /* Malformed record. */ } }
+              if (line !== null) { try { const entry = JSON.parse(line); this.processModelEntry(entry); this.processClaudeTurnEntry(entry);
+                const autocompact = autocompactPointOf(entry); if (autocompact) this.emit("autocompact", autocompact); } catch { /* Malformed record. */ } }
             }
           }
 
@@ -366,7 +395,14 @@ export class TranscriptMonitor extends EventEmitter {
     if (Number.isFinite(at) && at > this.seenThrough) this.seenThrough = at;
     if (!history && entry.type === "system" && entry.subtype === "compact_boundary" && entry.isSidechain !== true) {
       this.emit("context_reset");
+      // M-4428 PR3: the chat's compaction line — live records only (history read at a start was told when it happened).
+      const compaction = claudeCompactionOf(entry);
+      if (compaction) this.emit("compaction", compaction);
     }
+    // M-4428: where Claude last compacted on its own — history too (a real past compaction; the keeper keeps the newest).
+    // Its window is only what this monitor's statusline reads show (autocompactWindow), never today's by default.
+    const autocompact = autocompactPointOf(entry);
+    if (autocompact) this.emit("autocompact", autocompact);
     // M-3791: private same-turn draft evidence; history is never a new answer.
     if (!history && Number.isFinite(at)) this.emit("reply_draft_record", entry);
     this.processModelEntry(entry);
@@ -375,7 +411,7 @@ export class TranscriptMonitor extends EventEmitter {
       // A copied record with no timestamp cannot prove that its file activity belongs to this launch.
       if (event[0] === "workspace_follow" && this.historyBefore > 0 && !Number.isFinite(at)) return;
       // Claude's alarm records (its status notes, its failed API calls) read from a start: history is not told again.
-      if (history && (event[0] === "system_informational" || event[0] === "api_error" || event[0] === "claude_session_refused" || event[0] === "workspace_follow")) {
+      if (history && (event[0] === "system_informational" || event[0] === "connector_auth_call" || event[0] === "api_error" || event[0] === "claude_session_refused" || event[0] === "workspace_follow")) {
         this.logger.debug({ at: entry.timestamp, event: event[0] }, "Transcript history: an old alarm record is not told again");
         return;
       }
@@ -396,15 +432,8 @@ export class TranscriptMonitor extends EventEmitter {
   private claudeTurnBinding(): ClaudeTurnBinding | null {
     const launch = this.modelLaunch?.();
     if (!launch || !this.transcriptPath) return null;
-    try {
-      const path = join(this.instanceDir, "statusline.json");
-      if (statSync(path).size > 65536) return null;
-      const hook = JSON.parse(readFileSync(path, "utf8"));
-      if (hook._agendLaunchId !== launch.id || typeof hook.session_id !== "string"
-        || typeof hook.transcript_path !== "string" || hook.transcript_path !== this.transcriptPath
-        || basename(hook.transcript_path) !== `${hook.session_id}.jsonl` || /[\\/]subagents[\\/]/.test(hook.transcript_path)) return null;
-      return { launchId: launch.id, startedAt: launch.startedAt, sessionId: hook.session_id, transcriptPath: hook.transcript_path };
-    } catch { return null; }
+    const binding = claudeStatuslineBinding(this.instanceDir, launch);
+    return binding?.transcriptPath === this.transcriptPath ? binding : null;
   }
   private processClaudeTurnEntry(entry: unknown): void {
     if (!this.requestContextTurnEvents) return;

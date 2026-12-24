@@ -10,6 +10,7 @@
  */
 import * as fleetManagerModule from "../src/fleet-manager.js";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdir as mkdirAsync, open as openAsync, rename as renameAsync, unlink as unlinkAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
@@ -82,6 +83,55 @@ describe("the history survives a restart", () => {
     expect([kept.length, kept[0]!.text, kept.at(-1)!.text]).toEqual([500, "m21", "m520"]);
     const p3 = await processWith(h, "cc", ["alpha"], { perInstanceChars: 30 });
     expect(p3.hist.list("alpha").map(m => m.text)).toEqual(["m514", "m515", "m516", "m517", "m518", "m519", "m520"]);
+  });
+});
+
+it("M-5346: a message's 100 files are all there, live and after a restart", async () => {
+  const h = home();
+  const p1 = await processWith(h, "aa");
+  const files = Array.from({ length: 100 }, (_, i) => p1.ledger.registerServed({ path: put(join(inboxOf(h, "alpha"), `${i}.txt`)), instance: "alpha", name: `${i}.txt` })!);
+  say(p1.hist, "alpha", "all", { attachments: files.map(f => ({ id: f.id, kind: f.kind, name: f.name, size: f.size, mime: f.mime })) });
+  expect(p1.hist.list("alpha")[0]!.attachments).toHaveLength(100);
+  await p1.s.flush();
+  const p2 = await processWith(h, "bb");
+  expect(p2.hist.list("alpha")[0]!.attachments!.map(a => "id" in a && a.id)).toEqual(files.map(f => f.id));
+});
+
+describe("M-5346: files count toward a chat's bound, so what is written is always read back", () => {
+  /** Uploads with the longest names an upload keeps (100 characters), without 30,000 real files: the ledger's answers only. */
+  const files = { storablePath: (id: string) => `/home/someone/.agend/workspaces/alpha/inbox/web-1798000000000-${id.slice(0, 8)}.txt`,
+    restore: (e: any) => ({ ...e, size: 1 }), drop: () => {} };
+  const hundred = (m: number, char = "\u{1F4C4}") => Array.from({ length: 100 }, (_, i) => ({ id: (m * 100 + i).toString(16).padStart(32, "0"), kind: "document" as const, name: char.repeat(100), size: 1, mime: "text/plain" }));
+
+  // The first row is the review's failing case: over 8 MB while files were not counted, and no message left after the restart.
+  it.each([[250, "\u6A94"], [300, "\u{1F4C4}"]])("%i messages of 100 files named %s × 100: the newest are there after a restart, the older ones in the archive", async (count, char) => {
+    const h = home(), warn = vi.fn(), s = store(h, warn), archived: string[] = [];
+    const hist = new WebChatHistory({ boot: "aa" });
+    hist.setFiles(files as never); hist.setStore(s);
+    hist.setArchive({ append: (_n: string, rows: any[]) => { archived.push(...rows.map(r => r.text)); } } as never);
+    for (let m = 0; m < count; m++) say(hist, "alpha", `m${m}`, { attachments: hundred(m, char) });
+    await s.flush();
+    expect(statSync(fileOf(h, "alpha")).size).toBeLessThan(WEB_CHAT_FILE_MAX_BYTES / 2);
+    const next = new WebChatHistory({ boot: "bb" });
+    next.setFiles(files as never);
+    next.restore("alpha", store(h, warn).load("alpha"));
+    const back = next.list("alpha");
+    expect(warn).not.toHaveBeenCalled();
+    expect(back.at(-1)).toMatchObject({ text: `m${count - 1}` });
+    expect(back.at(-1)!.attachments).toHaveLength(100);
+    expect([...archived, ...back.map(m => m.text)]).toEqual(Array.from({ length: count }, (_, m) => `m${m}`));   // none lost
+  });
+
+  it("a chat kept before with more files than the bound: all of it is back, and the next message archives the excess", () => {
+    const rows = Array.from({ length: 60 }, (_, m) => ({ boot: "aa", id: m + 1, instance: "alpha", role: "user", sender: "web-user", text: `m${m}`, ts: new Date(Date.UTC(2026, 9, 10) + m).toISOString(),
+      attachments: hundred(m).map(f => ({ ...f, path: files.storablePath(f.id) })) }));
+    const hist = new WebChatHistory({ boot: "bb" }), archived: string[] = [];
+    hist.setFiles(files as never);
+    hist.setArchive({ append: (_n: string, gone: any[]) => { archived.push(...gone.map(r => r.text)); } } as never);
+    expect(hist.restore("alpha", rows as never)).toBe(60);
+    say(hist, "alpha", "next");
+    expect(archived.length).toBeGreaterThan(0);
+    expect([...archived, ...hist.list("alpha").map(m => m.text)]).toEqual([...rows.map(r => r.text), "next"]);
   });
 });
 
@@ -335,8 +385,207 @@ describe("the file", () => {
     expect(existsSync(fileOf(h, "alpha"))).toBe(true);
     say(p.hist, "alpha", "two");                         // pending
     p.hist.forget("alpha");
-    await p.s.flush(); await new Promise(r => setTimeout(r, 30)); await p.s.flush();
+    await p.s.flush();
     expect(existsSync(fileOf(h, "alpha"))).toBe(false);
+    expect(readdirSync(join(h, "workspaces", "alpha")).filter(n => n.includes(".tmp-"))).toEqual([]);
+  });
+  it("M-4880: flush() waits for an in-flight forget() unlink deterministically without sleeps", async () => {
+    const h = home();
+    let unlinkStarted!: () => void;
+    const onUnlinkStarted = new Promise<void>(r => { unlinkStarted = r; });
+    let releaseUnlink!: () => void;
+    const gate = new Promise<void>(r => { releaseUnlink = r; });
+    let holdFirstUnlink = true;
+    const s = new WebChatDiskStore({
+      home: h, logger: { warn: vi.fn() }, debounceMs: 5, ownerOf: n => OWNERS[n] ?? null,
+      fs: {
+        mkdir: mkdirAsync, open: openAsync, rename: renameAsync,
+        unlink: async (target) => {
+          if (holdFirstUnlink && String(target) === fileOf(h, "alpha")) {
+            holdFirstUnlink = false;
+            unlinkStarted();
+            await gate;
+          }
+          return unlinkAsync(target);
+        },
+      },
+    });
+    const hist = new WebChatHistory({ boot: "aa", store: s });
+    say(hist, "alpha", "one");
+    await s.flush();
+    expect(existsSync(fileOf(h, "alpha"))).toBe(true);
+
+    say(hist, "alpha", "two"); // pending debounced write
+    hist.forget("alpha");
+    await onUnlinkStarted;
+    let flushed = false;
+    const flushDone = s.flush().then(() => { flushed = true; });
+    // Flush must not resolve while unlink is still in flight.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flushed).toBe(false);
+    expect(existsSync(fileOf(h, "alpha"))).toBe(true);
+
+    releaseUnlink();
+    await flushDone;
+    expect(flushed).toBe(true);
+    expect(existsSync(fileOf(h, "alpha"))).toBe(false);
+  });
+  it("M-4880: an in-flight write aborted by forget() never resurrects the file, even if the same name is rescheduled", async () => {
+    const h = home();
+    let writePaused!: () => void;
+    const onWritePaused = new Promise<void>(r => { writePaused = r; });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>(r => { releaseWrite = r; });
+    let pauseNextOpen = false;
+    let renames = 0;
+    const s = new WebChatDiskStore({
+      home: h, logger: { warn: vi.fn() }, debounceMs: 5, ownerOf: n => OWNERS[n] ?? null,
+      fs: {
+        mkdir: mkdirAsync, unlink: unlinkAsync,
+        open: async (...args) => {
+          const fh = await openAsync(...args);
+          if (pauseNextOpen) {
+            pauseNextOpen = false;
+            writePaused();
+            await writeGate;
+          }
+          return fh;
+        },
+        rename: async (...args) => { renames++; return renameAsync(...args); },
+      },
+    });
+    const hist = new WebChatHistory({ boot: "aa", store: s });
+    say(hist, "alpha", "initial");
+    await s.flush();
+    expect(renames).toBe(1);
+
+    // Start an in-flight write ("stale") and pause it after tmp is opened, before rename.
+    pauseNextOpen = true;
+    say(hist, "alpha", "stale");
+    const firstFlush = s.flush();
+    await onWritePaused;
+
+    // Forget alpha while "stale" is mid-write, then immediately reuse alpha with "fresh".
+    hist.forget("alpha");
+    say(hist, "alpha", "fresh");
+    releaseWrite();
+    await firstFlush;
+    await s.flush();
+
+    // The stale write must not have renamed over web-chat.json; only "fresh" survives on disk.
+    expect(renames).toBe(2);
+    const loaded = s.load("alpha") as Array<{ text: string }> | null;
+    expect(loaded?.map(m => m.text)).toEqual(["fresh"]);
+    expect(readdirSync(join(h, "workspaces", "alpha")).filter(n => n.includes(".tmp-"))).toEqual([]);
+  });
+  it("M-4880: releasing an aborted in-flight write does not clear remove() from active before unlink finishes", async () => {
+    const h = home();
+    let writePaused!: () => void;
+    const onWritePaused = new Promise<void>(r => { writePaused = r; });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>(r => { releaseWrite = r; });
+    let unlinkStarted!: () => void;
+    const onUnlinkStarted = new Promise<void>(r => { unlinkStarted = r; });
+    let releaseUnlink!: () => void;
+    const unlinkGate = new Promise<void>(r => { releaseUnlink = r; });
+    let pauseNextOpen = false;
+    let holdPathUnlink = false;
+    let renames = 0;
+    const s = new WebChatDiskStore({
+      home: h, logger: { warn: vi.fn() }, debounceMs: 5, ownerOf: n => OWNERS[n] ?? null,
+      fs: {
+        mkdir: mkdirAsync,
+        open: async (...args) => {
+          const fh = await openAsync(...args);
+          if (pauseNextOpen) { pauseNextOpen = false; writePaused(); await writeGate; }
+          return fh;
+        },
+        rename: async (...args) => { renames++; return renameAsync(...args); },
+        unlink: async (target) => {
+          if (holdPathUnlink && String(target) === fileOf(h, "alpha")) {
+            holdPathUnlink = false;
+            unlinkStarted();
+            await unlinkGate;
+          }
+          return unlinkAsync(target);
+        },
+      },
+    });
+    const hist = new WebChatHistory({ boot: "aa", store: s });
+    say(hist, "alpha", "initial");
+    await s.flush();
+    expect(renames).toBe(1);
+
+    pauseNextOpen = true;
+    holdPathUnlink = true;
+    say(hist, "alpha", "aborted");
+    const firstFlush = s.flush();
+    await onWritePaused;
+
+    hist.forget("alpha");
+    releaseWrite();
+    await onUnlinkStarted;
+    let secondFlushed = false;
+    const secondFlush = s.flush().then(() => { secondFlushed = true; });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Write 1 finished, but remove()'s unlink is still active: flush() must still wait.
+    expect(secondFlushed).toBe(false);
+    expect(renames).toBe(1);
+
+    releaseUnlink();
+    await Promise.all([firstFlush, secondFlush]);
+    expect(secondFlushed).toBe(true);
+    expect(renames).toBe(1);
+    expect(existsSync(fileOf(h, "alpha"))).toBe(false);
+    expect(readdirSync(join(h, "workspaces", "alpha")).filter(n => n.includes(".tmp-"))).toEqual([]);
+  });
+  it("M-4880: a write scheduled while remove() is mid-unlink runs automatically after unlink without needing flush()", async () => {
+    const h = home();
+    let unlinkStarted!: () => void;
+    const onUnlinkStarted = new Promise<void>(r => { unlinkStarted = r; });
+    let releaseUnlink!: () => void;
+    const unlinkGate = new Promise<void>(r => { releaseUnlink = r; });
+    let renamedAgain!: () => void;
+    const onRenamedAgain = new Promise<void>(r => { renamedAgain = r; });
+    let holdUnlink = true;
+    let watchRename = false;
+    const s = new WebChatDiskStore({
+      home: h, logger: { warn: vi.fn() }, debounceMs: 5, ownerOf: n => OWNERS[n] ?? null,
+      fs: {
+        mkdir: mkdirAsync, open: openAsync,
+        rename: async (...args) => {
+          const out = await renameAsync(...args);
+          if (watchRename) { watchRename = false; renamedAgain(); }
+          return out;
+        },
+        unlink: async (target) => {
+          if (holdUnlink && String(target) === fileOf(h, "alpha")) {
+            holdUnlink = false;
+            unlinkStarted();
+            await unlinkGate;
+          }
+          return unlinkAsync(target);
+        },
+      },
+    });
+    const hist = new WebChatHistory({ boot: "aa", store: s });
+    say(hist, "alpha", "old");
+    await s.flush();
+
+    hist.forget("alpha");
+    await onUnlinkStarted;
+    watchRename = true;
+    // Schedule a brand-new history for alpha while the old unlink is still in flight.
+    say(hist, "alpha", "recreated");
+    releaseUnlink();
+    // Wait for remove().finally() -> startWrite() -> rename WITHOUT calling flush().
+    await onRenamedAgain;
+    await s.flush();
+
+    const loaded = s.load("alpha") as Array<{ text: string }> | null;
+    expect(loaded?.map(m => m.text)).toEqual(["recreated"]);
   });
   it("an instance name that is not a safe directory name is never written", async () => {
     const h = home();
@@ -349,6 +598,45 @@ describe("the file", () => {
 });
 
 describe("the fleet restores the configured instances only", () => {
+  it("lets the event loop run between two histories and waits for the last one", async () => {
+    const h = home();
+    vi.stubEnv("AGEND_HOME", h);
+    const fm = new fleetManagerModule.FleetManager(h) as any;
+    clearInterval(fm.sessionPruneTimer);
+    fm.fleetConfig = { defaults: {}, instances: { alpha: { working_directory: "/w/alpha" }, beta: { working_directory: "/w/beta" } } };
+    for (const instance of ["alpha", "beta"]) {
+      mkdirSync(join(h, "workspaces", instance), { recursive: true });
+      writeFileSync(fileOf(h, instance), JSON.stringify({ format: 1, instance, owner: OWNERS[instance],
+        messages: [{ boot: "aa", id: 1, instance, sender: "x", text: "kept", ts: "2026-10-10T00:00:00Z" }] }));
+    }
+    const sizes = () => ["alpha", "beta"].map(name => fm.webChatHistory.list(name).length);
+    const between = new Promise(resolve => setImmediate(() => resolve(sizes())));
+    await fm.restoreWebChat(fm.fleetConfig);
+    expect(await between).toEqual([1, 0]);
+    expect(sizes()).toEqual([1, 1]);
+  });
+
+  it("services timers between slow files of one message without publishing a partial history", async () => {
+    const h = home();
+    vi.stubEnv("AGEND_HOME", h);
+    const fm = new fleetManagerModule.FleetManager(h) as any;
+    clearInterval(fm.sessionPruneTimer);
+    fm.fleetConfig = { defaults: {}, instances: { alpha: { working_directory: "/w/alpha" } } };
+    const path = put(join(inboxOf(h, "alpha"), "a.txt"), "hello");
+    const attachments = ["a", "b"].map(c => ({ id: c.repeat(32), path, name: "a.txt", mime: "text/plain", kind: "document", size: 5 }));
+    writeFileSync(fileOf(h, "alpha"), JSON.stringify({ format: 1, instance: "alpha", owner: OWNERS.alpha,
+      messages: [{ boot: "aa", id: 1, instance: "alpha", sender: "x", text: "kept", ts: "2026-10-10T00:00:00Z", attachments }] }));
+    const restore = fm.webFiles.restoreServed.bind(fm.webFiles);
+    const calls = vi.spyOn(fm.webFiles, "restoreServed").mockImplementationOnce((...args) => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      return restore(...args);
+    });
+    const between = new Promise(resolve => setImmediate(() => resolve([calls.mock.calls.length, fm.webChatHistory.list("alpha").length])));
+    await fm.restoreWebChat(fm.fleetConfig);
+    expect(await between).toEqual([1, 0]);
+    expect(fm.webChatHistory.list("alpha")[0].attachments.map((a: { id: string }) => a.id)).toEqual(attachments.map(a => a.id));
+  });
+
   it("fleet.yaml's instances are restored; a file of a name no longer configured is left alone (not shown)", async () => {
     const h = home();
     vi.stubEnv("AGEND_HOME", h);
@@ -366,7 +654,7 @@ describe("the fleet restores the configured instances only", () => {
     writeFileSync(fileOf(h, "alpha"), JSON.stringify(rows));
     const fleet = { defaults: {}, instances: { alpha: { working_directory: "/w/alpha" } } };
     fm.fleetConfig = fleet;
-    fm.restoreWebChat(fleet);
+    await fm.restoreWebChat(fleet);
     expect([fm.webChatHistory.list("alpha").map((m: WebChatMessage) => m.text), fm.webChatHistory.list("ghost"), existsSync(fileOf(h, "ghost"))]).toEqual([["kept"], [], true]);
     expect(lstatSync(fileOf(h, "alpha")).isFile()).toBe(true);
     // Its file is served again by the fleet's own ledger, by id.

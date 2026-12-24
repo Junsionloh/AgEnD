@@ -56,11 +56,11 @@ describe("the sidebar", () => {
   });
   const I = (name: string, mins: number | null, o: Record<string, unknown> = {}) => ({ name, status: "running", backend: "claude-code", context_pct: 40, tags: ["ops"],
     ...(mins == null ? {} : { last_reply: ago(mins) }), ...o });
-  async function sidebar(instances: Array<Record<string, unknown>>, opts: { favorites?: string[]; sort?: { mode: string; favs: string }; guest?: boolean; lang?: string } = {}) {
+  async function sidebar(instances: Array<Record<string, unknown>>, opts: { favorites?: string[]; sort?: { mode: string; favs: string }; guest?: boolean; lang?: string; narrow?: boolean } = {}) {
     posts = []; rev = ++era * 1000;
     host = { ...(opts.favorites ? { "nav.favorites": opts.favorites } : {}), ...(opts.sort ? { "nav.sort": opts.sort } : {}) };
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now: NOW });
-    const pg = page({ url: "http://127.0.0.1:19280/ui", storage: { agend_tour_done: "1",
+    const pg = page({ url: "http://127.0.0.1:19280/ui", matchNarrow: !!opts.narrow, storage: { agend_tour_done: "1",
       ...(opts.favorites ? { agend_favorites: JSON.stringify(opts.favorites) } : {}), ...(opts.sort ? { agend_nav_sort: JSON.stringify(opts.sort) } : {}) } });
     mounted.push(pg);
     pg.document.documentElement.setAttribute("data-prefs", JSON.stringify({ rev: 1, values: {} }));
@@ -87,8 +87,243 @@ describe("the sidebar", () => {
   const rowOf = (pg: AppPage, name: string) => ([...pg.root.querySelectorAll("#instanceList a.inst")] as any[]).find((a) => a.querySelector(".inst-name").textContent === name);
   const groups = (pg: AppPage) => [...pg.root.querySelectorAll("#instanceList .v-group")].map((g: any) =>
     [g.querySelector(".v-group-head .grow").textContent, [...g.querySelectorAll(".inst-name")].map((n: any) => n.textContent)]);
+  describe("#5495 / M-4927 sub-topic families", () => {
+    const topic = (name: string, mins: number | null, extra = {}) => I(name, mins, {
+      parent: "atlas", sub_topic: { title: name + " project", state: "open" }, ...extra,
+    });
+    const rows = (pg: AppPage) => [...pg.root.querySelectorAll("[data-agent-row]")].map((el: any) => el.getAttribute("data-agent-row"));
+    const toggleTopicsViaMenu = async (pg: AppPage, parent = "atlas") => {
+      const btn = pg.root.querySelector(`[data-agent-row="${parent}"] .inst-row-menu > button`) as any;
+      fire(btn, "click"); await settle(4);
+      const item = [...pg.root.querySelectorAll('.menu-list[role="menu"] [role="menuitem"]')].find((b: any) =>
+        /^(Collapse|Expand) sub-topics$/.test(b.textContent.trim())) as any;
+      expect(item, "parent ⋯ menu has sub-topics collapse/expand item").toBeTruthy();
+      fire(item, "click"); await settle(4);
+      return item;
+    };
+    it.each([false, true])("repeats the CLI on both children and keeps one mark when folded via the parent menu (phone=%s)", async narrow => {
+      const { pg, nav } = await sidebar([I("atlas", 10), topic("first", 1), topic("second", 2)], { narrow });
+      const { appStore } = await import("/assets/app-store.js");
+      const { CliProductMark } = await import("/ui/js/cli-picker.js");
+      appStore.set({ cliProductMark: CliProductMark });
+      nav.sidebarDensityStore.set({ value: narrow ? "detailed" : "compact", layout: narrow ? "phone" : "desk" });
+      await settle();
+      expect(pg.root.querySelector(".topic-toggle")).toBeNull();
+      const marked = () => rows(pg).filter(name =>
+        pg.root.querySelector(`[data-agent-row="${name}"] .cli-product-mark`)?.getAttribute("data-cli") === "claude-code");
+      expect(marked()).toEqual(["atlas", "first", "second"]);
+      await toggleTopicsViaMenu(pg);
+      expect(marked()).toEqual(["atlas"]);
+      await toggleTopicsViaMenu(pg);
+      expect(marked()).toEqual(["atlas", "first", "second"]);
+    });
+    it("sorts parents independently and keeps a starred child under its parent, excluding archived stars", async () => {
+      const { pg } = await sidebar([topic("old", 9), I("atlas", 30), topic("fresh", 1), I("other", 5),
+        topic("busy", null, { last_agent_turn: ago(0) }), topic("gone", 0, { sub_topic: { state: "archived" } })],
+        { favorites: ["old", "gone"], sort: { mode: "recent", favs: "recent" } });
+      expect(rows(pg)).toEqual(["other", "atlas", "busy", "fresh", "old"]);
+      expect(pg.root.querySelector('[data-agent-row="old"] .inst-favorite')).toBeTruthy();
+      expect(pg.root.querySelector('[data-agent-row="old"]')?.getAttribute("data-reporting-depth")).toBe("1");
+    });
+    it.each([false, true])("remembers collapse, keeps unread mark and opens matching children when filtering (phone=%s)", async narrow => {
+      const { pg, nav } = await sidebar([I("atlas", 30), topic("first", 1, { state: "working" }),
+        topic("second", 4, { state: "awaiting_input" })], { narrow });
+      expect(pg.root.querySelector('[data-agent-row="first"] .inst-unread')).toBeTruthy();
+      await toggleTopicsViaMenu(pg);
+      expect(rows(pg)).toEqual(["atlas"]);
+      expect(JSON.parse(localStorage.getItem("agend_closed_topics")!)).toEqual(["atlas"]);
+      expect(pg.root.querySelector('[data-agent-row="atlas"] .inst-unread')).toBeTruthy();
+      nav.setNavFilter({ q: "second project" }); await settle();
+      expect(rows(pg)).toEqual(["atlas", "second"]);
+      nav.setNavFilter({ q: "", status: ["working"] }); await settle();
+      expect(rows(pg)).toEqual(["atlas", "first"]);
+      nav.setNavFilter({ status: [] }); await settle();
+      expect(rows(pg)).toEqual(["atlas"]);
+    });
+    it("skips child slots when moving starred parents", async () => {
+      const { pg, nav } = await sidebar([I("atlas", 30), topic("one", null), I("other", 4)], { favorites: ["atlas", "one", "other"] });
+      await toggleTopicsViaMenu(pg);
+      nav.moveFavorite("atlas", 1, new Set(["atlas", "one", "other"]), ["atlas", "other"]); await settle();
+      expect(rows(pg)).toEqual(["other", "atlas"]);
+      expect(nav.navStore.get().favorites).toEqual(["other", "one", "atlas"]);
+    });
+    it("opens the selected child, pins its family only once and clears unread until the next reply", async () => {
+      const { pg, nav, applyStatus } = await sidebar([I("atlas", 30), topic("one", 1), topic("two", null)], { favorites: ["atlas"] });
+      const { navigate } = await import("/assets/app-nav.js");
+      const { chatPath } = await import("/assets/app-route.js");
+      await toggleTopicsViaMenu(pg);
+      navigate(chatPath("one")); await settle();
+      expect(rows(pg)).toEqual(["atlas", "one", "two"]);
+      expect(pg.root.querySelector('[data-agent-row="one"] a.active')).toBeTruthy();
+      expect(pg.root.querySelector('[data-agent-row="one"] .inst-unread')).toBeFalsy();
+      nav.setNavFilter({ q: "two" }); await settle();
+      expect(rows(pg)).toEqual(["atlas", "one", "two"]);
+      nav.setNavFilter({ q: "" }); navigate(chatPath("atlas")); await settle();
+      expect(rows(pg)).toEqual(["atlas"]);
+      expect(pg.root.querySelector('[data-agent-row="atlas"] .inst-unread')).toBeFalsy();
+      applyStatus({ instances: [I("atlas", 30), topic("one", 0)] }); await settle();
+      expect(pg.root.querySelector('[data-agent-row="atlas"] .inst-unread')).toBeTruthy();
+    });
+  });
+
   const sortBtn = (pg: AppPage) => pg.root.querySelector("#instanceList .nav-sort-btn") as any;
 
+  it("M-4428: a compact row shows its context share after the time, in one left-aligned column; a share alone when there is no reply yet; none for a Windows agent", async () => {
+    const { pg, nav } = await sidebar([I("two", 2), I("hours", 11 * 60, { context_pct: 99.4 }), I("never", null), I("win", 3, { runtime: "windows" })]);
+    nav.sidebarDensityStore.set({ value: "compact", layout: "desk" }); await settle(3);
+    const meta = (name: string) => [...(rowOf(pg, name).querySelector(".inst-line2 > .inst-meta")?.children || [])].map((c: any) => [c.className.replace(/ fresh$/, ""), c.textContent]);   // a recent reply is highlighted too
+    expect(meta("two")).toEqual([["inst-when", "2 min ago"], ["inst-when inst-when-short", "2 min"], ["inst-ctx", "40%"]]);
+    expect(meta("hours")).toEqual([["inst-when", "11 h ago"], ["inst-when inst-when-short", "11 h"], ["inst-ctx", "99%"]]);
+    expect(meta("never")).toEqual([["inst-ctx", "40%"]]);                      // no reply yet: the share still shows
+    expect(meta("win")).toEqual([["inst-when", "3 min ago"], ["inst-when inst-when-short", "3 min"]]);   // no share for a Windows agent
+    // Prism on #5167: the link is named by its names (aria-label); its description is one time and the labelled share.
+    const described = (name: string) => { const a = rowOf(pg, name), id = a.getAttribute("aria-describedby"); return id ? pg.root.querySelector(`[id="${id}"]`)?.textContent : null; };
+    expect([described("two"), described("hours"), described("never"), described("win")]).toEqual(["2 min ago · Context: 40%", "11 h ago · Context: 99%", "Context: 40%", "3 min ago"]);
+    // The short time keeps the full one's hover text (which kind of activity, and when).
+    const times = rowOf(pg, "hours").querySelectorAll(".inst-meta > .inst-when");
+    expect(times[1].getAttribute("title")).toBe(times[0].getAttribute("title"));
+    expect(times[1].getAttribute("title")).toBeTruthy();
+    // zh-TW: 「11 小時前 99%」, and 「11 小時」 for a narrow row.
+    (await import("/assets/app-i18n.js")).setLang("zh-TW"); await settle(3);
+    expect(meta("hours")).toEqual([["inst-when", "11 小時前"], ["inst-when inst-when-short", "11 小時"], ["inst-ctx", "99%"]]);
+    expect(described("hours")).toBe("11 小時前 · 上下文：99%");
+    // The desk's detailed rows keep their own text as the link's name: no description is added there.
+    nav.sidebarDensityStore.set({ value: "detailed", layout: "desk" }); await settle(3);
+    expect(rowOf(pg, "hours").getAttribute("aria-describedby")).toBeNull();
+  });
+  it("M-4428 (Prism on #5167): rows whose group and name would run together still get their own description ids", async () => {
+    const { pg, nav } = await sidebar([I("c", 2, { tags: ["a-b"], context_pct: 10 }), I("b-c", 30, { tags: ["a"], context_pct: 90 })]);
+    nav.sidebarDensityStore.set({ value: "compact", layout: "desk" }); await settle(3);
+    const one = rowOf(pg, "c"), two = rowOf(pg, "b-c");
+    const ids = [one.getAttribute("aria-describedby"), two.getAttribute("aria-describedby")];
+    expect(ids[0]).toBeTruthy(); expect(ids[1]).toBeTruthy();
+    expect(ids[0]).not.toBe(ids[1]);
+    const text = (id: string) => pg.root.querySelector(`[id="${id}"]`)?.textContent;
+    expect([text(ids[0]!), text(ids[1]!)]).toEqual(["2 min ago · Context: 10%", "30 min ago · Context: 90%"]);
+    expect(pg.root.querySelectorAll(`[id="${ids[0]}"]`).length).toBe(1);
+  });
+  it("M-4428 (app.css): the column is left-aligned and wide enough for the longest; a narrow row shows the short time; the phone's detailed rows show the share after the time", async () => {
+    const css = (await import("node:fs")).readFileSync("src/ui/shared/app.css", "utf8");
+    expect(css).toContain(".inst-meta { display: inline-flex; align-items: baseline; gap: 4px; flex: none; justify-content: flex-start; white-space: nowrap; }");
+    expect(css).toContain(".inst-nav.compact .inst-meta { font-size: var(--fs-xs); min-width: var(--inst-meta-w, 8.6em); }");   // M-4452
+    expect(css).toMatch(/@container nav-row \(max-width: 170px\) \{\s*\.inst-nav\.compact \.inst-meta > \.inst-when:not\(\.inst-when-short\) \{ display: none; \}\s*\.inst-nav\.compact \.inst-meta > \.inst-when-short \{ display: inline; \}/);
+    expect(css).toContain(".inst-nav.compact .inst-line2 > .inst-meta { min-width: var(--inst-meta-w, 7em); }");
+    expect(css).not.toContain(".inst-nav:not(.compact) .inst-meta");          // M-4456: the phone's detailed rows are the desk's
+    expect(css).not.toContain("data-m4428-narrow");                            // the prototype's variant B is gone
+  });
+  it("M-4428 PR2: the % turns amber at 85 % of where it last compacted on its own — compact rows and the phone's detailed rows; never without a point", async () => {
+    const W = { context_window: 1_000_000 };
+    const { pg, nav } = await sidebar([
+      I("near", 2, { ...W, context_pct: 35, context_used: 350_000, autocompact_seen: 400_000 }),   // 87.5 % of the point
+      I("far", 2, { ...W, context_pct: 30, context_used: 300_000, autocompact_seen: 400_000 }),    // 75 %
+      I("past", 2, { ...W, context_pct: 99, autocompact_seen: 400_000 }),                          // no use given: the share of the window
+      I("nopoint", 2, { ...W, context_pct: 99, context_used: 990_000 }),                           // 99 %, but no point: never guessed
+      I("grok", 2, { backend: "grok", context_pct: 90 }),
+    ]);
+    const ctx = (name: string) => rowOf(pg, name).querySelector(".inst-meta > .inst-ctx")?.className;
+    nav.sidebarDensityStore.set({ value: "compact", layout: "desk" }); await settle(3);
+    expect(["near", "far", "past", "nopoint", "grok"].map(ctx)).toEqual(["inst-ctx near", "inst-ctx", "inst-ctx near", "inst-ctx", "inst-ctx"]);
+    // M-4456: a detailed row's % (the desk's and, now, the phone's) turns amber the same way; a Windows agent's word never does.
+    nav.sidebarDensityStore.set({ value: "detailed", layout: "desk" }); await settle(3);
+    const vmeta = (name: string) => rowOf(pg, name).querySelector(".inst-line > .v-meta")?.className;
+    expect(["near", "far", "past", "nopoint", "grok"].map(vmeta)).toEqual(["v-meta near", "v-meta", "v-meta near", "v-meta", "v-meta"]);
+    const css = (await import("node:fs")).readFileSync("src/ui/shared/app.css", "utf8");
+    expect(css).toContain(".inst-nav .inst-meta > .inst-ctx.near { color: var(--warn); }");
+    expect(css).toContain(".v-meta.near { color: var(--warn); }");
+  });
+  it("honors Settings → Look → Turn off colours in both sidebar densities on desktop and phone", async () => {
+    const { pg, nav } = await sidebar([I("alpha", 3, { color: { person: "preset:teal" } })]);
+    const colors = await import("/assets/identity-color.js");
+    for (const layout of ["desk", "phone"] as const) {
+      for (const value of ["compact", "detailed"] as const) {
+        nav.sidebarDensityStore.set({ value, layout });
+        for (const off of [false, true, false]) {
+          colors.setColorsOff(off);
+          await settle(4);
+          const row = rowOf(pg, "alpha");
+          expect(row.classList.contains("id-name"), layout + " " + value).toBe(!off);
+          for (const mode of ["light", "dark"]) {
+            expect(Boolean(row.style["--id-name-" + mode])).toBe(!off);
+          }
+        }
+      }
+    }
+    // Drain the preference debounce before the next mounted page.
+    await new Promise(resolve => setTimeout(resolve, 450));
+    expect(posts.at(-1).set["color.off"]).toBeNull();
+  });
+
+  it("keeps the end of a desktop compact ID, and fades only when more rows are below", async () => {
+    const id = "example-team-leader-t123456";
+    const { pg, nav } = await sidebar([I(id, 1), I("worker", 2, { display_name: "Long nickname" })]);
+    nav.sidebarDensityStore.set({ value: "compact", layout: "desk" }); await settle(3);
+    const name = rowOf(pg, id).querySelector(".inst-name");
+    expect(name.title || name.getAttribute("title")).toBe(id);
+    expect(name.querySelector(".inst-id-end").textContent).toBe("3456");
+    expect(rowOf(pg, "Long nickname").querySelector(".inst-id-end")).toBeNull();
+    const list = pg.root.querySelector("#instanceList") as any;
+    const more = (top: number) => {
+      list.scrollTop = top;
+      list.dispatchEvent(new Event("scroll"));
+      return list.hasAttribute("data-more-below");
+    };
+    Object.defineProperties(list, { clientHeight: { value: 310 }, scrollHeight: { value: 500 } });
+    expect(more(0)).toBe(true);
+    expect(more(189.5)).toBe(false);
+    expect(more(192)).toBe(false);
+    expect(more(100)).toBe(true);
+    nav.sidebarDensityStore.set({ value: "compact", layout: "phone" }); await settle(3);
+    expect(rowOf(pg, id).querySelector(".inst-id-end")).toBeNull();
+    const css = (await import("node:fs")).readFileSync("src/ui/shared/app.css", "utf8");
+    expect(css).not.toMatch(/\.inst-nav[^{}]* \.inst-name *\{[^}]*\bcolor:/);
+    expect(css).toContain(".inst-nav:not(.compact) .v-li { gap: var(--s-2); }");
+    expect(css).toMatch(/#instanceList\[data-more-below\][^{]*\{[^}]*mask-image: linear-gradient/);
+  });
+  it("M-4456 (the user 12-13): the phone's detailed rows are the desk's — the % on the name's line, the other name and the time on the second; compact stays", async () => {
+    const W = { context_window: 1_000_000 };
+    const { pg, nav } = await sidebar([
+      I("two", 30, { display_name: "Two", context_pct: 40 }),
+      I("near", 360, { ...W, context_pct: 35, context_used: 350_000, autocompact_seen: 400_000 }),
+      I("win", 3, { runtime: "windows", context_pct: 12 }),
+    ], { narrow: true });
+    const line = (name: string, sel: string) => [...(rowOf(pg, name).querySelector(sel)?.children ?? [])].map((c: any) => [c.className, c.textContent]);
+    nav.sidebarDensityStore.set({ value: "detailed", layout: "phone" }); await settle(3);
+    expect(pg.root.querySelector(".inst-nav.compact")).toBeNull();
+    expect(line("Two", ".inst-line")).toEqual([["inst-name", "Two"], ["v-meta", "40%"]]);
+    expect(line("Two", ".inst-line2")).toEqual([["inst-alt", "two"], ["inst-when", "30 min ago"]]);
+    expect(line("near", ".inst-line")).toEqual([["inst-name", "near"], ["v-meta near", "35%"]]);
+    expect(line("near", ".inst-line2")).toEqual([["inst-alt", ""], ["inst-when", "6 h ago"]]);
+    expect(line("win", ".inst-line")).toEqual([["inst-name", "win"], ["v-meta", "Windows"]]);
+    expect(pg.root.querySelectorAll(".inst-meta, .inst-ctx").length).toBe(0);
+    expect(rowOf(pg, "Two").querySelector(".av .av-cli")).toBeTruthy();   // the CLI on the avatar, as the desk draws it
+    (await import("/assets/app-i18n.js")).setLang("zh-TW"); await settle(3);
+    expect(line("near", ".inst-line2")).toEqual([["inst-alt", ""], ["inst-when", "6 小時前"]]);
+    // Compact on the phone keeps its time-and-% column.
+    nav.sidebarDensityStore.set({ value: "compact", layout: "phone" }); await settle(3);
+    expect(line("near", ".inst-meta").map(([c]) => c)).toEqual(["inst-when", "inst-when inst-when-short", "inst-ctx near"]);
+    const css = (await import("node:fs")).readFileSync("src/ui/shared/app.css", "utf8");
+    expect(css).toContain(".sidebar.fleet-side .inst-row-menu, .sidebar.fleet-side .v-group-kind { display: none !important; }");
+    expect(css).toContain(".sidebar.fleet-side:not(.drawer-narrow) .inst-nav:not(.compact) .v-inst :is(.inst-alt, .inst-when, .inst-machine, .v-meta) { font-size: var(--fs-sm);");
+    expect(css).toContain(".sidebar.fleet-side:not(.drawer-narrow) .v-inst .av .av-cli { left: -3px; top: -3px; width: 18px; height: 18px;");
+  });
+  it("M-4428 PR2: the row's tooltip says the window and the tokens in use, then where it last compacted on its own or that its CLI decides; EN and zh-TW", async () => {
+    const { nav } = await sidebar([]);
+    const tip = (o: Record<string, unknown>) => nav.instanceTooltip(I("a", 2, o)).split("\n").filter((l: string) => /Context|上下文|compact|壓縮/i.test(l));
+    expect(tip({ context_pct: 62, context_window: 1_000_000, context_used: 620_000, autocompact_seen: 400_000 }))
+      .toEqual(["Context: 62%", "Context window 1M · about 620k used", "Last compacted automatically at about 400k"]);
+    expect(tip({ context_pct: 12, context_window: 200_000, context_used: 24_000 })).toEqual(["Context: 12%", "Context window 200k · about 24k used", "Claude Code decides when to compact"]);
+    expect(tip({ backend: "grok", context_pct: 2 })).toEqual(["Context: 2%"]);   // Grok has a window, but AgEnD does not read it (Prism on #5173)
+    expect(tip({ backend: "codex", context_pct: 40, context_window_none: true })).toEqual(["Context: 40%", "This CLI doesn't report its context window"]);
+    expect(tip({ backend: "codex", context_pct: 40 })).toEqual(["Context: 40%"]);   // a frame without the fleet's word on it (View's roster): nothing said
+    expect(tip({ context_pct: null, context_window: 1_000_000 })).toEqual(["Context: Unavailable"]);   // just compacted: no share, nothing more
+    expect(tip({ context_pct: 40 })).toEqual(["Context: 40%"]);   // Claude with no window in this frame (View's roster): nothing said about it
+    expect(tip({ runtime: "windows", context_pct: 40, context_window: 1_000_000 })).toEqual(["Context: 40%"]);
+    (await import("/assets/app-i18n.js")).setLang("zh-TW");
+    expect(tip({ context_pct: 62, context_window: 1_000_000, context_used: 620_000, autocompact_seen: 400_000 }))
+      .toEqual(["上下文：62%", "上下文視窗 1M · 已用約 620k", "上次在約 400k 時自動壓縮"]);
+    expect(tip({ context_pct: 12, context_window: 200_000, context_used: 24_000 })).toEqual(["上下文：12%", "上下文視窗 200k · 已用約 24k", "自動壓縮點：由 Claude Code 決定"]);
+    expect(tip({ backend: "codex", context_pct: 40, context_window_none: true })).toEqual(["上下文：40%", "上下文視窗：這個 CLI 沒有提供"]);
+  });
   it("B5: the name and its % on the first line; the time at the end of the second; fresh ones highlighted and fading", async () => {
     const { pg } = await sidebar([I("fresh", 0.4), I("two", 2), I("old", 25), I("hours", 180), I("days", 4 * 1440), I("never", null)]);
     const line = (name: string, sel: string) => [...rowOf(pg, name).querySelector(sel).children].map((c: any) => [c.className.split(" ")[0], c.textContent]);

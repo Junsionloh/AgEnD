@@ -20,20 +20,20 @@ afterEach(() => {
 });
 
 describe("tips catalog and persistence", () => {
-  it("ships a 104/100/100 catalog (web chat's four beginner tips are tip-301…304) and requires an explicit advanced unlock", () => {
+  it("ships a 110/100/100 catalog and requires an explicit advanced unlock", () => {
     const beginner = TIPS.filter(t => t.level === "beginner");
     const intermediate = TIPS.filter(t => t.level === "intermediate");
-    expect(beginner).toHaveLength(104);
+    expect(beginner).toHaveLength(110);
     expect(intermediate).toHaveLength(100);
     expect(TIPS.filter(t => t.level === "advanced")).toHaveLength(100);
-    expect(new Set(TIPS.map(t => t.id)).size).toBe(304);
+    expect(new Set(TIPS.map(t => t.id)).size).toBe(310);
     expect(TIPS.every(t => t.text_en.trim() && t.text_zh.trim())).toBe(true);
     const backendTags = new Set([
       "claude-code", "codex", "kiro-cli", "grok", "antigravity", "opencode",
     ]);
     expect(TIPS.flatMap(tip => tip.tags ?? []).every(tag => backendTags.has(tag))).toBe(true);
     expect(TIPS.map(t => t.id)).toEqual(
-      Array.from({ length: 304 }, (_, index) => `tip-${String(index + 1).padStart(3, "0")}`),
+      Array.from({ length: 310 }, (_, index) => `tip-${String(index + 1).padStart(3, "0")}`),
     );
     expect(TIPS.every(t => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(t.text_en + t.text_zh))).toBe(true);
 
@@ -49,6 +49,9 @@ describe("tips catalog and persistence", () => {
     expect(byId.get("tip-061")?.text_en).toMatch(/Context =.+current conversation.+remember/i);
     expect(byId.get("tip-073")?.text_en).toMatch(/\/update.+restart the fleet/i);
     expect(byId.get("tip-074")?.text_en).toMatch(/whole Fleet, not only/i);
+    expect(beginner.filter(t => t.text_zh.includes("；")).map(t => t.id)).toEqual([]);
+    expect(byId.get("tip-310")?.tags).toEqual(["claude-code"]);
+    expect(TIPS.slice(-6).every(tip => tip.level === "beginner")).toBe(true);
     expect(byId.get("tip-083")?.text_en).toMatch(/latest five lines.+not the entire/i);
 
     for (const [id, englishConcept, zhConcept] of [
@@ -198,7 +201,7 @@ describe("tip button flow", () => {
     expect(recordTipFeedback).toHaveBeenCalledWith("reader", expect.stringMatching(/^tip-/), "confused");
     expect(dismissTip).not.toHaveBeenCalled();
     expect(editMessageRemoveButtons).toHaveBeenCalledWith(
-      "fleet", "tip-message", alert.message, "general-topic",
+      "fleet", "tip-message", expect.stringContaining(alert.message + "\nFeedback recorded. Thank you. reader answered at "), "general-topic",
     );
     expect(sendText).toHaveBeenCalledWith(
       "fleet", "Feedback recorded. Thank you.", { threadId: "general-topic" },
@@ -266,7 +269,7 @@ describe("tip button flow", () => {
     expect(recordTipFeedback).toHaveBeenCalledWith("reader", expect.stringMatching(/^tip-/), "confused");
     expect(dismissTip).not.toHaveBeenCalled();
     expect(editMessageRemoveButtons).toHaveBeenLastCalledWith(
-      "fleet", "tip-message", firstAlert.message, undefined,
+      "fleet", "tip-message", expect.stringContaining(firstAlert.message + "\nFeedback recorded. Thank you. reader answered at "), undefined,
     );
 
     expect(await fm.promptTip("general", adapter, "fleet", "1")).toBe("posted");
@@ -567,11 +570,11 @@ describe("stale tip buttons (restart-orphaned)", () => {
     await vi.waitFor(() => expect(sendText).toHaveBeenCalledTimes(1));
   });
 
-  it("falls back to the legacy collapse when the adapter lacks keyboard-only removal", async () => {
+  it("leaves the tip intact when the adapter lacks keyboard-only removal", async () => {
     const { fm, adapter, editMessageRemoveButtons } = makeFm();
     delete (adapter as any).removeMessageButtons;
     await (fm as any).handleTipDismiss(staleClick, "tg-main", adapter);
-    expect(editMessageRemoveButtons).toHaveBeenCalled();
+    expect(editMessageRemoveButtons).not.toHaveBeenCalled();
   });
 
   it("stale unlock buttons behave the same", async () => {
@@ -584,16 +587,16 @@ describe("stale tip buttons (restart-orphaned)", () => {
     expect(sendText).toHaveBeenCalledWith("fleet", expect.stringContaining("/tips"), { threadId: "general-topic" });
   });
 
-  it("non-tip stale prompts keep the original collapse semantics (no hint spam)", async () => {
+  it("non-tip stale prompts keep their first line without a public hint", async () => {
     const { fm, adapter, editMessageRemoveButtons, removeMessageButtons, sendText } = makeFm();
     const consumed = (fm as any).consumeNonceCallback(
       "hang:", /^hang:([0-9a-f]+):(restart|wait)$/,
-      { ...staleClick, callbackData: "hang:00000000000000000000000000000000:restart" },
+      { ...staleClick, callbackData: "hang:00000000000000000000000000000000:restart", clickedText: "Agent looks stuck\nDetails" },
       "tg-main", adapter,
     );
     expect(consumed).toBe("consumed");
-    expect(editMessageRemoveButtons).toHaveBeenCalled();
-    expect(removeMessageButtons).not.toHaveBeenCalled();
+    expect(editMessageRemoveButtons).not.toHaveBeenCalled();
+    expect(removeMessageButtons).toHaveBeenCalledWith("fleet", "old-tip", "general-topic");
     expect(sendText).not.toHaveBeenCalled();
   });
 });

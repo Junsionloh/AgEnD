@@ -63,6 +63,7 @@ function newFleet(home: string) {
     // What leaving the trial and starting the agents do, as stand-ins (no tmux, no agents).
     setUpFleetTmuxServer: async () => { calls.push("tmux-server"); }, startTmuxControlClient: () => { calls.push("control-client"); },
     cleanUpFleetTmuxWindows: async () => { calls.push("tmux-windows"); }, observeHubSwitches: () => { calls.push("hub"); },
+    startAgentSecrets: () => { calls.push("agent-secrets"); },
     startInstance: async (name: string) => { calls.push(`start:${name}`); },
     startInstancesWithConcurrency: async (entries: [string, unknown][]) => { calls.push(`start-rest:${entries.map(([n]) => n).join(",")}`); },
     announceUpdateCommitted: async () => { calls.push("ready-line"); }, classicChannels: { getAll: () => [] },
@@ -132,6 +133,7 @@ describe("M-3770 2.5 wiring part 4: the barrier through the commit", () => {
 describe("M-3770 2.5 wiring part 4: the updater's commit hands over the mailbox", () => {
   it("in order: leave the trial (tmux, Hub, admissions), start the agents (General first), deliver the inbox (hold down in the same turn), run the occurrences", async () => {
     const f = trialAtCommit();
+    const backfill = vi.spyOn(f.fm, "backfillChildThreads");
     // The old fleet held a turn with a receipt; the trial held one too (its own, this boot) and an occurrence.
     writeInboxItem(f.home, ID, 1, "adapter", { kind: "copy", body: turn("old", "hr-old"), target: "worker" });
     f.fm.updateBarrier.barrier.bind({ ...f.attempt, stage: "proving" });                              // reload the seq past the old file
@@ -139,14 +141,16 @@ describe("M-3770 2.5 wiring part 4: the updater's commit hands over the mailbox"
     expect(f.fm.updateBarrier.barrier.holdSchedule("s1", "r1")).toBe(true);
     const { run } = await hands(f);
     expect(await run("leaveTrial")).toBe(true);
-    expect(f.calls).toEqual(["tmux-server", "control-client", "tmux-windows", "hub"]);
+    expect(f.calls).toEqual(["tmux-server", "control-client", "tmux-windows", "hub", "agent-secrets"]);
     expect(f.fm.updateTrial).toBeNull();
     expect(f.fm.updateBarrier.barrier.armed() && !f.outbox.admissionsRefused()).toBe(true);
     const marker = { startedAt: 1, receipt: null };
     f.fm.updateTrialBootMarker = marker;                                                             // adopted at the trial's start
     f.fm.clearSettledUpdateMarker = vi.fn();
+    expect(backfill).not.toHaveBeenCalled();
     expect(await run("startAgents")).toBe(true);
-    expect(f.calls.slice(4)).toEqual(["start:general", "start-rest:worker", "ready-line"]);
+    expect(backfill).toHaveBeenCalledOnce();
+    expect(f.calls.slice(5)).toEqual(["start:general", "start-rest:worker", "ready-line"]);
     expect(f.fm.clearSettledUpdateMarker).toHaveBeenCalledWith(marker);                              // now the post-update fleet
     expect(await run("deliverInbox")).toBe(true);
     expect(f.fm.updateBarrier).toBeNull();
@@ -190,7 +194,7 @@ describe("M-3770 2.5 wiring part 4: the updater's commit hands over the mailbox"
     expect(await run("leaveTrial")).toBe(true);
     expect(f.fm.updateTrialLeaving).toBe(false);
     expect(f.calls.filter(c => c === "tmux-server").length).toBeGreaterThanOrEqual(2);
-    expect(f.calls.slice(-3)).toEqual(["control-client", "tmux-windows", "hub"]);
+    expect(f.calls.slice(-4)).toEqual(["control-client", "tmux-windows", "hub", "agent-secrets"]);
   });
 
   it("only in committing, and only the trial generation answers", async () => {
@@ -222,7 +226,7 @@ describe("M-3770 2.5 wiring part 4: a start that resumes an interrupted commit (
     // left-trial was journaled by the process that died; this one starts held again, so it leaves its own hold first.
     for (let i = 0; i < 20 && readCurrent(c.home).state === "open"; i++) { f.fm.updateControlTick(); await new Promise(r => setTimeout(r, 0)); }
     expect(readCurrent(c.home).state).toBe("none");
-    expect(f.calls).toEqual(["tmux-server", "control-client", "tmux-windows", "hub", "start:general", "start-rest:worker", "ready-line"]);
+    expect(f.calls).toEqual(["tmux-server", "control-client", "tmux-windows", "hub", "agent-secrets", "start:general", "start-rest:worker", "ready-line"]);
     // A copy from before the crash is another boot's: admitted stripped.
     expect(f.outbox.listPending().map(row => [row.payload.content, (row.payload.meta as Record<string, unknown>).human_receipt_id ?? null])).toEqual([["held", null]]);
     expect(f.fm.updateResume).toBeNull();

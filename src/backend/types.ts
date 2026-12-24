@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { codexHostSelection } from "../codex-host-selection.js";
 
 /** Observable execution state derived from the active CLI pane. */
 export type InstanceState = "idle" | "working" | "stuck";
@@ -118,6 +119,8 @@ export interface CliBackendConfig {
   workingDirectory: string;
   instanceDir: string;
   instanceName: string;
+  /** M-4515: the agent's display name (`instances.<name>.display_name`), when it has one. */
+  displayName?: string;
   mcpServers: Record<string, McpServerEntry>;
   /**
    * S-341: "Only AgEnD connectors" (`instances.<name>.only_agend_connectors`): the CLI loads only `mcpServers`, none
@@ -197,6 +200,8 @@ export interface ErrorPattern {
   notice?: (match: RegExpMatchArray | null) => string;
   /** Run the backend's live quota check before surfacing a quota notice. */
   verifyQuota?: boolean;
+  /** M-4946: false for per-pool/plan limits that already show in their own usage bucket and must not overwrite the whole account's Usage row (Antigravity). Defaults to true when omitted. */
+  accountCap?: boolean;
   /** A quota pause the live usage-window check cannot judge (codex workspace credits and spend caps are not one of
    * its windows): pause without asking it. Only for rows anchored to the CLI's own error decoration. */
   skipUsageVerify?: boolean;
@@ -252,6 +257,19 @@ export interface InputBox {
    * A reader backend's queue evidence is this, never a marker matched anywhere on the pane.
    */
   queued?: boolean;
+  /**
+   * M-4323: how many entries that queue holds, when the reader can count them (muse). Lets a second hand-off into a
+   * queue that is already there show as new; absent, the queue counts as one.
+   */
+  queuedEntries?: number;
+  /**
+   * #5068: whether the reader could tell how many entries the queue holds (muse). false: queue-shaped rows run off the
+   * screen or do not parse — a queue may be there that cannot be counted, so no count on this screen proves anything.
+   * Absent: the reader does not count entries.
+   */
+  queueKnown?: boolean;
+  /** #5068: the text of the queue's last entry, its rows joined by spaces (muse), when the queue reads. */
+  lastQueuedEntry?: string;
 }
 
 /** The composer's state (CliBackend.readSteerComposer, #1405): an empty composer's interrupt mode, or typed text in it. */
@@ -423,6 +441,11 @@ export interface RemoteQuestionCard {
   typeOnRow?: true;
   /** Legacy CLI-dialog marker (#2910 D4). #3334 also posts it in chat, with owning-adapter fleet-admin authority. */
   webOnly?: true;
+  /**
+   * #3731: a permission request of an ACP agent (`skipPermissions: false`). It is not keyed into a terminal: the buttons answer
+   * the agent over the protocol, so the card's closing line and its expiry say that instead of pointing at the pane / View.
+   */
+  acpPermission?: true;
   /** Safety decisions require a signed-in human; script-token prompt clicks cannot answer them. */
   humanOnly?: true;
   /** M-3757: the usage-credits prompt's models, for the compact card (the agent is named where the card is posted). */
@@ -492,6 +515,13 @@ export interface RuntimeDialog {
    */
   answerLog?: { event: "claude_account_copied"; detail: () => Record<string, unknown> };
   /**
+   * M-4417: positive evidence that the logged answer took effect. Called once when the answer is logged, it binds what it
+   * proves to that answer (null: nothing to prove). The daemon counts `count` in the scrollback at once (the baseline),
+   * then watches for a short while: proof is one MORE such row than the baseline, and `newest` holding on the screen —
+   * the key's acceptance, or an old row back in view, is not proof. Only then `dialog_answer_confirmed`. Never runs a key.
+   */
+  answerConfirmed?: () => { count(pane: string): number; newest(pane: string): boolean } | null;
+  /**
    * WHICH request the dialog is showing — the text that identifies it (what is being asked, about which path or
    * command), verbatim, excluding anything that merely ticks (a spinner, a timer, a status line). Two screens with
    * equal identity are the same request; different identities are different requests. Return null when the dialog is
@@ -539,14 +569,14 @@ export interface RuntimeDialog {
    * a quota modal that leaves no error row behind (grok's weekly limit) still pauses the instance with one notice.
    * Never from the pane: a stale screen cannot raise it, so a wake cannot pause again on it.
    */
-  dismissIncident?: { type: ErrorType; action: ErrorActionType; message: string; notice?: string };
+  dismissIncident?: { type: ErrorType; action: ErrorActionType; message: string; notice?: string | ((pane: string) => string); accountCap?: boolean };
   /**
    * #2872: send `keys` that are not special keys as typed characters (`send-keys -l`), never as a paste: a paste ends
    * with Enter, which on a picker submits the option under the cursor.
    */
   literalKeys?: boolean;
   /** #2872: the parked notice adds this advice (Claude's session-resume prompt only). */
-  parkedAdvice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review";
+  parkedAdvice?: "claude-resume" | "claude-account-owner" | "codex-hooks-review" | "claude-mcp-signin";
   /**
    * A held dialog that a sibling entry could have answered automatically: why it didn't, as log fields (daemon.log, once
    * per hold). Log only, never shown in a channel; null when there is nothing to add.
@@ -565,7 +595,15 @@ export interface RuntimeDialog {
    * Send the notice only after {@link verifyAfterKeys} observes this dialog
    * gone.  The text is code-owned and must never include command arguments.
    */
-  postDismissNotice?: { text: string; label: string; retryAfterDismissal?: boolean };
+  postDismissNotice?: { text: string; label: string; retryAfterDismissal?: boolean;
+    /** M-4433: the notice built from the screen that was answered (code-owned, never command arguments); `text` if it throws. */
+    build?: (pane: string) => string;
+    /**
+     * Prism #5165 P2: the request on this screen ONLY when its card is complete and positively identified (a partial
+     * repaint gives null), never logged or sent. When the screen right after the key shows a complete request different
+     * from the answered one, the answered prompt is proven gone and its notice is confirmed; otherwise nothing is.
+     */
+    completeRequest?: (pane: string) => string | null };
   /**
    * A key used only for the daemon's generation fence.  Implementations must
    * return a stable, non-secret value; never include pane contents or tokens.
@@ -651,7 +689,9 @@ export interface CliBackend {
 
   /**
    * Whether the CLI accepts Enter-submitted input while it is busy and queues
-   * that input for a later turn. When true, the daemon may hand a complete
+   * that input for a later turn, or for the running turn's next step (Claude Code
+   * at a tool boundary, Codex after the next tool call, muse at the next model
+   * step). When true, the daemon may hand a complete
    * paste+Enter transaction to the CLI without first waiting for an idle pane.
    * Absent means false.
    */
@@ -765,6 +805,18 @@ export interface CliBackend {
    * it (stranded), where a backend without one can only say "unverifiable".
    */
   readInputRow?(pane: string): InputBox | null;
+  /** M-5325: for a CLI without `readInputRow`: true when AgEnD can see text in the box. False or absent proves nothing. */
+  inputBoxHoldsText?(pane: string): boolean;
+  /**
+   * M-5325: which conversation the last buildCommand continued: this instance's "own" (an id kept for it alone), the
+   * latest one of its "folder" (another agent, or a person, may have made it), or none ("fresh").
+   */
+  launchedConversation?(): import("../working-recovery.js").LaunchConversation;
+  /** M-5063: the input-box row whose faint text (a prompt suggestion) the pane leaves out of plain captures. */
+  composerFaint?(): import("../ansi-faint.js").ComposerFaint;
+
+  /** Exclude UI labels that can repeat a message ID before counting submission echoes. */
+  submissionEvidencePane?(pane: string): string;
 
   /**
    * M-3098: the lead markers (`[agend-delivery-id:…]`, `[hid:…]`) this CLI shows as taken — echoed into its transcript
@@ -772,6 +824,27 @@ export interface CliBackend {
    * `…`), the envelope's trailing message_id never reaches the screen; the lead marker does. Only with a readable box.
    */
   readTakenMarkers?(pane: string): string[];
+
+  /** A readerless CLI can still prove an owned human write from its newest
+   * submitted bubble and empty busy composer. Never authorizes a retry. */
+  confirmsHumanSubmission?(pane: string, wire: string): boolean;
+  /**
+   * #5068: a busy hand-off (supportsQueuedInput) only into a positively empty box: whatever is typed there would go into
+   * the queue with the paste on the one Enter (muse). Checked when the hand-off is chosen and on the last capture
+   * before the write; a box with anything in it waits for idle, where the foreign-draft guard applies.
+   */
+  busyHandOffNeedsEmptyBox?(): boolean;
+  /**
+   * #5068: whether `shown` — the box's text or one queue entry, as the reader returns them — is exactly `pasted` as this
+   * CLI draws it (muse: the same text with its line breaks and wrapping as spaces; never a collapsed label, which is
+   * only a length). Attribution of a queue entry to this paste.
+   */
+  pasteShownAs?(pasted: string, shown: string): boolean;
+  /**
+   * #5068: whether this CLI shows `text` whole once pasted (muse collapses a long paste to a label that carries only
+   * its length). false: never handed into a busy queue, where nothing could attribute the entry to this paste.
+   */
+  busyHandOffShowsWhole?(text: string): boolean;
 
   /**
    * Marker the CLI paints when it has accepted input into its own pending
@@ -831,6 +904,12 @@ export interface CliBackend {
    * Escape (cancel, never a choice) and stops the process itself.
    */
   quitBlockedByDialog?(pane: string): boolean;
+
+  /**
+   * M-5443: quitBlockedByDialog proves the agent's own background jobs were running, and an agent that was idle then is
+   * told once after the restart that they ended. Opted in per CLI, each with its own run of the real one.
+   */
+  tellsEndedBackgroundWork?(): boolean;
 
   /**
    * #1717: true while the CLI has background work running that an
@@ -942,6 +1021,15 @@ export interface CliBackend {
    * cheap: a backend that has to ask a CLI answers from what `refreshSessionId` last found.
    */
   getSessionId(): string | null;
+  /** Exact conversation selected for this launch. Never infer from newest cwd or a stale checkpoint. */
+  workingSessionId?(): string | null;
+  /** Recovery only, for CLIs without readInputRow. Require a positively empty live composer. */
+  emptyRecoveryInput?(pane: string, sessionId: string | null): boolean;
+  /**
+   * M-5441: on this CLI an empty input box, with the continuation's own id on screen, proves that it was sent. Opt in only
+   * after a round with the real CLI: a sent message shows its id, and an unsent one can be nowhere but in the box.
+   */
+  emptyRecoveryInputProvesSent?(): boolean;
   /** #3810: exact UUID passed to this launch, never inferred from newest cwd files. */
   getDeliverySessionId?(): string | null;
   /**
@@ -1035,7 +1123,7 @@ export interface CliBackend {
    */
   checkOnlyAgendConnectors?(config: CliBackendConfig, cwd: string): Promise<import("../agend-connectors-only.js").ConnectorsOnlyStatus>;
   /** Read-only admission, before any launch preparation or configuration writes. Throws to refuse. */
-  assertLaunchSupported?(config: CliBackendConfig): void;
+  assertLaunchSupported?(config: CliBackendConfig): void | Promise<void>;
 
   /**
    * Optional (#906): after a launch that resumed a conversation, the agent it must run as and how to tell from the
@@ -1252,6 +1340,8 @@ export function noteResolvedBinary(name: string, path: string | null): void {
 }
 
 export function resolveBinary(name: string, fallbackDirs?: readonly string[]): string {
+  const selected = name === "codex" ? codexHostSelection() : null;
+  if (selected) return selected.binary;
   const hint = fallbackDirs ? undefined : resolvedHints.get(name);
   if (hint) return hint;
   return measureSyncWork("backend.resolveBinary", () => resolveBinarySync(name, fallbackDirs));

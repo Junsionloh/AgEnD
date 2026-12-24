@@ -1,7 +1,8 @@
 /** #3226 D at the room level (createHubHttp + member receiver): a link that loses attachments-v1, and room scoping. */
 import { afterEach, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { s3bRig } from "./helpers/hub-s3b-rig.js";
+import { messageContentDigest } from "../src/hub/identity.js";
 import type { HubExposure, PersonKey } from "../src/hub/types.js";
 
 type Rig = Awaited<ReturnType<typeof s3bRig>>;
@@ -68,6 +69,25 @@ it("a link that loses attachments-v1: a new question with files is refused, and 
   await vi.waitFor(() => expect(rig!.db.prepare("SELECT stage, reason_code FROM hub_messages").get()).toEqual({ stage: "failed", reason_code: "incompatible" }));
   expect(rig.sent.filter(s => s.frame.type === "question")).toHaveLength(0);
   expect(rig.audits.some(x => x.action === "question.failed" && x.reasonCode === "incompatible")).toBe(true);
+});
+
+it("M-5438: a one-to-one download of a file stored under a name that reverses its text gives the clean name", async () => {
+  rig = await s3bRig({ attachments: true }); const w = await world(rig), f = (await w.upload(w.rooms[0]!, "notes.txt", "hello")).json.file;
+  rig.db.prepare("UPDATE hub_attachments SET name=? WHERE id=?").run("notes\u202Eexe.txt", f.id);
+  const got = await rig.call(w.a, "GET", f.url); expect(got.status).toBe(200); expect(got.text).toBe("hello");
+  expect(got.headers.get("content-disposition")).toBe("attachment; filename*=UTF-8''notesexe.txt");
+});
+
+it("M-5438: a one-to-one question sends such a stored name clean, under a checksum of the clean name; the same request again is the same question", async () => {
+  rig = await s3bRig({ attachments: true }); const w = await world(rig), room = w.rooms[0]!, f = (await w.upload(room, "notes.txt", "hello")).json.file;
+  rig.db.prepare("UPDATE hub_attachments SET name=? WHERE id=?").run("notes\u202Eexe.txt", f.id);
+  const body = { idempotencyKey: randomUUID(), text: "look", files: [f.id] }, path = `/hub/v1/rooms/${room}/messages`;
+  const asked = await rig.call(w.a, "POST", path, body); expect(asked.status).toBe(200);
+  await vi.waitFor(() => expect(rig!.sent.some(s => s.frame.type === "question")).toBe(true));
+  const { text, identity, attachments } = rig.sent.find(s => s.frame.type === "question")!.frame.payload as any;
+  expect(attachments.map((a: any) => a.name)).toEqual(["notesexe.txt"]);
+  expect(identity.contentDigest).toBe(messageContentDigest("question", text, { attachments }));   // what the Fleet checks
+  expect((await rig.call(w.a, "POST", path, body)).json.id).toBe(asked.json.id);
 });
 
 it("a file belongs to its room: another room of the same asker cannot serve or attach it", async () => {
@@ -163,4 +183,72 @@ it("P2: an upload is refused before its body is read — unknown room, no featur
   w.link.alive = false; const older = rig.link(w.fleetId, w.owner, 2);
   await rig.http.receive(rig.frame("exposure.snapshot", { revision: 1, exposures: w.es }, older) as never, older);
   expect(await heldUpload(rig, w.a, w.rooms[0]!)).toBe(400);
+});
+
+it("refuses a download when the grant is revoked while opening the segments", async () => {
+  const r = rig = await s3bRig({ attachments: true }), w = await world(r);
+  const f = await w.upload(w.rooms[0]!, "private.txt", "restricted bytes");
+  const store = r.httpDeps.attachments!, download = store.download.bind(store);
+  let revoked = false;
+  vi.spyOn(store, "download").mockImplementationOnce(async (...args) => {
+    const bytes = await download(...args);
+    revoked = (await r.fixtureRevokeGrant(w.o, w.grants[0], 1)).status === 200;
+    return bytes;
+  });
+  const reply = await r.call(w.a, "GET", f.json.file.url);
+  expect(revoked).toBe(true);
+  expect([403, 404, 410]).toContain(reply.status);
+});
+
+it.each(["held", "renamed"])("rechecks the direct room and file after decryption (%s)", async change => {
+  const r = rig = await s3bRig({ attachments: true, realAudit: true }), w = await world(r);
+  const room = w.rooms[0]!, f = (await w.upload(room, "a.txt", "secret")).json.file;
+  const store = r.httpDeps.attachments!, download = store.download.bind(store);
+  vi.spyOn(store, "download").mockImplementationOnce(async (...args) => {
+    const bytes = await download(...args);
+    // Holding the room leaves the grant intact. A rename leaves access and digest intact.
+    if (change === "held") r.db.prepare("UPDATE hub_rooms SET state='held' WHERE id=?").run(room);
+    else r.db.prepare("UPDATE hub_attachments SET name='other.txt' WHERE id=?").run(f.id);
+    return bytes;
+  });
+  const reply = await r.call(w.a, "GET", f.url);
+  expect(reply.status).toBe(change === "held" ? 403 : 410);
+  expect(r.db.prepare("SELECT 1 FROM hub_audit WHERE action='file.read' AND result='allowed'").get()).toBeUndefined();
+});
+
+it.each(["paused", "held", "incompatible"] as const)("rejects a prepared direct upload before publication (%s)", async change => {
+  const r = rig = await s3bRig({ attachments: true, realAudit: true }), w = await world(r);
+  const store = r.httpDeps.attachments!, upload = store.upload.bind(store);
+  let prepared = false;
+  vi.spyOn(store, "upload").mockImplementationOnce((name, bytes, check, commit) =>
+    upload(name, bytes, check, save => {
+      prepared = true;
+      if (change === "paused") r.db.prepare("UPDATE hub_exposures SET sharing_paused=1, sharing_epoch=sharing_epoch+1 WHERE id=?").run(w.es[0]!.id);
+      else if (change === "held") r.db.prepare("UPDATE hub_rooms SET state='held' WHERE id=?").run(w.rooms[0]!);
+      else { w.link.alive = false; r.link(w.fleetId, w.owner, 2); }
+      return commit(save);
+    }));
+  const reply = await w.upload(w.rooms[0]!, "hidden.txt", "do not publish");
+  expect(prepared).toBe(true);
+  // The permit detects a changed sharing epoch first. Holding the room leaves that permit unchanged.
+  const expected = { paused: [409, "stale"], held: [403, "revoked"], incompatible: [400, "incompatible"] };
+  expect([reply.status, reply.json.code]).toEqual(expected[change]);
+  expect(r.db.prepare("SELECT 1 FROM hub_attachments").get()).toBeUndefined();
+  expect(r.db.prepare("SELECT 1 FROM hub_attachment_blobs").get()).toBeUndefined();
+  expect(r.db.prepare("SELECT 1 FROM hub_attachment_segments").get()).toBeUndefined();
+  expect(r.db.prepare("SELECT 1 FROM hub_audit WHERE action='file.upload' AND result='allowed'").get()).toBeUndefined();
+});
+
+it("rejects a completed answer from a member link lost after admission", async () => {
+  const r = rig = await s3bRig({ attachments: true }), w = await world(r);
+  const store = r.httpDeps.attachments!, receive = store.receive.bind(store);
+  const bytes = Buffer.from("answer"), id = randomUUID();
+  const frame = r.frame("attachment.put", { id, offset: 0, total: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex"), data: bytes.toString("base64") }, w.link);
+  vi.spyOn(store, "receive").mockImplementationOnce((fleet, chunk, read, write, check) =>
+    receive(fleet, chunk, read, work => { w.link.alive = false; return write(work); }, check));
+  await expect(r.http.receive(frame as never, w.link)).rejects.toMatchObject({ code: "stale" });
+  expect(w.link.alive).toBe(false);
+  expect(store.row(r.db, id)).toBeUndefined();
+  expect(r.db.prepare("SELECT 1 FROM hub_attachment_blobs").get()).toBeUndefined();
 });

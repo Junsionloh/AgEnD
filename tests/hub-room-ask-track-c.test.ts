@@ -9,6 +9,8 @@ import { createHubRoomsFixture } from "./support/hub-rooms-fixture.js";
 import { agentPresence, createRoomStatePublisher, formatRoomAskPrompt, HubRoomAskAdapter, migrateRoomAsks, type RoomAsk, type RoomAskOptions, type RoomAskLink, type RoomAnswer, type AgentStateInput, type RoomStateLink } from "../src/hub/member/room-ask.js";
 import type { HubRepresentativeDelivery } from "../src/hub/representative.js";
 import {HUB_ROOM_MENTION_FEEDBACK_CAPABILITY} from "../src/hub/room-mention-feedback-model.js";
+import { hubPolicySavedText } from "../src/fleet-manager.js";
+import { setLocale } from "../src/locale.js";
 
 function example(): RoomAsk {
   const fixture = createHubRoomsFixture(), room = fixture.rooms.find(r => r.id === "room-weekly")!;
@@ -19,6 +21,14 @@ function example(): RoomAsk {
 }
 
 describe("Track C room question presentation", () => {
+  it("renders singular and Traditional Chinese file count notes alongside the room data", () => {
+    const ask = example();
+    ask.context = [{ author: "Alex", text: "", at: 1, fileCount: 1 }, { author: "Bea", text: "", at: 2, fileCount: 2 }];
+    expect(formatRoomAskPrompt(ask, "hub-room-owned")).toContain(
+      "[1 file, not given to you. Ask the sender to attach them to a message that @mentions you.]");
+    expect(formatRoomAskPrompt(ask, "hub-room-owned", "zh-TW")).toContain(
+      "[2 個檔案，沒有交給你。請對方把檔案附在 @ 你的那則訊息。]");
+  });
   it.each(["en", "zh-TW"] as const)("names the fixture's room and asker, ordered context and exact answer correlation (%s)", locale => {
     const ask = example(), cid = `hub-room-${randomUUID()}`, text = formatRoomAskPrompt(ask, cid, locale);
     expect(text).toContain(ask.roomName); expect(text).toContain(ask.asker.name);
@@ -146,6 +156,56 @@ describe("Track C durable room adapter (injectable Track R seam)", () => {
     await resumed.settled();
     expect(f.inputs).toHaveLength(action === "save" ? 1 : 0);
     resumed.close();
+  });
+  it("M-4353: a policy save releases a held ask at once, only on the link it came by and only once the policy exists", async () => {
+    const f = member();
+    let clock = 10_000, missing = true; const ended: string[] = [];
+    f.options.now = () => clock;
+    f.options.sharingPolicyMissing = () => missing;
+    f.options.endPolicyWait = id => { ended.push(id); };
+    f.adapter.accept(f.ask, f.link);
+    await f.adapter.settled();
+    expect(f.adapter.releasePolicyWaits()).toEqual([]); // still no policy: nothing goes
+    expect(f.inputs).toHaveLength(0);
+    missing = false;
+    expect(f.adapter.releasePolicyWaits()).toEqual([{ messageId: f.ask.messageId, exposureId: f.ask.exposureId }]);
+    await f.adapter.settled();
+    expect(f.inputs).toHaveLength(1);
+    expect(ended).toContain(f.ask.messageId);
+    expect(f.adapter.releasePolicyWaits()).toEqual([]); // once
+    f.adapter.accept(f.ask, f.link); await f.adapter.settled(); // the Hub's later resend does not run it again
+    expect(f.inputs).toHaveLength(1);
+    f.adapter.close();
+    // A held ask from an earlier link waits for the Hub's resend on the new one; an expired wait is never released.
+    for (const kind of ["relinked", "expired"] as const) {
+      const g = member(); let gm = true, gc = 10_000;
+      g.options.now = () => gc; g.options.sharingPolicyMissing = () => gm;
+      g.adapter.accept(g.ask, g.link); await g.adapter.settled();
+      gm = false;
+      if (kind === "relinked") g.adapter.connected({ ...g.link, current: () => true });
+      else gc += 86_400_000;
+      expect(g.adapter.releasePolicyWaits()).toEqual([]);
+      await g.adapter.settled();
+      expect(g.inputs).toHaveLength(0);
+      g.adapter.close();
+    }
+  });
+  it("M-4353 (Prism P2): a save between a reconnect and the Hub's replay releases nothing; the card says only what waited", async () => {
+    const g = member(); let missing = true; const ended: string[] = [];
+    g.options.sharingPolicyMissing = () => missing; g.options.endPolicyWait = id => { ended.push(id); };
+    g.adapter.accept(g.ask, g.link); await g.adapter.settled();
+    const relinked = { ...g.link, current: () => true };
+    g.adapter.connected(relinked);                       // the reconnect: the held ask's admission was on the old link
+    missing = false;                                     // the owner saves now, before the Hub replays
+    expect(g.adapter.releasePolicyWaits()).toEqual([]);
+    await g.adapter.settled();
+    expect(g.inputs).toHaveLength(0);                    // nothing reached the agent...
+    expect(ended).not.toContain(g.ask.messageId);        // ...and its wait row stays: the card counts it as waiting
+    setLocale("en");
+    expect(hubPolicySavedText(1)).toBe("Sharing policy saved. 1 question was waiting for it.");   // no claim it was passed on
+    g.adapter.accept(g.ask, relinked); await g.adapter.settled();   // the Hub's replay on the new link delivers it
+    expect(g.inputs).toHaveLength(1);
+    g.adapter.close();
   });
   it("binds refusal feedback to the exact retained answer without reopening its frozen body",async()=>{
     const f=member(),feedback=vi.fn(()=>true);f.options.feedback=feedback;(f.link.features as Set<string>).add(HUB_ROOM_MENTION_FEEDBACK_CAPABILITY);
@@ -424,4 +484,45 @@ it("S-230 room final input survives dispatch cleanup but not a link or question 
  const f=member();f.adapter.accept(f.ask,f.link);await f.adapter.settled();const input=f.inputs[0]!;
  expect(input.stillCurrent()).toBe(false);expect(input.inputCurrent?.()).toBe(true);await f.report();expect(input.inputCurrent?.()).toBe(false);f.adapter.close();f.db.close();expect(input.inputCurrent?.()).toBe(false);expect(input.stillCurrent()).toBe(false);
  const g=member();g.adapter.accept(g.ask,g.link);await g.adapter.settled();const pending=g.inputs[0]!;expect(pending.inputCurrent?.()).toBe(true);g.adapter.connected({...g.link});expect(pending.inputCurrent?.()).toBe(false);g.adapter.connected(g.link);expect(pending.inputCurrent?.()).toBe(true);g.retire();expect(pending.inputCurrent?.()).toBe(false);g.adapter.close();
+});
+
+describe("M-4399 PR3: a withdrawn room question still waiting on this Fleet", () => {
+  const state = (f: ReturnType<typeof member>, id: string) => (f.db.prepare("SELECT state FROM hub_room_asks WHERE message_id=?").get(id) as { state: string } | undefined)?.state;
+  it("only that ask ends held (no answer, no reminder), its policy wait closed; it is never delivered; another ask is unchanged", async () => {
+    const f = member(), ends: string[] = [];
+    let missing = true;
+    f.options.sharingPolicyMissing = () => missing;
+    f.options.endPolicyWait = id => ends.push(id);
+    const other = { ...example(), exposureId: f.ask.exposureId };
+    f.adapter.accept(f.ask, f.link); f.adapter.accept(other, f.link);
+    await f.adapter.settled();
+    expect([state(f, f.ask.messageId), state(f, other.messageId)]).toEqual(["queued", "queued"]);
+    expect(f.adapter.withdrawQueued(f.ask.messageId, "another-room")).toBe(false);   // the room is checked
+    expect(f.adapter.withdrawQueued(f.ask.messageId, f.ask.roomId)).toBe(true);
+    expect(state(f, f.ask.messageId)).toBe("held");
+    expect(ends).toEqual([f.ask.messageId]);
+    expect(f.adapter.withdrawnTurn(f.ask.messageId, f.ask.roomId)).toBeNull();
+    expect(f.adapter.withdrawQueued(f.ask.messageId, f.ask.roomId)).toBe(false);     // once
+    missing = false;
+    f.adapter.accept(f.ask, f.link); f.adapter.accept(other, f.link);                // a replay re-admits only the other one
+    await f.adapter.settled();
+    expect(f.inputs).toHaveLength(1);                                                // only the other ask reached the agent
+    expect([state(f, f.ask.messageId), state(f, other.messageId)]).toEqual(["held", "delivered"]);
+    f.adapter.close();
+  });
+  it("handed over but dropped from the agent's queue: that row ends held; a wrong room or id changes nothing", async () => {
+    const f = member();
+    f.adapter.accept(f.ask, f.link);
+    await f.adapter.settled();
+    expect(state(f, f.ask.messageId)).toBe("delivered");
+    const cid = f.inputs[0]!.correlationId;
+    expect(f.adapter.withdrawQueued(f.ask.messageId, f.ask.roomId)).toBe(false);     // past the queue: not this path
+    f.adapter.withdrawDropped(f.ask.messageId, "another-room", cid);
+    f.adapter.withdrawDropped(f.ask.messageId, f.ask.roomId, "hub-room-other");
+    expect(state(f, f.ask.messageId)).toBe("delivered");
+    f.adapter.withdrawDropped(f.ask.messageId, f.ask.roomId, cid);
+    expect(state(f, f.ask.messageId)).toBe("held");
+    expect(f.adapter.replyWarning("existing-agent")).toBeUndefined();               // nothing owed for it
+    f.adapter.close();
+  });
 });

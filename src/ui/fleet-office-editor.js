@@ -30,7 +30,9 @@ register("orge", {
     failed: "The offices were not saved ({0}).", layoutKept: "Its seats and paths are kept.",
     stayInArea: "Idle people stay in their own area", stayInAreaNote: "They stroll only within the area they sit in and never go to sit in another area.",
     styleUnknown: "{0} (not available here: drawn as Desks)",
-    packs: "Skin packs", packsLead: "Styles drawn from an artist's pictures. Pick a pack's manifest.json and all its PNG or WebP files together (or its folder).",
+    packs: "Skin packs", packsLead: "Choose the pack’s manifest.json and PNG or WebP files, or select its folder. You can include one WOFF2 font up to 2 MiB for Test Room.",
+    fontName: "Rename the font, for example Title-Regular.woff2. Names and folders can use letters, digits, hyphens and underscores, and must start with a letter or digit. Use up to 3 folders and 200 characters in total.",
+    fontLimit: "Choose one WOFF2 font up to 2 MiB.",
     packsNone: "No skin packs yet.", upload: "Upload a skin pack", uploadFolder: "Upload a folder", uploading: "Uploading…", uploaded: "Skin pack “{0}” uploaded.",
     uploadFailed: "The skin pack was not uploaded: {0}", noManifest: "no manifest.json among the files", badManifest: "manifest.json is not JSON",
     removePack: "Delete {0}", removedPack: "Skin pack “{0}” deleted.", removeFailed: "The skin pack was not deleted ({0}).",
@@ -41,12 +43,12 @@ register("orge", {
     act_upload: "upload", act_delete: "delete", act_restore: "restore", act_style: "office style",
   },
   "zh-TW": {
-    edit: "編輯辦公室", title: "辦公室", lead: "這個 fleet 的每個人在辦公室檢視中都會看到這些辦公室。沒有選任何成員的辦公室會顯示全部。",
+    edit: "編輯辦公室", title: "辦公室", lead: "這個 Fleet 的每個人在辦公室檢視中都會看到這些辦公室。沒有選任何成員的辦公室會顯示全部。",
     add: "新增辦公室", newName: "新辦公室", name: "名稱", styleLabel: "風格", members: "成員", membersN: "已選 {0} 個", everyone: "全部",
     picked: "指定", nobody: "沒有人（只有 NPC）", pickSome: "還沒選任何人：選人之前會顯示全部。",
-    nobodyNote: "這裡不坐任何 agent，只有風格裡的 NPC。",
+    nobodyNote: "這裡不坐任何 Agent，只有風格裡的 NPC。",
     teams: "Team", instances: "Agent", remove: "刪除", save: "儲存", cancel: "取消", saved: "辦公室已儲存。",
-    none: "還沒有辦公室：辦公室檢視會顯示整個 fleet。", nameNeeded: "每個辦公室都需要名稱。", tooMany: "最多 {0} 個辦公室。",
+    none: "還沒有辦公室：辦公室檢視會顯示整個 Fleet。", nameNeeded: "每個辦公室都需要名稱。", tooMany: "最多 {0} 個辦公室。",
     changed: "有人在這期間修改了辦公室，你的編輯沒有儲存。你可以保留你的編輯（儲存時會取代對方的修改），或載入對方的版本。",
     changedUnread: "有人在這期間修改了辦公室，你的編輯沒有儲存，也無法讀取目前的清單。請再試一次。",
     keepMine: "保留我的編輯", loadTheirs: "載入對方的版本", keptMine: "已保留你的編輯。儲存時會取代對方在這期間的修改。",
@@ -54,12 +56,14 @@ register("orge", {
     failed: "辦公室沒有儲存（{0}）。", layoutKept: "它的座位與路徑會保留。",
     stayInArea: "待命只在自己的區域走動", stayInAreaNote: "待命的人只在自己座位所在的區域裡走動，不會到其他區域去坐。",
     styleUnknown: "{0}（這裡沒有：以辦公桌顯示）",
-    packs: "外觀包", packsLead: "用畫師的圖片畫出的風格。請把外觀包的 manifest.json 和所有 PNG 或 WebP 檔一起選取（或選整個資料夾）。",
+    packs: "外觀包", packsLead: "選取外觀包的 manifest.json 和 PNG 或 WebP 圖片，或選取整個資料夾。可以附上一個不超過 2 MiB 的 WOFF2 字型供測試間使用。",
+    fontName: "請將字型改名，例如 Title-Regular.woff2。檔名和資料夾名稱請用英文字母、數字、連字號或底線，開頭須為英文字母或數字。最多 3 層資料夾，完整路徑最多 200 個字元。",
+    fontLimit: "請選擇一個不超過 2 MiB 的 WOFF2 字型。",
     packsNone: "還沒有外觀包。", upload: "上傳外觀包", uploadFolder: "上傳資料夾", uploading: "上傳中…", uploaded: "已上傳外觀包「{0}」。",
     uploadFailed: "外觀包沒有上傳：{0}", noManifest: "檔案中沒有 manifest.json", badManifest: "manifest.json 不是 JSON",
     removePack: "刪除 {0}", removedPack: "已刪除外觀包「{0}」。", removeFailed: "外觀包沒有刪除（{0}）。",
-    agentsTitle: "會改外觀包的 agent", agentsLead: "開啟「辦公室外觀包」的 agent（設定 → agent）可以檢查、上傳、取代、刪除與還原外觀包。每次變更都會記錄，並在 General 通知你。",
-    agentsNone: "沒有 agent 能改外觀包。", agentsAllowed: "可以改外觀包：{0}", approval: "它們的變更",
+    agentsTitle: "會改外觀包的 Agent", agentsLead: "開啟「辦公室外觀包」的 Agent（設定 → Agent）可以檢查、上傳、取代、刪除與還原外觀包。每次變更都會記錄，並在 General 通知你。",
+    agentsNone: "沒有 Agent 能改外觀包。", agentsAllowed: "可以改外觀包：{0}", approval: "它們的變更",
     approvalApply: "直接套用", approvalApprove: "要我核准", pendingNone: "沒有等你核准的變更。",
     approve: "核准", reject: "拒絕", decided: "完成：{0}", decideFailed: "沒有完成：{0}", recent: "最近的變更", refresh: "重新整理",
     act_upload: "上傳", act_delete: "刪除", act_restore: "還原", act_style: "辦公室風格",
@@ -89,12 +93,22 @@ export async function packUpload(files) {
   if (!man) return { error: te("noManifest") };
   let manifest;
   try { manifest = JSON.parse(await man.file.text()); } catch { return { error: te("badManifest") }; }
+  const fonts = named.filter(x => /\.woff2$/i.test(x.name));
+  const font = fonts[0];
+  if (font) {
+    // Shared and Hub offices load this editor module but never upload packs.
+    // Keep Test Room out of their static drawing dependencies.
+    const rules = await import("./test-room-features.js").catch(() => null);
+    if (!rules?.sceneFontName) return { error: t("app.loadFailed") };
+    if (fonts.length > 1 || font.file.size > rules.SCENE_FONT_BYTES) return { error: te("fontLimit") };
+    if (!rules.sceneFontName(font.name)) return { error: te("fontName") };
+  }
   const out = {};
   for (const x of named) {
-    if (x === man || !/\.(png|webp)$/i.test(x.name)) continue;
+    if (x === man || (x !== font && !/\.(png|webp)$/i.test(x.name))) continue;
     out[x.name] = base64Of(new Uint8Array(await x.file.arrayBuffer()));
   }
-  return { body: { manifest, files: out } };
+  return { body: { manifest, ...(font ? { fontFile: font.name } : {}), files: out } };
 }
 
 function Packs({ packs, store }) {
@@ -126,7 +140,7 @@ function Packs({ packs, store }) {
       <span>${pk.name}</span>${pk.name !== pk.id ? html` <span class="muted mono">${pk.id}</span>` : null}
       <button type="button" class="btn btn-sm btn-danger oe-pack-remove" onClick=${() => remove(pk)} aria-label=${te("removePack", pk.name)}>${te("remove")}</button></li>`)}</ul>`
       : html`<p class="note" id="oePacksNone">${te("packsNone")}</p>`}
-    <label class="btn btn-sm oe-upload">${te("upload")}<input type="file" class="sr-only oe-upload-files" multiple accept=".json,.png,.webp,application/json,image/png,image/webp" onChange=${send} /></label>
+    <label class="btn btn-sm oe-upload">${te("upload")}<input type="file" class="sr-only oe-upload-files" multiple accept=".json,.png,.webp,.woff2,font/woff2,application/json,image/png,image/webp" onChange=${send} /></label>
     <label class="btn btn-sm oe-upload">${te("uploadFolder")}<input type="file" class="sr-only oe-upload-dir" webkitdirectory="" multiple onChange=${send} /></label>
     ${msg ? html`<p class="note oe-pack-msg" role="status">${msg}</p>` : null}
   </fieldset>`;

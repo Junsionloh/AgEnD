@@ -14,7 +14,8 @@ import { setNoticeMode } from "./notice-delivery.js";
 import { DEFAULT_REPLY_TRIGGERS } from "./reply-triggers.js";
 import { PUBLIC_TUNNEL_SECRET_ID, PUBLIC_TUNNEL_TOKEN_HINT } from "./public-tunnel-config.js";
 import { withSpawnHoldReply } from "./spawn-hold-reply.js";
-import { normalizeSettingsInstancePatch, removesInstanceOverride } from "./settings-instance-patch.js";
+import { clearReportingParent } from "./reporting-lines.js";
+import { FLEET_WRITTEN_INSTANCE_KEYS, normalizeSettingsDefaultsPatch, normalizeSettingsInstancePatch, removesInstanceOverride } from "./settings-instance-patch.js";
 import { credentialHomeSpec, credentialProfileHome, instanceCredentialProfile, isSharedCredentialProfile, signedOutCredentialProfile } from "./backend/credential-profile.js";
 import { isSettingsReplay, settingsRequestExecution, settingsRequestLocalAdmin, settingsRequestLocalAdminCurrent, settingsRequestJoinAuthority, settingsWrite } from "./settings-request-capability.js";
 import { noteSettingsWrite, settingsUndo, undoSettingsPaths, type SettingsExecution } from "./settings-transaction.js";
@@ -26,7 +27,9 @@ import { applyAppearanceChanges, applyGuestsPatch, applyVerifiedAuthorityPatch, 
 import { mbText, servedCeilingBytes, uploadLimits } from "./web-upload.js";
 import { APPEARANCE_BOUNDS, APPEARANCE_DEFAULTS, effectiveAppearanceLimits } from "./web-appearance-limits.js";
 import { permitWebContinuation } from "./web-continuation.js";
-import { isConnectorMutation } from "./connector-settings.js";
+import { connectorRouteLabel, isConnectorMutation } from "./connector-settings.js";
+import { WEB_NAME_FALLBACK } from "./web-profile.js";
+import { MuseDoorTokens } from "./muse-door-tokens.js";
 import { parseRuntimesSettingsBody, runtimeSettingsView } from "./runtime-switches.js";
 import { hubPilotTrustSettings } from "./hub-pilot-trust-settings.js";
 import { RUNNING_AGEND_VERSION } from "./web-update.js";
@@ -60,9 +63,9 @@ import { redactInlineSecrets, restoreRedactedSecrets } from "./settings-redactio
  * Writes are validated first (config-validator): any error → 400 and nothing is
  * written; warnings are non-blocking and returned alongside the result.
  */
-import { serveAppShell, type AppShellContext } from "./web-api.js";
+import { serveAppShell, uncommittedBody, type AppShellContext } from "./web-api.js";
 import { handleRequestContextControlApi, type RequestContextControlHost } from "./request-context-control-api.js";
-import { authorizeExplicitInstanceRemoval, type ExplicitInstanceRemoval } from "./instance-removal.js";
+import { AgentProcessRunningError, authorizeDashboardRemoval, UncommittedWorktreeError, WorktreeInUseError, type ExplicitInstanceRemoval } from "./instance-removal.js";
 import { isSettingsPage } from "./web-shell-routes.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFileSync, writeFileSync, existsSync, renameSync, unlinkSync, statSync } from "node:fs";
@@ -109,13 +112,24 @@ import {
 /**
  * #2103 review: who may change guest sign-in outside the settings transaction — an admin's session (by its handle) or
  * the header token, as the request is judged NOW; null otherwise. A caller asked again after an await must come back
- * the same: its session revoked, expired or rotated away (or the token rotated) is no one.
+ * the same: its session revoked, expired or rotated away (or the token rotated), or a chat-account owner removed from
+ * its adapter's admin list, is no one.
  */
-function guestSettingsCaller(req: IncomingMessage, url: URL, ctx: { webToken?: string | null; webSessions?: import("./web-session.js").WebSessionStore | null }): string | null {
+function guestSettingsCaller(
+  req: IncomingMessage,
+  url: URL,
+  ctx: {
+    webToken?: string | null;
+    webSessions?: import("./web-session.js").WebSessionStore | null;
+    isFleetAdmin?: (userId: string, adapterId?: string) => boolean;
+  },
+): string | null {
   const v = evaluateWebRequest(req as never, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
   if (v.kind !== "allow") return null;
   if (v.via === "header-token") return "header-token";
-  return v.session.tier === "admin" ? `session:${v.session.handle}` : null;
+  if (v.session.tier !== "admin") return null;
+  if (v.session.owner && (!ctx.isFleetAdmin || !ctx.isFleetAdmin(v.session.owner.userId, v.session.owner.adapterId))) return null;
+  return `session:${v.session.handle}`;
 }
 /**
  * M-3278 (decision 7933bf90): a request over the public link by anyone but an admin (a read-only session; a guest never
@@ -214,7 +228,15 @@ function handleHostClock(req: IncomingMessage, res: ServerResponse, url: URL, ct
   }).catch(() => { if (!res.headersSent) json(res, 400, { ok: false, error: "unsaved" }); });
 }
 
-function linkNonAdmin(req: IncomingMessage, url: URL, ctx: { webToken?: string | null; webSessions?: import("./web-session.js").WebSessionStore | null }): boolean {
+function linkNonAdmin(
+  req: IncomingMessage,
+  url: URL,
+  ctx: {
+    webToken?: string | null;
+    webSessions?: import("./web-session.js").WebSessionStore | null;
+    isFleetAdmin?: (userId: string, adapterId?: string) => boolean;
+  },
+): boolean {
   return !!gatewayRequestContext(req) && !guestSettingsCaller(req, url, ctx);
 }
 
@@ -228,6 +250,7 @@ export interface ChatArchiveFilesControl {
 const GIB = 1024 ** 3;
 
 export interface SettingsApiContext extends AppShellContext {
+  assistantTokenRevoked?(id: string): void;
   requestContextControl?: RequestContextControlHost;
   chatArchiveFiles?(): ChatArchiveFilesControl | null;
   hubFleetUpdates?(): import("./hub/member/updates.js").HubMemberUpdates | null;
@@ -241,6 +264,7 @@ export interface SettingsApiContext extends AppShellContext {
   hubWebAliases?():Promise<import("./hub/settings-web-aliases-http.js").HubWebAliasesControl>;
   hubMemberAddress?():Promise<import("./hub/settings-member-address-control.js").HubMemberAddressControl>;
   hubSetupSession?(req:IncomingMessage):import("./hub/init/types.js").HubInitHostOwner|null;
+  hubLinkHostSession?(req: IncomingMessage): import("./hub/init/types.js").HubInitHostOwner | null;
   hubSetup?():Promise<import("./hub/init/web.js").HubWebInitializer>;
   hubDirectoryNotices?(): Promise<import("./hub/settings-directory-host-notices.js").HubDirectoryHostNotices>;
   hubDirectorySettings?(): Promise<import("./hub/settings-directory-control.js").HubDirectorySettingsControl>;
@@ -281,6 +305,11 @@ export interface SettingsApiContext extends AppShellContext {
   noteGuestGrantChange?(change: { by: string | null; via: "direct" | "confirmed"; account: string; added: string[]; removed: string[]; endedSessions: number; level?: "chat" | "trusted" }): void;
   /** #2348: the people AgEnD has seen in chat (the Guests picker), never a fleet admin or a bot. */
   guestPeople?(): unknown;
+  /** #5582: look up a Discord member strictly within a configured guild so an admin can add them before they ever write. */
+  lookupDiscordGuest?(input: { adapterId: string; query: string }, by: string, current?: () => boolean): Promise<{ status: number; body: Record<string, unknown> }>;
+  /** #5582: create or cancel a one-time Telegram guest start-link invite (only sha256(token) persisted). */
+  createGuestTelegramInvite?(input: { adapterId: string; label?: string }, by: string, current?: () => boolean): { status: number; body: Record<string, unknown> };
+  cancelGuestTelegramInvite?(id: string, by: string, current?: () => boolean): { status: number; body: Record<string, unknown> };
   /** #2348: why an account may not be granted (not seen in chat, a fleet admin, an unknown connection), or null. */
   guestGrantRefusal?(adapterId: string, userId: string): string | null;
   /** #2348: an admin's "Send sign-in code": DM only; the outcome as the Settings card shows it. */
@@ -292,16 +321,21 @@ export interface SettingsApiContext extends AppShellContext {
   webAuthorityRevoker?(req: IncomingMessage): { handle: string; current(): boolean; revoke(): { epoch: number; durable: boolean; kept: boolean } } | null;
   readonly webToken?: string | null;
   readonly webSessions?: import("./web-session.js").WebSessionStore | null;
+  /** S-400: live admin check (FleetManager.isFleetAdmin → adminGate === "ok") for chat-account admin sessions. */
+  isFleetAdmin?(userId: string, adapterId?: string): boolean;
   fleetConfig: FleetConfig | null;
   configPath: string | null;
   dataDir: string;
   logger: Logger;
   getRawFleetConfig(): RawFleetConfig;
   saveFleetConfig(explicitPatches?: RawConfigPatch[]): void;
+  compatibilityReenabled?(): void;
   hostMonitoringAvailable?(): boolean;
   hostMonitoringPlatform?():import('./host-monitoring.js').MonitoringPlatform;
   hostAlertSettings?():import('./host-monitoring-alert-settings.js').HostAlertSettings;
   saveHostAlertSettings?(input:unknown):import('./host-monitoring-alert-settings.js').HostAlertSettings;
+  hostMonitoringSuggested?(): boolean;
+  dismissHostMonitoringSuggestion?(): void;
   hostMonitoringSettings?(): import('./host-monitoring-config.js').HostMonitoringConfig;
   saveHostMonitoringSettings?(patch: Partial<import('./host-monitoring-config.js').HostMonitoringConfig>): import('./host-monitoring-config.js').HostMonitoringConfig;
   /** Refresh managed guidance and web clients after a committed experimental setting change. */
@@ -373,7 +407,7 @@ export interface SettingsApiContext extends AppShellContext {
   /** Generic provider API-key verifier registry (#861). */
   /** S-340: Settings → AgEnD connectors (connector-settings.ts); absent before the Fleet is loaded. */
   connectors?(): import("./connector-settings.js").ConnectorSettings | null;
-  /** M-4291: a public-link request may use AgEnD connectors (the fixed link, a verified admin); asked at each check. */
+  /** M-4291: a public-link request may use AgEnD connectors (the fixed link, an admin with the settings role); asked at each check. */
   connectorsOverLink?(req: IncomingMessage): boolean;
   providerSecretsEnabled?(): boolean;
   listProviderSecrets?(): ProviderSecretStatus[];
@@ -799,6 +833,55 @@ export function handleSettingsRequest(
     return true;
   }
 
+  // ── M-4320 (#5053): the Muse door's owner tokens ──
+  // Local dashboard only (the one-time secret never crosses a tunnel), an admin
+  // cookie session (not a web-verified one), re-checked after the body. Binding and revocation live in
+  // muse-door-tokens.ts (verifier-only file); the secret is shown once, at create.
+  if (path === "/api/settings/muse-door" || path === "/api/settings/muse-door/revoke") {
+    if (gatewayRequestContext(req)) { json(res, 403, { error: "muse_door_local_only" }, true); return true; }
+    const caller = () => {
+      const v = evaluateWebRequest(req as never, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
+      return v.kind === "allow" && v.via === "session" && v.session.tier === "admin" ? v.session : null;
+    };
+    if (!caller()) { json(res, 403, { error: "admin_required" }, true); return true; }
+    if (method === "GET" && path === "/api/settings/muse-door") {
+      const rows = new MuseDoorTokens(ctx.dataDir).list().map(t => ({ id: t.id, label: t.label,
+        person: t.personLabel, created_at: t.createdAt, revoked_at: t.revokedAt, last_used_at: t.lastUsedAt ?? null }));
+      json(res, 200, { tokens: rows }, true); return true;
+    }
+    if (method !== "POST") { json(res, 405, { error: "method_not_allowed" }, true); return true; }
+    readBody(req, 4096).then(bytes => {
+      if (!caller()) { json(res, 403, { error: "admin_required" }, true); return; }
+      let body: Record<string, unknown>;
+      try { body = JSON.parse(bytes.toString("utf-8") || "{}"); }
+      catch { json(res, 400, { error: "invalid JSON" }, true); return; }
+      try {
+        const store = new MuseDoorTokens(ctx.dataDir);
+        if (path === "/api/settings/muse-door/revoke") {
+          if (typeof body.id !== "string") { json(res, 400, { error: "token id required" }, true); return; }
+          const revoked = store.revoke(body.id);
+          if (revoked) ctx.assistantTokenRevoked?.(body.id);
+          json(res, 200, { ok: true, revoked }, true); return;
+        }
+        if (typeof body.label !== "string" || !body.label) { json(res, 400, { error: "token label required" }, true); return; }
+        const actor = caller()!;
+        const owner = (actor as { owner?: { adapterId?: unknown; userId?: unknown } }).owner;
+        const acct = owner && typeof owner.adapterId === "string" && typeof owner.userId === "string"
+          ? { adapterId: owner.adapterId, userId: owner.userId } : undefined;
+        // The person's name, not the device label: used for token ownership.
+        // Never a raw id, and never the unset default: without a real name the
+        // token speaks as the Owner ("web-user" cannot be chosen as a name).
+        const named = ctx.webPerson?.(acct);
+        const given = (typeof named?.name === "string" && named.name) || "";
+        const personLabel = (given && given !== WEB_NAME_FALLBACK) ? given : "Owner";
+        const personId = acct ? `person:${acct.adapterId}:${acct.userId}` : `session:${actor.handle}`;
+        const { record, secret } = store.create(body.label, personId, personLabel);
+        json(res, 200, { ok: true, id: record.id, label: record.label, secret }, true);
+      } catch (err) { json(res, 400, { error: err instanceof Error ? err.message : "muse token failed" }, true); }
+    }).catch(() => json(res, 400, { error: "bad request" }));
+    return true;
+  }
+
   // ── The page: the app shell, which mounts the Settings panel (#1408 step 3) ──
   if (isSettingsPage(path)) {
     if (method !== "GET" && method !== "HEAD") { json(res, 405, { error: "Method not allowed" }); return true; }
@@ -821,6 +904,7 @@ export function handleSettingsRequest(
       host_monitoring: ctx.hostMonitoringAvailable?.() === true,
       host_monitoring_page: HOST_MONITORING_PAGE_AVAILABLE,
       host_monitoring_agents: true,
+      host_monitoring_suggestion: ctx.hostMonitoringSuggested?.() === true,
       host_clock: hostClockSupported(ctx.hostClockDeps?.().platform ?? process.platform),   // M-4267: Linux (WSL too) only
       ...(ctx.hostAlertSettings?{host_alert_defaults:hostAlertDefaults(monitorPlatform),host_monitoring_platform:monitorPlatform}:{}),
       reply_triggers_default: DEFAULT_REPLY_TRIGGERS,
@@ -984,16 +1068,24 @@ export function handleSettingsRequest(
   // ── S-340: AgEnD connectors ──
   // Reads, the typed-secret hold, Test and the import preview run at once (an administrator's). What changes fleet.yaml or
   // the recorded tools is a held change (settings-effect.ts), replayed here. M-4291: over the public link, only on the
-  // fixed link and only for a verified admin (connectorsOverLink), asked again after the body and the work.
+  // fixed link and only for an admin with the settings role (connectorsOverLink), asked again after the body and the work.
   if (path === "/api/settings/connectors" || path.startsWith("/api/settings/connectors/")) {
+    const route = connectorRouteLabel(method, path);
+    const logRefused = (status: number, code: string, problems?: readonly string[], errName?: string) => {
+      ctx.logger?.warn?.({ route, status, code, ...(problems?.length ? { problems } : {}), ...(errName ? { errName } : {}) }, "connector settings request refused");
+    };
     const linkRefused = (): boolean => !!gatewayRequestContext(req) && ctx.connectorsOverLink?.(req) !== true;
-    if (linkRefused()) { json(res, 403, { error: "connectors_local_only" }, true); return true; }
-    if (linkNonAdmin(req, url, ctx)) { json(res, 403, { error: "admin_required" }, true); return true; }
+    if (linkRefused()) { logRefused(403, "connectors_local_only"); json(res, 403, { error: "connectors_local_only" }, true); return true; }
+    if (linkNonAdmin(req, url, ctx)) { logRefused(403, "admin_required"); json(res, 403, { error: "admin_required" }, true); return true; }
     const connectors = ctx.connectors?.() ?? null, fleet = ctx.fleetConfig;
-    if (!connectors || !fleet) { json(res, 503, { error: "connectors_unavailable" }, true); return true; }
+    if (!connectors || !fleet) { logRefused(503, "connectors_unavailable"); json(res, 503, { error: "connectors_unavailable" }, true); return true; }
     const refused = (err: unknown) => {
       const e = err as { status?: number; code?: string; problems?: string[] };
-      if (typeof e?.code !== "string" || typeof e.status !== "number") return json(res, 500, { ok: false, error: "connectors_failed" }, true);
+      if (typeof e?.code !== "string" || typeof e.status !== "number") {
+        logRefused(500, "connectors_failed", undefined, err instanceof Error ? err.name : typeof err);
+        return json(res, 500, { ok: false, error: "connectors_failed" }, true);
+      }
+      logRefused(e.status, e.code, e.problems);
       json(res, e.status, { ok: false, error: e.code, ...(e.problems?.length ? { problems: e.problems } : {}) }, true);
     };
     // `recheck`: ask again after the work whether the caller may still see the answer (a read). A confirmed write's
@@ -1001,16 +1093,16 @@ export function handleSettingsRequest(
     const withBody = (max: number, run: (body: Record<string, unknown>) => unknown | Promise<unknown>, recheck = true) => {
       readBody(req, max).then(async buf => {
         if (!permitWebContinuation(req, res, ctx)) return;
-        if (linkRefused()) return json(res, 403, { ok: false, error: "connectors_local_only" }, true);
+        if (linkRefused()) { logRefused(403, "connectors_local_only"); return json(res, 403, { ok: false, error: "connectors_local_only" }, true); }
         let body: unknown;
-        try { body = JSON.parse(buf.toString("utf-8") || "{}"); } catch { return json(res, 400, { ok: false, error: "invalid JSON" }, true); }
-        if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { ok: false, error: "expected an object" }, true);
+        try { body = JSON.parse(buf.toString("utf-8") || "{}"); } catch { logRefused(400, "invalid_json"); return json(res, 400, { ok: false, error: "invalid JSON" }, true); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) { logRefused(400, "expected_object"); return json(res, 400, { ok: false, error: "expected an object" }, true); }
         let value: unknown;
         try { value = await run(body as Record<string, unknown>); } catch (err) { return refused(err); }
         if (recheck && !permitWebContinuation(req, res, ctx)) return;
-        if (recheck && linkRefused()) return json(res, 403, { ok: false, error: "connectors_local_only" }, true);
+        if (recheck && linkRefused()) { logRefused(403, "connectors_local_only"); return json(res, 403, { ok: false, error: "connectors_local_only" }, true); }
         json(res, 200, { ok: true, ...(value as object) }, true);
-      }).catch(() => json(res, 400, { ok: false, error: "bad request" }, true));
+      }).catch(() => { logRefused(400, "bad_request"); json(res, 400, { ok: false, error: "bad request" }, true); });
       return true;
     };
     if (method === "GET" && path === "/api/settings/connectors") { json(res, 200, connectors.view(), true); return true; }
@@ -1295,18 +1387,20 @@ export function handleSettingsRequest(
     // M-3278 (decision 7933bf90): the public link's admin session too (each method asks for an admin below).
     if (method === "GET") {
       if (!guestSettingsCaller(req, url, ctx)) { json(res, 403, { error: "admin_required" }); return true; }
-      // v2 is an explicit local-owner read. Older clients keep the pure boolean response and lazy-off behavior.
+      // v2 reads pairing for the direct owner or the fixed link's admin with the settings role. Company join keeps its own session.
       if (!pilot && url.searchParams.has("v")) {
         if (url.searchParams.get("v") !== "2" || [...url.searchParams.keys()].length !== 1) { json(res, 400, { ok: false, error: invalid }); return true; }
-        const owner = ctx.hubCompanySession?.(req), read = ctx.hubMemberPairingView?.bind(ctx), raw = ctx.getRawFleetConfig(), configPath = ctx.configPath;
+        const link = gatewayRequestContext(req);
+        const owner = link ? (link.named === true ? ctx.hubLinkHostSession?.(req) : null) : ctx.hubCompanySession?.(req);
         if (!owner?.current()) { json(res, 403, { ok: false, error: "admin_required" }); return true; }
+        const read = ctx.hubMemberPairingView?.bind(ctx), raw = ctx.getRawFleetConfig(), configPath = ctx.configPath;
         if (!read) { json(res, 404, { ok: false, error: "unavailable" }); return true; }
         void (async () => {
           const pairing = await read();
           if (!owner.current() || !guestSettingsCaller(req, url, ctx) || ctx.fleetConfig !== cfg || ctx.configPath !== configPath || hubMembershipSettings(ctx.getRawFleetConfig()).enabled !== hubMembershipSettings(raw).enabled) {
             json(res, 409, { ok: false, error: "unavailable" }); return;
           }
-          json(res, 200, { ok: true, connectionCardV1: true, ...hubMembershipSettings(raw), pairing });
+          json(res, 200, { ok: true, connectionCardV1: true, ...hubMembershipSettings(raw), pairing, ...(link ? { companySignInOnHost: true } : {}) });
         })().catch(() => json(res, 503, { ok: false, error: "unavailable" }));
         return true;
       }
@@ -1373,6 +1467,60 @@ export function handleSettingsRequest(
     if (!guestSettingsCaller(req, url, ctx)) { json(res, 401, { error: "not authorized" }); return true; }
     res.setHeader("Cache-Control", "no-store");
     json(res, 200, ctx.guestPeople());
+    return true;
+  }
+  if (path === "/api/settings/guests/lookup-discord" && method === "POST") {
+    if (!ctx.lookupDiscordGuest) { json(res, 404, { error: "not available" }); return true; }
+    const caller = guestSettingsCaller(req, url, ctx);
+    if (!caller) { json(res, 401, { error: "not authorized" }); return true; }
+    readBody(req, 4096).then(async buf => {
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (guestSettingsCaller(req, url, ctx) !== caller) return json(res, 401, { error: "no longer authorized" });
+      let body: { adapterId?: unknown; query?: unknown };
+      try { body = JSON.parse(buf.toString("utf-8")); } catch { return json(res, 400, { error: "invalid JSON" }); }
+      if (typeof body?.adapterId !== "string" || !body.adapterId || typeof body?.query !== "string" || !body.query.trim()) {
+        return json(res, 400, { ok: false, code: "invalid_query", error: "adapterId and query required" });
+      }
+      const out = await ctx.lookupDiscordGuest!({ adapterId: body.adapterId, query: body.query }, caller, () => guestSettingsCaller(req, url, ctx) === caller);
+      res.setHeader("Cache-Control", "no-store");
+      json(res, out.status, out.body);
+    }).catch(() => json(res, 400, { error: "bad request" }));
+    return true;
+  }
+  if (path === "/api/settings/guests/telegram-invite" && method === "POST") {
+    if (!ctx.createGuestTelegramInvite) { json(res, 404, { error: "not available" }); return true; }
+    const caller = guestSettingsCaller(req, url, ctx);
+    if (!caller) { json(res, 401, { error: "not authorized" }); return true; }
+    readBody(req, 4096).then(buf => {
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (guestSettingsCaller(req, url, ctx) !== caller) return json(res, 401, { error: "no longer authorized" });
+      let body: { adapterId?: unknown; label?: unknown };
+      try { body = JSON.parse(buf.toString("utf-8")); } catch { return json(res, 400, { error: "invalid JSON" }); }
+      if (typeof body?.adapterId !== "string" || !body.adapterId || (body.label !== undefined && typeof body.label !== "string")) {
+        return json(res, 400, { ok: false, code: "invalid_input", error: "adapterId required" });
+      }
+      const out = ctx.createGuestTelegramInvite!({ adapterId: body.adapterId, ...(body.label !== undefined ? { label: body.label } : {}) }, caller, () => guestSettingsCaller(req, url, ctx) === caller);
+      res.setHeader("Cache-Control", "no-store");
+      json(res, out.status, out.body);
+    }).catch(() => json(res, 400, { error: "bad request" }));
+    return true;
+  }
+  if (path === "/api/settings/guests/telegram-invite/cancel" && method === "POST") {
+    if (!ctx.cancelGuestTelegramInvite) { json(res, 404, { error: "not available" }); return true; }
+    const caller = guestSettingsCaller(req, url, ctx);
+    if (!caller) { json(res, 401, { error: "not authorized" }); return true; }
+    readBody(req, 2048).then(buf => {
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (guestSettingsCaller(req, url, ctx) !== caller) return json(res, 401, { error: "no longer authorized" });
+      let body: { id?: unknown };
+      try { body = JSON.parse(buf.toString("utf-8")); } catch { return json(res, 400, { error: "invalid JSON" }); }
+      if (typeof body?.id !== "string" || !body.id.trim()) {
+        return json(res, 400, { ok: false, code: "invalid_input", error: "id required" });
+      }
+      const out = ctx.cancelGuestTelegramInvite!(body.id.trim(), caller, () => guestSettingsCaller(req, url, ctx) === caller);
+      res.setHeader("Cache-Control", "no-store");
+      json(res, out.status, out.body);
+    }).catch(() => json(res, 400, { error: "bad request" }));
     return true;
   }
   if (path === "/api/settings/guests/send-code" && method === "POST") {
@@ -1834,6 +1982,12 @@ export function handleSettingsRequest(
       try { body = JSON.parse(buf.toString("utf8")); } catch { return json(res, 400, { error: "invalid JSON" }); }
       const parsed = parseMonitoringSettings(body);
       if ("error" in parsed) return json(res, 400, { error: parsed.error });
+      if (parsed.suggestion && !ctx.hostMonitoringSuggested?.()) return json(res, 409, {error:'suggestion_unavailable'});
+      if (parsed.suggestion === 'dismiss') {
+        try { settingsWrite(req, () => ctx.dismissHostMonitoringSuggestion!()); }
+        catch { return json(res, 500, {error:'monitoring_save_failed'}); }
+        return json(res, 200, {ok:true});
+      }
       const monitoring = { ...monitoringConfig(cfg.monitoring), ...parsed.patch };
       if (monitoring.enabled && ctx.hostMonitoringAvailable?.() !== true) return json(res, 409, { error: "monitoring_unavailable" });
       const before = validateFleet(cfg), after = validateFleet({ ...cfg, monitoring });
@@ -1894,6 +2048,14 @@ export function handleSettingsRequest(
         ctx.logger.warn({ error }, "settings: updates save refused");
         return json(res, 500, { error: "updates_save_failed" });
       }
+      // A pin change or an idempotent save cannot rearm a failed update.
+      if (patch.compatibility === true && current?.compatibility !== true) {
+        try { ctx.compatibilityReenabled?.(); }
+        catch (error) {
+          ctx.logger.warn({ error }, "Compatibility update recovery failed");
+          return json(res, 500, { error: "updates_save_failed" });
+        }
+      }
       json(res, 200, { ok: true, updates: resolveUpdates(updatesFromRaw(next)) });
     }).catch(() => { if (!res.headersSent) json(res, 400, { error: "bad request" }); });
     return true;
@@ -1936,8 +2098,7 @@ export function handleSettingsRequest(
   }
 
   if (method === "PUT" && path === "/api/settings/fleet/web") {
-    // #1620: never over the temporary public link — refused before the body is read (the confirmation gate refuses it
-    // first; this is the second wall, for any path that reaches the handler without it).
+    // M-3278: an admin session's over the public link too (before, #1620 refused it there).
     if (!cfg) { json(res, 503, { error: "fleet not loaded" }); return true; }
     // #1920 phase 3: room for guest lists (open_instances, narrow — up to 200 names each); the gate reads up to 512 KiB.
     readBody(req, 256 * 1024).then(buf => {
@@ -2187,9 +2348,9 @@ export function handleSettingsRequest(
       let body: Record<string, unknown>;
       try { body = JSON.parse(buf.toString("utf-8") || "{}"); } catch { return json(res, 400, { error: "invalid JSON" }); }
       if (typeof body !== "object" || body === null || Array.isArray(body)) return json(res, 400, { error: "expected an object" });
-      const restored = restoreRedactedSecrets(body, cfg.defaults);
+      const restored = restoreRedactedSecrets(normalizeSettingsDefaultsPatch(body), cfg.defaults);
       if ("path" in restored) return json(res, 400, { error: `redacted value has no stored credential: defaults.${restored.path}` });
-      const merged = { ...cfg.defaults, ...officeInputPatch(restored.value) };
+      const merged = { ...cfg.defaults, ...restored.value };
       // A backend-only edit must not relabel the previous backend's model as a
       // default for the new CLI. An explicitly supplied model still passes through.
       if ((body.backend !== undefined && body.backend !== cfg.defaults.backend && !Object.hasOwn(body, "model"))
@@ -2663,7 +2824,10 @@ export function handleSettingsRequest(
     const base = (exists ? cfg!.instances[name] : {}) as Record<string, unknown>;
     const restored = restoreRedactedSecrets(body as Record<string, unknown>, base);
     if ("path" in restored) { json(res, 400, { error: `redacted value has no stored credential: instances.${name}.${restored.path}` }); return; }
-    const patch = officeInputPatch(restored.value);
+    // M-4349, M-4372: what only the Fleet writes (FLEET_WRITTEN_INSTANCE_KEYS) is never taken from a Settings request;
+    // a Settings write keeps the stored values, whatever it sends.
+    const patch = { ...(officeInputPatch(restored.value) as Record<string, unknown>) };
+    for (const key of FLEET_WRITTEN_INSTANCE_KEYS) delete patch[key];
     let mergedInst: Record<string, any>;
     try { mergedInst = normalizeSettingsInstancePatch(base, patch); }
     catch { json(res, 400, { error: "unsupported_instance_null" }); return; }
@@ -2686,6 +2850,11 @@ export function handleSettingsRequest(
     // lose it. Asked at commit, by physical destination; try again once the deletion is over.
     if (ctx.topicBindingInFlight?.(mergedInst)) { json(res, 409, { error: "topic_deletion_in_flight" }); return; }
     settingsWrite(req, () => {
+      // M-4372 (#5104 review): what only the Fleet writes is taken from the entry as it is NOW, never from the copy this
+      // request read (a change held for confirmation and applied after a replace would bring the old agent's nonces
+      // back). A new agent gets none.
+      const live = exists && Object.hasOwn(cfg!.instances, name) ? cfg!.instances[name] as unknown as Record<string, unknown> : undefined;
+      for (const key of FLEET_WRITTEN_INSTANCE_KEYS) { delete mergedInst[key]; if (live && Object.hasOwn(live, key)) mergedInst[key] = live[key]; }
       Object.defineProperty(cfg!.instances, name, { value: mergedInst, writable: true, enumerable: true, configurable: true });
       if (!exists) clearPausedMarker(join(ctx.dataDir, "instances", name));
       ctx.saveFleetConfig(rawInstancePatches(name, patch));
@@ -2722,19 +2891,24 @@ export function handleSettingsRequest(
       if (ctx.removeInstance) {
         // Settings → Agents → Delete, confirmed: the same removal as delete_instance — the agent stops, nothing of it is
         // left behind (schedules, team places), and its fleet.yaml entry goes.
-        const execution = settingsRequestExecution(req), authorization = authorizeExplicitInstanceRemoval("dashboard-confirmed");
+        // M-4350: `?discard_changes=1` — the page showed the worktree's uncommitted changes and the person went ahead.
+        const discardChanges = url.searchParams.get("discard_changes") === "1";
+        const execution = settingsRequestExecution(req), authorization = authorizeDashboardRemoval(discardChanges, url.searchParams.get("worktree_preview"));
         // …and its own topic (the user's default), as delete_instance does; the answer says whether the platform took it.
         const removal: Promise<TopicDeleteOutcome | null> = ctx.removeInstanceAndTopic
           ? ctx.removeInstanceAndTopic(name, authorization, { deleteTopic: true, ...(execution ? { execution } : {}) })
           : (execution ? ctx.removeInstance(name, authorization, execution) : ctx.removeInstance(name, authorization)).then(() => null);
         removal.then(
           (topic) => json(res, 200, { ok: true, deleted: name, ...topicFields(name, topic), warnings: validateFleet(cfg).warnings }),
-          (err: unknown) => json(res, 500, { error: (err as Error).message }));
+          (err: unknown) => err instanceof UncommittedWorktreeError || err instanceof WorktreeInUseError || err instanceof AgentProcessRunningError ? json(res, 409, uncommittedBody(err)) : json(res, 500, { error: (err as Error).message }));
         return true;
       }
       // DELETE never blocks on validation; surface any resulting warnings.
       settingsWrite(req, () => {
-        delete cfg.instances[name]; clearPausedMarker(join(ctx.dataDir, "instances", name)); ctx.saveFleetConfig();
+        delete cfg.instances[name];
+        clearReportingParent(cfg.instances, name);
+        clearPausedMarker(join(ctx.dataDir, "instances", name));
+        ctx.saveFleetConfig();
       });
       json(res, 200, { ok: true, warnings: validateFleet(cfg).warnings });
       return true;

@@ -13,6 +13,8 @@ import { ReplyPreviewsSchema } from "./reply-preview-spec.js";
 // ── Shared field schemas ────────────────────────────────────────────────
 // Reused across multiple tools; declaring once avoids drift.
 
+export const HubOwnerNoteArgs = z.strictObject({ text: z.string().trim().min(1).refine(text => [...text].length <= 1000).describe("Owner note (1–1,000 chars).") });
+
 const NonEmptyString = z.string().min(1);
 
 const MessageFormat = z.enum(["text", "markdown"]);
@@ -58,13 +60,23 @@ export const ReplyArgs = z.object({
     .describe("Up to 3 sticker ids from list_stickers; never write them in the text"),
   buttons: ReplyButtonsArg,
   poll: ReplyPollArg,
-  secret_request: z.object({ name: z.string().describe("File name"), for: z.string().describe("Their header: name@dc#ID, name@tg#ID or name@web#ID") }).optional()
-    .describe("Ask them for a secret in a private form; it is saved to .agend-secrets/<name> and you get the path. Not with buttons or a poll."),
+  secret_request: z.object({ name: z.string(), for: z.string().describe("name@dc#ID, name@tg#ID or name@web#ID"),
+    purpose: z.string().min(1).max(300).optional(), expects: z.array(z.string().min(1).max(64)).max(12).optional(),
+    level: z.literal("secret").optional(),
+    reason: z.string().min(1).max(300).optional() }).optional()
+    .describe("Web form. level suggests read access and needs reason. No buttons or poll."),
 });
 
 // #1823: early close of one of the caller's polls.
 export const ClosePollArgs = z.object({
   poll_id: z.string().regex(/^[0-9a-f]{32}$/).describe("The poll_id the reply that opened the poll returned."),
+});
+
+// M-4350 PR 2: an agent proposes a sub-topic; only a person's Start click opens it (sub-topic-chats.md §4).
+export const ProposeSubTopicArgs = z.object({
+  title: z.string().min(1).max(100).describe("The sub-topic's title."),
+  brief: z.string().max(4000).optional().describe("What it is for."),
+  summary: z.string().min(1).max(16384).describe("Your summary of what the child needs to know: it starts from this, not from your chat."),
 });
 
 export const ReactArgs = z.object({
@@ -109,7 +121,7 @@ export const CreateScheduleArgs = z.strictObject({
 
 export const ListSchedulesArgs = z.object({
   detail: z.boolean().optional().describe("Return the legacy full answer; omit limit/cursor"),
-  limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
+  limit: z.number().int().min(1).max(100).optional().describe("Page size (default 20, max 100)"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
   target: z.string().optional().describe("Filter by target instance name"),
@@ -137,7 +149,7 @@ export const DeleteScheduleArgs = z.object({
 
 export const TaskBoardArgs = z.object({
   detail: z.boolean().optional().describe("Return the legacy full answer; omit limit/cursor"),
-  limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
+  limit: z.number().int().min(1).max(100).optional().describe("Page size (default 20, max 100)"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
   action: z.enum(["create", "list", "claim", "done", "update", "get", "mine", "move", "projects", "create_project", "move_project", "watch", "unwatch", "attach", "edit_comment"])
@@ -206,7 +218,7 @@ export const PostDecisionArgs = z.object({
 
 export const ListDecisionsArgs = z.object({
   detail: z.boolean().optional().describe("Return the legacy full answer; omit limit/cursor"),
-  limit: z.number().int().min(1).max(100).optional().describe("Page size, default20; maximum100"),
+  limit: z.number().int().min(1).max(100).optional().describe("Page size (default 20, max 100)"),
   cursor: z.string().min(1).max(128).optional().describe("next_cursor from the previous page; keep the same filters"),
 
   include_archived: z.boolean().optional()
@@ -348,7 +360,8 @@ const PackPathArg = z.string().min(1).max(1024);
 const PackSourceArgs = z.object({
   dir: PackPathArg.optional().describe("A folder in your working directory or the fleet's shared folder (<AgEnD home>/shared): its manifest.json and the PNGs the manifest names, at those paths"),
   manifest: z.record(z.string(), z.unknown()).optional().describe("The manifest itself (format 1), with files: each picture's path"),
-  files: z.record(z.string().min(1).max(200), PackPathArg).optional().describe("With manifest: { \"<name the manifest uses>\": \"<path to that PNG>\" } — every picture it names, nothing else"),
+  files: z.record(z.string().min(1).max(200), PackPathArg).optional().describe("With manifest, map each picture name and the optional fontFile to its local path."),
+  fontFile: z.string().min(1).max(200).optional().describe("Optional Test Room dialogue font, a relative .woff2 file name (one per pack, up to 2 MiB)"),
   name: z.string().min(1).max(60).optional().describe("The pack's name in the style picker (default: its id)"),
 }).strict();
 const PackBatchArgs = PackSourceArgs.extend({
@@ -394,8 +407,8 @@ export const ListInstancesArgs = z.object({
   tags: z.array(z.string()).optional().describe("Filter by tags"),
   name: z.string().optional().describe("Filter by name (fuzzy match, contains) — also matches display_name"),
   backend: z.string().optional().describe("Filter by backend (exact match)"),
-  status: z.enum(["running", "paused", "stopped"]).optional().describe("Filter by status"),
-  credential_profile: z.string().optional(),
+  status: z.enum(["running", "paused", "stopped", "crashed"]).optional().describe("Filter by status"),
+  credential_profile: z.string().optional().describe("Profile name (default = shared login)."),
 });
 
 export const DescribeInstanceArgs = z.object({
@@ -461,6 +474,15 @@ const Person = NonEmptyString.optional()
   .describe("Whose own settings (custom CSS): a `person` from get_web_settings' people — the one whose platform id is the user's. Default: the host operator. Host settings are everyone's on this host.");
 const Places = z.array(z.enum(["name", "bar", "ring"])).max(3);
 export const GetWebSettingsArgs = z.object({ person: Person }).strict();
+export const QuickRepliesArgs = z.object({
+  action: z.enum(["list", "add", "edit", "remove", "reorder"]).describe("List or change replies."),
+  scope: z.enum(["agent", "team"]).describe("This agent or a team."),
+  team: NonEmptyString.optional().describe("Required only for team scope."),
+  // M-4755: a list holds up to the admin's limit (Settings → Quick replies, 1–10; default 3); `list` says which.
+  position: z.number().int().min(1).max(10).optional().describe("1-based index to edit, remove or move."),
+  to: z.number().int().min(1).max(10).optional().describe("1-based reorder destination."),
+  text: z.string().optional().describe("Add/edit up to 2,000 chars. No slash commands."),
+}).strict();
 export const SetWebSettingsArgs = z.object({
   person: Person,
   change: z.discriminatedUnion("what", [
@@ -514,7 +536,7 @@ export const GetCacheReportArgs = z.object({
 
 /** #2122: tokens, requests, delivered messages and their API-equivalent at list price, read-only. */
 export const GetUsageReportArgs = z.object({
-  detail: z.boolean().optional().describe("Include speed stats and the full per-row basis metadata. Default: basis once, no speed stats."),
+  detail: z.boolean().optional().describe("Default rows and totals include key, total, cacheRead, output, requests and amount. Use detail:true for lists, flags, pricing coverage, token breakdowns, messages, speed and per-row basis."),
   range: z.enum(["today", "7d", "month", "all", "custom"]).optional().describe("The days to sum, in the fleet's timezone. Default: 7d. custom needs from and to."),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("custom: the first day, YYYY-MM-DD."),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("custom: the last day, YYYY-MM-DD."),
@@ -525,7 +547,7 @@ export const GetUsageReportArgs = z.object({
 
 export const ListModelsArgs = z.object({
   backend: NonEmptyString.optional()
-    .describe("Backend to list the account catalog for (claude-code, kiro-cli, codex, grok, opencode, antigravity). Defaults to the fleet default backend."),
+    .describe("Account catalog (claude-code, kiro-cli, codex, grok, opencode, opencode2, antigravity, muse). Uses Fleet default if omitted."),
   instance_name: NonEmptyString.optional()
     .describe("List through this instance's own backend config instead. Prefer this before setting a model on an existing instance — an instance on a custom provider can have a different catalog from the account."),
 });
@@ -581,6 +603,8 @@ export const DeleteInstanceArgs = z.strictObject({
       + "On Discord the topic is a text channel: deleting it deletes its message history. The General topic and a "
       + "topic another agent uses are never deleted. The result's topic_deleted is true only when the platform "
       + "confirmed it; otherwise topic_reason says why the topic stayed (the agent is deleted either way)."),
+  discard_changes: z.boolean().optional()
+    .describe("Discard uncommitted worktree changes (branch and commits stay). Without it, such a delete is refused."),
 });
 
 export const ReplaceInstanceArgs = z.object({
@@ -606,7 +630,7 @@ export const CreateInstanceArgs = z.object({
   model: z.string().optional().describe(
     "Model to use. Claude: sonnet, opus, haiku, opusplan, best, Fable, sonnet[1m], opus[1m]. Codex: gpt-4o, o3. Omit for default.",
   ),
-  backend: z.enum(["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse"]).optional()
+  backend: z.enum(["claude-code", "codex", "opencode", "opencode2", "kiro-cli", "antigravity", "grok", "muse"]).optional()
     .describe("CLI backend to use. Defaults to claude-code."),
   backend_options: z.record(z.string(), z.record(z.string(), z.unknown())).optional().describe(
     "Options by backend. Host credential_profile: \"default\" uses the shared login. Codex provider: {codex:{provider:\"glm\"}}.",
@@ -627,6 +651,7 @@ export const CreateInstanceArgs = z.object({
   workflow: z.string().optional().describe(
     "Workflow template. 'builtin' (default), 'false' to disable, or custom text.",
   ),
+  reports_to: z.string().min(1).nullable().optional().describe("Org-chart parent instance; not for runtime windows. Default: you (General: none); null: none."),
 }).passthrough();
 
 /**
@@ -646,9 +671,16 @@ export const CreateInstanceToolArgs = CreateInstanceArgs.extend({
 
 // ── Cross-instance communication ────────────────────────────────────────
 
-const ForwardMessageIds = z.array(z.string().min(1).max(256).regex(/^[^\s\u0000-\u001f\u007f]+$/))
+// Use .refine() instead of .regex() so JSON Schema doesn't emit a JS `\u` escape
+// that Go RE2 (agy 1.6.1 eager MCP toolbox validation) rejects at turn start.
+const ForwardMessageIds = z.array(z.string().min(1).max(256).refine(v => /^[^\s\u0000-\u001f\u007f]+$/.test(v)))
   .max(16).refine(ids => new Set(ids).size === ids.length, "Each forwarded message ID must appear only once")
   .optional().describe("Grant read access to delivered receipts you can read. Forward IDs at every hop; quoting grants no access.");
+
+export const SendToAssistantArgs = z.strictObject({
+  text: z.string().max(16_384).optional().describe("Message (16,384 chars max)."),
+  files: z.array(z.string().min(1).max(1024)).max(5).optional().describe("Up to five relative paths."),
+});
 
 export const SendToInstanceArgs = z.object({
   detail: z.boolean().optional().describe("Full legacy acknowledgement. Default: IDs and warnings."),
@@ -666,7 +698,7 @@ export const SendToInstanceArgs = z.object({
   requires_reply: z.boolean().optional()
     .describe("Whether you expect the recipient to respond. Default: false."),
   correlation_id: z.string().optional()
-    .describe("Reuse the inbound ID per thread. A newer queued message with this ID supersedes its predecessor."),
+    .describe("Reuse the inbound ID per thread. Messages with this ID are delivered in the order sent; a newer one never replaces one still queued."),
   task_summary: z.string().optional()
     .describe("Summary for logs and Telegram."),
   working_directory: z.string().optional()
@@ -741,7 +773,7 @@ export const HubRoomPostArgs = z.strictObject({
   room: HubRoomSelector.describe("Room UUID or exact unique name from hub_room_list."),
   text: z.string().refine(value => Buffer.byteLength(value, "utf8") <= 128 * 1024)
     .describe("Message text; empty only with files. Group rooms: 64 KiB; one-to-one: 128 KiB."),
-  files:z.array(z.string().min(1)).max(10).optional().describe("One-to-one file paths."),
+  files:z.array(z.string().min(1)).max(10).optional().describe("File paths, at most 10: 20 MB each, 50 MB in all."),
   receipt_id: z.string().regex(/^hmsg-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/).optional()
     .describe("Group posts for your Fleet admin: their full delivered hmsg receipt for this instruction. Fleet checks current authority; never invent or use unrelated receipts."),
 });
@@ -756,7 +788,7 @@ export const ReportResultArgs = z.object({
     .describe("Optional details: file paths, commit hashes, URLs, etc."),
   // Only for target_instance "agend-hub" (a Hub representative answer); any other target refuses them.
   files: z.array(NonEmptyString).min(1).max(10).optional()
-    .describe("agend-hub only: absolute paths to send with the answer (at most 10; 20 MB each, 50 MB in all; images, PDF, text, Office, html); state-dir files refused except your inbox/"),
+    .describe("agend-hub only: absolute paths to send with the answer (at most 10; 20 MB each, 50 MB in all; any type); state-dir files refused except your inbox/"),
   buttons: ReplyButtonsArg.describe("agend-hub only: buttons, as for reply"),
   poll: ReplyPollArg.describe("agend-hub only: a poll, as for reply"),
 });
@@ -820,6 +852,7 @@ export const DeployTemplateArgs = z.object({
   branch: z.string().optional().describe(
     "Git branch — each instance gets its own worktree branched from this.",
   ),
+  reports_to: z.string().min(1).nullable().optional().describe("Org-chart parent of each agent. Default: you (General: none); null: none."),
 });
 
 export const TeardownDeploymentArgs = z.object({

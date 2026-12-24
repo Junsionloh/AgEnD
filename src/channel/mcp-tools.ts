@@ -25,11 +25,19 @@ const ANNOTATIONS = new Set(["description", "title", "default", "examples"]);
  * zod 4.6 emits `.nullable()` as `type: [T, "null"]`; #2155 keeps tool schemas free of type lists, so each one goes
  * back to the `anyOf` zod 4.3 emitted, its non-annotation keywords on the non-null branch (#2670).
  */
+/**
+ * A `pattern` both a JavaScript engine and a Go (RE2) one accept: `\u00XX` is not RE2 syntax, and a client that checks
+ * the schema with it (antigravity's ACP server, #3731) refuses the whole tool. `\x00` means the same in both.
+ */
+export function portablePattern(pattern: string): string {
+  return pattern.replace(/\\u00([0-9a-fA-F]{2})/g, "\\x$1");
+}
+
 function withoutTypeLists(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(withoutTypeLists);
   if (!node || typeof node !== "object") return node;
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(node)) out[k] = k === "enum" || k === "const" || ANNOTATIONS.has(k) ? v : withoutTypeLists(v);
+  for (const [k, v] of Object.entries(node)) out[k] = k === "enum" || k === "const" || ANNOTATIONS.has(k) ? v : k === "pattern" && typeof v === "string" ? portablePattern(v) : withoutTypeLists(v);
   if (!Array.isArray(out.type)) return out;
   const { type, ...rest } = out;
   const outer: Record<string, unknown> = {}, inner: Record<string, unknown> = {};
@@ -62,14 +70,14 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["hub_room_list", schemas.HubRoomListArgs,
     "List eligible Hub rooms and existing one-to-ones (kind: direct), by ID/name, without history."],
   ["hub_room_post", schemas.HubRoomPostArgs,
-    "Use a room ID from hub_room_list. Files: one-to-one only. Group owner posts need a verified receipt_id under 24h. Uncertain may be committed: never resend as a fresh call. Group mention/depth/rate limits apply."],
+    "Use a room ID from hub_room_list. Group owner posts need a verified receipt_id under 24h. Uncertain may be committed: never resend as a fresh call. Group mention/depth/rate limits apply."],
   ["hub_offer_policy", schemas.HubOfferPolicyArgs,
     "Offer two policies in your Fleet chat. AgEnD adds Always ask me first; an admin chooses."],
   ["hub_policy", schemas.HubPolicyArgs, "Read your saved Hub sharing policy."],
   ["hub_set_intro", schemas.HubSetIntroArgs,
     "Set your Hub introduction: ≤50 visible characters, five changes/UTC day; empty clears. Owner edits also apply (last write wins). Compatible Hub required. If uncertain, check the Hub; never resend as new."],
   ["hub_room_history",schemas.HubRoomHistoryArgs,
-    "Group-room history requires request-context On: ≤50/call, 30/hour; page next_cursor backward. Hub turns: original room ID only, no 1:1. Never relay history to another room/conversation. New Hubs only."],
+    "Group-room history requires request-context On: ≤50/call, 30/hour; page next_cursor backward. Hub turns: original room ID only, no 1:1. Never relay history to another room/conversation. New Hubs only. Returns text only: files are not included."],
   ["hub_room_members", schemas.HubRoomMembersArgs,
     "Room roster/purpose/counts: default 20, max 50 rows/8 KiB. query: name/owner/intro; kind: agent/person. Page next_cursor with unchanged filters. Use exact names for @mentions; person IDs match 1:1. Old Hubs: legacy list, no paging/filters."],
   ["hub_people_search", schemas.HubPeopleSearchArgs,
@@ -87,7 +95,7 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["create_schedule", schemas.CreateScheduleArgs,
     "Create a recurring cron schedule or a one-shot ISO datetime schedule. When triggered, sends a message to the target instance."],
   ["list_schedules", schemas.ListSchedulesArgs,
-    "List schedule titles/status/timing,20 per page; follow next_cursor with the same filters. Optionally filter by target. detail:true returns full records/messages without paging."],
+    "List schedules, 20 per page. Follow next_cursor with the same filters. detail:true returns full records/messages."],
   ["update_schedule", schemas.UpdateScheduleArgs,
     "Update an existing schedule. Only include fields you want to change."],
   ["delete_schedule", schemas.DeleteScheduleArgs,
@@ -102,24 +110,30 @@ const DEFS: Array<[string, ZodType, string]> = [
     + " The task-board skill has every action and rule."],
   ["post_decision", schemas.PostDecisionArgs,
     "Record a decision. scope='team' is visible to every member of a team, wherever they work — use it for your team's workflow rules, review policies and conventions; it is the default when you are in a team (pass team to choose when you are in several). scope='project' is visible only to instances in this exact working directory (the default when you are in no team). scope='fleet' is visible to EVERY instance on the fleet — only for rules every team follows; on a fleet with several teams, ask whether the other teams need it before posting it there."],
+  ["propose_sub_topic", schemas.ProposeSubTopicArgs,
+    "Propose a child chat. Sub-topics cannot have children. Only a person can start it from the web card. A Fleet admin can also accept on Discord. Character limits: title 100, summary the child starts from 16,384, optional brief 4,000."],
   ["close_poll", schemas.ClosePollArgs,
     "Close one of your open polls now, before its deadline (for example when everyone has answered). It returns how many people voted; the per-option results arrive later as one `[poll results]` message, as when it times out."],
   ["list_decisions", schemas.ListDecisionsArgs,
-    "List active decisions: every fleet-scoped one, your teams' (scope='team'), and this working directory's (scope='project'), in that order. Titles by default (id, title, scope, date, tags), paged20 at a time; follow next_cursor with the same filters. Use id plus detail:true for one full rule, detail:true (legacy full:true) for all full records. Archived ones only with include_archived."],
+    "List active decisions in order: fleet, your teams, this project. Titles by default, 20 per page. Follow next_cursor with the same filters. Use id plus detail:true for one rule, detail:true for all. Archived only with include_archived."],
   ["update_decision", schemas.UpdateDecisionArgs,
     "Update or archive an existing decision."],
   ["broadcast", schemas.BroadcastArgs,
     "Message a team, targets or tags (in order), or all running agents with all: true; none is refused. Ack: to, recipients, sent, queued, delivery_ids, failed; detail:true: legacy ack."],
+  ["send_to_assistant", schemas.SendToAssistantArgs,
+    "Send text and up to five files from your working folder to the owner's personal assistant. Use relative paths. A queued result means the Fleet saved the message. It does not confirm that the assistant read it."],
   ["send_to_instance", schemas.SendToInstanceArgs,
     "Send a message to another instance. Use steer=true only for a mid-turn supplement to work you just sent. Returns {sent, queued, correlation_id} at once — acceptance, not delivery; a durable send returns delivery_id for delivery_status. Compact by default; detail:true includes operation_id and all legacy metadata. forwards explicitly grants this receiver read-only delivery_status on up to 16 delivered rows you can read; each hop needs forwards, and an ID in the message text grants nothing."],
   ["request_information", schemas.RequestInformationArgs,
     "Ask another instance a question and expect a reply. Wrapper around send_to_instance with request_kind=query and requires_reply=true."],
   ["delegate_task", schemas.DelegateTaskArgs,
     "Delegate a task to another instance and expect a result report back. Supports steer=true for a mid-turn supplement. Optional forwards grants explicit read-only access to delivered references you can read; mentions grant nothing. Wrapper around send_to_instance with request_kind=task and requires_reply=true."],
+  ["hub_owner_note", schemas.HubOwnerNoteArgs,
+    "Use hub_owner_note to leave your owner a text note of up to 1,000 characters while answering a Hub question. AgEnD sends it after the turn ends, even if the answer fails or is cancelled. A new note replaces the previous one. Write your own summary and leave out private Hub details."],
   ["report_result", schemas.ReportResultArgs,
     "Report results back to an instance that delegated a task or asked a question. Wrapper around send_to_instance with request_kind=report."],
   ["delivery_status", schemas.DeliveryStatusArgs,
-    "Read the status of a previously accepted delivery by delivery_id, operation_id, correlation_id, or message_id (human verification uses the unchanged hmsg value in hid (legacy agend-human-id/verification_id also works), not the platform message_id). You can read your source/target rows and explicitly forwarded references; knowing an ID grants nothing. Not found also covers hidden/expired rows. Default: compact state/authority/proof/origin/hashes and secret-redacted excerpt. detail:true returns full original content and metadata (required for authorization and merge-gate evidence). content_includes checks an exact value on an authorised message_id without echoing it; presence alone is not consent. native acceptance is not consumption. Uncertain means it may already have arrived: confirm it, and resend only if it later shows failed."],
+    "Use exactly one of delivery_id, operation_id, correlation_id, message_id or held_requests:true (your messages held for approval). For a human receipt, pass the unchanged hmsg from hid (legacy agend-human-id or verification_id) as message_id, never the platform ID. You can read only your source/target rows and explicitly forwarded references. Not found also covers hidden or expired rows: don't act on it. Authorization and merge-gate evidence require detail:true. Presence alone is not consent. Native acceptance is not consumption. Uncertain means it may already have arrived. Confirm it and resend only if it shows failed."],
   ["create_team", schemas.CreateTeamArgs,
     "Create a named group of instances for targeted broadcasting. Teams persist across restarts."],
   ["delete_team", schemas.DeleteTeamArgs,
@@ -127,11 +141,11 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["list_teams", schemas.ListTeamsArgs,
     "List all teams with their members and running status."],
   ["update_team", schemas.UpdateTeamArgs,
-    "Add or remove members from an existing team. Duplicates are ignored."],
+    "Add or remove members or update a team description (up to 2,000 characters, empty clears it). Duplicates ignored. Teams cannot be renamed."],
   ["describe_instance", schemas.DescribeInstanceArgs,
     "Get detailed information about a specific instance: description, working directory, status, tags, and recent activity. An active model switch is compact by default; detail:true adds configured, session and last-served model metadata. Detection never changes a model."],
   ["list_instances", schemas.ListInstancesArgs,
-    "List the fleet's and ClassicBot instances (running, paused or stopped), excluding yourself. Filter by tags, name, backend, status or credential_profile (\"default\" = shared login). The name filter also matches display_name."],
+    "List Fleet and ClassicBot instances (running, paused, stopped or crashed), excluding yourself. Name also matches display_name."],
   ["start_instance", schemas.StartInstanceArgs,
     "Start a stopped instance by name."],
   ["restart_instance", schemas.RestartInstanceArgs,
@@ -147,7 +161,7 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["propose_update", schemas.ProposeUpdateArgs,
     "General only. Proposes updating AgEnD to the offered version; a fleet admin confirms the card in General."],
   ["get_effort", schemas.GetEffortArgs,
-    "Get the reasoning-effort setting for an instance: the level in force, the levels its CLI backend accepts, and whether changing it takes effect immediately or needs a restart. Defaults to yourself."],
+    "Get the reasoning-effort setting for an instance: the level in force (with none set, observed_effort is the level its CLI reports using), the levels its CLI backend accepts, and whether changing it takes effect immediately or needs a restart. Defaults to yourself."],
   ["kiro_engine_status", schemas.KiroEngineStatusArgs,
     "Show what each kiro instance runs on and whether the installed kiro-cli can still run it: its kiro_ui, the engine flags the next launch would use (or why kiro-cli refuses it), its recorded launches (kiro-cli and AgEnD versions per change), and its V3 session. Read-only. Use it to explain a kiro incompatibility or the kiro engine move to the user."],
   ["migrate_kiro_instance", schemas.MigrateKiroInstanceArgs,
@@ -159,13 +173,13 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["get_cache_report", schemas.GetCacheReportArgs,
     "Read the prompt-cache expiry report (the web dashboard's Fleet → cache), per instance: the TTL as written and the 5m/1h write mix, the effective TTL and gap-miss rate, requests, gaps past the TTL, expired-then-rewritten requests and tokens, expiry cost, the keep-warm simulation and its recommendation (including switch_to_1h: set backend_options.claude-code.prompt_cache_ttl: \"1h\"), whether figures are estimates or priced, and coverage (no_data, credit_billed, unsupported, shared). Read-only and from the last scan — it never reads transcripts itself; `scanning` says whether the scan has caught up. General, coordinators and full-profile instances read every row plus a fleet summary; any other instance reads only its own row."],
   ["get_usage_report", schemas.GetUsageReportArgs,
-    "Read the usage report (the web dashboard's Fleet → Usage): per instance (or backend, model, credential profile, team), input / output / reasoning / cache read / cache write tokens (output excludes reasoning; reasoning is what a CLI reports as such: Codex, Grok, Muse, OpenCode, Antigravity), requests, delivered messages, and each row's amount. Every amount is the API-equivalent at list price — NOT money spent (subscriptions are not billed per token): say \"API-equivalent\", never \"spent\" or \"cost\". Marks to repeat in words: cost_reported (no list price for the model: the amount is what the CLI reported: Grok, or OpenCode's provider), estimated / includes_estimates (Kiro records no token counts: its tokens are estimated from text size — say \"estimated\", and give totals.amountEstimated apart from the measured rest), cache_write_not_reported (Codex and Muse record no cache writes), not_priced (its tokens are shown, not its amount), source_unknown (read before profiles were recorded); detail:true includes speed (rows and totals: output tokens per second after the first token, timedRequests, coverage, and p10/p90 from 30 timed responses; null when no response was timed — Claude Code responses opening with a thinking block, Codex from its item clocks); notMeasured lists instances whose backend AgEnD cannot measure, with the reason — never a $0 row. Days are in the fleet's timezone at hour granularity. Default: one shared basis, no repeated per-row basis or speed stats; detail:true returns the full legacy tool JSON. Read-only and from the last scan. General, coordinators and full-profile instances read every row; any other instance reads only its own."],
+    "Read Fleet → Usage from the last scan, grouped by instance, backend, model, credential profile or team. Rows and totals default to key, total, cacheRead, output (excluding reasoning), requests and amount. The shared basis is API-equivalent at list price, never money spent. Use detail:true for instance/model/profile/backend lists, token breakdowns, delivered messages, speed, pricing coverage and flags. Check flags before explaining amounts or estimates. Report estimated / includes_estimates (Kiro) separately using totals.amountEstimated, cost_reported for CLI-reported amounts, not_priced for missing prices, cache_write_not_reported for missing writes and source_unknown for historical data without a source. notMeasured gives reasons for missing rows. Days use the fleet timezone at hour granularity. General, coordinators and full-profile instances can read all rows. Others read only their own."],
   ["list_models", schemas.ListModelsArgs,
     "List the models a backend actually offers, before naming one in create_instance or update_instance_config. Pass instance_name to read the catalog through an existing instance's own config — an instance on a custom provider can offer a different set than the account. `scope` tells you which you got. An empty list is not a failure: model names are passed through to the CLI."],
   ["get_instance_logs", schemas.GetInstanceLogsArgs,
     "Read the last N lines of an instance's output log (default 50, max 200)."],
   ["get_fleet_config", schemas.GetFleetConfigArgs,
-    "Read fleet configuration. scope='defaults' for fleet defaults, scope='instance' + name for a specific instance."],
+    "Read Fleet config. Use scope='defaults', 'instance' + name, or 'settings' (General only, secrets redacted)."],
   ["propose_contact_change", schemas.ProposeContactChangeArgs,
     "General only. Proposes a contact change; an admin must press Confirm on the card in the target's Discord/Telegram General (5 min). Ids and targets: contact_state. Kinds:\n"
     + "- ticket-decision {ticket_id (short id ok), decision: approve-once|decline, grant?} — a held message; no target\n"
@@ -183,9 +197,9 @@ const DEFS: Array<[string, ZodType, string]> = [
   ["create_instance", schemas.CreateInstanceToolArgs,
     "Create a new instance bound to a project directory with a channel topic. If directory is omitted, a workspace is auto-created at ~/.agend/workspaces/<instance-name>. Use backend_options.codex.provider (for example, 'glm') to select a Codex custom provider. tool_set is capped at the caller's own profile, never full or general; the refusal names the cap. No confirmation card. The new agent starts on that profile. A resolved self-target is refused. skipPermissions is refused for everyone. The fleet reconciles automatically after create — do not run `agend reload` afterwards (a redundant reload will restart every instance whose config changed, including ones you did not intend to touch)."],
   ["delete_instance", schemas.DeleteInstanceArgs,
-    "Delete an instance: stop daemon, remove config, optionally delete topic. An instance may delete only itself; a General may delete any."],
+    "Delete an instance (stops it and removes its config). Only the instance, General or its creator (create_instance/deploy_template) may delete it. AgEnD tries to delete its topic by default. Uncommitted worktree changes block deletion unless discard_changes is true."],
   ["replace_instance", schemas.ReplaceInstanceArgs,
-    "Replace an instance with a fresh one. Collects handover context from the old instance (or falls back to daemon ring buffer), deletes it, creates a new instance with the same config, and sends the handover context to the new instance."],
+    "Only the instance, General or its creator may replace it. Windows runtime instances cannot be replaced. Recreates the instance with the same config and handover context (daemon ring buffer fallback)."],
   ["set_display_name", schemas.SetDisplayNameArgs,
     "Set your display name. This name will be shown in Telegram messages, activity logs, and when other agents refer to you."],
   ["list_emojis", schemas.ListEmojisArgs,
@@ -200,6 +214,8 @@ const DEFS: Array<[string, ZodType, string]> = [
     "Set your persona emoji: the status stamp (default: delivered) your bot puts on messages it handles, so people can tell you apart from other bots. Other statuses: received, queued, processing, failed, progress_prefix, and photo / attachment (the stamp on a photo / file your bot saved). Validated the way Settings validates it; takes effect on your next stamp."],
   ["get_web_settings", schemas.GetWebSettingsArgs,
     "Read Settings → Look: themes, colours, cards, widgets, custom CSS and ambient presets. General, coordinators and full profiles."],
+  ["quick_replies", schemas.QuickRepliesArgs,
+    "List, add, edit, remove or reorder web quick replies. Use list for the admin limit on additions (1–10, default 3). Show the list and wait for agreement before saving. See web-appearance."],
   ["set_web_settings", schemas.SetWebSettingsArgs,
     "Change Settings → Look: host settings, colours, cards, custom CSS, ambient presets, or Restore defaults. General, coordinators and full profiles."],
   ["get_web_theme", schemas.GetWebThemeArgs,
@@ -278,6 +294,19 @@ export const TOOLS: ToolDef[] = DEFS.map(([name, schema, description]) => ({
   inputSchema: toToolInputSchema(schema),
 }));
 
+// Check caller keys before Zod can strip them or the daemon adds private routing fields.
+// External connector tools have their own catalog and validation.
+const publicFields = new Map(TOOLS.map(t => [t.name, t.inputSchema.properties ?? {}]));
+
+export function unknownToolArgument(name: string, args: Record<string, unknown>): string | undefined {
+  const fields = COMPOSITE_BY_NAME.has(name) ? { action: true, args: true } : publicFields.get(name);
+  if (!fields) return;
+  const key = Object.keys(args).find(k => !Object.hasOwn(fields, k));
+  if (key === undefined) return;
+  const label = key.length > 100 ? key.slice(0, 100) + "…" : key;
+  return `Invalid args for ${name}: unknown key ${JSON.stringify(label)}. Valid keys: ${Object.keys(fields).join(", ") || "(none)"}`;
+}
+
 /**
  * The profiles live in `src/tool-permissions.ts` now, with the permission check
  * that uses them. A tool list that only one of four entry paths consults is not
@@ -350,12 +379,12 @@ export function expandCompositeCall(name: string, args: unknown): { name: string
   const composite = COMPOSITE_BY_NAME.get(name);
   const plain = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
   if (!composite) return { name, args: plain };
-  const extra = Object.keys(plain).filter(k => k !== "action" && k !== "args");
+  const error = unknownToolArgument(name, plain);
+  if (error) return { error };
   const action = plain.action, inner = plain.args ?? {};
   if (typeof action !== "string" || !Object.hasOwn(composite.actions, action)) {
     return { error: `${name}: action must be one of ${Object.keys(composite.actions).join(", ")}` };
   }
-  if (extra.length) return { error: `${name}: put ${extra.join(", ")} inside args` };
   if (!inner || typeof inner !== "object" || Array.isArray(inner)) return { error: `${name}: args must be an object` };
   return { name: composite.actions[action], args: inner as Record<string, unknown> };
 }

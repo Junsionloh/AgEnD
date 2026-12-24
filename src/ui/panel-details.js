@@ -19,7 +19,9 @@ import { navigate } from "/assets/app-nav.js";
 import { chatPath, detailsPath } from "/assets/app-route.js";
 import { InstanceSwitch } from "/assets/instance-switch.js";
 import { AgentSheetButton, usePhone } from "/assets/agent-sheet.js";
-import { modelText } from "/assets/instance-nav.js";
+import { backendLabel, modelText, namesOf, supportsInstanceFeature } from "/assets/instance-nav.js";
+import { contextWindowLines, nearAutocompact } from "/assets/context-window.js";
+import { effortDefault } from "/assets/effort-shown.js";
 import { HeaderTools } from "/assets/header-tools.js";
 import { Menu } from "/assets/ui-menu.js";
 import { themeMenuItems, themesStore } from "/assets/app-themes.js";
@@ -41,13 +43,25 @@ import { timeText } from "/assets/clock-text.js";
 
 // Local registration also works when this lazy page is paired with retained string modules.
 register("agentNavigation", { en: { backToChat: "Back to chat" }, "zh-TW": { backToChat: "回到聊天" } });
+import { modeFieldLabel, modeText } from "./adapter-mode.js";
+register("agentPage", {
+  en: { loadedTruncatesAgy: "Antigravity reads only the first {0} of each rules file; the rest is cut off. Shorten it, or move details into skills. " },
+  "zh-TW": { loadedTruncatesAgy: "Antigravity 每個規則檔只讀前 {0}，後面的內容會被截掉。請縮短，或把細節移到 skill。" },
+});
+
+// M-4327: the name this page shows for the agent — its chat header's: a Windows agent's display name, else the
+// person's names choice. Kept here, not exported from instance-nav.js: a tab opened before an upgrade still has the
+// older instance-nav.js, and a page loaded later may take only what that one has (chat-stale-shell-3052).
+const shownName = (it, name) => !it ? name : it.runtime === "windows" ? (typeof it.display_name === "string" && it.display_name.trim()) || name
+  : namesOf(it).primary || name;
 
 export function DetailsPanel({ route, navKey }) {
   const pane = paneContext.usePane?.();
   const app = useStore(appStore);
   const name = route.instance;
   const inst = app.instances.find((i) => i.name === name) || null;
-  useEffect(() => { if (pane?.focused !== false) setTitle(`${name} · ${t("app.details")}`); }, [name, navKey, pane?.focused]);
+  const shown = shownName(inst, name);
+  useEffect(() => { if (pane?.focused !== false) setTitle(`${shown} · ${t("app.details")}`); }, [shown, navKey, pane?.focused]);
   if (!app.ready) return html`<div data-effect-panel="details" class="panel p-details"><${PanelHeader} title=${name} /><div data-trust="panel-content" class="panel-body"><${Skeleton} lines=${6} /></div></div>`;
   if (!inst) {
     return html`<div data-effect-panel="details" class="panel p-details"><${PanelHeader} title=${name} />
@@ -158,7 +172,7 @@ function DetailsView({ name, inst, navKey, exec, awaiting }) {
         x.includedIn ? html`<span class="muted" data-included-in=${x.includedIn}>${pt("loadedIncluded", x.includedIn, kb(x.bytes))}</span>`
           : html`<span class=${x.bytes > x.limit ? "warn" : ""} data-over=${x.bytes > x.limit ? "1" : undefined}>${kb(x.bytes)}</span>`))}
       <div class="kv d-loaded-total"><span class="k">${pt("loadedTotal")}</span><span class="v">${kb(f.total)}</span></div>
-      ${over.length ? html`<p class="note warn" role="status" data-instruction-warning>${over.some((x) => x.truncates) ? pt("loadedTruncates", kb(over.find((x) => x.truncates).limit)) : ""}${over.some((x) => !x.truncates) ? pt("loadedWarn", kb(f.warnBytes)) : ""}</p>`
+      ${over.length ? html`<p class="note warn" role="status" data-instruction-warning>${(() => { const tr = over.find((x) => x.truncates); if (!tr) return ""; const agy = d.backend === "antigravity"; return pt(agy ? "loadedTruncatesAgy" : "loadedTruncates", agy ? `${tr.limit.toLocaleString("en-US")} B (${kb(tr.limit)})` : kb(tr.limit)); })()}${over.some((x) => !x.truncates) ? pt("loadedWarn", kb(f.warnBytes)) : ""}</p>`
         : html`<p class="note">${pt("loadedNote")}</p>`}
     </section>`;
   };
@@ -167,6 +181,8 @@ function DetailsView({ name, inst, navKey, exec, awaiting }) {
   else if (!d) content = html`<${Skeleton} lines=${6} />`;
   else {
     const sl = d.statusline || {}, cost = sl.cost?.total_cost_usd ?? 0, ctx = d.context_pct;
+    // M-4428: the bar is amber at 85 % of where Claude last compacted on its own; with no such point, past 80 % of the window.
+    const ctxWarn = ctx != null && (d.autocompact_seen > 0 ? nearAutocompact(d) : ctx > 80);
     const rl5 = sl.rate_limits?.five_hour?.used_percentage ?? 0, rl7 = sl.rate_limits?.seven_day?.used_percentage ?? 0;
     // Where it is bound, as the fleet resolves it: no channel_id is the first connection (said so); "web only" only
     // when the fleet has no connection at all (#1561 review).
@@ -185,13 +201,17 @@ function DetailsView({ name, inst, navKey, exec, awaiting }) {
         ${row(t("chat.dTags"), Array.isArray(d.tags) && d.tags.length ? html`<span class="d-tags">${d.tags.map((x) => html`<span key=${x} class="tag">${x}</span>`)}</span>` : "--")}</section>
       <section class="card"><h3>${t("chat.dRuntime")}</h3>
         ${row(t("chat.dBackend"), d.backend || "--")}
+        ${inst.cli_adapter === "acp" ? row(modeFieldLabel(), modeText(inst)) : null}
         ${row(observed ? observationLabel("selection") : t("chat.dModel"), observed ? modelName(observed.session) || observationLabel("unresolved") : `${(d.model && modelText(d)) || sl.model?.display_name || "--"}${d.model_source === "live" ? "" : src(d.model_source)}`)}
         ${observed ? html`${row(observationLabel("configured"), modelName(observed.configured) || observationLabel("unresolved"))}
           ${row(observationLabel("served"), modelName(observed.lastServed) || observationLabel("unresolved"))}
           ${observed.active ? html`<p class="note model-switch" role="status">${modelSwitchText(observed.active)}</p>` : null}` : null}
-        ${d.effort ? row(t("chat.dEffort"), `${d.effort}${src(d.effort_source)}`) : null}
+        ${d.effort ? row(t("chat.dEffort"), `${d.effort}${src(d.effort_source)}`)
+          : d.effort_observed ? row(t("chat.dEffort"), effortDefault(d.effort_observed)) : null}
         ${row(t("chat.dCost"), `$${cost.toFixed(2)} ${t("chat.dCostNote")}`)}
-        ${row(t("chat.dContext"), html`<span class="pct">${ctx != null ? `${Math.round(ctx)}%` : "--"}</span>${ctx != null ? bar(ctx, ctx > 80 ? "warn" : "") : null}`)}
+        ${row(t("chat.dContext"), html`<span class="pct">${ctx != null ? `${Math.round(ctx)}%` : "--"}</span>${ctx != null ? bar(ctx, ctxWarn ? "warn" : "") : null}`)}
+        ${(() => { const lines = contextWindowLines(d, backendLabel(d.backend)); // M-4428: the window, and where it last compacted
+          return lines.length ? html`<p class="note d-ctx-window" data-ctx-window>${lines.map((l, i) => html`${i ? html`<br />` : null}${l}`)}</p>` : null; })()}
         ${row(t("chat.dRate5"), html`<span class="pct">${Math.round(rl5)}%</span>${bar(rl5, rl5 > 90 ? "error" : rl5 > 70 ? "warn" : "")}`)}
         ${row(t("chat.dRate7"), html`<span class="pct">${Math.round(rl7)}%</span>${bar(rl7, rl7 > 90 ? "error" : rl7 > 70 ? "warn" : "")}`)}</section>
       ${loaded(d.instruction_files)}
@@ -213,7 +233,7 @@ function DetailsView({ name, inst, navKey, exec, awaiting }) {
         <p class="note">${pt("actionsNote")}</p></section>` : null}`;
   const Pending = sess.mod && sess.mod.PendingBar, OpCard = sess.mod && sess.mod.OperationCard;
   return html`<div data-effect-panel="details" class="panel p-details p-settings p-agent-page" data-view=${cat ? "section" : "index"}>
-    <${PanelHeader} title=${name} sub=${sub} pageControls=${{ navKey }} pageActions=${items} nav=${html`<${InstanceSwitch} name=${name} current="details" />`}><${HeaderTools} navKey=${navKey} /><${Menu} items=${items} label=${t("app.more")} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="details" items=${items} navKey=${navKey} />` : null}</${PanelHeader}>
+    <${PanelHeader} title=${shownName(inst, name)} sub=${sub} pageControls=${{ navKey, usage: supportsInstanceFeature(inst, "usage") }} pageActions=${items} nav=${html`<${InstanceSwitch} name=${name} instance=${inst} current="details" />`}><${HeaderTools} navKey=${navKey} usage=${supportsInstanceFeature(inst, "usage")} /><${Menu} items=${items} label=${t("app.more")} />${phone ? html`<${AgentSheetButton} name=${name} inst=${inst} current="details" items=${items} navKey=${navKey} />` : null}</${PanelHeader}>
     <${AgentCategoryNav} name=${name} kind=${kind} cat=${shownCat} dirty=${dirty}>${!cat ? html`<div class="only-narrow"><div class="s-row agent-settings-index-return"><h2>${pt("title")}</h2>${backLink()}</div></div>` : null}</${AgentCategoryNav}>
     <div data-trust="panel-content" class="panel-body"><div class="col" ref=${body}>
       <div class="s-row agent-settings-heading"><a class="s-back" href=${detailsPath(name)}><${Icon} name="back" size=${16} /><span>${t("app.details")}</span></a><${AgentPageHead} name=${name} kind=${kind} cat=${shownCat} inst=${inst} />${backLink()}</div>

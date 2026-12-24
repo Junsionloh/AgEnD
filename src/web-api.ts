@@ -1,3 +1,9 @@
+import { isDefaultUsageTarget } from "./usage/default-usage-target.js";
+import { webPromptCompletion, webPromptDelivery, type WebPrompt, type WebPromptCompletion, type WebPromptViewer } from "./prompts/web.js";
+import { subTopicOf } from "./sub-topic.js";
+import type { NonceButtonEntry } from "./prompts/spec.js";
+import type { PromptReason } from "./prompts/reasons.js";
+import { mayPress } from "./prompts/audience.js";
 import { SCENE_LIBRARY_WIRE_BYTES, type SceneAssetLibrary, type SceneAssetSuites } from "./web-scene-asset-library.js";
 import type { SceneAssetMember } from "./scene-asset-suite.js";
 import { handleRequestContactApi, type RequestContactApiHost } from "./request-contact-api.js";
@@ -9,6 +15,8 @@ import { projectRequestContextControl, projectRequestContextNeeds, requestContex
 import { historyQuery } from './host-monitoring-history-policy.js';
 import { instructionFileSizes } from "./instruction-file-sizes.js";
 import { handleClaudeCredentials, type ClaudeCredentialApi } from "./web-claude-credentials.js";
+import { answerMuseDoor, checkMuseDoorBinding, checkMuseDoorCall, museDoorBearer, museDoorVia, readMuseDoorMessage, MUSE_DOOR_DEFAULT_AGENT, MuseDoorBodyError } from "./muse-door.js";
+import { MuseDoorTokens } from "./muse-door-tokens.js";
 import { pipeline } from "node:stream/promises";
 import { handleContactAuthorizationApi, type ContactApiHost } from "./contact-auth-api.js";
 import { buildAgentExport, parseAgentExport } from "./agent-export.js";
@@ -22,7 +30,7 @@ import { MachineSlotLimitError } from "./windows-agents.js";
 import { daemonTopicMode } from "./web-only-fleet.js";
 import { webHumanOrigin, type HumanOrigin, type WebSessionIdentity } from "./human-delivery-receipts.js";
 import { classifyWebPeer, confirmAfterBody, noAuthority, type HumanAuthority, type WebAuthorityResult, type WebPeer } from "./authority/web-authority.js";
-import { guestChatRefusal, guestCommandText, guestDeliveries, GUEST_PREF_MAX_BYTES, GUEST_SEARCHES, guestFrameData, guestHistory, guestMessages, guestOwnPrefs, guestPollBody, guestPrefs, guestRequestOf, guestSeesMessage, guestStatus, type GuestRequest } from "./web-guest-access.js";
+import { guestChatRefusal, guestCommandText, guestRecentDeliveries, GUEST_PREF_MAX_BYTES, GUEST_SEARCHES, guestFrameData, guestHistory, guestMessages, guestOwnPrefs, guestPollBody, guestPrefs, guestRequestOf, guestSeesMessage, guestStatus, type GuestRequest } from "./web-guest-access.js";
 import { withSpawnHoldReply } from "./spawn-hold-reply.js";
 import { binaryProbe } from "./binary-probe.js";
 import type { CachedImage } from "./web-images.js";
@@ -47,9 +55,10 @@ import { SKIN_WIRE_BYTES, skinPictureType, type OfficeSkinStore } from "./web-of
 import type { OfficeActs } from "./web-office-acts.js";
 import type { OfficePackTools } from "./web-office-pack-tools.js";
 import type { WebAppearance } from "./web-appearance.js";
-import { gatewayRequestContext } from "./web-request-context.js";
+import { gatewayRequestContext, idleAccountsInScope } from "./web-request-context.js";
 import type { WebUpdateHost } from "./web-update.js";
 import { crossInstanceVisibility } from "./cross-instance-notice.js";
+import { UPDATE_TRIAL_RETRY_SECONDS } from "./update-quiescence.js";
 import { permitWebContinuation } from "./web-continuation.js";
 import { HOST_CLI_PATHS, isRuntimeCliInstallPath } from "./settings-effect.js";
 import { hostUpdateAckError } from "./web-host-install.js";
@@ -70,43 +79,54 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createReadStream, createWriteStream, existsSync, readFileSync, closeSync, constants as fsConstants } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { servedAssets } from "./auth-api.js";
+import { statusFrameFor, statusRevision, streamTakesChanges } from "./web-status-changes.js";
+import { chatOpenedLimiter, chatOpenedLine, parseChatOpened } from "./chat-open-log.js";
 import { assetIntact, assetsUnchanged, assetVersion, assetVersionMark, answerStaleAsset, buildModuleGraph, staticClosure, versionShell, IMMUTABLE_PRIVATE, type ModuleGraph } from "./web-asset-version.js";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { needsReads, needsReadPatch } from "./needs-read.js";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { LifecycleCreateArgs } from "./instance-lifecycle.js";
 import { CreateInstanceArgs, CreateScheduleArgs, UpdateScheduleArgs, validateArgs } from "./outbound-schemas.js";
+import { adaptersForBackend } from "./adapters/config.js";
+import { createInstanceAdapterFields } from "./adapters/create-fields.js";
 import { scheduleView } from "./web-schedules.js";
 import { DEFAULT_SCHEDULER_CONFIG } from "./scheduler/index.js";
 import type { Schedule, ScheduleRetry } from "./scheduler/types.js";
 import { CARD_PRIORITIES, CARD_SIZES, CARD_STATUSES, MAX_RECIPIENTS, TaskBoardError, archiveAfterDays, cardCode, type Actor as BoardActor, type Entry as BoardEntry, type EntryWake, type Handoff, type HandoffWhy, type MutationResult, type TaskBoard, type WakeSkip } from "./scheduler/task-board.js";
 import { TASK_REF_SEPARATOR, cardsForRefs, taskReadWay, taskRefBlock, taskRefCodes, taskRefView } from "./chat-task-refs.js";
 import { readStatuslineModel, resolveInstanceContext } from "./topic-commands.js";
+import { contextFacts, readAutocompactCached } from "./context-window.js";
 import { z } from "zod";
 import { ONBOARDING_BACKENDS } from "./backend-signin-pending.js";
 import { STRUCTURED_SIGNIN_BACKENDS } from "./structured-signin.js";
 import { isRuntimeDefaultLoginCli, type RuntimeDefaultLoginCli } from "./cli-registry.js";
-import { evaluateWebRequest, isPassiveWebRead, isSecureRequest, isWebRequestAuthorized, WEB_TOKEN_INVALID_MESSAGE, type WebGateRequest } from "./web-auth.js";
+import { evaluateWebRequest, isPassiveWebRead, isSecureRequest, isWebRequestAuthorized, readSessionCookies, WEB_TOKEN_INVALID_MESSAGE, type WebGateRequest } from "./web-auth.js";
+import { chatCopyOff, chatCopyOffCookies, chatCopyOffRenewal, type ChatCopyKeys } from "./web-chat-copy.js";
 import { dashboardOriginFor, type PreviewAvailability } from "./web-preview.js";
-import { WEB_CHAT_CARDS_OVERFLOW, catchUpWindow, newWebMessageId, parseLastEventId, tickWindow, webChatReplyRef, webChatReplyText, type WebChatAttachment, type WebChatHistory, type WebChatMessage, type WebChatPost } from "./web-chat-history.js";
+import { WEB_CHAT_CARDS_OVERFLOW, catchUpWindow, newWebMessageId, parseLastEventId, tickWindow, webChatReplyRef, webChatReplyText, type WebChatAttachment, type WebChatHistory, type WebChatMessage, type WebChatPost, type WebSteerState } from "./web-chat-history.js";
 import { PAGE_SHARE_LIMITS, htmlFences, htmlTitle } from "./page-share.js";
 import { attachmentDelivery, createPartFile, displayName, fileTooLargeText, INLINE_MIME, isFileId, MEDIA_RANGE_MAX, publicAttachment, removeQuietly, UPLOAD_LIMITS, UPLOAD_MAX_MS, UPLOAD_STALL_MS, UploadSniffer, uploadLimits, wellFormed, type ServedFile, type UploadEntry, type WebFileLedger } from "./web-upload.js";
 import { getAgendHome } from "./paths.js";
 import { workspaceChanges, workspaceFile, workspaceFileDiff, workspaceImage, workspaceList, workspaceRoot, WorkspaceError } from "./agent-workspace.js";
-import { AgentSecretError, SECRETS_DIR, agentSecretDeletedLine, agentSecretSavedLine, deleteAgentSecret, listAgentSecrets, saveAgentSecret } from "./agent-secrets.js";
+import { AgentSecretError, agentSecretDeletedLine, agentSecretSavedLine } from "./agent-secrets.js";
+import { hubSecretCleanup } from "./hub-secret-cleanup.js";
+import { hubReception, type SecretProofs } from "./hub-secret-policy.js";
+import { agentSecretStore } from "./agent-secret-target.js";
 import { readReplyPreview, ReplyPreviewError } from "./reply-preview-files.js";
 import { REMOTE_PREVIEW_REFUSAL } from "./reply-preview-spec.js";
 import { resolveFollowSteps, type FollowStep } from "./workspace-follow.js";
 import { isGeneralInstance } from "./general-instance.js";
 import { resolveToolSet } from "./tool-permissions.js";
-import type { WebSessionStore, SessionRecord, WebDeviceRow } from "./web-session.js";
-import { OPERATOR, isOwnerEffectKey, type WebPrefsStore } from "./web-prefs.js";
+import { sessionIdHash, tokenEpoch, type WebSessionStore, type SessionRecord, type WebDeviceRow } from "./web-session.js";
+import { OPERATOR, QUICK_REPLIES, QUICK_REPLIES_LIMIT, isOwnerEffectKey, type WebPrefsStore } from "./web-prefs.js";
 import { WEB_NAME_FALLBACK, type WebAccount, webPersonKey } from "./web-profile.js";
 import { updateAnswerLabel } from "./update-card.js";
 import { isUpdateFix, SERVICE_FIX_CONFIRM } from "./update-fix.js";
 import { commitTeamCreate, commitTeamUpdate } from "./outbound-handlers.js";
 import { parseMentionQuery, type MentionNames, type MentionQuery } from "./web-mentions.js";
-import { authorizeExplicitInstanceRemoval } from "./instance-removal.js";
+import { AgentProcessRunningError, authorizeDashboardRemoval, UncommittedWorktreeError, WorktreeInUseError } from "./instance-removal.js";
+import { worktreeChanges } from "./worktree-changes.js";
 import type { ExplicitInstanceRemoval } from "./instance-removal.js";
 import { measureSyncWork } from "./sync-work-attribution.js";
 import { resolveTz } from "./tz-utils.js";
@@ -117,6 +137,7 @@ import { handleWindowsCliRequest, nativeCliAuthorization } from "./windows-cli-a
 import { resolveCreateAccount } from "./create-host-account.js";
 import { createNativeInstance, handleNativeInstanceRequest } from "./native-instance-api.js";
 import {handleAgentRuntimeChange} from "./agent-runtime-api.js";
+import { pairedLinux } from "./fleet-linux-chat.js";
 import { isWindowsInstance, isNativePaneInstance, isNativeExecInstance } from "./native-instance-registry.js";
 import { handleNativeModelCatalog, refreshNativeModelCatalog } from "./native-model-catalog.js";
 import { claudeDocumentedModels } from "./model-catalog-defaults.js";
@@ -278,7 +299,7 @@ const ConfigUpdateSchema = z.object({
     access: z.record(z.string(), z.unknown()).optional(),
   }).strict().optional(),
   defaults: z.object({
-    backend: z.enum(["claude-code", "codex", "opencode", "kiro-cli", "antigravity", "grok", "muse"]).optional(),
+    backend: z.enum(["claude-code", "codex", "opencode", "opencode2", "kiro-cli", "antigravity", "grok", "muse"]).optional(),
     model: z.string().max(128).optional(),
   }).strict().optional(),
   project_roots: z.array(z.string().min(1).max(1024)).max(64).optional(),
@@ -288,12 +309,14 @@ const SendMessageSchema = z.object({
   instance: z.string().min(1).max(128),
   message: z.string().max(MAX_TEXT),
   /** Ids from POST /ui/upload, for this instance, not yet sent. */
-  attachments: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(UPLOAD_LIMITS.maxFiles).optional(),
+  attachments: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(UPLOAD_LIMITS.maxFiles, `at most ${UPLOAD_LIMITS.maxFiles} files per message`).optional(),
   /** #2272: the message of this chat this one replies to — its row only; the server reads what it quotes. */
   replyTo: z.object({ boot: z.string().regex(/^[0-9a-f]{1,32}$/), id: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER) }).strict().optional(),
   /** The sending page's own id for its pending bubble: echoed on the live event only (never recorded), so that page
    *  swaps its "sending" bubble for the real one even when the stream beats this answer. */
   clientId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional(),
+  /** AGEND-279: send as an interjection (Ctrl+Enter, `/steer`): into the running turn where the agent can take it; else as any message. */
+  steer: z.boolean().optional(),
   /**
    * #4567/#4657: sent from the person's own Test Room scene (its session, test-room.ts): the agent is told where it came
    * from ([App origin: …]), and the turn may act in that scene. `interaction`: an in-game gesture the host page recorded
@@ -316,8 +339,38 @@ const safeInstanceSegment = (name: string): boolean => /^[^\\/\x00]+$/.test(name
 /** #1920 phase 1b: the open streams that are a guest's, and whose — each event is projected for them (guestFrameData). */
 const streamGuests = new WeakMap<ServerResponse, GuestRequest>();
 const streamContactProjection = new WeakMap<ServerResponse, (event: string, data: unknown) => unknown>();
+function webPromptViewer(req: IncomingMessage, url: URL, ctx: WebApiContext): WebPromptViewer | undefined {
+  const auth = evaluateWebRequest(req as unknown as WebGateRequest, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
+  if (auth.kind !== "allow" || auth.via !== "session" || auth.session.tier !== "admin") return undefined;
+  return { actor: ctx.contactActor?.(req, url) ?? null };
+}
+
+function webPromptsFor(req: IncomingMessage, url: URL, ctx: WebApiContext): WebPrompt[] {
+  const viewer = webPromptViewer(req, url, ctx);
+  return viewer ? ctx.projectWebPrompts?.(viewer) ?? [] : [];
+}
+
+function webPromptNeeds(req: IncomingMessage, url: URL, ctx: WebApiContext, items: unknown[]): unknown[] {
+  const prompts = webPromptsFor(req, url, ctx);
+  const answerable = new Map(prompts.filter(p => p.kind === "answer").map(p => [p.nonce, p]));
+  const visible = items.flatMap(item => {
+    if (!item || typeof item !== "object") return [item];
+    const row = item as { type?: string; nonce?: string };
+    if (row.type !== "prompt") return [item];
+    const prompt = row.nonce && answerable.get(row.nonce);
+    if (!prompt) return [];
+    answerable.delete(prompt.nonce);
+    return [{ ...item, prompt }];
+  });
+  const additional = [...answerable.values(), ...prompts.filter(p => p.kind === "status")];
+  return [...visible, ...additional.map(p => ({
+    id: `prompt:${p.nonce}`, type: "prompt", reason: "web_prompt", instance: p.instance,
+    nonce: p.nonce, detail: "", since: p.since, prompt: p,
+  }))];
+}
+
 function contactNeedsFor(req: IncomingMessage, url: URL, ctx: WebApiContext, base: unknown[]): unknown[] {
-  base = projectRequestContextNeeds(req, url, ctx.requestContextControl, base);
+  base = webPromptNeeds(req, url, ctx, projectRequestContextNeeds(req, url, ctx.requestContextControl, base));
   const auth=evaluateWebRequest(req as unknown as WebGateRequest,url,ctx.webToken??null,ctx.webSessions,{touch:false});
   const admin=auth.kind==='allow'&&auth.via==='session'&&auth.session.tier==='admin';
   base=admin?base:base.filter(item=>!item||typeof item!=='object'||(item as {type?:string}).type!=='host');
@@ -346,7 +399,7 @@ function contactNeedsFor(req: IncomingMessage, url: URL, ctx: WebApiContext, bas
   // person behind it is told how many requests wait and to authorize this browser — the count only, never which.
   const waiting = admin ? ctx.contactPendingCount?.() : undefined;
   const verify = waiting && waiting.count > 0 ? [{ id: "contact-verify", type: "contact", reason: "contact_verify_needed", instance: "",
-    since: waiting.since, detail: "", contactVerify: { count: waiting.count } }] : [];
+    since: waiting.since, detail: "", contactVerify: { count: waiting.count, ...(waiting.revision ? { revision: waiting.revision } : {}) } }] : [];
   return [...ordinary, ...verify, ...suggestions];
 }
 
@@ -462,8 +515,10 @@ export function broadcastSseEvent(
         continue;
       }
       const project = streamContactProjection.get(client);
-      const shown = project ? project(event, data) : data;
-      if (shown !== undefined) client.write(shown === data ? payload : sseFrame(event, shown, id));
+      const shown = project ? project(event, data) : webPromptDelivery(data) ? undefined : data;
+      // M-5149: a stream that takes the status as changes gets what moved since its last frame.
+      const status = event === "status" && shown === data ? statusFrameFor(client, data) : null;
+      if (shown !== undefined) client.write(status ?? (shown === data ? payload : sseFrame(event, shown, id)));
     } catch (err) {
       dead.push(client);
       onError?.(err);
@@ -523,13 +578,14 @@ export interface WebApiContext extends ClaudeCredentialApi {
   contactActor?(req: IncomingMessage, url: URL): import("./contact-auth-types.js").ContactPerson | null;
   contactNeeds?(actor: import("./contact-auth-types.js").ContactPerson): unknown[];
   /** M-3710: the pending contact requests' count and the oldest one's time — nothing that names them. */
-  contactPendingCount?(): { count: number; since: number };
+  contactPendingCount?(): { count: number; since: number; revision?: string };
   acknowledgeContactSuggestion?(instance: string, actor: import("./contact-auth-types.js").ContactPerson): void;
   acknowledgeContactSuggestionFromWeb?(instance: string, req: IncomingMessage, url: URL): void;
   contactSuggestionActor?(req: IncomingMessage, url: URL): import("./contact-auth-types.js").ContactPerson | null;
-  recoverNativePane?(name:string,launchId:string,authorized:()=>boolean):Promise<void>;
+  recoverNativePane?(name:string,launchId:string,authorized:()=>boolean,consent?:"stopped"|"close"):Promise<void>;
   startFreshNativePane?(name:string,launchId:string,sessionId:string|null,authorized:()=>boolean):Promise<void>;
   nativeInstanceRuntime?(): import("./fleet-windows-runtime.js").FleetWindowsRuntime;
+  linuxDashboard?: import("./linux-runtime-dashboard.js").LinuxDashboard;
   agentRuntimeChanges?(): import("./agent-runtime-change.js").AgentRuntimeChanges;
   createNativePaneInstance?(profile:Record<string,unknown>,channelId:string|undefined,authorized:()=>boolean,execution:import("./settings-transaction.js").SettingsExecution):Promise<unknown>;
   updateNativePaneConfig?(name:string,patch:Partial<import("./fleet-windows-runtime.js").NativeRuntimePatch>,authorized:()=>boolean,execution?:import("./settings-transaction.js").SettingsExecution):Promise<unknown>;
@@ -572,7 +628,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
     health_port?: number;
     web?: { echo_to_channel?: boolean; usage_panel?: boolean; usage_report_on_public_link?: boolean; office_levels?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { enabled?: boolean; public_link?: boolean } };
     defaults?: { backend?: string; effort?: string; task_board?: { archive_after_days?: number } };
-    instances: Record<string, { topic_id?: number | string; working_directory: string; description?: string; display_name?: string; backend?: string; model?:string; backend_options?:Record<string,Record<string,unknown>>; runtime?: "wsl" | "windows"; machine_id?: string; native_agent_id?: string; native_sandbox?: "read-only" | "workspace-write" }>;
+    instances: Record<string, { topic_id?: number | string; working_directory: string; description?: string; display_name?: string; backend?: string; model?:string; backend_options?:Record<string,Record<string,unknown>>; runtime?: import("./types.js").InstanceConfig["runtime"]; machine_id?: string; native_agent_id?: string; native_sandbox?: "read-only" | "workspace-write" }>;
     teams?: Record<string, { members: string[]; description?: string }>;
   } | null;
   readonly instanceIpcClients: Map<string, { send(msg: unknown): void }>;
@@ -586,6 +642,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
   readonly daemons: Map<string, unknown>;
   /** #3212: the Accounts view (accounts-view.ts), for the local admin session only. */
   accountsView?(): Promise<unknown>;
+  accountTranscriptCopies?(action: import("./backend/claude-transcript-copies.js").CopyAction, current: () => boolean): Promise<unknown>;
   /** #3212 PR 2: + Add account / Remove (accounts-profiles.ts); `by` is the session's label, for the fleet log. */
   addAccountProfile?(backend: string, name: unknown, by: string, machine?: AccountMachine): AccountWriteResult | Promise<AccountWriteResult>;
   removeAccountProfile?(backend: string, name: unknown, confirm: unknown, by: string, machine?: AccountMachine, opts?: { cancelSignIn?: true }): Promise<AccountWriteResult & { keychainLeft?: true }>;
@@ -595,7 +652,13 @@ export interface WebApiContext extends ClaudeCredentialApi {
   setAccountKeepAlive?(backend: unknown, profile: unknown, enabled: unknown, fallback: unknown, by: string): { ok: true } | { ok: false; error: string };
   /** M-4298: a usage-only Claude sign-in's Keep sign-in alive switch (false: no such sign-in is offered for the profile). */
   setUsageSigninKeepAlive?(profile: string, enabled: boolean, by: string): boolean;
-  /** M-4298: a usage-only Claude sign-in's Disconnect (false: there was none). */
+  /** Manual renewal must recheck the same admin before the optional model call. */
+  usageRefreshContext?(id: string): { profile: string; source: "token" | "statusline" | "unknown" } | null;
+  refreshAccountUsage?(id: string, generation: number, current: () => boolean, explicitRenewal: boolean, includeIdle: boolean): Promise<{
+    providers: import("./usage/providers.js").ProviderUsage[]; result: "renewed" | "pending" | "ended" | null;
+    retryAfterSec?: number; inProgress?: true; updated?: true;
+  } | null>;
+  renewUsageSignin?(profile: string, current: () => boolean): Promise<"renewed" | "pending" | "ended" | null>;
   disconnectUsageSignin?(profile: string, by: string): Promise<boolean>;
   readonly eventLog: { logActivity(event: string, sender: string, summary: string, receiver?: string, detail?: string): void; listActivity(opts?: { since?: string; limit?: number }): unknown[] } | null;
   readonly logger: { info(obj: unknown, msg?: string): void; debug(obj: unknown, msg?: string): void; error(obj: unknown, msg?: string): void };
@@ -620,28 +683,34 @@ export interface WebApiContext extends ClaudeCredentialApi {
   screenLoginToken?(text: string): { text: string; live: boolean } | null;
   /** #4145: take a pasted access token back and send a new one; the line for the chat, or null. */
   loginTokenPasted?(): Promise<string | null>;
-  deliverToInstance(instanceName: string, payload: Record<string, unknown>, options?: { stillCurrent?: () => boolean; authorityCurrent?: () => boolean }): Promise<boolean | void>;
-  deliverHumanToInstance?(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin, originalBody: string, options?: { stillCurrent?: () => boolean; authorityCurrent?: () => boolean }): Promise<boolean | void>;
+  deliverToInstance(instanceName: string, payload: Record<string, unknown>, options?: { stillCurrent?: () => boolean; authorityCurrent?: () => boolean; linuxChatConfig?: object }): Promise<boolean | void>;
+  deliverHumanToInstance?(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin, originalBody: string, options?: { stillCurrent?: () => boolean; authorityCurrent?: () => boolean; linuxChatConfig?: object }): Promise<boolean | void>;
   /**
    * #4336 (M-3516): the reactions waiting for the agent (an Office pat or feed with Tell on, a platform reaction) as the
    * `pending_reactions` meta a person's message carries — "[Recent reactions: …]" — and `consume`, called only once the
    * message was accepted (a failed delivery keeps them for the next one). As a platform message's (fleet-manager).
    */
-  pendingReactionsMeta?(instanceName: string): { meta: Record<string, string>; consume: () => void };
+  pendingReactionsMeta?(instanceName: string, content?: string): { meta: Record<string, string>; consume: () => void };
   getUiStatus(): unknown;
+  /** M-5444: as AppShellContext: the chat copy's key. */
+  chatCopy?: ChatCopyKeys | null;
   /** S-351: the status changed — one coalesced frame to every stream (FleetManager.markStatusDirty); absent: emit it now. */
   markStatusDirty?(): void;
   /** S-354: a status build at most ~2 s old (FleetManager.sharedUiStatus); absent: a fresh one. */
   sharedUiStatus?(): unknown;
   /** Current owned pane reader shared with status; absent means context is unavailable. */
   getPaneContextSource?(name: string): PaneContextSource | null;
+  /** The context an ACP agent reports itself (no screen to read), or null. */
+  reportedContext?(name: string): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null;
   /** #1306: which preview origin this /ui load may frame (Host and the TLS signal only); absent: previews off. */
   previewForUi?(hostHeader: string | undefined, secure: boolean): PreviewAvailability & { boot: string | null };
   /** #1723: the same for a page of the public link (exposure `exposureId`, at `dashboardOrigin`); absent: none there. */
   publicPreviewForUi?(exposureId: string, dashboardOrigin: string): PublicPreviewForUi;
   emitSseEvent(event: string, data: unknown): void;
   /** M-4302 P2: an answer to an agent's ask for a secret, from the person asked (FleetManager.answerSecretRequest). */
-  answerSecretRequest?(id: string, actor: { adapterId: string; userId: string }, value: unknown): Promise<{ ok: true; name: string } | { refused: "gone" | "not_for_you" | "invalid_value" | "folder" | "write" }>;
+  hubSecretProofs?(name: string): SecretProofs;
+  agentSecretWritesHeld?(): boolean;
+  answerSecretRequest?(id: string, actor: { adapterId: string; userId: string; ownerAdapter?: string; savedBy?: string }, value: unknown, level?: "secret" | "top_secret"): Promise<{ ok: true; name: string } | { refused: "gone" | "not_for_you" | "invalid_value" | "folder" | "write" | "updating" }>;
   /** The web chat's recent messages (history + SSE replay); absent in contexts that have no chat. */
   readonly webChatHistory?: WebChatHistory;
   /** #2293: the global search index (null or absent: off — web.search.enabled false — or not started). */
@@ -690,6 +759,8 @@ export interface WebApiContext extends ClaudeCredentialApi {
   readonly officeActs?: Pick<OfficeActs, "live">;
   /** M-3293: an Office pat or feed for the instance's next real message (FleetManager.officeTell); whether it was stored. */
   officeTell?(instance: string, person: string, kind: "pat" | "feed"): boolean;
+  /** M-4350 PR 2: the sub-topic lifecycle (sub-topic-controller.ts). */
+  subTopics?(): import("./sub-topic-controller.js").SubTopicController;
   /** #2636: Office share links (office-share-service.ts): the open ones, making and ending one. */
   readonly officeShares?: {
     enabled(): boolean;
@@ -731,9 +802,10 @@ export interface WebApiContext extends ClaudeCredentialApi {
   /** A fleet.yaml instance (own key) or a ClassicBot room, now. */
   isKnownInstance?(name: string): boolean;
   startInstance(name: string, config: unknown, topicMode: boolean, kind?: "fleet-topic" | "classic", resumePaused?: boolean): Promise<void>;
-  stopInstance(name: string): Promise<{ backgroundWorkEnded: boolean }>;
+  stopInstanceByPerson(name: string): Promise<{ backgroundWorkEnded: boolean }>;
   /** The fleet prompts open on the dashboard (web track C4); absent: none are offered. */
-  listWebPrompts?(): unknown[];
+  projectWebPrompts?(viewer: WebPromptViewer): WebPrompt[];
+  projectWebPrompt?(entry: NonceButtonEntry, viewer: WebPromptViewer, ending?: boolean): WebPrompt | undefined;
   /** #1386: everything waiting on the person, every world (the web is global). */
   needsYouItems?(): unknown[];
   /** #1389: the org chart's structure (fleet.yaml's teams, General, descriptions, thread links); absent: an empty chart. */
@@ -743,6 +815,14 @@ export interface WebApiContext extends ClaudeCredentialApi {
   /** #1218: an instance's Log steps, read on demand (null: no such instance; `{ enabled: false }`: the Log is off). */
   subagentRuns?(name: string): Promise<import("./subagent-service.js").SubagentAnswer>;
   logSteps?(name: string, q: import("./log-service.js").LogQuery): Promise<unknown>;
+  /** #3731: the same read for a local fleet admin: includes ACP permission answer buttons (and thinking when `web.log_thinking`). */
+  logStepsAsAdmin?(name: string, q: import("./log-service.js").LogQuery): Promise<unknown>;
+  /** "Send now" and interjecting (E's): a waiting message taken out of the queue, how an interjection would go, handing one over. */
+  sendQueuedNow?(instanceName: string, messageId: string, admin?: boolean): "added" | "interrupted" | "idle" | "held" | "held_unverified" | null;
+  webSteerMode?(instanceName: string, meta?: Record<string, string>, admin?: boolean): "add" | "interrupt" | "native" | "idle" | "unsupported" | "held" | "held_unverified";
+  sendWebSteer?(instanceName: string, payload: Record<string, unknown>, origin: HumanOrigin, originalBody: string, admin?: boolean): boolean;
+  /** #3731: a fleet admin's answer to an ACP instance's waiting permission request, named by its step id; an error text, or null when applied. */
+  answerAcpPermission?(instance: string, stepId: string, decision: "allow" | "deny" | "cancel"): string | null;
   /** #1468: the prompt-cache expiry analysis for a window ("24h" | "7d" | "30d"); absent: not offered. */
   cacheReport?(window: string): Promise<unknown>;
   /** #2661: every instance's Office level (office-levels.ts), reused for a minute; null: web.office_levels is off. Absent: not offered. */
@@ -772,7 +852,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
   decideOwnerQuestion?(id: string, decision: "allow" | "decline", currentActor: () => import("./contact-auth-types.js").ContactPerson | null): boolean;
   closeHubHeld?(id: string, actor: import("./contact-auth-types.js").ContactPerson): Promise<{ status: number; code: string }>;
   /** M-4097 P3: save P2's rendered first-policy choice (`id` + level) for a verified administrator, re-read at the save. */
-  saveHubPolicyChoice?(agent: string, id: string, level: 1 | 2 | 3, actor: () => import("./contact-auth-types.js").ContactPerson | null): Promise<{ status: number; code: string }>;
+  saveHubPolicyChoice?(agent: string, id: string, level: 1 | 2 | 3, actor: () => import("./contact-auth-types.js").ContactPerson | null): Promise<{ status: number; code: string; text?: string }>;
   retryHubHeld?(id: string): { status: number; code: string };
   /** alpha.2 (M-2300): agents' requests waiting for a web-only fleet's verified owner; null: not that owner. */
   webAgentProposals?(req: IncomingMessage): import("./settings-confirmation.js").SettingsPendingView[] | null;
@@ -799,9 +879,9 @@ export interface WebApiContext extends ClaudeCredentialApi {
   /** Answer one of them, exactly as a click on its platform button would. */
   /** `text`: #2675 — the typed answer, for the one action the page shows a text box for. */
   hubPolicyAdminActor?(req: IncomingMessage, url: URL): import("./contact-auth-types.js").ContactPerson | null;
-  webPromptNeedsPolicyActor?(nonce: string): boolean;
-  webPromptNeedsHuman?(nonce: string): boolean;
-  clickWebPrompt?(instance: string, nonce: string, action: string, text?: string, humanSession?: boolean, verifiedActor?: () => import("./contact-auth-types.js").ContactPerson | null): Promise<{ status: number; error?: string }>;
+  webPromptNeedsPolicyActor?(instance: string, nonce: string): boolean;
+  webPromptNeedsHuman?(instance: string, nonce: string): boolean;
+  clickWebPrompt?(instance: string, nonce: string, action: string, text?: string, humanSession?: boolean, verifiedActor?: () => import("./contact-auth-types.js").ContactPerson | null, displayName?: string, readViewer?: () => WebPromptViewer | undefined): Promise<{ status: number; error?: string; reason?: PromptReason; completion?: WebPromptCompletion }>;
   /** #1266: a click on an agent reply's button. */
   clickWebReplyButton?(instance: string, id: string, index: number, voter?: { key: string; userId: string; name: string; guest?: true; authority?: HumanAuthority; identity?: WebSessionIdentity; sessionHandle?: string }): Promise<{ status: number; error?: string; options?: number[] }>;
   /** Interrupt the current reply and drop what was queued for it; false when the instance is not running. */
@@ -814,6 +894,19 @@ export interface WebApiContext extends ClaudeCredentialApi {
   saveFleetConfig(): void;
   readonly lifecycle: { handleCreate(args: LifecycleCreateArgs, respond: (result: unknown, error?: string) => void, adapterId?: string, execution?: SettingsExecution): Promise<void> };
   connectIpcToInstance(name: string): Promise<void>;
+  /**
+   * M-4320 (#5053): the Muse door's owner service with the calling token's
+   * attribution baked in. Null when the owner control has not started.
+   * The door route (POST /mcp/fleet) is its only caller.
+   */
+  /** M-4357: the token's own service (one per live token), so a retry reaches the send it repeats. */
+  museDoorService?(tokenId: string, liveTokenIds: () => ReadonlySet<string>, via: { user: string; userId: string; source: string; authorityCurrent?: () => boolean }): Promise<import("./connect/protocol.js").OwnerAppService | null>;
+  /** M-4320 (#5053): the bound owner is still an administrator of the token's own chat. */
+  museDoorOwnerCurrent?(userId: string, adapterId: string): boolean;
+  /** M-4349: the door's start_agent (FleetManager.museDoorStartAgent). */
+  museDoorStartAgent?(tokenId: string, person: string, via: { user: string; userId: string; source: string }, args: unknown, current: () => boolean): Promise<unknown>;
+  /** M-4320 (#5053): the fleet's actual General instance for the door's agent-less default. */
+  museDoorDefaultAgent?(): string | null;
   /** Human-readable model string (aligned with /ctx). */
   modelDisplayForInstance?(name: string): string;
   modelObservationForInstance?(name: string): import("./claude-model-observation.js").ModelObservation | null;
@@ -825,6 +918,7 @@ export interface WebApiContext extends ClaudeCredentialApi {
   effortStrategyFor?(name: string): "runtime" | "restart" | "unsupported";
   /** Settings → Runtime & model's effort choices: the levels `model` (null: the running one) takes, and the effort in force. */
   effortOptionsFor?(name: string, model?: string | null): { levels: string[]; effort: string | null; source: "instance" | "fleet-default" | "unset" };
+  observedEffortFor?(name: string): string | null;
   readonly scheduler: {
     db: {
       listTasks(opts?: { assignee?: string; status?: string }): unknown[];
@@ -1510,19 +1604,20 @@ function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx
         json(res, 404, { error: "unavailable", message: "This scene draws from no pack set." }); return true;
       }
       if (!name || name.length > 200) { json(res, 404, { error: "unavailable", message: "Ask for a file by its exact name." }); return true; }
+      const font = url.searchParams.get("kind") === "font";
       let bytes: Buffer | null = null;
       try {
         const suite = optedIn ? ctx.sceneAssetSuites?.get(store, first.person, meta) : undefined;
         if (suite) {
           const member = suite.byName.get(name);
-          if (member && suite.catalog) bytes = ctx.sceneAssetLibrary?.picture(first.person, meta.id, member, name) ?? null;
+          if (member && suite.catalog) bytes = ctx.sceneAssetLibrary?.[font ? "font" : "picture"](first.person, meta.id, member, name) ?? null;
           else if (member) {
             const pack = sceneOfficeMember(ctx, member);
-            if (pack) bytes = ctx.officeSkins?.picture(member.id, pack.files[name]!) ?? null;
+            if (pack) bytes = font ? ctx.officeSkins?.font(member.id, name) ?? null : ctx.officeSkins?.picture(member.id, pack.files[name]!) ?? null;
           }
           if (!bytes) { json(res, 404, { error: "unavailable", ...(member ? { missing: member.label } : {}) }); return true; }
         } else if (suite !== null && meta.packSet && ctx.packSets) {
-          const file = ctx.packSets.file(meta.packSet, name);
+          const file = ctx.packSets.file(meta.packSet, name, font ? "font" : "picture");
           if (!file.ok) { json(res, 404, { error: file.error, message: file.message }); return true; }
           bytes = file.bytes;
         }
@@ -1530,7 +1625,7 @@ function handleTestRoom(req: IncomingMessage, res: ServerResponse, url: URL, ctx
         json(res, 503, { error: "unavailable" }); return true;
       }
       if (!bytes) { json(res, 404, { error: "unavailable" }); return true; }
-      res.setHeader("Content-Type", skinPictureType(bytes));
+      res.setHeader("Content-Type", font ? "font/woff2" : skinPictureType(bytes));
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
       res.writeHead(200);
@@ -1733,8 +1828,8 @@ function handleOfficeSkins(req: IncomingMessage, res: ServerResponse, url: URL, 
 }
 
 /**
- * #2692: the agents' skin-pack changes, for the Office page (Edit offices → Skin packs) — an admin session only, never
- * the CLI token, a guest or the public link (as uploading a pack by hand). GET { approval, agents, pending, log };
+ * #2692: the agents' skin-pack changes, for the Office page (Edit offices → Skin packs) — an admin session only, over
+ * the public link too (M-3278), never the CLI token or a guest (as uploading a pack by hand). GET { approval, agents, pending, log };
  * POST { approval: "apply" | "approve" } sets the fleet's approval mode; POST /<id> { decision: "approve" | "reject" }
  * decides a pending change (judged again on a yes). Every change is `office_pack_changes` on the stream.
  */
@@ -1905,7 +2000,7 @@ function handleBrowserBackendSignIns(req: IncomingMessage, res: ServerResponse, 
   // in full before anything else happens.
   const keys = [...url.searchParams.keys()];
   let target: { machine: string; profile?: string; backend?: RuntimeDefaultLoginCli } | null = null;   // backend + profile (AGEND-124): a named Antigravity account on a computer
-  let account: { backend: string; profile: string } | null = null;
+  let account: { backend: string; profile: string; usage?: true } | null = null;
   if (keys.length) {
     const machine = url.searchParams.get("machine"), backend = url.searchParams.get("backend"), profile = url.searchParams.get("profile");
     const shape = keys.length === 2 && new Set(keys).size === 2 && profile && validCredentialProfileName(profile);
@@ -1915,7 +2010,9 @@ function handleBrowserBackendSignIns(req: IncomingMessage, res: ServerResponse, 
     else if (keys.length === 2 && new Set(keys).size === 2 && computer && isRuntimeDefaultLoginCli(backend) && !profile) target = { machine: machine!, backend };
     // AGEND-124: `?machine=<id>&backend=<cli>&profile=<name>` is a NAMED account of a CLI other than Claude Code on that computer (the registry's `runtime.namedAccounts`: Antigravity): exactly these three keys.
     else if (keys.length === 3 && new Set(keys).size === 3 && computer && profile && validCredentialProfileName(profile) && isRuntimeDefaultLoginCli(backend) && MACHINE_ACCOUNT_CLIS.has(backend)) target = { machine: machine!, backend, profile };
-    else if (shape && backend !== null && STRUCTURED_PROFILE_BACKENDS.has(backend) && !machine) account = { backend, profile };   // a CLI whose named account is signed in with these controls (registry: `host.structuredSignIn.named`)
+    else if (shape && backend !== null && STRUCTURED_PROFILE_BACKENDS.has(backend) && !machine) account = { backend, profile };
+    // M-4464: `?backend=claude-code&profile=<name>&usage=1` is that account's usage-only sign-in (its own folder; the account's own login is not touched): exactly these three keys.
+    else if (keys.length === 3 && new Set(keys).size === 3 && backend === "claude-code" && profile && (validCredentialProfileName(profile) || isDefaultUsageTarget(profile)) && url.searchParams.get("usage") === "1" && !machine) account = { backend, profile, usage: true };   // a CLI whose named account is signed in with these controls (registry: `host.structuredSignIn.named`)
     else { json(res, 404, { error: "not_found" }); return true; }
   }
   // Only the one that is asked for is looked up: the host's creates its checklist state, a computer's or a named account's does not need it.
@@ -2087,7 +2184,7 @@ function handleBackendLogin(req: IncomingMessage, res: ServerResponse, url: URL,
  * is ever run; `POST …/cancel` `{}` stops the running one. Every answer is no-store.
  */
 const HOST_INSTALL_STATUS: Readonly<Record<string, number>> = { not_allowed: 403, unsupported: 400, already: 409, not_installed: 409, up_to_date: 409, version_unreadable: 409, cli_self_updating: 409,
-  not_npm: 409, still_npm: 409, no_npm_copy: 409, npm_busy: 409, busy: 409, shutting_down: 503, failed: 500 };
+  not_npm: 409, still_npm: 409, no_npm_copy: 409, npm_busy: 409, codex_standalone_unverified: 409, codex_agents_running: 409, busy: 409, shutting_down: 503, failed: 500 };
 function handleHostInstall(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, path: string, method: string): boolean {
   res.setHeader("Cache-Control", "private, no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -2283,9 +2380,50 @@ function handleAccountUsageSignin(req: IncomingMessage, res: ServerResponse, url
     const now = who(); if ("error" in now) { json(res, now.status, { error: now.error }); return; }
     if (now.handle !== first.handle) { json(res, 409, { error: "accounts_session_changed" }); return; }
     let body: unknown; try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { json(res, 400, { error: "accounts_json" }); return; }
+    const current = () => {
+      const session = who();
+      return !res.destroyed && !("error" in session) && session.handle === first.handle;
+    };
+    if (url.pathname === "/ui/accounts/transcript-copies") {
+      const input = z.union([z.strictObject({ action: z.literal("list") }),
+        z.strictObject({ action: z.enum(["clean", "restore"]), id: z.string().uuid() })]).safeParse(body);
+      if (!input.success) { json(res, 400, { error: "accounts_args" }); return; }
+      const inventory = await ctx.accountTranscriptCopies?.(input.data, current);
+      if (!current()) { json(res, 409, { error: "accounts_session_changed" }); return; }
+      json(res, inventory ? 200 : 409, inventory ?? { error: "unavailable" });
+      return;
+    }
+    if (url.pathname === "/ui/accounts/usage-refresh") {
+      // A cached panel sent renewIfDue on an ordinary refresh. It cannot authorize a model request.
+      const target = z.strictObject({
+        id: z.string().min(1).max(192),
+        renewIfDue: z.literal(true).optional(),
+        action: z.literal("renew-usage-signin").optional(),
+      }).refine(input => !(input.action && input.renewIfDue)).safeParse(body);
+      if (!target.success) { json(res, 400, { error: "accounts_args" }); return; }
+      // Capture the pre-press source. A peer disconnect can precede the provider result.
+      const reading = ctx.usageRefreshContext?.(target.data.id);
+      res.once("close", () => {
+        if (res.writableFinished && res.statusCode < 400) return;
+        const profile = reading && validCredentialProfileName(reading.profile) ? reading.profile : null;
+        const failure = res.writableFinished ? { status: res.statusCode } : { transport: "client_disconnected" };
+        ctx.logger.info({ profile, source: reading?.source ?? "unknown", ...failure }, "Account usage refresh failed");
+      });
+      const result = await ctx.refreshAccountUsage?.(target.data.id, usageKeysGeneration(url), current,
+        target.data.action === "renew-usage-signin", idleAccountsInScope(req));   // M-4753: local or the fixed link
+      if (!current()) { json(res, 409, { error: "accounts_session_changed" }); return; }
+      json(res, result ? 200 : 409, result ?? { error: "usage_unavailable" });
+      return;
+    }
     const profile = z.string().min(1).max(64);
-    const parsed = z.union([z.strictObject({ profile, keepAlive: z.boolean() }), z.strictObject({ profile, disconnect: z.literal(true) })]).safeParse(body);
+    const parsed = z.union([z.strictObject({ profile, keepAlive: z.boolean() }), z.strictObject({ profile, disconnect: z.literal(true) }), z.strictObject({ profile, renew: z.literal(true) })]).safeParse(body);
     if (!parsed.success) { json(res, 400, { error: "accounts_args" }); return; }
+    if ("renew" in parsed.data) {
+      const result = await ctx.renewUsageSignin?.(parsed.data.profile, current);
+      if (!current()) { json(res, 409, { error: "accounts_session_changed" }); return; }
+      json(res, result ? 200 : 409, result ? { ok: true, result } : { error: "usage_signin_unavailable" });
+      return;
+    }
     const ok = "disconnect" in parsed.data
       ? await ctx.disconnectUsageSignin!(parsed.data.profile, now.label)
       : ctx.setUsageSigninKeepAlive!(parsed.data.profile, parsed.data.keepAlive, now.label);
@@ -2870,6 +3008,8 @@ interface StatusTickStream {
   alive(): boolean;
   /** A guest's scope, read at the tick; null for an admin's stream (the whole status). */
   scope: (() => ReadonlySet<string>) | null;
+  /** M-5149: this stream's own frame for the status (changes since its last one); null: the frame every other gets. */
+  own(status: unknown): string | null;
   write(frame: string): void;
 }
 const statusTicks = new WeakMap<WebApiContext, { streams: Set<StatusTickStream>; timer: ReturnType<typeof setInterval> | null }>();
@@ -2900,7 +3040,7 @@ function statusTick(ctx: WebApiContext, t: { streams: Set<StatusTickStream> }): 
   };
   for (const s of live) {
     let frame: string;
-    try { frame = frameFor(s); } catch { continue; }
+    try { frame = (s.scope ? null : s.own(status)) ?? frameFor(s); } catch { continue; }
     s.write(frame);
   }
 }
@@ -2913,6 +3053,62 @@ export function handleWebRequest(
 ): boolean {
   const path = url.pathname;
   const method = req.method ?? "GET";
+  // M-4320 (#5053): the Fleet's Muse door — MCP over HTTPS for one bound
+  // owner token. Local dashboard and the fixed (named) public link only; a
+  // quick tunnel is answered 404 as if the route did not exist.
+  if (method === "POST" && path === "/mcp/fleet") {
+    res.setHeader("Cache-Control", "no-store");
+    const gw = gatewayRequestContext(req);
+    if (gw && !gw.named) { json(res, 404, { error: "not_found" }); return true; }
+    if (!ctx.museDoorService || !ctx.museDoorOwnerCurrent) { json(res, 503, { error: "muse_door_unavailable" }); return true; }
+    void (async () => {
+      const tokens = new MuseDoorTokens(ctx.dataDir);
+      const bearer = museDoorBearer(req.headers.authorization);
+      const link = gw ? { named: gw.named === true, isCurrent: gw.isCurrent } : null;
+      const bindingOk = (record: { personId: string }) => checkMuseDoorBinding(record as never, {
+        isOwnerAdmin: (userId, adapterId) => ctx.museDoorOwnerCurrent!(userId, adapterId),
+        isSessionLive: (handle) => !!ctx.webSessions?.findByHandle(handle),
+      });
+      const refused = () => {
+        if (res.destroyed) return;
+        res.setHeader("WWW-Authenticate", `Bearer realm="fleet-muse-door"`);
+        json(res, 401, { error: "invalid_token", message: "Create a new token in Settings › Access & security › Personal assistant." });
+      };
+      if (!checkMuseDoorCall(tokens, bearer, link, bindingOk)) { refused(); return; }
+      let message: unknown;
+      try { message = await readMuseDoorMessage(req); }
+      catch (err) {
+        if (!res.destroyed) json(res, err instanceof MuseDoorBodyError ? err.status : 400,
+          { error: err instanceof Error ? err.message : "muse_door_bad_request" });
+        return;
+      }
+      const record = checkMuseDoorCall(tokens, bearer, link, bindingOk);
+      if (!record || !bearer) { refused(); return; }
+      // M-4357: this request's authority, re-read live: after the wait for the service, before and after the call,
+      // and inside a send's handoff. The live token ids are read when the service cache changes, not before the wait.
+      const authorized = () => checkMuseDoorCall(tokens, bearer, link, bindingOk)?.id === record.id;
+      const liveIds = () => new Set(tokens.list().filter(t => t.revokedAt === null).map(t => t.id));
+      const via = museDoorVia(record, tokens, bearer, bindingOk);
+      const service = await ctx.museDoorService!(record.id, liveIds, via);
+      if (res.destroyed) return;
+      if (!authorized()) { refused(); return; }
+      if (!service) { json(res, 503, { error: "muse_door_unavailable" }); return; }
+      // M-4378: any door request that gets this far (tools/list included) shows in Settings as the token's last use —
+      // after the last authority check and a usable service, so a request refused after its waits records nothing.
+      // Throttled in markUsed; a failed write never stops the request.
+      try { tokens.markUsed(record.id); } catch { /* the token file could not be written: the request goes on */ }
+      const startAgent = ctx.museDoorStartAgent
+        ? (args: unknown, current: () => boolean) => ctx.museDoorStartAgent!(record.id, record.personLabel, { user: via.user, userId: via.userId, source: via.source }, args, current)
+        : undefined;
+      const connection = new AbortController();
+      res.once("close", () => connection.abort());
+      const answer = await answerMuseDoor(service, { record, current: authorized, startAgent, signal: connection.signal }, message, ctx.museDoorDefaultAgent?.() ?? MUSE_DOOR_DEFAULT_AGENT);
+      if (res.destroyed) return;
+      if (!answer) { res.writeHead(202); res.end(); return; }
+      json(res, 200, answer);
+    })().catch(() => { if (!res.headersSent && !res.destroyed) json(res, 500, { error: "muse_door_failed" }); });
+    return true;
+  }
   if (path === "/ui/host-history") {
     res.setHeader("Cache-Control", "private, no-store");
     const auth=()=>evaluateWebRequest(req as unknown as WebGateRequest,url,ctx.webToken??null,ctx.webSessions,{touch:false});
@@ -3147,7 +3343,10 @@ export function handleWebRequest(
     const { levels, effort, source } = ctx.effortOptionsFor(instance, model || null);
     // `model`: the one saved for the agent (empty: it follows the default), so the page can tell a model it has not saved yet.
     const saved = (ctx.fleetConfig!.instances[instance] as { model?: unknown }).model;
-    json(res, 200, { instance, levels, effort, source, model: typeof saved === "string" ? saved : "" });
+    const savedModel = typeof saved === "string" ? saved : "";
+    // M-4466: with none set, the level the running CLI reports (for "Default (high)"); not for a model not saved yet.
+    const observed = !effort && (!model || model.trim() === savedModel.trim()) ? ctx.observedEffortFor?.(instance) ?? null : null;
+    json(res, 200, { instance, levels, effort, source, model: savedModel, ...(observed ? { observed } : {}) });
     return true;
   }
 
@@ -3158,6 +3357,7 @@ export function handleWebRequest(
       { name: "claude-code", binary: "claude" },
       { name: "codex", binary: "codex" },
       { name: "opencode", binary: "opencode" },
+      { name: "opencode2", binary: "opencode2" },
       { name: "kiro-cli", binary: "kiro-cli" },
       { name: "antigravity", binary: "agy" },
       { name: "grok", binary: "grok" },
@@ -3168,7 +3368,7 @@ export function handleWebRequest(
       const binaryOf = new Map(BACKENDS.map(b => [b.name, b]));
       const backends = ctx.backendAvailabilityRows().filter(r => binaryOf.has(r.backend)).map(r => ({
         name: r.backend, binary: binaryOf.get(r.backend)!.binary, installed: r.state !== "not_installed" && r.path !== null, path: r.path ?? "",
-        deprecated: binaryOf.get(r.backend)!.deprecated ?? false, state: r.state, minVersion: r.minVersion, ...(r.state === "unknown" ? { unknown: true } : {}),
+        deprecated: binaryOf.get(r.backend)!.deprecated ?? false, state: r.state, minVersion: r.minVersion, adapters: adaptersForBackend(r.backend), ...(r.state === "unknown" ? { unknown: true } : {}),
       }));
       json(res, 200, { backends, defaultBackend });
       return true;
@@ -3179,7 +3379,7 @@ export function handleWebRequest(
     void Promise.all(BACKENDS.map(async (b) => {
       const found = await binaryProbe.probe(b.binary);
       const path = found.known ? found.path : null;
-      return { name: b.name, binary: b.binary, installed: path !== null, path: path ?? "", deprecated: b.deprecated ?? false,
+      return { name: b.name, binary: b.binary, installed: path !== null, path: path ?? "", deprecated: b.deprecated ?? false, adapters: adaptersForBackend(b.name),
         ...(found.known ? {} : { unknown: true }) };
     })).then(
       (backends) => { if (!res.headersSent) json(res, 200, { backends, defaultBackend }); },
@@ -3235,7 +3435,7 @@ export function handleWebRequest(
       ...ticks.ticks,
       tickCursor: history ? history.tickCursor() : null,
       // And the fleet prompts open on the dashboard (C4): prompt events are stream-only too.
-      prompts: ctx.listWebPrompts?.() ?? [],
+      prompts: webPromptsFor(req, url, ctx),
       // #1386: "Needs you" rides the passive channels only — no endpoint of its own to poll. Over the public link,
       // without the task board's hidden cards (#2306 review).
       needs: visibleNeeds(ctx, linkRestricted(req, url, ctx), contactNeedsFor(req, url, ctx, ctx.needsYouItems?.() ?? [])),
@@ -3264,7 +3464,7 @@ export function handleWebRequest(
     }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-store",   // it carries chat messages: never kept, by a browser or a proxy (M-5190)
       Connection: "keep-alive",
     });
     // #1823 (#1830 review): with the status, the server's clock — now and with every heartbeat — that the page counts a
@@ -3273,7 +3473,43 @@ export function handleWebRequest(
     // (§5.2), then only what guestFrameData lets through — no prompts or Needs you.
     const guest = guestRequestOf(req);
     if (guest) { streamGuests.set(res, guest); guest.streamOpened?.(); }
+    const seenPrompts = new Set<string>();
+    // A snapshot drops claimed cards. A viewer who saw the claim can still receive the authorized result.
+    const awaitingPromptResults = new Set<string>();
+    const promptsSnapshot = () => {
+      const list = webPromptsFor(req, url, ctx);
+      seenPrompts.clear();
+      for (const p of list) seenPrompts.add(p.nonce);
+      return sseFrame("prompts", list);
+    };
+    let lastPromptsFrame = "";
     if (!guest) streamContactProjection.set(res, (event, value) => {
+      if (event === "prompt" || event === "prompt_resolved") {
+        const delivery = webPromptDelivery(value);
+        const viewer = webPromptViewer(req, url, ctx);
+        if (!delivery || !viewer) return undefined;
+        const { entry, progress } = delivery;
+        const prompt = ctx.projectWebPrompt?.(entry, viewer, event === "prompt_resolved");
+        if (!prompt) return undefined;
+        if (event === "prompt") {
+          seenPrompts.add(prompt.nonce);
+          // A push can change what this tab holds between snapshots. The next
+          // heartbeat must refresh even if that prompt's access was revoked.
+          lastPromptsFrame = "";
+          return prompt;
+        }
+        const { instance, nonce } = prompt;
+        const wasOpen = seenPrompts.delete(nonce);
+        if (progress === "pending") {
+          if (!wasOpen) return undefined;
+          awaitingPromptResults.add(nonce);
+          if (awaitingPromptResults.size > 1024) awaitingPromptResults.delete(awaitingPromptResults.values().next().value!);
+          return { webPrompt: true, instance, nonce };
+        }
+        const wasClaimed = awaitingPromptResults.delete(nonce);
+        if (!wasOpen && !wasClaimed) return undefined;
+        return { webPrompt: true, instance, nonce, ...(prompt.kind === "answer" ? webPromptCompletion(entry) : {}) };
+      }
       if (event === "request-context-control") return projectRequestContextControl(req, url, ctx.requestContextControl, value) ?? null;
       if (event === "needs") return { items: contactNeedsFor(req, url, ctx,
         (value && typeof value === "object" && Array.isArray((value as { items?: unknown }).items)) ? (value as { items: unknown[] }).items : []) };
@@ -3290,27 +3526,53 @@ export function handleWebRequest(
       }
       return value;
     });
-    const statusFrame = () => { const status = recentUiStatus(ctx); return `event: status\ndata: ${JSON.stringify(guest ? guestStatus(status, guest.scope()) : status)}\n\n`; };
+    // M-5149: `status=changes` — an admin's page that puts the status together itself; `rev`: the one it already has.
+    if (!guest && url.searchParams.get("status") === "changes") streamTakesChanges(res, url.searchParams.get("rev"));
+    const statusFrame = () => { const status = recentUiStatus(ctx); return (guest ? null : statusFrameFor(res, status)) ?? `event: status\ndata: ${JSON.stringify(guest ? guestStatus(status, guest.scope()) : status)}\n\n`; };
     res.write(`${statusFrame()}${sseClock()}`);
     // An EventSource that reconnects says what it last saw: send what it missed, before anything new.
-    const lastSeen = parseLastEventId(req.headers["last-event-id"]);
+    // M-4381: within a poll's catch-up budget (CATCH_UP_MAX), the newest; when older ones were left out, `gap` follows
+    // them — the page reads its chats' newest history again, as after a truncated poll (M-2260), never a silent hole.
+    // M-5149: a page that read its chat before this stream says where that read ended (`after`, as a poll's; `ticks`: its
+    // tick cursor), so what was said in between comes now, on the stream itself.
+    const read = guest ? null : url.searchParams.get("after");
+    const lastSeen = parseLastEventId(req.headers["last-event-id"] ?? read ?? undefined);
+    // #5157 review: one `gap` for the connect, after the replay and the deliveries, whichever of them was cut (each gap
+    // makes every shown chat read its history again).
+    let cut = false;
     if (lastSeen !== null && ctx.webChatHistory) {
       const history = ctx.webChatHistory;
       if (guest) {
         // Its own projection, with no cursor: an admin's ids are not a guest's to hold (it reloads its history instead).
-        for (const m of guestMessages(history.replayFor(lastSeen), guest, guest.scope())) res.write(sseFrame("message", m));
+        const w = catchUpWindow(guestMessages(history.replayFor(lastSeen), guest, guest.scope()));
+        for (const m of w.messages) res.write(sseFrame("message", m));
+        cut ||= w.truncated;
       } else {
-        for (const m of history.replayFor(lastSeen)) res.write(sseFrame("message", m, history.cursorOf(m)));
+        const w = catchUpWindow(history.replayFor(lastSeen));
+        for (const m of w.messages) res.write(sseFrame("message", m, history.cursorOf(m)));
+        cut ||= w.truncated;
       }
     }
     // Ticks change messages already sent and carry no cursor: every (re)connect gets where each one is now, so a
     // report that fell into a gap is not lost until a reload (#1253 review). No id: it is not a message.
+    // M-4381: the most recently moved within the budget, an admin's or a guest's own. When older ones were cut, `gap`
+    // follows (#5157 review), as /ui/poll does for its ticks: the chats read their newest history again, which carries
+    // where each message is now — a cut tick is never a silent stale state.
     if (ctx.webChatHistory) {
-      const ticks = guest ? guestDeliveries(ctx.webChatHistory, guest, guest.scope()) : ctx.webChatHistory.deliveries();
-      res.write(`event: deliveries\ndata: ${JSON.stringify(ticks)}\n\n`);
+      const ticks = guest ? guestRecentDeliveries(ctx.webChatHistory, guest, guest.scope()) : ctx.webChatHistory.recentDeliveries();
+      res.write(`event: deliveries\ndata: ${JSON.stringify(ticks.deliveries)}\n\n`);
+      cut ||= ticks.truncated;
+      if (read && !req.headers["last-event-id"] && url.searchParams.has("ticks")) {
+        const since = ctx.webChatHistory.ticksSince(url.searchParams.get("ticks"));
+        const moved = tickWindow({ reply_buttons: ctx.webChatHistory.buttonStates(since), reactions: ctx.webChatHistory.reactionStates(since) });
+        for (const u of moved.ticks.reply_buttons) res.write(sseFrame("reply_buttons", u));
+        for (const u of moved.ticks.reactions) res.write(sseFrame("reactions", u));
+        cut ||= moved.truncated;
+      }
     }
+    if (cut) res.write(sseFrame("gap", {}));
     // The same for the fleet prompts (C4): one posted, answered or expired during a gap is caught up here.
-    if (!guest && ctx.listWebPrompts) res.write(`event: prompts\ndata: ${JSON.stringify(ctx.listWebPrompts())}\n\n`);
+    if (!guest && ctx.projectWebPrompts) { lastPromptsFrame = promptsSnapshot(); res.write(lastPromptsFrame); }
     // #1386: and "Needs you" as it is now; changes follow as `needs` events.
     if (!guest && ctx.needsYouItems) res.write(`event: needs\ndata: ${JSON.stringify({ items: contactNeedsFor(req, url, ctx, ctx.needsYouItems()) })}\n\n`);
     if (!guest && ctx.requestContextControl) res.write(`event: request-context-control\ndata: ${JSON.stringify(requestContextControlSnapshot(req, url, ctx.requestContextControl) ?? null)}\n\n`);
@@ -3335,7 +3597,16 @@ export function handleWebRequest(
         return false;
       },
       scope: guest ? () => guest.scope() : null,
-      write: (frame) => { try { res.write(frame + sseClock()); } catch { cleanup(); } },
+      own: (status) => statusFrameFor(res, status),
+      write: (frame) => {
+        try {
+          const currentPrompts = !guest && ctx.projectWebPrompts ? promptsSnapshot() : lastPromptsFrame;
+          const changed = currentPrompts !== lastPromptsFrame;
+          lastPromptsFrame = currentPrompts;
+          res.write(frame + sseClock() + (changed ? currentPrompts : ""));
+          if (changed && ctx.needsYouItems) res.write(sseFrame("needs", { items: contactNeedsFor(req, url, ctx, ctx.needsYouItems()) }));
+        } catch { cleanup(); }
+      },
     });
     let cleanedUp = false;
     const cleanup = (): void => {
@@ -3374,7 +3645,12 @@ export function handleWebRequest(
     // #2848: the chat has messages, none of them a guest's to see (all between agents, or kept before they were marked):
     // said, so its empty chat is explained rather than blank. Only that there are some — never how many, or what.
     const allHidden = !!guest && messages.length === 0 && (ctx.webChatHistory?.list(instance, 1).length ?? 0) > 0;
-    json(res, 200, { messages, resendOwner: webPersonOf(req, url, ctx)?.voterKey ?? null, boot: ctx.webChatHistory?.boot ?? null, lastId: ctx.webChatHistory?.lastId ?? 0, ...(allHidden ? { allHidden: true } : {}) });
+    // M-5149: `status=1` — a page's first read (early-reads.js): with the chat, the status it is drawn with and where both
+    // end (a poll's cursors), all of this one instant; its stream then starts from there. Never a guest's: those cursors
+    // are not its to hold.
+    const status = !guest && url.searchParams.get("status") === "1" ? recentUiStatus(ctx) : null;
+    const first = status ? { status, statusRev: statusRevision(status), cursor: ctx.webChatHistory?.pollCursor() ?? null, tickCursor: ctx.webChatHistory?.tickCursor() ?? null } : {};
+    json(res, 200, { messages, resendOwner: webPersonOf(req, url, ctx)?.voterKey ?? null, boot: ctx.webChatHistory?.boot ?? null, lastId: ctx.webChatHistory?.lastId ?? 0, ...first, ...(allHidden ? { allHidden: true } : {}) });
     return true;
   }
 
@@ -3490,7 +3766,19 @@ export function handleWebRequest(
         const ws = await workspaceRoot(workDir, getAgendHome());
         // The session must still be the same one when the answer goes out (it may have ended while git ran).
         const answer = async () => {
-          if (op === "changes") return { kind: "json" as const, body: await workspaceChanges(ws) };
+          if (op === "changes") {
+            const task = () => {
+              const board = ctx.scheduler?.db.board;
+              if (!board || taskBoardOffIn(ctx.fleetConfig, instance)) return null;
+              const { hidden } = boardHiding(ctx, linkRestricted(req, url, ctx));
+              const card = board.inProgress(instance).find(c => !hidden(c));
+              return card ? { code: card.code, sha: board.reviewBase(card.uuid, instance, ws.root) } : null;
+            };
+            const start = task();
+            const body = await workspaceChanges(ws, p.get("base") ?? "head", start);
+            if (JSON.stringify(start) !== JSON.stringify(task())) throw new WorkspaceError("invalid");
+            return { kind: "json" as const, body };
+          }
           // M-3765: `ignored=1` lists what git ignores too (each marked); soul.md at the top is listed either way.
           if (op === "list") return { kind: "json" as const, body: await workspaceList(ws, p.get("path") ?? "", { showIgnored: p.get("ignored") === "1" }) };
           if (op === "file") return { kind: "json" as const, body: await workspaceFile(ws, p.get("path")) };
@@ -3585,7 +3873,10 @@ export function handleWebRequest(
     const chat = p.get("chat") === "1";
     if (chat && !admin) { json(res, 403, { error: "admin_only" }); return true; }
     const thinking = p.get("thinking") === "1" && admin;
-    ctx.logSteps(instance, {
+    // The answer buttons of an ACP permission request are a local fleet admin's alone (never a guest or the public link): decided from this call, never from the query.
+    const localAdmin = admin && !gatewayRequestContext(req);
+    const read = localAdmin && ctx.logStepsAsAdmin ? ctx.logStepsAsAdmin.bind(ctx) : ctx.logSteps.bind(ctx);
+    read(instance, {
       ...(chat ? { chat: true } : {}),
       ...(thinking ? { thinking: true } : {}),
       ...(after !== undefined ? { after } : {}), ...(before !== undefined ? { before } : {}), ...(ev !== undefined ? { ev } : {}),
@@ -3608,6 +3899,34 @@ export function handleWebRequest(
     return true;
   }
 
+  // ── #3731: answer an ACP instance's permission request, by the step id AgEnD gave it ──
+  // A fleet admin's only: never a guest, never over the public link (a Hub gateway request). The runner accepts only a step that still waits and
+  // was asked by the agent process running now (review must-fix 2); the agent's own JSON-RPC request id is never accepted here.
+
+  if (method === "POST" && path === "/ui/permission") {
+    (async () => {
+      try {
+        const body = await parseBody(req);
+        if (!permitWebContinuation(req, res, ctx)) return;
+        if (adminAdmissionOf(req, url, ctx) === null || gatewayRequestContext(req) || guestRequestOf(req)) { json(res, 403, { error: "admin_only" }); return; }
+        const instance = typeof body.instance === "string" ? body.instance : "";
+        const stepId = typeof body.step_id === "string" ? body.step_id : "";
+        const decision = body.decision;
+        if (!instance || instance.length > 128 || !stepId || stepId.length > 64 || (decision !== "allow" && decision !== "deny" && decision !== "cancel")) {
+          json(res, 400, { error: "instance, step_id and decision (allow | deny | cancel) are required" });
+          return;
+        }
+        if (!ctx.answerAcpPermission) { json(res, 404, { error: "not available" }); return; }
+        const problem = ctx.answerAcpPermission(instance, stepId, decision);
+        if (problem) { json(res, 409, { error: problem }); return; }
+        json(res, 200, { ok: true });
+      } catch (err) {
+        json(res, 400, { error: (err as Error).message });
+      }
+    })();
+    return true;
+  }
+
   // ── Send message ───────────────────────────────────────
 
   if (method === "POST" && path === "/ui/resend") {
@@ -3620,14 +3939,43 @@ export function handleWebRequest(
     return true;
   }
 
+  // AGEND-279: "Send now" on a message that waits for the running turn — interject it instead of leaving it in the queue.
+  if (method === "POST" && path === "/ui/send-now") {
+    (async () => {
+      let body: Record<string, unknown>;
+      try { body = await parseBody(req); } catch { json(res, 400, { error: "Invalid JSON" }); return; }
+      if (!permitWebContinuation(req, res, ctx)) return;
+      const instance = body && typeof body.instance === "string" ? body.instance : "", messageId = body && typeof body.messageId === "string" ? body.messageId : "";
+      if (!instance || instance.length > 128 || !/^web-[A-Za-z0-9_-]{4,80}$/.test(messageId)) { json(res, 400, { error: "instance and messageId (a web message's) are required" }); return; }
+      const guest = guestRequestOf(req);
+      // Interjecting is a command: not for a guest, whatever its page shows; and, as /ui/permission, never over the public link (a Hub gateway request).
+      if (guest) { json(res, 403, { error: "guest_no_commands" }); return; }
+      if (gatewayRequestContext(req)) { json(res, 403, { error: "not_over_public_link" }); return; }
+      const person = webPersonOf(req, url, ctx);
+      if (!person) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
+      if (isWindowsInstance(ctx.fleetConfig?.instances[instance]) || !ctx.sendQueuedNow) { json(res, 404, { error: "not available for this agent" }); return; }
+      const row = ctx.webChatHistory?.findByMessageId(instance, messageId);
+      // Only a message of this chat that still waits: one that went meanwhile (the turn ended, it was delivered) is not sent again.
+      if (!row || row.role !== "user" || row.delivery !== "queued") { json(res, 200, { sent: false, reason: "not_queued" }); return; }
+      // #3731 review must-fix 3: Send now is the message's author's, or a fleet admin's — never another member's.
+      const admin = adminAdmissionOf(req, url, ctx) !== null;
+      const author = row.from ? row.from === person.voterKey : !person.bound && row.sender === person.name;
+      if (!author && !admin) { json(res, 403, { error: "not_your_message" }); return; }
+      const steer = ctx.sendQueuedNow(instance, messageId, admin && !author);
+      if (steer === null) { json(res, 200, { sent: false, reason: "not_queued" }); return; }
+      json(res, 200, { sent: true, ...(steer === "idle" ? {} : { steer }) });
+    })().catch((err) => { ctx.logger.error({ err }, "send-now failed"); if (!res.headersSent) json(res, 500, { error: "send-now failed" }); });
+    return true;
+  }
+
   // M-4302 P2 (§4.2): the web chat's answer to an agent's ask — the person asked, web-verified; the id in the body.
   if (method === "POST" && path === "/ui/secret-request") {
     handleSecretRequestAnswer(req, res, url, ctx);
     return true;
   }
   // M-4302 (docs/design/agent-secrets.md §2–§3): a secret for an agent — its own route, never /ui/send or its retry queue.
-  if ((method === "GET" && path === "/ui/secrets") || (method === "POST" && (path === "/ui/secrets" || path === "/ui/secrets/delete"))) {
-    handleAgentSecrets(req, res, url, ctx, path === "/ui/secrets/delete" ? "delete" : method === "GET" ? "list" : "save");
+  if ((method === "GET" && path === "/ui/secrets") || (method === "POST" && (path === "/ui/secrets" || path === "/ui/secrets/delete" || path === "/ui/secrets/level" || path === "/ui/secrets/hub-delete" || path === "/ui/secrets/hub-mode"))) {
+    handleAgentSecrets(req, res, url, ctx, path === "/ui/secrets/hub-delete" ? "hub-delete" : path === "/ui/secrets/hub-mode" ? "hub-mode" : path === "/ui/secrets/level" ? "level" : path === "/ui/secrets/delete" ? "delete" : method === "GET" ? "list" : "save");
     return true;
   }
 
@@ -3650,6 +3998,89 @@ export function handleWebRequest(
       const person = webPersonOf(req, new URL(req.url ?? "/", "http://localhost"), ctx);
       if (!person) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
       json(res, 200, { queued: ctx.officeTell?.(instance, person.name, kind) ?? false });
+    })();
+    return true;
+  }
+
+  // ── M-4350 PR 2: sub-topics (docs/design/sub-topic-chats.md §4, §9) ──
+  // A signed-in admin's (a guest's or a read-only session's: 403), as the Office's tell; the session asked again once the
+  // body is in. GET lists a parent's sub-topic proposals and the children whose deletion waits on a person.
+  if (path === "/ui/sub-topics" && method === "GET") {
+    if (!adminAdmissionOf(req, url, ctx) || guestRequestOf(req)) { json(res, 403, { error: "admin_only" }); return true; }
+    const parent = url.searchParams.get("parent") ?? "";
+    const ctl = ctx.subTopics?.();
+    if (!ctl) { json(res, 404, { error: "sub-topics are not available" }); return true; }
+    json(res, 200, {
+      proposals: parent ? ctl.proposalsOf(parent).map(p => ({ id: p.id, title: p.title, state: p.state, ...(p.child ? { child: p.child } : {}), ...(p.by ? { by: p.by } : {}) })) : [],
+      pending: ctl.pendingDeletions(),
+    });
+    return true;
+  }
+  const subTopicAction = /^\/ui\/sub-topics\/(start|close|reopen|proposal|pending|keep|reminder)$/.exec(path);
+  if (method === "POST" && subTopicAction) {
+    const admission = adminAdmissionOf(req, url, ctx);
+    if (!admission || guestRequestOf(req)) { req.resume(); json(res, 403, { error: "admin_only" }); return true; }
+    (async () => {
+      let raw: Record<string, unknown>;
+      try { raw = await parseBody(req); } catch { json(res, 400, { error: "Invalid JSON" }); return; }
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (adminAdmissionOf(req, url, ctx) !== admission || guestRequestOf(req)) { json(res, 403, { error: "admin_only" }); return; }
+      const person = webPersonOf(req, new URL(req.url ?? "/", "http://localhost"), ctx);
+      if (!person) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
+      const ctl = ctx.subTopics?.();
+      if (!ctl) { json(res, 404, { error: "sub-topics are not available" }); return; }
+      const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      // The admission this request came in on, asked again at a start's commit (after its git and create waits).
+      const stillAdmitted = (): boolean => adminAdmissionOf(req, url, ctx) === admission && !guestRequestOf(req);
+      const name = (k: string): string => { const v = b[k]; return typeof v === "string" && v.length <= 128 && safeInstanceSegment(v) ? v : ""; };
+      const done = (r: { error: string } | object): void => {
+        if ("error" in r && typeof r.error === "string") {
+          // A coded refusal (a cap, a missing title or message) carries its code and the idle child, so the page words it and links it.
+          const coded = r as { error: string; code?: unknown; limit?: unknown; idle?: unknown };
+          json(res, 409, { error: coded.error, ...(typeof coded.code === "string" ? { code: coded.code } : {}),
+            ...(typeof coded.limit === "number" ? { limit: coded.limit } : {}), ...(coded.idle && typeof coded.idle === "object" ? { idle: coded.idle } : {}) });
+          return;
+        }
+        statusChanged(ctx);
+        json(res, 200, { ok: true, ...r });
+      };
+      try {
+        switch (subTopicAction[1]) {
+          case "start": {
+            const parent = name("parent");
+            if (!parent || !registeredChatInstance(ctx, parent)) { json(res, 404, { error: "Instance not found" }); return; }
+            const branchMessage = typeof b.branch_message === "string" && /^[\w-]{1,80}$/.test(b.branch_message) ? b.branch_message : undefined;
+            done(await ctl.start({ parent, ...(b.discord === false ? { discord: false } : {}), title: b.title, brief: b.brief, startedBy: person.name, ...(branchMessage ? { branchMessage } : {}), stillAdmitted }));
+            return;
+          }
+          case "close": { const child = name("child"); if (!child) { json(res, 400, { error: "child required" }); return; } done(ctl.close(child)); return; }
+          case "reopen": { const child = name("child"); if (!child) { json(res, 400, { error: "child required" }); return; } done(await ctl.reopen(child)); return; }
+          // #5733: Keep open on or off (an open child, Fleet admins only, as for archive).
+          case "keep": { const child = name("child"); if (!child || typeof b.keep !== "boolean") { json(res, 400, { error: "child and keep (true or false) required" }); return; } done(ctl.setKeepOpen(child, b.keep)); return; }
+          // #5733 (Prism on #5735): the idle reminder card's own buttons, with the stretch the card was for.
+          case "reminder": {
+            const child = name("child"), action = b.action, stretch = typeof b.stretch === "string" && b.stretch.length <= 40 ? b.stretch : "";
+            if (!child || !stretch || (action !== "keep" && action !== "archive")) { json(res, 400, { error: "child, stretch and action (keep or archive) required" }); return; }
+            done(ctl.answerIdleReminder(child, stretch, action));
+            return;
+          }
+          case "proposal": {
+            const parent = name("parent"), id = typeof b.id === "string" ? b.id : "", action = b.action;
+            if (!parent || !id || (action !== "start" && action !== "decline")) { json(res, 400, { error: "parent, id and action (start or decline) required" }); return; }
+            done(await ctl.answer(id, parent, action, person.name, stillAdmitted, b.discord === false ? false : undefined));
+            return;
+          }
+          case "pending": {
+            const child = name("child"), action = b.action, id = typeof b.id === "string" && /^[\w-]{1,32}$/.test(b.id) ? b.id : "";
+            if (!child || !id || (action !== "keep" && action !== "commit" && action !== "discard")) { json(res, 400, { error: "child, id and action (keep, commit or discard) required" }); return; }
+            done(await ctl.resolvePendingDelete(child, action, id, stillAdmitted));
+            return;
+          }
+        }
+      } catch (err) {
+        ctx.logger.error({ err, action: subTopicAction[1] }, "Sub-topic action failed");
+        json(res, 500, { error: (err as Error).message });
+      }
     })();
     return true;
   }
@@ -3960,7 +4391,7 @@ export function handleWebRequest(
   // ── Fleet prompts (C4): the hang / exit / interactive-prompt buttons, answerable here too ──
 
   if (method === "GET" && path === "/ui/prompts") {
-    json(res, 200, { prompts: ctx.listWebPrompts?.() ?? [] });
+    json(res, 200, { prompts: webPromptsFor(req, url, ctx) });
     return true;
   }
 
@@ -3978,21 +4409,21 @@ export function handleWebRequest(
         json(res, 400, { error: "instance, nonce and action required" });
         return;
       }
-      const needsHuman = ctx.webPromptNeedsHuman?.(nonce) === true;
-      if (needsHuman) {
-        const verdict = evaluateWebRequest(req as unknown as WebGateRequest, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
-        if (verdict.kind !== "allow" || verdict.via !== "session" || verdict.session.tier !== "admin") {
-          json(res, 403, { error: "This decision needs a signed-in administrator" }); return;
-        }
+      if (!webPromptsFor(req, url, ctx).some(p => p.kind === "answer" && p.instance === instance && p.nonce === nonce)) {
+        json(res, 409, { reason: "unknown", gone: true }); return;
       }
-      const r = ctx.webPromptNeedsPolicyActor?.(nonce) ? await click(instance, nonce, action, text, needsHuman, () => ctx.hubPolicyAdminActor?.(req, url) ?? null)
-        : needsHuman ? await click(instance, nonce, action, text, true)
-        : text === undefined ? await click(instance, nonce, action) : await click(instance, nonce, action, text);
+      const needsHuman = ctx.webPromptNeedsHuman?.(instance, nonce) === true;
+      const policyActor = ctx.webPromptNeedsPolicyActor?.(instance, nonce) ? () => ctx.hubPolicyAdminActor?.(req, url) ?? null : undefined;
+      const name = webPersonOf(req, url, ctx)?.name;
+      const r = await click(instance, nonce, action, text, needsHuman, policyActor, name === WEB_NAME_FALLBACK ? undefined : name,
+        () => webPromptViewer(req, url, ctx));
       // 409: answered elsewhere first, expired, or never open — the page drops the buttons on `gone`.
-      json(res, r.status, r.status === 200 ? { answered: true } : { error: r.error ?? "Refused", ...(r.status === 409 ? { gone: true } : {}) });
+      const bodyOut = r.status === 200 ? { answered: true }
+        : { reason: r.reason ?? "unknown", ...(r.status === 409 ? { gone: true } : {}) };
+      json(res, r.status, { ...bodyOut, ...(r.completion ? { completion: r.completion } : {}) });
     })().catch(err => {
       ctx.logger.error({ err: (err as Error).message }, "Web prompt answer failed");
-      try { json(res, 500, { error: "Prompt answer failed" }); } catch { /* already answered */ }
+      try { json(res, 500, { reason: "failed" }); } catch { /* already answered */ }
     });
     return true;
   }
@@ -4048,10 +4479,12 @@ export function handleWebRequest(
       const guest = guestRequestOf(req);
       const refused = guestChatRefusal(guest, instance);
       if (refused) { json(res, refused.status, { error: refused.error }); return; }
-      if (guest) {
+      const visible = mayPress({ rule: "web-viewer", visible: () => {
+        if (!guest) return true;
         const row = guest.history?.()?.findByButtons(instance, id);
-        if (!row || !guestSeesMessage(row, guest, guest.scope())) { json(res, 404, { error: "not found" }); return; }
-      }
+        return !!row && guestSeesMessage(row, guest, guest.scope());
+      } }, undefined);
+      if (!visible) { json(res, 404, { error: "not found" }); return; }
       // #1823/#1827: the click is this page's person's — on a poll their vote (one per person, on every device of
       // theirs), on one-click buttons their choice — under their web id and name. A request that no longer passes the
       // gate (a session revoked meanwhile) clicks nothing as anyone.
@@ -4106,6 +4539,22 @@ export function handleWebRequest(
       const now = prefsViewer(req, url, ctx);
       if (!now?.canWrite) { refuse(now); return; }
       if (now.person !== first.person || now.epoch !== first.epoch || now.via !== first.via) { json(res, 409, { error: "prefs_person_changed" }); return; }
+      // #5444 / M-4755: a temporary (unnamed) link may use quick replies but never change them: neither a list nor the
+      // fleet-wide limit, alone or inside a mixed patch. One check for both keys.
+      if (parsed.patch.has(QUICK_REPLIES) || parsed.patch.has(QUICK_REPLIES_LIMIT)) {
+        const link = gatewayRequestContext(req);
+        if (link && !link.named) { refuse(now); return; }
+      }
+      if (parsed.patch.has(QUICK_REPLIES)) {
+        const entries = Object.entries(parsed.patch.get(QUICK_REPLIES) ?? {});
+        if (parsed.patch.size !== 1 || entries.length !== 1) { json(res, 400, { error: "invalid_scope" }); return; }
+        const [key, replies] = entries[0]!;
+        const result = prefs.updateReplies(key, replies);
+        if (!result.ok) { json(res, result.status, { error: result.error }); return; }
+        if (result.changed.length) statusChanged(ctx);
+        json(res, 200, { ...prefs.readForViewer(now.person), ...prefsScope(now), changed: result.changed });
+        return;
+      }
       const personal = [...parsed.patch.keys()].some(isOwnerEffectKey);
       // #2799: a person's own effect selections were Canvas Worker effects' (removed): refused, as before.
       if (personal) { json(res, 403, { error: "canvas_worker_experimental", message: CANVAS_WORKER_EXPERIMENTAL_MESSAGE }); return; }
@@ -4146,7 +4595,7 @@ export function handleWebRequest(
   if (path === "/ui/host-install" || path === "/ui/host-install/cancel" || HOST_CLI_PATHS.has(path)) return handleHostInstall(req, res, url, ctx, path, method);
   // #3292: before the accounts prefix — its Add pattern (`POST /ui/accounts/<backend>`) would read "keep-alive" as a backend.
   if (path === "/ui/accounts/keep-alive") return handleAccountKeepAlive(req, res, url, ctx, method);
-  if (path === "/ui/accounts/claude-usage") return handleAccountUsageSignin(req, res, url, ctx, method);
+  if (path === "/ui/accounts/claude-usage" || path === "/ui/accounts/usage-refresh" || path === "/ui/accounts/transcript-copies") return handleAccountUsageSignin(req, res, url, ctx, method);
   if (handleClaudeCredentials(req, res, url, ctx)) return true;
   if (path.startsWith("/ui/accounts/")) return handleAccountWrite(req, res, url, ctx, path, method);
 
@@ -4274,6 +4723,46 @@ export function handleWebRequest(
       ctx.logger.error({ err: (err as Error).message }, "Device sign-out failed");
       try { json(res, 500, { error: "devices_failed" }); } catch { /* already answered */ }
     });
+    return true;
+  }
+  // M-5444: GET /ui/chat-copy → { offered, on }: may this sign-in keep recent chats in its browser, and does it. POST { on } changes it, for this account in
+  // this browser (a cookie: web-chat-copy.ts); turned on, the answer carries the key.
+  if ((method === "GET" || method === "POST") && path === "/ui/chat-copy") {
+    (async () => {
+      res.setHeader("Cache-Control", "private, no-store");
+      if (method === "GET") { const a = chatCopyAdmission(req, ctx); json(res, 200, a ? { offered: true, on: !a.off } : { offered: false, on: false }); return; }
+      let body: Record<string, unknown>;
+      try { body = await parseBody(req); } catch { json(res, 400, { error: "Invalid JSON" }); return; }
+      if (!permitWebContinuation(req, res, ctx)) return;
+      if (!body || typeof body.on !== "boolean") { json(res, 400, { error: "on must be true or false" }); return; }
+      const a = chatCopyAdmission(req, ctx);
+      if (!a) { json(res, 403, { error: "chat_copy_not_offered" }); return; }
+      const key = body.on ? ctx.chatCopy!.keyFor(a.sessionId, tokenEpoch(ctx.webToken!)) : {};
+      const cookies = chatCopyOffCookies(a.cookie, { publicLink: a.link, secure: isSecureRequest(req) }, a.session.owner, !body.on);
+      if (!key || !cookies) { json(res, 500, { error: "chat_copy_not_saved" }); return; }
+      addCookies(res, cookies);
+      json(res, 200, { offered: true, on: body.on, ...key });
+    })().catch(err => {
+      ctx.logger.error({ err: (err as Error).message }, "Chat copy choice failed");
+      try { json(res, 500, { error: "chat_copy_failed" }); } catch { /* already answered */ }
+    });
+    return true;
+  }
+  // M-5444: POST /ui/chat-opened — how long a chat took to show its first message (chat-open-log.ts): one log line. An admin session's page only, on
+  // every listener; which kind of link it was is read from the connection. 204 whether it was written or over the limit: the page does nothing with it.
+  if (method === "POST" && path === "/ui/chat-opened") {
+    (async () => {
+      let body: unknown;
+      try { body = await parseBody(req); } catch { json(res, 400, { error: "Invalid JSON" }); return; }
+      if (!permitWebContinuation(req, res, ctx)) return;
+      const verdict = evaluateWebRequest(req as unknown as WebGateRequest, url, ctx.webToken ?? null, ctx.webSessions, { touch: false });
+      if (verdict.kind !== "allow" || verdict.via !== "session" || verdict.session.tier !== "admin") { json(res, 403, { error: "admin_session_only" }); return; }
+      const opened = parseChatOpened(body);
+      if (!opened) { json(res, 400, { error: "bad_report" }); return; }
+      const link = gatewayRequestContext(req);
+      if (chatOpenedAllowed()) ctx.logger.info(chatOpenedLine(opened, !link ? "local" : link.named ? "fixed" : "temporary"));
+      res.writeHead(204, { "Cache-Control": "no-store" }); res.end();
+    })().catch(() => { try { json(res, 500, { error: "not_logged" }); } catch { /* already answered */ } });
     return true;
   }
   // S-120 (D2a): POST /ui/public-link/close — 「立即關閉公開連結」 in Settings → 存取與安全 → 總覽. An admin session on this
@@ -4404,7 +4893,7 @@ export function handleWebRequest(
       }
       if (!ctx.saveHubPolicyChoice) { json(res, 503, { error: "unavailable", code: "unavailable" }); return; }
       const out = await ctx.saveHubPolicyChoice(agent, id, level, () => ctx.contactActor?.(req, url) ?? null);
-      json(res, out.status, { code: out.code, ...(out.status === 200 ? { ok: true } : { error: out.code }) });
+      json(res, out.status, { code: out.code, ...(out.status === 200 ? { ok: true, ...(out.text ? { text: out.text } : {}) } : { error: out.code }) });
     })().catch(() => { if (!res.headersSent) json(res, 503, { error: "unavailable", code: "unavailable" }); });
     return true;
   }
@@ -4423,6 +4912,28 @@ export function handleWebRequest(
       const out = retry(id);
       json(res, out.status, out.status === 200 ? { ok: true, code: out.code } : { error: out.code, code: out.code });
     })().catch(() => { if (!res.headersSent) json(res, 500, { error: "failed" }); });
+    return true;
+  }
+  if ((method === "GET" || method === "POST") && path === "/ui/needs/read") {
+    res.setHeader("Cache-Control", "private, no-store");
+    const first = prefsViewer(req, url, ctx);
+    if (!first?.epoch || !first.person || first.guest || first.via !== "session") { json(res, 403, {}); return true; }
+    const epoch = first.epoch;
+    const viewer = first.person === OPERATOR ? "session:" + epoch : "person:" + first.person;
+    (async () => {
+      let patch;
+      if (method === "POST") {
+        try { patch = needsReadPatch(await parseBody(req)); } catch { /* malformed */ }
+        if (!permitWebContinuation(req, res, ctx)) return;
+        if (!patch) { json(res, 400, {}); return; }
+        const current = prefsViewer(req, url, ctx);
+        if (patch.epoch !== epoch || current?.epoch !== epoch || current.person !== first.person || current.guest || !current.canWrite) {
+          json(res, 403, {}); return;
+        }
+      }
+      try { json(res, 200, { epoch, writable: first.canWrite, reads: needsReads(ctx.dataDir, viewer, patch) }); }
+      catch { json(res, 500, {}); }
+    })();
     return true;
   }
   if (method === "POST" && path === "/ui/needs/ack") {
@@ -4598,7 +5109,7 @@ export function handleWebRequest(
     }
     (async () => {
       try {
-        await ctx.stopInstance(name);
+        await ctx.stopInstanceByPerson(name);
         statusChanged(ctx);
         json(res, 200, { stopped: name });
       } catch (err) {
@@ -4632,8 +5143,30 @@ export function handleWebRequest(
     return true;
   }
 
+  // M-4350 (sub-topic chats §3): what a delete would discard, asked by the delete dialogs before they ask the person.
+  const changesMatch = path.match(/^\/ui\/instances\/(.+)\/worktree-changes$/);
+  if (method === "GET" && changesMatch) {
+    const admission = adminAdmissionOf(req, url, ctx);
+    if (!admission || guestRequestOf(req)) { json(res, 403, { error: "admin_required" }); return true; }
+    const name = decodeURIComponent(changesMatch[1]);
+    const config = ctx.fleetConfig && Object.hasOwn(ctx.fleetConfig.instances, name) ? ctx.fleetConfig.instances[name] : undefined;
+    if (!config) { json(res, 404, { error: `Instance not found: ${name}` }); return true; }
+    const finish = (result: { worktree: boolean; changes: number | null; preview?: string }) => {
+      if (adminAdmissionOf(req, url, ctx) !== admission) { json(res, 403, { error: "admin_required" }); return; }
+      json(res, 200, result);
+    };
+    void worktreeChanges(config, ctx.getInstanceDir(name), undefined, true).then(
+      (w) => finish(w ? { worktree: true, changes: w.changes, preview: w.preview } : { worktree: false, changes: 0 }),
+      () => finish({ worktree: true, changes: null }));
+    return true;
+  }
+
   const deleteMatch = path.match(/^\/ui\/instances\/(.+)\/delete$/);
   if (method === "POST" && deleteMatch) {
+    // A confirmed Settings replay has its own execution permit, rechecked by permitWebContinuation.
+    const execution = isSettingsReplay(req) ? settingsRequestExecution(req) : undefined;
+    const admission = execution ? null : adminAdmissionOf(req, url, ctx);
+    if ((!execution && !admission) || guestRequestOf(req)) { json(res, 403, { error: "admin_required" }); return true; }
     const name = decodeURIComponent(deleteMatch[1]);
     if (!ctx.fleetConfig?.instances[name]) {
       json(res, 404, { error: `Instance not found: ${name}` });
@@ -4643,21 +5176,24 @@ export function handleWebRequest(
       try {
         const body = await parseBody(req);
         if (!permitWebContinuation(req, res, ctx)) return;
+        if (!execution && adminAdmissionOf(req, url, ctx) !== admission) { json(res, 403, { error: "admin_required" }); return; }
         if (body.confirm !== `delete ${name}`) {
           json(res, 400, { error: `Confirmation required: { "confirm": "delete ${name}" }` });
           return;
         }
-        const execution = settingsRequestExecution(req);
+        // M-4350: the dialog showed the worktree's uncommitted changes and the person chose to delete anyway.
+        const authorization = authorizeDashboardRemoval(body.discard_changes === true, body.worktree_preview);
         // The same removal as delete_instance: the agent, then its own topic (the user's default), said truthfully.
         let topic: TopicDeleteOutcome | null = null;
         if (ctx.removeInstanceAndTopic) {
-          topic = await ctx.removeInstanceAndTopic(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"), { deleteTopic: true, ...(execution ? { execution } : {}) });
-        } else if (execution) await ctx.removeInstance(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"), execution);
-        else await ctx.removeInstance(name, authorizeExplicitInstanceRemoval("dashboard-confirmed"));
+          topic = await ctx.removeInstanceAndTopic(name, authorization, { deleteTopic: true, ...(execution ? { execution } : {}) });
+        } else if (execution) await ctx.removeInstance(name, authorization, execution);
+        else await ctx.removeInstance(name, authorization);
         statusChanged(ctx);
         json(res, 200, { deleted: name, ...topicFields(name, topic) });
       } catch (err) {
-        json(res, 500, { error: (err as Error).message });
+        if (err instanceof UncommittedWorktreeError || err instanceof WorktreeInUseError || err instanceof AgentProcessRunningError) json(res, 409, uncommittedBody(err));
+        else json(res, 500, { error: (err as Error).message });
       }
     })();
     return true;
@@ -4690,8 +5226,11 @@ export function handleWebRequest(
     // Backend: instance → fleet default → claude-code
     const backend = config.backend ?? ctx.fleetConfig?.defaults?.backend ?? "claude-code";
     // Context: aligned with /ctx — resolveInstanceContext, not statusline
-    const { context } = resolveInstanceContext(ctx.dataDir, name, backend, { source: ctx.getPaneContextSource?.(name) });
+    const { context } = resolveInstanceContext(ctx.dataDir, name, backend, { source: ctx.getPaneContextSource?.(name), reported: ctx.reportedContext?.(name) });
     const context_pct = context; // null when unavailable, not 0
+    // M-4428: the window, the tokens in use and Claude's last automatic compaction (the status row's rule).
+    const contextWindow = context_pct == null ? {} : contextFacts(backend, { statusline,
+      autocompact: backend === "claude-code" ? readAutocompactCached(ctx.getInstanceDir(name)) : null });
     // Model: Claude Code has live statusline, others use the effective resolver (aligned with /ctx).
     const statuslineModel = backend === "claude-code" ? readStatuslineModel(ctx.dataDir, name) : null;
     const resolved = ctx.resolveInstanceModel?.(name);
@@ -4703,6 +5242,8 @@ export function handleWebRequest(
     const effortResolved = ctx.resolveInstanceEffort?.(name);
     const effort = (effortStrategy === "unsupported" || isAgy) ? null : (effortResolved?.effort ?? null);
     const effort_source = (effortStrategy === "unsupported" || isAgy) ? null : (effortResolved?.source ?? "unset");
+    // M-4466: none set, the level the CLI reports in use (Details shows it as that level (default)).
+    const effort_observed = effort_source === "unset" ? ctx.observedEffortFor?.(name) ?? null : null;   // a ClassicBot room's too (Prism on #5211)
 
     // The instance's other fleet.yaml fields this read shows (the context's type names only the ones it always needed).
     const more = config as { tags?: unknown; channel_id?: unknown; general_topic?: unknown };
@@ -4730,11 +5271,13 @@ export function handleWebRequest(
       ...(room ? { room: { name: room.name, channel_id: room.channel_id, adapter_id: room.adapter_id } } : {}),
       backend,
       context_pct,
+      ...contextWindow,
       model,
       model_source,
       ...(backend === "claude-code" ? { model_observation: ctx.modelObservationForInstance?.(name) ?? null } : {}),
       effort,
       effort_source,
+      ...(effort_observed ? { effort_observed } : {}),
       statusline,
       recent_activity: instanceActivity.slice(0, 20),
       // M-3522: the files the agent's CLI loads every session and their sizes (stat only), for the Details card.
@@ -4780,12 +5323,16 @@ export function handleWebRequest(
         if (!account.ok) { const { ok: _ok, status, ...rest } = account; json(res, status, rest); return; }
         delete (v.data as Record<string, unknown>).credentialProfile;
         if (account.backendOptions) v.data.backend_options = account.backendOptions;
+        // How the new agent runs (#3731): `cli_adapter`, judged against the backend it will use.
+        const adapterFields = createInstanceAdapterFields(v.data, ctx.fleetConfig?.defaults?.backend);
+        if (!adapterFields.ok) { json(res, 400, { error: adapterFields.error }); return; }
+        const createArgs = adapterFields.args;
         let result: unknown = null;
         let error: string | undefined;
         const respond = (r: unknown, e?: string): void => { result = r; error = e; };
         const execution = settingsRequestExecution(req);
-        if (execution) await ctx.lifecycle.handleCreate(v.data, respond, undefined, execution);
-        else await ctx.lifecycle.handleCreate(v.data, respond);
+        if (execution) await ctx.lifecycle.handleCreate(createArgs, respond, undefined, execution);
+        else await ctx.lifecycle.handleCreate(createArgs, respond);
         if (error) {
           json(res, 400, { error });
         } else {
@@ -5339,14 +5886,17 @@ export function handleWebRequest(
     if (first) { answer(first); return true; }
     const admitted = admissionOf(req, url, ctx);
     if (!admitted) { json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE }); return true; }
-    void import("./usage-report.js").then(({ usageRange, usageGroup }) => ctx.usageReport!({
-      range: usageRange(url.searchParams.get("range"), url.searchParams.get("from") ?? undefined, url.searchParams.get("to") ?? undefined),
-      group: usageGroup(url.searchParams.get("group")),
-    })).then(
+    void import("./usage-report.js").then(({ usageRange, usageGroup, usageHourRange }) => {
+      const kind = url.searchParams.get("range");
+      const range = kind === "hours" ? usageHourRange(url.searchParams)
+        : usageRange(kind, url.searchParams.get("from") ?? undefined, url.searchParams.get("to") ?? undefined);
+      return range ? ctx.usageReport!({ range, group: usageGroup(url.searchParams.get("group")) }) : null;
+    }).then(
       (report) => {
         const now = refusal();
         if (now) return answer(now);
         if (admissionOf(req, url, ctx) !== admitted) return json(res, 401, { error: WEB_TOKEN_INVALID_MESSAGE });
+        if (report === null) return json(res, 400, { error: "Invalid hourly usage range" });
         json(res, 200, report);
       },
       (err) => { ctx.logger.error({ err }, "usage report failed"); json(res, 500, { error: "Usage report failed" }); },
@@ -5449,6 +5999,7 @@ export function handleWebRequest(
     if (!ctx.fleetConfig?.teams || !Object.hasOwn(ctx.fleetConfig.teams, name)) { json(res, 404, { error: `Team not found: ${name}` }); return true; }
     delete (ctx.fleetConfig.teams as Record<string, unknown>)[name];
     ctx.saveFleetConfig();
+    ctx.webPrefs?.forgetReplies("team:" + name);
     json(res, 200, { deleted: name });
     return true;
   }
@@ -5564,6 +6115,14 @@ function webSendDedupeOf(ctx: WebApiContext): WebSendDedupe {
 }
 
 /** Resend only retained server content, with one new attempt on the same bubble. */
+/** M-4350 PR 2: an archived or closing sub-topic takes no person's message (send and resend alike). */
+function subTopicClosedRefusal(ctx: WebApiContext, instance: string): { error: string; code: string } | null {
+  const subTopic = subTopicOf(ctx.fleetConfig?.instances[instance]);
+  if (!subTopic || subTopic.state === "open") return null;
+  return { error: subTopic.state === "closing" ? "This sub-topic is writing its conclusion." : "This sub-topic is archived. Reopen it to continue.",
+    code: `sub_topic_${subTopic.state}` };
+}
+
 async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebApiContext): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost"), arrival = webAuthorityOf(req, url, ctx);
   let raw: unknown;
@@ -5579,6 +6138,10 @@ async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ct
   if (refused) { json(res, refused.status, { error: refused.error }); return; }
   const native = isWindowsInstance(ctx.fleetConfig?.instances[instance]);
   if (native && !nativeCliAuthorization(req, url, ctx)) { json(res, 403, { error: "Windows runtime requires an administrator on the local dashboard" }); return; }
+  // M-4350 (Prism #5126 r1, 7): a resend to an archived or closing sub-topic is refused as a send is (the Fleet's
+  // delivery gate refuses it too, at the input boundary).
+  const subTopicClosed = subTopicClosedRefusal(ctx, instance);
+  if (subTopicClosed) { json(res, 409, subTopicClosed); return; }
   const row = history?.find(instance, boot, id);
   if (!row || row.role !== "user" || row.retry?.owner !== person.voterKey || (guest && !guestSeesMessage(row, guest, guest.scope()))) {
     json(res, 404, { error: "Message is not available to resend" }); return;
@@ -5624,7 +6187,7 @@ async function handleResendMessage(req: IncomingMessage, res: ServerResponse, ct
   update();
   const delivery = attachmentDelivery(row.text, files);
   const adapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
-  const reactions = ctx.pendingReactionsMeta?.(instance) ?? { meta: {}, consume: () => {} };   // #4336
+  const reactions = ctx.pendingReactionsMeta?.(instance, delivery.text) ?? { meta: {}, consume: () => {} };   // #4336 (M-4350: and notes)
   const payload = { type: "fleet_inbound", content: delivery.text, ...(nativeRequestId ? { requestId: nativeRequestId } : {}), targetSession: instance, meta: {
     chat_id: ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? ""),
     thread_id: String(ctx.fleetConfig?.instances[instance]?.topic_id ?? ""), message_id: messageId,
@@ -5659,8 +6222,9 @@ const secretSavesByServer = new WeakMap<WebApiContext, Map<string, { at: number;
  * into an answer, a log, the chat's history, the channel, the search index or the receipt. The agent gets one line
  * (its name and path), delivered as the person, the line being all any of those keep.
  */
-function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, op: "list" | "save" | "delete"): void {
+function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL, ctx: WebApiContext, op: "list" | "save" | "delete" | "level" | "hub-mode" | "hub-delete"): void {
   const arrival = webAuthorityOf(req, url, ctx);
+  const priorPerson = op === "list" || op === "hub-delete" || op === "hub-mode" ? webPersonOf(req, url, ctx)?.key : undefined;
   const answer = (status: number, body: Record<string, unknown>) => { if (!res.headersSent && !res.destroyed) json(res, status, body); };
   void (async () => {
     let body: Record<string, unknown> = {};
@@ -5684,14 +6248,57 @@ function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL,
     if (authority.kind !== "web-verified") { answer(403, { error: "secret_not_verified" }); return; }
     const person = webPersonOf(req, url, ctx);
     if (!person) { answer(401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
-    let root: string;
-    try { root = (await workspaceRoot(String(cfg.working_directory ?? "").replace(/^~(?=$|\/)/, process.env.HOME ?? "~"), getAgendHome())).root; }
+    let store: ReturnType<typeof agentSecretStore>;
+    try { store = agentSecretStore(ctx.dataDir, ctx.fleetConfig!.instances, instance); }
     catch { answer(404, { error: "secret_no_folder" }); return; }
-    if (op === "list") { answer(200, { secrets: await listAgentSecrets(root), folder: join(root, SECRETS_DIR) }); return; }
+    const held = ctx.agentSecretWritesHeld?.() === true;
+    if (held && op !== "list") {
+      res.setHeader("Retry-After", String(UPDATE_TRIAL_RETRY_SECONDS));
+      answer(503, { error: "secret_updating" });
+      return;
+    }
     const refused = (err: unknown) => {
       const code = err instanceof AgentSecretError ? err.code : "write";
-      return [code === "exists" ? 409 : code === "not_found" ? 404 : code === "invalid_name" || code === "invalid_value" ? 400 : 500, { error: `secret_${code}` }] as [number, Record<string, unknown>];
+      return [code === "exists" ? 409 : code === "refused" ? 403 : code === "not_found" ? 404 : code === "invalid_name" || code === "invalid_value" ? 400 : 500, { error: `secret_${code}` }] as [number, Record<string, unknown>];
     };
+    const proofs = () => ctx.hubSecretProofs?.(instance) ?? { directProof: false, roomProof: false };
+    const reception = hubReception(store, proofs);
+    const stillOwner = () => ctx.fleetConfig?.instances[instance] === cfg && !ctx.agentSecretWritesHeld?.() &&
+      confirmAfterBody(arrival, webAuthorityOf(req, url, ctx, instance)).authority.kind === "web-verified" &&
+      webPersonOf(req, url, ctx)?.key === person.key;
+    const cleanup = () => hubSecretCleanup(ctx.dataDir, ctx.fleetConfig!.instances, instance, stillOwner);
+    if (op === "hub-delete" || op === "hub-mode") {
+      if (!priorPerson || priorPerson !== person.key) return answer(403, { error: "secret_not_verified" });
+      try {
+        if (op === "hub-delete") {
+          const { segment, name, revision } = body;
+          if (typeof segment !== "string" || typeof name !== "string" || typeof revision !== "string") return answer(400, { error: "invalid_body" });
+          cleanup().remove(segment, name, revision);
+          return answer(200, { ok: true });
+        }
+        const policy = reception.update(body.policy, stillOwner);
+        answer(200, { policy });
+      } catch (err) { answer(...refused(err)); }
+      return;
+    }
+    if (op === "list") {
+      let hubReceptionView;
+      try {
+        const policy = reception.current();
+        const proof = proofs();
+        if (policy && (proof.directProof || policy.mode !== "off")) hubReceptionView = { policy, ...proof };
+      } catch { /* A malformed owner policy closes reception without hiding local secrets. */ }
+      let hubSecrets: ReturnType<ReturnType<typeof cleanup>["list"]> = [];
+      try {
+        if (!held && priorPerson === person.key) hubSecrets = cleanup().list();
+      } catch { /* A damaged sender partition must not block local secrets. */ }
+      try { answer(200, { ...(hubSecrets.length ? { hubSecrets } : {}), ...(hubReceptionView ? { hubReception: hubReceptionView } : {}), secrets: store.list(!held, true).map(row => {
+        if (row.state === "broken") return row;
+        const { savedBy, ...info } = row;
+        return { ...info, canLower: savedBy === person.key };
+      }) }); } catch (err) { answer(...refused(err)); }
+      return;
+    }
     const tell = async (line: string): Promise<boolean> => {
       // The same delivery and the same receipt as a web chat message, holding only the line.
       const syncAdapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
@@ -5711,8 +6318,15 @@ function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL,
       ctx.emitSseEvent("message", { instance, sender: person.name, role: "user", text: line, ts, messageId, ...(person.bound ? { from: person.voterKey } : {}) });
       return delivered !== false;
     };
+    if (op === "level") {
+      let updated;
+      try { updated = store.changeLevel(body.name, body.revision, person.key, body.level, body.confirm === true); }
+      catch (err) { answer(...refused(err)); return; }
+      const told = await tell(agentSecretSavedLine(person.name, updated.name, updated.level));
+      answer(200, { updated: true, told }); return;
+    }
     if (op === "delete") {
-      try { await deleteAgentSecret(root, body.name); } catch (err) { answer(...refused(err)); return; }
+      try { store.delete(body.name); } catch (err) { answer(...refused(err)); return; }
       const told = await tell(agentSecretDeletedLine(person.name, body.name as string));
       answer(200, { deleted: true, told }); return;
     }
@@ -5726,10 +6340,12 @@ function handleAgentSecrets(req: IncomingMessage, res: ServerResponse, url: URL,
     if (seen) { const [status, out] = await seen.answer; answer(status, out); return; }
     const value = body.value; body.value = undefined;
     const save = (async (): Promise<[number, Record<string, unknown>]> => {
-      let saved: { name: string; path: string };
-      try { saved = await saveAgentSecret(root, body.name, value, { replace: body.replace === true }); } catch (err) { return refused(err); }
-      const told = await tell(agentSecretSavedLine(person.name, saved.name, saved.path));
-      return [200, { saved: true, name: saved.name, path: saved.path, told }];
+      let saved: ReturnType<typeof store.put>;
+      const level = body.level;
+      if (level !== undefined && level !== "secret" && level !== "top_secret") return refused(new AgentSecretError("invalid_value"));
+      try { saved = store.put(body.name, value, { replace: body.replace === true, expectedRevision: typeof body.revision === "string" ? body.revision : undefined, savedBy: person.key, level }); } catch (err) { return refused(err); }
+      const told = await tell(agentSecretSavedLine(person.name, saved.name, saved.level));
+      return [200, { saved: true, name: saved.name, level: saved.level, told }];
     })();
     if (key) secretSaves.set(key, { at: now, answer: save });
     const [status, out] = await save;
@@ -5759,9 +6375,19 @@ function handleSecretRequestAnswer(req: IncomingMessage, res: ServerResponse, ur
     if (authority.kind !== "web-verified") { answer(403, { error: "secret_not_verified" }); return; }
     const person = webPersonOf(req, url, ctx);
     if (!person) { answer(401, { error: WEB_TOKEN_INVALID_MESSAGE }); return; }
-    const out = await ctx.answerSecretRequest(String(body.id ?? ""), { adapterId: "web", userId: person.userId }, body.value);
+    if (body.level !== undefined && body.level !== "secret" && body.level !== "top_secret") {
+      answer(400, { error: "secret_request_invalid_value" }); return;
+    }
+    const out = await ctx.answerSecretRequest(String(body.id ?? ""), {
+      adapterId: "web", userId: person.userId, savedBy: person.key, ownerAdapter: webAccountOf(req, url, ctx)?.owner?.adapterId,
+    }, body.value, body.level);
     body.value = undefined;
     if ("ok" in out) { answer(200, { saved: true, name: out.name }); return; }
+    if (out.refused === "updating") {
+      res.setHeader("Retry-After", String(UPDATE_TRIAL_RETRY_SECONDS));
+      answer(503, { error: "secret_request_updating" });
+      return;
+    }
     answer(out.refused === "gone" ? 410 : out.refused === "not_for_you" ? 403 : out.refused === "invalid_value" ? 400 : 500, { error: `secret_request_${out.refused}` });
   })().catch(() => answer(500, { error: "secret_request_write" }));
 }
@@ -5794,7 +6420,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
         json(res, 400, { error: `${issue.path.join(".") || "body"}: ${issue.message}` });
         return;
       }
-      const { instance, message: given, attachments = [], replyTo, clientId, scene: fromScene } = parsed.data;
+      const { instance, message: given, attachments = [], replyTo, clientId, scene: fromScene, steer: steerAsked } = parsed.data;
       // #4567/#4657: from the person's own Test Room scene — their own current scene session, an agent that may be in a
       // Test Room, within their input limit; never a command. An interaction is the host's own words, and only with the
       // host page's gesture header (it sends one only after a real user activation in the visible, focused page).
@@ -5804,7 +6430,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
         const caller = testRoomCaller(req, new URL(req.url ?? "/", "http://localhost"), ctx);
         if ("status" in caller) { json(res, caller.status, { error: caller.error }); return; }
         if (!ctx.testRoom) { json(res, 404, { error: "test_room_not_kept" }); return; }
-        if (attachments.length || replyTo) { json(res, 400, { error: "scene_text_only" }); return; }
+        if (replyTo || (attachments.length && fromScene.interaction !== undefined)) { json(res, 400, { error: "scene_text_only" }); return; }
         if (fromScene.interaction !== undefined && req.headers["x-agend-scene-gesture"] !== "1") { json(res, 403, { error: "gesture" }); return; }
         if (fromScene.interaction === undefined && /^\s*\//.test(given)) { json(res, 400, { error: "scene_no_commands" }); return; }
         // Checked before the input is counted: a character the scene does not declare, or with its switch off, sends nothing.
@@ -5813,9 +6439,9 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
         if (fromScene.character !== undefined && !character) { json(res, meta ? 400 : 410, { error: meta ? "character" : "session_ended" }); return; }
         // talkCharacter: while the agent's turn on a person's message is open, a message to another of its characters (or
         // to none) waits — its replies are filed by that turn's character (fleet-manager.ts), never by a later message's.
-        if (meta?.features?.talkCharacter === true) {
+        if (attachments.length || meta?.features?.talkCharacter === true) {
           const busy = ctx.sceneTurnCharacter?.(instance);
-          if (busy !== undefined && busy !== (character?.id ?? null)) { json(res, 409, { error: "character_busy" }); return; }
+          if (busy !== undefined && (attachments.length || busy !== (character?.id ?? null))) { json(res, 409, { error: "character_busy" }); return; }
         }
         const admitted = ctx.testRoom.admitInput(caller, fromScene.session, instance);
         if (!admitted.ok) { json(res, admitted.status, { error: admitted.error }); return; }
@@ -5838,7 +6464,17 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       if (pastedNotice) tellPasted = () => void pastedNotice.then(notice => {
         if (notice) ctx.emitSseEvent("message", { instance, role: "status", sender: "AgEnD", text: notice, ts: new Date().toISOString(), messageId: newWebMessageId() });
       });
-      const native = isWindowsInstance(ctx.fleetConfig?.instances[instance]);
+      const assigned = ctx.fleetConfig?.instances[instance];
+      const linux = pairedLinux(assigned);
+      const native = isWindowsInstance(assigned);
+      if (linux) {
+        if (gatewayRequestContext(req) || !nativeCliAuthorization(req, new URL(req.url ?? "/", "http://localhost"), ctx) || guestRequestOf(req)) {
+          json(res, 403, { error: "admin_required" }); return;
+        }
+        if (attachments.length || room || replyTo || /^\s*\//.test(typed)) {
+          json(res, 400, { error: "invalid_request" }); return;
+        }
+      }
       if (native && !nativeCliAuthorization(req,new URL(req.url ?? "/","http://localhost"),ctx)) {
         json(res,403,{error:"Windows runtime requires an administrator on the local dashboard"});return;
       }
@@ -5861,6 +6497,12 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       const registered = registeredChatInstance(ctx, instance);
       if (!registered && !ctx.instanceIpcClients.has(instance)) {
         json(res, 404, { error: `Instance not found: ${instance}` });
+        return;
+      }
+      // M-4350 PR 2: an archived sub-topic is reopened first (D6), and one writing its conclusion is left to finish it.
+      const subTopicClosed = subTopicClosedRefusal(ctx, instance);
+      if (subTopicClosed) {
+        json(res, 409, subTopicClosed);
         return;
       }
       // #1827: who is writing — the name agents and chats see, and the id they tell people apart by. Asked now that the
@@ -5893,6 +6535,11 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
         const taken = ctx.webFiles?.takeForMessage(instance, attachments);
         if (!taken || !taken.ok) { json(res, 400, { error: taken && !taken.ok ? taken.error : "files are not available here" }); return; }
         files = taken.entries;
+        // Only the dashboard dialogue may attach images. Use the upload sniffer's verdict, never the extension.
+        if (room && files.some(file => file.kind !== "photo")) {
+          ctx.webFiles?.release(files);
+          json(res, 400, { error: "scene_images_only" }); return;
+        }
       }
       // The same tags and meta a Telegram photo/document produces, so the agent needs nothing new.
       const delivery = attachmentDelivery(typed, files);
@@ -5902,7 +6549,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // nothing of the board: only the person's words go), for a line that starts with "/" (a command for the CLI, or /raw's
       // exact paste), or for a card that names an instance hidden on the public link. The chat's copy, the channel's echo and
       // the receipt's "what was typed" stay the person's words.
-      const taskBoard = guest || taskBoardOffIn(ctx.fleetConfig, instance) || /^\s*\//.test(typed) ? undefined : ctx.scheduler?.db.board;
+      const taskBoard = linux || guest || taskBoardOffIn(ctx.fleetConfig, instance) || /^\s*\//.test(typed) ? undefined : ctx.scheduler?.db.board;
       const { hidden: hiddenCard } = boardHiding(ctx, linkRestricted(req, new URL(req.url ?? "/", "http://localhost"), ctx));
       const refCards = taskBoard ? cardsForRefs(taskBoard, taskRefCodes(typed), hiddenCard) : [];
       const refBlock = taskBoard && refCards.length ? taskRefBlock(taskBoard, refCards, { read: taskReadWay(ctx.fleetConfig?.instances[instance], instance), hidden: hiddenCard }) : "";
@@ -5930,7 +6577,8 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // finished response marks destroyed (S-30: every web-chat turn to a Windows agent was refused).
       const authorityCurrent = () => admission !== null && admissionOf(req, requestUrl, ctx) === admission
         && (!guest || (guest.current() && !guestChatRefusal(guest, instance)))
-        && (native ? isWindowsInstance(ctx.fleetConfig?.instances[instance]) && nativeCliAuthorization(req, requestUrl, ctx)
+        && (linux ? !gatewayRequestContext(req) && ctx.fleetConfig?.instances[instance] === assigned && pairedLinux(assigned) && nativeCliAuthorization(req, requestUrl, ctx)
+          : native ? isWindowsInstance(ctx.fleetConfig?.instances[instance]) && nativeCliAuthorization(req, requestUrl, ctx)
           : registered ? registeredChatInstance(ctx, instance) : ctx.instanceIpcClients.has(instance));
       const stillCurrent = () => !res.destroyed && authorityCurrent();
       const message = typed;
@@ -5938,13 +6586,13 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       const { authority } = confirmAfterBody(arrival, webAuthorityOf(req, new URL(req.url ?? "/", "http://localhost"), ctx, instance));
       const ts = new Date().toISOString();
       // The id the agent is given, and the one its delivery reports come back under: the page's ticks.
-      const nativeRequestId = isNativeExecInstance(ctx.fleetConfig?.instances[instance]) ? (()=>{
+      const nativeRequestId = linux || isNativeExecInstance(ctx.fleetConfig?.instances[instance]) ? (()=>{
         if(!clientId)return randomUUID();
-        const hash=createHash("sha256").update(`agend-native-web\0${WebSendDedupe.key(person.key,instance,clientId)}`).digest("hex");
+        const hash=createHash("sha256").update(`${linux ? "agend-linux-web" : "agend-native-web"}\0${WebSendDedupe.key(person.key,instance,clientId)}`).digest("hex");
         return `${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;
       })() : undefined;
-      const messageId = nativeRequestId ? `native:${nativeRequestId}:user` : newWebMessageId();
-      if(nativeRequestId && ctx.nativeInstanceRuntime){
+      const messageId = linux ? `linux:${nativeRequestId}:user` : nativeRequestId ? `native:${nativeRequestId}:user` : newWebMessageId();
+      if(!linux && nativeRequestId && ctx.nativeInstanceRuntime){
         const previous=ctx.nativeInstanceRuntime().get(instance)?.turns.find(turn=>turn.id===nativeRequestId);
         if(previous){
           if(previous.prompt!==delivery.text&&!previous.prompt.startsWith(delivery.text+TASK_REF_SEPARATOR)){json(res,409,{error:"clientId belongs to a different message"});return;}   // the card block under it is read afresh on a retry
@@ -5955,9 +6603,11 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       // enabling reply tool even when first message comes from Web UI.
       // Pure Web UI mode (no channel config) leaves these empty; the agent's reply then comes back to the
       // web chat alone (FleetManager's web-only reply sink).
-      const syncAdapter = ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
-      const groupId = ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? "");
-      const topicId = ctx.fleetConfig?.instances[instance]?.topic_id;
+      // A legacy child may have acquired an ordinary topic_id at restart. Never mirror to it.
+      const child = subTopicOf(ctx.fleetConfig?.instances[instance]);
+      const syncAdapter = child ? null : ctx.getAdapterForInstance ? ctx.getAdapterForInstance(instance) : ctx.adapter;
+      const groupId = child ? "" : ctx.getGroupIdForInstance?.(instance) ?? String(ctx.fleetConfig?.channel?.group_id ?? "");
+      const topicId = child ? undefined : ctx.fleetConfig?.instances[instance]?.topic_id;
       const canEcho = ctx.fleetConfig?.web?.echo_to_channel !== false
         && !ctx.isClassicInstance?.(instance) && syncAdapter && groupId && topicId != null;
       // Add no runtime credentials or local attachment paths to the display copy. A reply opens with the line it
@@ -5992,15 +6642,28 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
           ? [{ adapter: reacting, adapterId: syncAdapter.id, chatId: String(groupId), threadId: String(topicId), messageId: copyId }] : []);
         return sent;
       }) : undefined;
+      // AGEND-279: an interjection goes into the running turn where the agent can take one; an agent that cannot gets it queued (and the
+      // bubble says so); an idle one just receives it. Never for a Windows runtime (no terminal input to steer).
+      // A guest never interjects (`/steer` is a command, which a guest may not run): its `steer` is ignored and the message is queued like any.
+      // …nor over the public link (a Hub gateway request): there too it is queued like any message (#3731 review). An interruption may cut short
+      // only a turn this person started, or any turn when a fleet admin sends it (must-fix 3): otherwise it waits and says it could not interject.
+      const steerAdmin = adminAdmissionOf(req, requestUrl, ctx) !== null;
+      const steerMode = steerAsked && !fromScene && !native && !guest && !gatewayRequestContext(req)
+        ? ctx.webSteerMode?.(instance, { user_id: person.userId, source: "web" }, steerAdmin) ?? "idle" : "idle";
+      const asSteer = steerMode === "add" || steerMode === "interrupt" || steerMode === "native";
+      const steerMark: WebSteerState | undefined = steerMode === "add" ? "added" : steerMode === "interrupt" ? "interrupted" : steerMode === "native" ? "sent"
+        : steerMode === "unsupported" ? "unsupported" : steerMode === "held" || steerMode === "held_unverified" ? steerMode : undefined;
       let delivered: boolean | void;
       // #4336 (M-3516): the reactions waiting for the agent ride this message, as a platform message's do (one line,
       // "[Recent reactions: …]"); they are consumed below only once it was accepted. The room's or topic's echo of it is
       // a bot copy the agent is never handed, so they are delivered exactly once.
-      const reactions = ctx.pendingReactionsMeta?.(instance) ?? { meta: {}, consume: () => {} };
+      const reactions = ctx.pendingReactionsMeta?.(instance, deliveredText) ?? { meta: {}, consume: () => {} };
       try {
+        const options = linux ? { stillCurrent, authorityCurrent, linuxChatConfig: assigned }
+          : { stillCurrent, ...(native ? { authorityCurrent } : {}) };
         const deliver = (name: string, payload: Record<string, unknown>) => ctx.deliverHumanToInstance
-          ? ctx.deliverHumanToInstance(name, payload, webHumanOrigin(false, authority, webIdentityOf(req, requestUrl, ctx), !!guest, webSessionHandleOf(req, requestUrl, ctx)), typed, { stillCurrent, ...(native ? { authorityCurrent } : {}) })
-          : ctx.deliverToInstance(name, payload, { stillCurrent, ...(native ? { authorityCurrent } : {}) });
+          ? ctx.deliverHumanToInstance(name, payload, webHumanOrigin(false, authority, webIdentityOf(req, requestUrl, ctx), !!guest, webSessionHandleOf(req, requestUrl, ctx)), typed, options)
+          : ctx.deliverToInstance(name, payload, options);
         delivered = await deliver(instance, {
           type: "fleet_inbound",
           content: deliveredText,
@@ -6013,6 +6676,7 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
             ts,
             thread_id: topicId != null ? String(topicId) : "",
             source: "web",
+            ...(room ? { test_room: "1" } : {}),
             ...(guest ? { web_guest: "1" } : {}),          // #1920: "[user:…@web:g#…]" (authority none)
             adapter_id: syncAdapter?.id,
             ...reactions.meta,
@@ -6060,8 +6724,8 @@ function handleSendMessage(req: IncomingMessage, res: ServerResponse, ctx: WebAp
       ctx.eventLog?.logActivity("message", person.name, (message || `[${files.length} file(s)]`).slice(0, 200), instance);
       // #1920: the account that wrote it (a guest sees its own); channel-visible once its copy was sent (above).
       ctx.emitSseEvent("message", { instance, sender: person.name, role: "user", retryOwner: person.voterKey, text: message, ts, attachments: files.map(publicAttachment), messageId, ...(person.bound ? { from: person.voterKey } : {}),
-        ...(quoted ? { replyTo: webChatReplyRef(quoted) } : {}), ...(clientId ? { clientId } : {}), ...(room?.character ? { character: room.character } : {}) });
-      json(res, 200, { sent: true, messageId, ...(room?.gesture ? { gesture: room.gesture } : {}) });
+        ...(quoted ? { replyTo: webChatReplyRef(quoted) } : {}), ...(clientId ? { clientId } : {}), ...(steerMark ? { steer: steerMark } : {}), ...(room?.character ? { character: room.character } : {}) });
+      json(res, 200, { sent: true, messageId, ...(steerMark ? { steer: steerMark } : {}), ...(room?.gesture ? { gesture: room.gesture } : {}) });
     } catch {
       // A failure after the agent has it is no failed send: the page is told it went (a Retry would only find it).
       if (res.headersSent) { /* answered already: the failure was in or after the answer */ }
@@ -6198,10 +6862,12 @@ function handleUpload(req: IncomingMessage, res: ServerResponse, url: URL, ctx: 
 export type PublicPreviewForUi = PreviewAvailability & { boot: string | null; frameSrc: string | null; detail?: string };
 
 export interface AppShellContext {
+  /** M-5444: the chat copy's key; absent: no page may keep one. */
+  chatCopy?: ChatCopyKeys | null;
   previewForUi?(hostHeader: string | undefined, secure: boolean): (PreviewAvailability & { boot: string | null }) | null;
   publicPreviewForUi?(exposureId: string, dashboardOrigin: string): PublicPreviewForUi;
   /** #1523 N3: `web.usage_panel` — the header's ◔ is offered unless it is false (the page needs no probe read for it). */
-  readonly fleetConfig?: { web?: { usage_panel?: boolean; log_tab?: boolean; log_thinking?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { public_link?: boolean } } } | null;
+  readonly fleetConfig?: { web?: { chat_copy?: boolean; usage_panel?: boolean; log_tab?: boolean; log_thinking?: boolean; upload_max_file_mb?: number; upload_max_total_mb?: number; search?: { public_link?: boolean }; guests?: { chat?: boolean } } } | null;
   /** #1665: the host's theme and language go into the page itself, so a device paints them before any script reads. */
   readonly webPrefs?: WebPrefsStore;
   /** #1629 r4 §3: which owner CSS this load's person has in force (data-owner-css), for a signed-in human session only. */
@@ -6210,6 +6876,8 @@ export interface AppShellContext {
   readonly webSessions?: WebApiContext["webSessions"];
   /** #1920 phase 3: a guest's page says who it is signed in as (its web name and platform), for its "Guest" chip. */
   guestBadge?(owner: WebAccount): { name: string; platform: string };
+  /** M-4320 (#5053): the signing person's display name, for owner-bound token records (not the device label). */
+  webPerson?(owner?: WebAccount): { name: string };
   /** #2855: whether this guest's access is Trusted (its page offers View and search). */
   guestTrusted?(owner: WebAccount): boolean;
   /**
@@ -6373,6 +7041,7 @@ function namedLinkStream(req: IncomingMessage, ctx: Partial<Pick<WebApiContext, 
   const v = evaluateWebRequest(req as unknown as WebGateRequest, new URL(req.url ?? "/", "http://localhost"), ctx.webToken ?? null, ctx.webSessions, { touch: false });
   return v.kind === "allow" && v.via === "session" && v.session.tier === "admin";
 }
+const chatOpenedAllowed = chatOpenedLimiter();
 /** At most this many live streams over the public link at once (the gateway keeps 32 connections in all): a tab past it polls. */
 export const LINK_STREAMS_MAX = 8;
 const linkStreams = new WeakMap<object, Set<ServerResponse>>();
@@ -6443,7 +7112,8 @@ export function hubBodyAttrs(req: IncomingMessage, ctx: AppShellContext): string
 function guestBodyAttrs(ctx: AppShellContext, owner: WebAccount, attr: (v: string | null | undefined) => string): string {
   const badge = ctx.guestBadge?.(owner);
   const trusted = ctx.guestTrusted?.(owner) ? ' data-guest-level="trusted"' : "";
-  return ` data-tier="guest"${trusted}${badge ? ` data-guest-name="${attr(badge.name)}" data-guest-platform="${attr(badge.platform)}"` : ""}`;
+  const readOnly = ctx.fleetConfig?.web?.guests?.chat === false ? ' data-guest-chat="0"' : "";
+  return ` data-tier="guest"${trusted}${readOnly}${badge ? ` data-guest-name="${attr(badge.name)}" data-guest-platform="${attr(badge.platform)}"` : ""}`;
 }
 function shellBodyTag(req: IncomingMessage, ctx: AppShellContext, mode: AppShellMode, viewer: PrefsViewer | null): string {
   const p = shellPreview(req, ctx, mode);
@@ -6498,16 +7168,32 @@ function shellBodyTag(req: IncomingMessage, ctx: AppShellContext, mode: AppShell
     + `${mode === "full" && viewer?.guest && viewer.owner ? guestBodyAttrs(ctx, viewer.owner, attr) : ""}>`;
 }
 /**
+ * M-5149: a chat page's first read (ui/shared/early-reads.js), in the page itself: as a file it waited behind the couple of
+ * hundred modules the page preloads. Its comments stay here. sendPanelHtml gives it the page's nonce, as every script.
+ */
+let earlyReads: string | null = null;
+export function withEarlyReads(page: string): string {
+  try { earlyReads ??= readFileSync(join(__dirname, "ui", "shared", "early-reads.js"), "utf-8").replace(/^\s*\/\/.*\n/gm, "").trim(); }
+  catch { return page; }                                       // the page then reads as it does without it
+  return page.replace("<title>", () => `<script>${earlyReads}</script>\n<title>`);
+}
+
+/**
  * AgEnD Hub P1, slice 3: the app shell as a Hub's own workspace (served only by the Hub's listener, at its own origin).
  * It boots Hub-only (app.js: no fleet stream, chat, Needs you, preferences or themes). Nothing of the request is read
  * — no cookie (the fleet's or the Hub's), no session, no Host: who is signed in is the page's own /hub/v1/session.
  */
 export const HUB_SHELL_DROPS = '<script src="/assets/agend-auth.js"></script>';
-export function serveHubWorkspaceShell(res: ServerResponse, hub: { name: string; preview?: Readonly<import("./hub/preview.js").HubPreviewView>; loginWithEmail?: boolean }): void {
+export const HUB_SHELL_ENTRY_FROM = '<script type="module" src="/assets/app.js"></script>';
+export const HUB_SHELL_ENTRY_TO = '<script type="module" src="/assets/hub-app.js"></script>';
+export function serveHubWorkspaceShell(res: ServerResponse, hub: { name: string; preview?: Readonly<import("./hub/preview.js").HubPreviewView>; loginWithEmail?: boolean; modules?: readonly string[] }): void {
   try {
     // Without the fleet's fetch wrapper (agend-auth.js): it reads the fleet's /auth/session for a CSRF value and answers
     // a 401 with the fleet's "session ended" banner. The Hub's pages carry the Hub's own CSRF (hub-client.js).
-    const html = readFileSync(join(__dirname, "ui", "app.html"), "utf-8").replace(HUB_SHELL_DROPS, "");
+    // M-4849 W2-9: swap app.js for the dedicated Hub-only entry hub-app.js so Fleet-only modules stay off the Hub path.
+    const html = readFileSync(join(__dirname, "ui", "app.html"), "utf-8")
+      .replace(HUB_SHELL_DROPS, "")
+      .replace(HUB_SHELL_ENTRY_FROM, HUB_SHELL_ENTRY_TO);
     const attr = (v: string) => v.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
     const name = hubNameOf(hub.name);
     // The Hub has not checked this browser's session yet. Its pre-module frame
@@ -6519,7 +7205,13 @@ export function serveHubWorkspaceShell(res: ServerResponse, hub: { name: string;
       + (preview.previewOrigin && preview.bootId ? ` data-preview-origin="${attr(preview.previewOrigin)}" data-preview-boot="${attr(preview.bootId)}"`
         : ` data-preview-reason-code="${attr(preview.reasonCode ?? "notOffered")}" data-preview-reason="${attr(preview.reason ?? "")}"`) : "";
     const body = `<body data-mode="full" data-web-transport="none" data-usage-panel="0" data-log-tab="0" data-hub="hub"${name ? ` data-hub-name="${attr(name)}"` : ""}${hub.loginWithEmail ? ` data-hub-login="email-or-account"` : ""}${previewAttrs}>`;
-    sendPanelHtml(res, withAppIconLinks(page, "hub").replace("<body>", body), 200, { "Cache-Control": "no-store" }, { mediaSrc: "'none'", ...(preview?.previewOrigin ? { frameSrc: `${preview.previewOrigin}/frame` } : {}) });
+    const rawShell = withAppIconLinks(page, "hub").replace("<body>", body);
+    const graph = appModuleGraph();
+    const allowedUi = hub.modules ? new Set(hub.modules.map(f => `/ui/js/${f}`)) : null;
+    const hubGraph = new Map([...graph].filter(([k]) => k !== "/assets/agend-auth.js" && (!allowedUi || !k.startsWith("/ui/js/") || allowedUi.has(k))));
+    const preload = staticClosure(hubGraph, ["/assets/hub-app.js", "/ui/js/panel-hub.js"]);
+    const shell = assetsUnchanged() ? versionShell(rawShell, assetVersion(), preload, hubGraph) : rawShell;
+    sendPanelHtml(res, shell, 200, { "Cache-Control": "no-store" }, { mediaSrc: "'none'", ...(preview?.previewOrigin ? { frameSrc: `${preview.previewOrigin}/frame` } : {}) });
   } catch {
     json(res, 500, { error: "app.html not found" });
   }
@@ -6564,6 +7256,46 @@ export function shellPreload(mode: AppShellMode, guest: boolean, path: string, w
   return staticClosure(graph, entries);
 }
 
+/**
+ * M-5444: whether this request's sign-in may keep a chat copy in its browser, and whose choice that is. Only a complete admin session: on this
+ * computer (or a private network), or over the fixed public link it was made on. Never a guest, a read-only session, the CLI's token, a reader of
+ * /view or a temporary link; nobody while `web.chat_copy` is false.
+ */
+function chatCopyAdmission(req: IncomingMessage, ctx: ChatCopyContext): { sessionId: string; session: SessionRecord; cookie: string | undefined; link: boolean; off: boolean } | null {
+  const token = ctx.webToken;
+  if (!token || !ctx.chatCopy) return null;
+  if (ctx.fleetConfig?.web?.chat_copy === false) { ctx.chatCopy.renew(); return null; }
+  const v = evaluateWebRequest(req as unknown as WebGateRequest, new URL(req.url ?? "/", "http://localhost"), token, ctx.webSessions, { touch: false });
+  if (v.kind !== "allow" || v.via !== "session" || v.session.tier !== "admin") return null;
+  const link = gatewayRequestContext(req);
+  if (link ? !(link.named && v.session.surface === "gateway" && v.session.linkKey) : v.session.surface !== "local") return null;
+  const sessionId = readSessionCookies(req as unknown as WebGateRequest, token).find((c) => sessionIdHash(c) === v.session.idHash);
+  if (!sessionId) return null;
+  const cookie = typeof req.headers.cookie === "string" ? req.headers.cookie : undefined;
+  return { sessionId, session: v.session, cookie, link: !!link, off: chatCopyOff(cookie, !!link, v.session.owner) };
+}
+type ChatCopyContext = Pick<AppShellContext, "webToken" | "webSessions" | "fleetConfig" | "chatCopy">;
+/** Beside a cookie this answer already carries: the gate may have just given the browser its session cookie under the current name (fleet-manager.ts). */
+function addCookies(res: ServerResponse, cookies: readonly string[]): void {
+  const had = res.getHeader("Set-Cookie");
+  res.setHeader("Set-Cookie", [...(had === undefined ? [] : Array.isArray(had) ? had : [String(had)]), ...cookies]);
+}
+/** The page's mark: the key, or that the person turned the copy off, or nothing (the page then deletes a copy it finds). */
+function chatCopyMark(req: IncomingMessage, res: ServerResponse, ctx: ChatCopyContext): string {
+  try {
+    const a = chatCopyAdmission(req, ctx);
+    if (!a) return "";
+    if (a.off) {
+      const renewed = chatCopyOffRenewal(a.cookie, { publicLink: a.link, secure: isSecureRequest(req) }, a.session.owner);
+      if (renewed.length) addCookies(res, renewed);            // the choice lasts for as long as the person comes back
+      return ' data-chat-copy="off"';
+    }
+    const k = ctx.chatCopy!.keyFor(a.sessionId, tokenEpoch(ctx.webToken!));
+    if (!k) return "";
+    return ` data-chat-copy="on" data-chat-copy-key="${k.key}" data-chat-copy-mark="${k.mark}"`;
+  } catch { return ""; }                                        // no copy; the page is as it was
+}
+
 export function serveAppShell(req: IncomingMessage, res: ServerResponse, ctx: AppShellContext, mode: AppShellMode, opts: { hubWorkspace?: { name: string } } = {}): void {
   // A Hub workspace is drawn from nothing of this fleet's: no fleet cookie, session, preference or preview is read.
   if (opts.hubWorkspace) { serveHubWorkspaceShell(res, opts.hubWorkspace); return; }
@@ -6589,16 +7321,33 @@ export function serveAppShell(req: IncomingMessage, res: ServerResponse, ctx: Ap
     const fileFrame = own && fileViewer?.kind === "allow" && fileViewer.via === "session" && fileViewer.session.tier === "admin" ? `${own}/ui/reply-preview` : null;
     const frameSrc = [previewFrames, fileFrame].filter(Boolean).join(" ");
     const bodyTag = shellBodyTag(req, ctx, mode, viewer);
-    const page = withAppIconLinks(html).replace('<html lang="en">', shellHtmlTag(ctx, mode, viewer)).replace("<body>", bodyTag);
-    // M-3314: the shell's files under this version, and the modules this load will import preloaded at once.
+    // M-5444: the chat copy's key, for this sign-in's page only. A page with a key is never stored by the browser, whatever its route says.
+    const copy = mode === "full" ? chatCopyMark(req, res, ctx) : "";
+    if (copy) res.setHeader("Cache-Control", "private, no-store");
     const guest = mode === "full" && !!viewer?.guest;
+    // M-5149: on a chat's page, its first read goes out before the styles and the modules.
+    const route = shellRoute("GET", new URL(req.url ?? "/", "http://localhost").pathname);
+    const chatPage = mode === "full" && !guest && route?.kind === "shell" && route.route.panel === "chat";
+    const page = withAppIconLinks(html).replace('<html lang="en">', shellHtmlTag(ctx, mode, viewer)).replace("<body>", bodyTag.replace(/>$/, () => `${copy}>`));
+    // M-3314: the shell's files under this version, and the modules this load will import preloaded at once.
     const preload = shellPreload(mode, guest, new URL(req.url ?? "/", "http://localhost").pathname, bodyTag.includes('data-chat-workspace="1"'));
     // Only while the files are still the ones <V> names: between an update's install and its restart the shell is the
     // plain one (no-store files, as before this change), never one that names <V> over files it does not describe.
     const shell = assetsUnchanged() ? versionShell(page, assetVersion(), preload, mode === "full" && !guest ? appModuleGraph() : undefined) : page;
-    sendPanelHtml(res, shell, 200, {},
+    sendPanelHtml(res, chatPage ? withEarlyReads(shell) : shell, 200, {},
       { ...(frameSrc ? { frameSrc } : {}), mediaSrc });
   } catch {
     json(res, 500, { error: "app.html not found" });
   }
+}
+
+/**
+ * M-4350: a delete refused to keep the worktree's work — uncommitted changes, or the worktree open in a shell or editor:
+ * a code the page words itself (Settings' apply list, the chat's dialog).
+ */
+export function uncommittedBody(err: UncommittedWorktreeError | WorktreeInUseError | AgentProcessRunningError):
+  { error: "uncommitted_changes"; code: "uncommitted_changes"; changes: number | null }
+  | { error: "worktree_in_use"; code: "worktree_in_use" } | { error: "agent_process_running"; code: "agent_process_running" } {
+  if (err instanceof UncommittedWorktreeError) return { error: err.code, code: err.code, changes: err.changes };
+  return err instanceof WorktreeInUseError ? { error: err.code, code: err.code } : { error: err.code, code: err.code };
 }

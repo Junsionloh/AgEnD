@@ -1,4 +1,5 @@
 /** Durable group-derived resource lifecycle. Internal only; this is not a consent or HTTP authority adapter. */
+import { readHubSqlRow } from "../read-statement.js";
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -65,7 +66,7 @@ export function createHubGroupResources(options: {
   };
   const capture = parseHubGroupResource;
   const row = (r: HubGroupResource): HubGroupResourceView | null => {
-    const raw = db.prepare("SELECT body, source, state, revision FROM hub_group_resources WHERE resource_key=?").get(keyOf(r)) as
+    const raw = readHubSqlRow(db, "SELECT body, source, state, revision FROM hub_group_resources WHERE resource_key=?", keyOf(r)) as
       { body: string; source: "manual" | "group" | "code"; state: "active" | "suspended"; revision: number } | undefined;
     if (!raw) return null;
     const { resource, code } = parseStoredHubGroupResource(parseStrictJson(raw.body), raw.source);
@@ -180,8 +181,15 @@ export function createHubGroupResources(options: {
       }
       return { outcome: "allow" }; // Exactly the captured revision; never another revision or a new publication.
     }).immediate();
+    // Directory reads can overlap a resource change. Re-read in the policy audit transaction so a
+    // suspension or recovery keeps its evidence even if the check started with an active row.
+    const omitAllowedAudit = incoming.listingRead === true && !actor && before.state === "active"
+      ? () => {
+        const retained = row(r);
+        return retained?.state === "active" && retained.revision === before.revision;
+      } : undefined;
     const decision = await policy.check(r.owner, capability(r), { ...ctx, resource: { ...incoming.resource, revision: r.revision,
-      ...(r.kind === "fleet" ? { fleetId: r.id } : r.kind === "exposure" ? { exposureId: r.id } : {}) } });
+      ...(r.kind === "fleet" ? { fleetId: r.id } : r.kind === "exposure" ? { exposureId: r.id } : {}) } }, omitAllowedAudit);
     return db.transaction(() => {
       assert(ctx);
       assertHubSelfUseDecisionCurrent(decision, now());

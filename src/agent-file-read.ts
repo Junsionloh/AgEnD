@@ -34,7 +34,7 @@ const sensitiveNames = [
   "web.token", "view.token", "web-sessions", "sessions", "session-env", "projects", "file-history", "shell-snapshots", "backups", "todos", "statsig", "ide",
   "claude.md", "agents.md", "mcp-config.json", "claude-settings.json", "credentials.json", "opencode.json", "opencode.jsonc",
   "config.toml", "settings.json", "settings.local.json", "auth.json", "history.jsonl", "agent.token", "session-id", "session-id.backend",
-  "fleet.yaml", "classicbot.yaml", "web-sessions.json", "web-seen-users.json", "web-devices.json", "web-remote-access.json", "web-authorizations.json", "web-prefs.json", "web-effects.json", "web-mods.json",
+  "fleet.yaml", "classicbot.yaml", "web-sessions.json", "web-seen-users.json", "web-devices.json", "web-chat-copy.json", "web-remote-access.json", "web-authorizations.json", "web-authorization-cards.json", "web-prefs.json", "web-effects.json", "web-mods.json",
   "web-themes.json", "web-offices.json", "web-effect-profiles.json", "kiro-engine-ledger.json", "cache-codex-rollouts.json", "settings-apply-jobs.json",
   "cancel-buttons.json", "forged-envelope-reports.json", "upgrade-notices.json", "fleet.lock", "fleet.pid", "fleet.log", "daemon.log",
   "restart-audit.log", "tunnel.lease", "service-plan.json", "update-in-progress.json", "self-restart.json", "setup-complete.json",
@@ -66,7 +66,7 @@ async function classicPeerNames(state: string, fleet: unknown): Promise<Set<stri
       if (typeof channelId !== "string" || typeof label !== "string" || row.adapterId != null && typeof row.adapterId !== "string") throw new Error("unknown Classic identity");
       const cfg = fleet as { channels?: unknown; channel?: unknown } | undefined;
       if (cfg?.channels != null && !Array.isArray(cfg.channels)) throw new Error("unknown adapters");
-      const first = Array.isArray(cfg?.channels) && cfg.channels.length ? cfg.channels[0] : cfg?.channel;
+      const first = (await import("./web-only-fleet.js")).chatConnections<unknown>(cfg as { channel?: unknown; channels?: unknown[] })[0];
       if (first != null && (typeof first !== "object" || Array.isArray(first))) throw new Error("unknown primary adapter");
       const primary = first as { id?: unknown; type?: unknown } | undefined;
       const primaryId = primary?.id ?? primary?.type;
@@ -93,8 +93,8 @@ export async function agentFileScope(opts: AgentFileContext): Promise<{ workspac
     let fleet: unknown, rosterRead = false;
     try {
       const text = await readFile(resolve(state, "fleet.yaml"), "utf8");
-      const { default: yaml } = await import("js-yaml");
-      rosterRead = true; fleet = yaml.load(text);
+      const { loadYamlKeepingIds } = await import("./yaml-id-safe.js");
+      rosterRead = true; fleet = loadYamlKeepingIds(text);
     }
     catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
     if (rosterRead && (!fleet || typeof fleet !== "object" || Array.isArray(fleet))) throw new Error("invalid fleet configuration");

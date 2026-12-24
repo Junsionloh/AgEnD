@@ -137,7 +137,7 @@ if (phase === 'create') {
       observation: { owner: { bootId: 'scratch-daemon', spawnGeneration: 1, launchAttempt: 1, launchFenceEpoch: 0 },
         backend: 'mock', configuration: 'a'.repeat(64), executionState: 'working', processStatus: 'running', backgroundWork: true,
         turn: { generation: 1, deliveryId: 'scratch-turn', correlationId: 'scratch-correlation', messageId: 'scratch-message', cancelled: false, completionDelivered: false },
-        sessionId: null, backendTurnId: null, recoveryDeliveryId: 'scratch-confirmed-continuation' },
+        sessionId: null, backendTurnId: null, recoveryDeliveryId: 'scratch-confirmed-continuation', workOrigin: 'open', lastInputId: 'scratch-turn' },
       references: [{ kind: 'task', id: 'scratch-task-reference', version: 1, status: 'claimed' }], totalReferences: 1, unavailable: [] };
     assert.equal(outbox.observeWorkingState('scratch-journal', snapshot).revision, 1);
     outbox.observeWorkingState('scratch-journal', { ...snapshot, reason: 'execution', observedAt: 20,
@@ -155,7 +155,7 @@ if (phase === 'create') {
       observation: { ...state.workingJournal.current.observation, executionState: 'working', sessionId: 'scratch-owned-session', turn: null } };
     store.beginRun('scratch-recovery-boot', 42, 100);
     store.requested('scratch-recovery-boot', 'manual_restart');
-    store.cancel('scratch-cancelled', snapshot.observation.configuration, snapshot.observation.sessionId);
+    store.cancel('scratch-cancelled', snapshot.observation);
     store.discover('scratch-recovery', snapshot);
     assert.equal(outbox.admitWorkingRecovery(store.get('scratch-recovery'), 'scratch advisory; never executed', true), true);
     state.workingRecoveryRows = recoveryRows();
@@ -421,9 +421,9 @@ if (phase === 'create') {
     assert.equal(readFileSync(join(scratch, 'needs-you-message.json'), 'utf8'), state.pointerText);
   });
   const { NeedsYouHub } = await load('needs-you-hub.js');
-  const hub = new NeedsYouHub({ dataDir: scratch, log() {} });
+  const hub = new NeedsYouHub({ dataDir: scratch, mono: () => 0, log() {} });
   assert.deepEqual(hub.readPointers()['scratch-world'], { chatId: '-100123', messageId: '42', threadId: '7' });
-  assert.equal(hub.acks.size, 0);
+  assert.equal(Array.from(hub.acks.active()).length, 0, 'restoring the Needs you pointer must not restore active acknowledgements');
 }
 outbox.close(); scheduler.close(); events.close();
 const versions = {};

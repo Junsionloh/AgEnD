@@ -91,7 +91,35 @@ const CASES: Record<string, { v: string; width: number; flags: Record<string, un
   "340-nolookup": { v: "340", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
   "340-summary-lookup": { v: "340", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
   "340-summary-noidle": { v: "340", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // 2.1.341 audit (M-4359): the input guide's keys are lower case ("enter to confirm · esc to resume").
+  "341-lookup": { v: "341", width: 160, flags: { tengu_amber_tally: TIER } },
+  "341-nolookup": { v: "341", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "341-summary-lookup": { v: "341", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "341-summary-noidle": { v: "341", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // M-4447 (2.1.346 audit): the precheck counted "Esc to cancel" (the resume footer) 2 → 1 and the body's "and is" 416 → 422.
+  "346-lookup": { v: "346", width: 160, flags: { tengu_amber_tally: TIER } },
+  "346-nolookup": { v: "346", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "346-summary-lookup": { v: "346", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "346-summary-noidle": { v: "346", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // M-4594 (2.1.347 audit): the literal "Esc to cancel" is gone from the binary (1 → 0; "to cancel" 24 → 22): footers composed.
+  "347-lookup": { v: "347", width: 160, flags: { tengu_amber_tally: TIER } },
+  "347-nolookup": { v: "347", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "347-summary-lookup": { v: "347", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "347-summary-noidle": { v: "347", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  // 2.1.348 audit (M-4644): 2.1.348 also carries a second prompt, "Continue this conversation?" ("Compact, then continue").
+  "348-lookup": { v: "348", width: 160, flags: { tengu_amber_tally: TIER } },
+  "348-nolookup": { v: "348", width: 160, flags: { tengu_amber_tally: { ...TIER, newConversationPointer: false } } },
+  "348-summary-lookup": { v: "348", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  "348-summary-noidle": { v: "348", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true }, userSettings: { idleCompaction: false } },
+  "348-summary-lookup-80": { v: "348", width: 80, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true } },
+  // tengu_quilted_fern is new in 2.1.348, listed beside the cold-resume flags: the likely gate of "Continue this conversation?".
+  "348-fern": { v: "348", width: 160, flags: { tengu_amber_tally: TIER, tengu_quilted_fern: true } },
+  "348-fern-summary": { v: "348", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_quilted_fern: true } },
+  "348-fern-summary-80": { v: "348", width: 80, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_quilted_fern: true } },
+  "348-fern-noidle": { v: "348", width: 160, flags: { tengu_amber_tally: TIER, tengu_eager_brooks: true, tengu_quilted_fern: true }, userSettings: { idleCompaction: false } },
 };
+/** Either cold-resume title: 2.1.348 adds "Continue this conversation?" beside "Resume this conversation?". */
+const PROMPT_TITLE = /(Resume|Continue) this conversation\?/;
 const logger = { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } } as any;
 
 async function run(name: string): Promise<boolean> {
@@ -128,7 +156,7 @@ async function run(name: string): Promise<boolean> {
   } as any, inst, false, backend as any, undefined, logger);
   let sawDialog = false;
   daemon.tmux = {
-    capturePane: async () => { const p = tmux("capture-pane", "-p", "-t", session); if (p.includes("Resume this conversation?") && !sawDialog) { sawDialog = true; writeFileSync(join(RIG, "frames", `acc-${name}-dialog.txt`), p); } return p; },
+    capturePane: async () => { const p = tmux("capture-pane", "-p", "-t", session); if (PROMPT_TITLE.test(p) && !sawDialog) { sawDialog = true; writeFileSync(join(RIG, "frames", `acc-${name}-dialog.txt`), p); } return p; },
     sendSpecialKey: async (k: string) => { keys.push(k); tmux("send-keys", "-t", session, k); return true; },
     sendKeys: async (t: string) => { keys.push(`text:${t}`); tmux("send-keys", "-t", session, "-l", t); return true; },
     getWindowId: () => "@acc",
@@ -141,9 +169,9 @@ async function run(name: string): Promise<boolean> {
   const files = readdirSync(proj).flatMap(d => readdirSync(join(proj, d)).filter(f => f.endsWith(".jsonl")).map(f => join(proj, d, f)));
   const text = files.map(f => readFileSync(f, "utf8")).join("");
   const compacted = /"compact_boundary"|isCompactSummary/.test(text);
-  const ok = sawDialog && ready === true && /^Escape(,Escape){0,2}$/.test(keys.join(",")) && !after.includes("Resume this conversation?")
+  const ok = sawDialog && ready === true && /^Escape(,Escape){0,2}$/.test(keys.join(",")) && !PROMPT_TITLE.test(after)
     && files.length === 1 && !compacted && after.includes("BIG hello");
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}: dialog seen ${sawDialog}, ready ${ready}, keys [${keys.join(",")}], sessions ${files.length}, compacted ${compacted}, history kept ${after.includes("BIG hello")}, prompt gone ${!after.includes("Resume this conversation?")}`);
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}: dialog seen ${sawDialog}, ready ${ready}, keys [${keys.join(",")}], sessions ${files.length}, compacted ${compacted}, history kept ${after.includes("BIG hello")}, prompt gone ${!PROMPT_TITLE.test(after)}`);
   writeFileSync(join(RIG, "frames", `acc-${name}-after.txt`), after);
   tmux("kill-session", "-t", session);
   return ok;

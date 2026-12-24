@@ -18,7 +18,7 @@ import { settingsSummary, summaryLine, summaryMessage as message, type SettingsS
 export const SETTINGS_DIFF_RECORDS = 32;
 export const SETTINGS_DIFF_UNITS = 4096;
 const immediate = new Set([
-  "backend", "model", "effort", "thinking", "thinking_level", "display_name", "name", "description", "locale",
+  "backend", "cli_adapter", "model", "effort", "thinking", "thinking_level", "display_name", "name", "description", "locale",
   "notice_delivery", "notify_login", "tips", "tips_enabled", "auto_pause_after", "context_lines", "tool_progress", "reply_completion_guard", "web_echo",
   "echo_to_channel", "status_emojis", "persona", "emoji", "hang_detector", "guardian", "watchdog", "timeout_minutes",
   "enabled", "startup_concurrency", "spawn_concurrency", "spawn_stagger_ms", "warm_cap", "idle_timeout",
@@ -477,6 +477,8 @@ export interface SettingsChangeDiff {
 /** Compare the entire normalized effect, including removals and primary/order. */
 export function settingsChangeDiff(before: unknown, after: unknown, options: {
   operation: string; force?: boolean; secret?: { key: string; before?: string; after: string };
+  /** M-4350: the agent deleted here goes with its worktree's uncommitted work (the person chose to discard it). */
+  discarding?: string;
 }): SettingsChangeDiff | null {
   const summary: string[] = [], display: Array<string | SettingsSummaryLine> = []; const affected = new Set<string>();
   let section: SettingsChangeSection = options.secret ? "secret" : "channel";
@@ -490,7 +492,12 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
     // An agent deleted whole is one line: its fields go with it — nothing in it is set or shown — so none of them is
     // classified. Walking them refused every agent with a free-text or unknown field (a description, a display name),
     // and an agent could not be deleted from Settings at all.
-    if (path.at(-2) === "instances" && old !== undefined && next === undefined) { add(summaryLine(`${settingsDisplay(path.join("."))}: deleted`, settingsDisplay(path.join(".")), ": ", word("deleted"))); return; }
+    if (path.at(-2) === "instances" && old !== undefined && next === undefined) {
+      if (options.discarding !== undefined && path.at(-1) === options.discarding) {
+        add(summaryLine(`${settingsDisplay(path.join("."))}: deleted, discarding uncommitted worktree changes`, settingsDisplay(path.join(".")), ": ", word("deleted_discarding")));
+      } else add(summaryLine(`${settingsDisplay(path.join("."))}: deleted`, settingsDisplay(path.join(".")), ": ", word("deleted")));
+      return;
+    }
     if (path.length === SESSION_LOCAL.length && SESSION_LOCAL.every((k, i) => path[i] === k)) {
       const looser = sessionChange(old, next);
       if (looser) {
@@ -539,9 +546,9 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
     if (direction === true) { section = section === "secret" ? section : "access"; add(changeLine(`${settingsDisplay(path.join("."))}: ${settingsDisplay(old ?? "default")} → ${settingsDisplay(next ?? "default")}`, [settingsDisplay(path.join("."))], old, next, true)); return; }
     if (visibilityPath(path)) return;                                // judged as a whole, by direction (below)
     if (dashboardPath(path)) return;                                 // likewise: the dashboard switches, by direction
-    // S-35: a new Windows agent's CLI and model are what will run on that PC with the person's sign-in; the confirmer sees
-    // them (they were "ordinary" keys and silently left out of the card).
-    if (path.length === 2 && path[0] === "new_instance" && (path[1] === "backend" || path[1] === "model")
+    // S-35 / #3731: a new agent's CLI, model and execution mode are what will run with the person's sign-in; the confirmer
+    // sees them (they were "ordinary" keys and silently left out of the card).
+    if (path.length === 2 && path[0] === "new_instance" && (path[1] === "backend" || path[1] === "model" || path[1] === "cli_adapter")
       && (next === undefined || (typeof next === "string" && next.length <= 128 && !/[\p{Cc}\p{Cf}]/u.test(next)))) {
       if (next !== undefined && next !== "") add(changeLine(`${settingsDisplay(path.join("."))}: ${settingsDisplay(old ?? "absent")} → ${settingsDisplay(next)}`, [settingsDisplay(path.join("."))], old, next));
       return;
@@ -562,6 +569,13 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
       { const was = longTextSummary(old), now = longTextSummary(next); add(summaryLine(`${settingsDisplay(path.join("."))}: ${was.text} → ${now.text}`, settingsDisplay(path.join(".")), ": ", ...was.parts, " → ", ...now.parts)); }
       return;
     }
+    // #3731: skipPermissions (the agent runs its tools without asking; unset means yes) is judged by direction, like the web
+    // switches above: asking for permissions again (false) applies directly; any other change falls through to the existing
+    // access/confirmation flow below (preserving "absent" for unset values and rejecting non-boolean sensitive shapes).
+    if (path.at(-1) === "skipPermissions" && path.at(-3) === "instances" && next === false) return;
+    // The fleet validator has already checked this display-only instance reference.
+    if (path.at(-3) === "instances" && path.at(-1) === "reports_to"
+      && (path.length === 3 || path.length === 4 && path[0] === "fleet")) return;
     if (ordinary(path, old, next) || plainList(path, old, next) || codexSpeedPath(path, old, next) || accountProfilePath(path, old, next)) return;
     if (path.some(key => /access|permission|admin/i.test(key)) && section !== "secret") section = "access";
     const key = path.at(-1) ?? "configuration", label = settingsDisplay(path.join("."));
@@ -592,6 +606,11 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
         add(changeLine(`${label}: ${settingsDisplay(old)} → ${settingsDisplay(next)}`, [label], old, next)); return;
       }
       const a = (old ?? []) as unknown[], b = (next ?? []) as unknown[];
+      // M-4386: an integer past 2^53 cannot be trusted to hold the digits that were written, so no ID it names can be
+      // shown or kept. Say which one and how to write it; anything else that is not an ID keeps the bare refusal.
+      const unsafe = [...a, ...b].find(id => typeof id === "number" && Number.isInteger(id) && !Number.isSafeInteger(id));
+      if (unsafe !== undefined)
+        throw new SettingsConfirmationError(400, "unsupported_sensitive_identity", t("settings_confirm.unsafe_id", path.join("."), settingsDisplay(unsafe)));
       if ([...a, ...b].some(id => typeof id !== "string" && (typeof id !== "number" || !Number.isSafeInteger(id))))
         throw new SettingsConfirmationError(400, "unsupported_sensitive_identity");
       const role = key === "admin_users" ? path.includes("classic") ? "Classic admin (C)" : "fleet admin (F)" : key === "allowed_users" ? path.includes("access") && !path.includes("classic") ? "fleet admin (F)" : "user" : key === "allowed_groups" ? "group" : "guild";
@@ -652,5 +671,5 @@ export function settingsChangeDiff(before: unknown, after: unknown, options: {
   if (!summary.length) return null;
   summary.unshift(settingsDisplay(options.operation)); display.unshift(settingsDisplay(options.operation));
   if (summary.length > SETTINGS_DIFF_RECORDS || summary.join("\n").length > SETTINGS_DIFF_UNITS) throw new SettingsConfirmationError(413, "confirmation_diff_too_large");
-  return { section, ...settingsSummary(display), fingerprint: settingsFingerprint([options.operation, before, after, options.secret]), affectedConnections: [...affected] };
+  return { section, ...settingsSummary(display), fingerprint: settingsFingerprint([options.operation, before, after, options.secret, ...(options.discarding !== undefined ? [{ discarding: options.discarding }] : [])]), affectedConnections: [...affected] };
 }

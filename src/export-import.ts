@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { join, basename, resolve, sep as pathSep } from "node:path";
 import { homedir } from "node:os";
+import { loadYamlKeepingIds } from "./yaml-id-safe.js";
 
 const MINIMAL_FILES = ["fleet.yaml", ".env", "scheduler.db", "classicBot.yaml"];
 const ARCHIVE_STATE_LOCKS = [STATE_LEASE_FILE, STATE_LEASE_FILE + "-journal"];
@@ -81,7 +82,8 @@ const MAX_IMPORT_BYTES = 500 * 1024 * 1024;
 export async function exportConfig(
   dataDir: string,
   outputPath: string | undefined,
-  full: boolean
+  full: boolean,
+  restore = false,
 ): Promise<void> {
   if (!existsSync(dataDir)) {
     console.error(`Data directory not found: ${dataDir}`);
@@ -93,6 +95,11 @@ export async function exportConfig(
   const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
   const outFile = resolve(outputPath ?? `agend-export-${stamp}.tar.gz`);
 
+  if (restore) {
+    if (full) throw new Error("Choose either --full or --restore.");
+    const { exportRestore } = await import("./restore-archive.js");
+    return exportRestore(dataDir, resolve(outputPath ?? `agend-restore-${stamp}.agend`));
+  }
   if (full) {
     const rootName = basename(dataDir);
     const leaseExcludes = [...ARCHIVE_STATE_LOCKS, ...HUB_OWNER_LEASE_FILES].map(name => rootName + "/" + name);
@@ -135,6 +142,9 @@ export async function importConfig(
     console.error(`File not found: ${absFile}`);
     process.exit(1);
   }
+
+  const { importRestore } = await import("./restore-archive.js");
+  if (await importRestore(dataDir, absFile)) return;
 
   // Size guard (zip-bomb style).
   const inputSize = statSync(absFile).size;
@@ -221,8 +231,7 @@ export async function importConfig(
   // Validate paths in fleet.yaml
   const fleetPath = join(dataDir, "fleet.yaml");
   if (existsSync(fleetPath)) {
-    const yaml = await import("js-yaml");
-    const config = yaml.load(readFileSync(fleetPath, "utf-8")) as any;
+    const config = loadYamlKeepingIds(readFileSync(fleetPath, "utf-8")) as any;
     const missing: string[] = [];
 
     // Check project_roots

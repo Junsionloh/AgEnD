@@ -7,7 +7,7 @@ import { modelSwitchText, modelName, observationLabel } from "/assets/model-obse
 // - Layout: fixed slots, no layout engine. General on top; teams in fleet.yaml's order, packed into rows that wrap at
 //   a width; members in a two- or three-column grid in their box. Each team's slot is sized as if expanded, so folding
 //   a team or searching never moves another one. Tree lines: a stem from General, a bus over each row, a trunk at the
-//   left joining the rows, one drop per team — never a line per member (the box says who is in it). A phone packs
+//   left joining the rows, one drop per team — with separate lines for explicit reporting relationships (the box says who is in it). A phone packs
 //   narrower (one team a row, at most two columns), so General and the first team open readable.
 // - Per device (localStorage; blocked storage: this page only): Canvas, List or Office (fleet-office.js: the same fleet
 //   as a pixel office), and which teams are folded. The view itself is not kept: it opens on General and the first row
@@ -33,7 +33,7 @@ import { buildOrgView, nodeText, OrgChart, OrgSummary } from "./fleet-org.js";
 import { Office, useOfficePhone } from "./fleet-office.js";
 import * as officeTalk from "./fleet-office-talk.js";
 import { OC, REST_KEY, SUM_LINE, canvasLayout, hits, needle, openingRegion, summaryRows } from "./fleet-canvas-layout.js";
-import { createTrafficStore, FAR_K, HEAD, POLL_MS, sendingBy, trafficEdges } from "./fleet-traffic.js";
+import { createTrafficStore, FAR_K, HEAD, POLL_MS, reportingPaths, sendingBy, trafficEdges } from "./fleet-traffic.js";
 import { routeScene } from "./fleet-route-scene.js";
 import { K_MAX, K_MIN, fitView, gestureState, gestures, miniPoint, pinchView, wheelFactor, zoomAt, zoomKey } from "./fleet-canvas-view.js";
 import { createRouteClient, warmRouter } from "./fleet-route.js";
@@ -53,7 +53,7 @@ register("orgc", {
   "zh-TW": {
     view: "檢視", canvas: "畫布", list: "清單", office: "辦公室", find: "尋找 Agent", findShort: "尋找", found: "找到 {0} 個", foundOne: "找到 1 個", noMatch: "沒有符合的",
     zoomIn: "放大", zoomOut: "縮小", fit: "符合畫面",
-    label: "組織圖畫布。用 Tab 或方向鍵在 Agent 之間移動，Enter 開啟聊天，+ 和 − 縮放，0 顯示整個 fleet。",
+    label: "組織圖畫布。用 Tab 或方向鍵在 Agent 之間移動，Enter 開啟聊天，+ 和 − 縮放，0 顯示整個 Fleet。",
     expand: "展開", collapse: "收合", members: "{0} 名成員", member: "1 名成員", inFolded: "找到 {0} 個 · 展開", noMembers: "沒有成員",
     openChat: "開啟聊天", minimap: "總覽：點一下移到那裡",
     live: "即時", liveOn: "隱藏即時往來", liveOff: "顯示即時往來", lgTask: "delegate_task", lgSend: "send_to_instance",
@@ -125,17 +125,22 @@ function Face({ it, name, cx, cy, r }) {
 
 function Card({ c, lead, cls, onOpen }) {
   const n = c.node, it = n.i;
+  const Mark = appStore.get().cliProductMark;
   const { primary, sub, full } = nodeText(n);
+  const label = n.manager ? `${full} · ${t("org.reportsTo", namesOf(n.manager).primary)}` : full;
   const id = it ? identityOf(it) : null;
   const switched = it?.model_observation?.active;
   const cy = c.h / 2 - (switched ? 8 : 0);
   return html`<g class=${`oc-node st-${n.state}${lead ? " lead" : ""}${cls ? ` ${cls}` : ""} ${identityClasses(id)}`} ref=${(el) => paintIdentity(el, id)}
     transform=${`translate(${c.x} ${c.y})`} data-name=${n.name} data-key=${c.key} tabindex="0" role=${it ? "link" : "img"}
-    aria-label=${it ? `${full}. ${tc("openChat")}` : full} onClick=${it ? () => onOpen(n.name) : undefined}>
-    <title>${full}${switched ? ` · ${modelSwitchText(switched)}` : ""}</title>
+    aria-label=${it ? `${label}. ${tc("openChat")}` : label} onClick=${it ? () => onOpen(n.name) : undefined}>
+    <title>${label}${switched ? ` · ${modelSwitchText(switched)}` : ""}</title>
     <rect class="oc-card" width=${c.w} height=${c.h} rx="10" />
     <rect class="oc-idbar" x="0" y="8" width="4" height=${c.h - 16} rx="2" />
     <${Face} it=${it} name=${n.name} cx=${26} cy=${cy} r=${16} />
+    ${it?.backend && Mark ? html`<foreignObject x="7" y=${cy - 20} width="16" height="16" aria-hidden="true">
+      <span class="oc-cli"><${Mark} id=${it.backend} size=${12} /></span>
+    </foreignObject>` : null}
     <circle class=${`oc-dot st-${n.state}`} cx=${38} cy=${cy + 12} r=${5} />
     <text class="oc-name" x=${50} y=${cy - 4}>${clip(primary, lead ? 20 : 15)}</text>
     <text class="oc-sub" x=${50} y=${cy + 13}><tspan class=${`oc-st st-${n.state}`}>${clip(sub, lead ? 27 : 20)}</tspan></text>
@@ -305,6 +310,7 @@ function Canvas({ view, folded, onFold, q, jump, traffic }) {
   const [narrow] = useState(() => typeof matchMedia === "function" && matchMedia("(max-width: 640px)").matches);
   const [far, setFar] = useState(false);
   const L = useMemo(() => canvasLayout(view, folded, { narrow, label: (s, n) => `${n} ${STATE_LABEL(s)}` }), [view, folded, narrow]);
+  const reporting = useMemo(() => reportingPaths(L), [L]);
   const svgRef = useRef(null), worldRef = useRef(null), miniRef = useRef(null), miniViewRef = useRef(null);
   const vp = useRef(null);
   const drag = useRef(gestureState());
@@ -407,6 +413,7 @@ function Canvas({ view, folded, onFold, q, jump, traffic }) {
       <g ref=${worldRef} class="oc-world">
         <g class="oc-tree">${L.tree.map((d, i) => html`<path key=${i} d=${d} />`)}</g>
         <g class="oc-teams">${L.boxes.map((b) => html`<${TeamBox} key=${b.key} b=${b} q=${q} />`)}</g>
+        ${reporting.size ? html`<g class="oc-reporting" aria-hidden="true">${[...reporting].map(([key, d]) => html`<path key=${key} d=${d} />`)}</g>` : null}
         <${TrafficLayer} edges=${edges} q=${q} />
         <g class="oc-heads">${L.boxes.map((b) => html`<${TeamHead} key=${b.key} b=${b} q=${q} onFold=${onFold} />`)}</g>
         <g class="oc-cards">

@@ -50,7 +50,7 @@ function installPackage(pkgDir: string, binDir: string, version: string) {
   }
 }
 
-function rig(o: { busy?: boolean; unhealthy?: boolean; trialExits?: boolean } = {}) {
+function rig(o: { busy?: boolean; unhealthy?: boolean; trialExits?: boolean; held?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rig-"))); dirs.push(root);
   const home = join(root, "home"), prefix = join(root, "prefix"), binDir = join(prefix, "bin");
   const pkgDir = join(prefix, "lib", "node_modules", "@songsid", "agend");
@@ -63,7 +63,7 @@ function rig(o: { busy?: boolean; unhealthy?: boolean; trialExits?: boolean } = 
   const startFleet = (label: string, env: Record<string, string> = {}) => {
     const err = openSync(join(root, `${label}.stderr`), "a");
     const child = spawn(process.execPath, ["--import", "tsx", STAND_IN, home, label], { cwd: REPO, detached: true, stdio: ["ignore", err, err],
-      env: { ...process.env, ...env, ...(label === "trial" && o.unhealthy ? { RIG_UNHEALTHY: "1" } : {}), ...(o.busy ? { RIG_BUSY: "1" } : {}), ...(label === "trial" && o.trialExits ? { RIG_TRIAL_EXIT: "1" } : {}) } });
+      env: { ...process.env, ...env, ...(label === "trial" && o.unhealthy ? { RIG_UNHEALTHY: "1" } : {}), ...(o.busy ? { RIG_BUSY: "1" } : {}), ...(label === "trial" && o.trialExits ? { RIG_TRIAL_EXIT: "1" } : {}), ...(label === "trial" && o.held ? { RIG_HELD: "1" } : {}) } });
     child.unref(); children.push(child); if (child.pid) everyPid.push(child.pid);
     return child;
   };
@@ -86,13 +86,38 @@ function rig(o: { busy?: boolean; unhealthy?: boolean; trialExits?: boolean } = 
     waitHandedBack: done => { try { until(done, 15_000); return true; } catch { return false; } },
     proveMs: 3000, log: line => appendFileSync(join(root, "updater.log"), line + "\n"),
     progress: stage => appendFileSync(join(root, "updater.log"), `stage ${stage}\n`),
+    beforeHold: () => appendFileSync(join(root, "updater.log"), `before the hold: ${events().filter(e => e.includes("barrier")).length} barrier events\n`),
   };
-  const input = { home, target: { name: "@songsid/agend", version: "2.5.1" }, prefix, service: null, cliEntry: join(pkgDir, "dist", "cli.js") };
+  const input = { home, target: { name: "@songsid/agend", version: "2.5.1" }, prefix, service: null, cliEntry: join(pkgDir, "dist", "cli.js"), manual: false };
   const version = () => (JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as { version: string }).version;
   return { root, home, prefix, pkgDir, node, spawned, startFleet, events, env, input, npmCalls, version };
 }
 
 describe("M-3770 2.5 part 7: the scratch end-to-end rig (stand-in fleets, a detached fleet)", () => {
+  it.each(["2.4.4", "2.5.1"])("#5285: recheck Linux assignments before installing %s over 2.5.0", version => {
+    const r = rig();
+    const old = r.startFleet("old");
+    until(() => readFleetLockRecord(r.home)?.pid === old.pid);
+    const assigned = "instances: {worker: {runtime: linux}}\n";
+    // Simulate an assignment made after CLI preflight, while the old Fleet is draining.
+    r.env.progress = stage => {
+      if (stage === "stopping") writeFileSync(join(r.home, "fleet.yaml"), assigned);
+    };
+    const out = runTransactionUpdate({ ...r.input, target: { ...r.input.target, version } }, r.env);
+    expect(r.events()).toContain("old stopped");
+    if (version === "2.4.4") {
+      expect(out).toMatchObject({ ran: true, result: { ok: false, outcome: "rolled-back", reason: expect.stringContaining("paired Linux") } });
+      expect(r.npmCalls).toEqual([]);
+      expect(r.version()).toBe("2.5.0");
+      expect(readFileSync(join(r.home, "fleet.yaml"), "utf8")).toBe(assigned);
+    } else {
+      expect(out.ran && out.result.ok, JSON.stringify(out)).toBe(true);
+      expect(r.npmCalls).toHaveLength(1);
+      expect(r.version()).toBe(version);
+    }
+    expect(readCurrent(r.home).state).toBe("none");
+  });
+
   it("success: barrier held, the old fleet stopped, snapshot, install, the trial taken over by its nonce and proven, committed; the trial is the fleet now", () => {
     const r = rig();
     const old = r.startFleet("old");
@@ -106,6 +131,8 @@ describe("M-3770 2.5 part 7: the scratch end-to-end rig (stand-in fleets, a deta
     // The trial started as the transaction proved it: the tuple's Node and entry, with the handoff.
     expect(r.spawned.map(s => [s.label, s.argv])).toEqual([["trial", [r.node, join(r.pkgDir, "dist", "cli.js"), "fleet", "start"]]]);
     expect(r.spawned[0]!.env.AGEND_UPDATE_HANDOFF).toMatch(/^[0-9a-f]{32}$/);
+    // M-5321: "N agents are working" has its moment once, before the running fleet is asked anything.
+    expect(readFileSync(join(r.root, "updater.log"), "utf8").match(/^(before the hold|stage stopping).*$/gm)).toEqual(["before the hold: 0 barrier events", "stage stopping"]);
     expect(r.events()).toEqual(expect.arrayContaining(["old barrier held", "old stopped", "trial prove healthy",
       "trial commit leaveTrial", "trial commit startAgents", "trial commit deliverInbox", "trial commit runDeferred"]));
     expect(r.npmCalls).toEqual(["npm exec --yes --package @songsid/agend@2.5.1 -- agend-install --install-only --target 2.5.1 token=yes"]);
@@ -125,6 +152,22 @@ describe("M-3770 2.5 part 7: the scratch end-to-end rig (stand-in fleets, a deta
     expect(r.spawned.map(s => s.label)).toEqual(["trial", "old-again"]);
     until(() => r.events().some(e => e.startsWith("old-again up")));
     expect(readFleetLockRecord(r.home)?.role).toBe("fleet");
+  });
+
+  it("S-261 (the #5177 proof run): a message held while the trial ran is handed back to the previous version after the rollback — restart-old and hand-back journaled before rolled-back, the entry acknowledged", () => {
+    const r = rig({ unhealthy: true, held: true });
+    const old = r.startFleet("old");
+    until(() => readFleetLockRecord(r.home)?.pid === old.pid);
+    const out = runTransactionUpdate(r.input, r.env);
+    expect(out.ran && !out.result.ok && out.result.outcome, JSON.stringify(out)).toBe("rolled-back");
+    expect(r.events()).toEqual(expect.arrayContaining(["trial held RIG-HELD", "old-again hand-back admitted desk RIG-HELD"]));
+    const id = (out.ran && out.result.attempt.id) as string;
+    const steps = (out.ran ? out.result.attempt.history : []).filter(h => h.stage === "rolling-back").map(h => h.substep);
+    expect(steps.indexOf("restart-old"), "journaled once the previous version is back").toBeGreaterThan(steps.indexOf("start-acknowledged"));
+    expect(steps.indexOf("hand-back")).toBeGreaterThan(steps.indexOf("restart-old"));
+    if (steps.includes("route-removed")) expect(steps.indexOf("route-removed")).toBeGreaterThan(steps.indexOf("hand-back"));
+    expect(existsSync(join(r.home, ".update-journal", "attempts", id, "inbox", "000000000001-web.json.acked")), "the held entry acknowledged").toBe(true);
+    expect(r.version()).toBe("2.5.0");
   });
 
   it("S-313: a trial that exits at once — rolled back without waiting out the 60 s takeover bound", () => {
@@ -155,6 +198,17 @@ describe("M-3770 2.5 part 7: the scratch end-to-end rig (stand-in fleets, a deta
     expect(readCurrent(r.home).state).toBe("none");
     const id = r.events().length ? out.ran && out.result.attempt.id : "";
     expect(id && readAttemptRecord(r.home, id)?.stage).toBe("abandoned");
+  });
+
+  it("M-5314: a manual update over the same busy fleet — held, installed and committed", () => {
+    const r = rig({ busy: true });
+    const old = r.startFleet("old");
+    until(() => readFleetLockRecord(r.home)?.pid === old.pid);
+    const out = runTransactionUpdate({ ...r.input, manual: true }, r.env);
+    expect(out.ran && out.result.ok, JSON.stringify(out)).toBe(true);
+    expect(r.version()).toBe("2.5.1");
+    expect(r.events()).toEqual(expect.arrayContaining(["old barrier held (manual)", "old stopped", "trial commit deliverInbox"]));
+    expect(readCurrent(r.home).state).toBe("none");
   });
 
   it("launchd-shaped (S-260's baseline): selection keeps today's updater; nothing of the transaction runs", () => {

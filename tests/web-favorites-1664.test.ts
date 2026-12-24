@@ -78,14 +78,40 @@ describe("the host: nav.favorites", () => {
     const any = fm as unknown as Record<string, any>;
     fm.fleetConfig = { instances: { w: { working_directory: dir }, x: { working_directory: dir } } } as never;
     fm.webPrefs.write(OPERATOR, new Map([["nav.favorites", ["w", "x"]]]));
-    any.lifecycle = { daemons: new Map(), remove: async () => { throw new Error("refused"); } };
+    any.lifecycle = { refuseUncommittedWork: async () => {}, daemons: new Map(), remove: async () => { throw new Error("refused"); } };
     await expect(fm.removeInstance("w", authorizeExplicitInstanceRemoval("dashboard-confirmed"))).rejects.toThrow();
     const kept = fm.webPrefs.read().values["nav.favorites"];
-    any.lifecycle = { daemons: new Map(), remove: async () => { delete (fm.fleetConfig as any).instances.w; } };
+    any.lifecycle = { refuseUncommittedWork: async () => {}, daemons: new Map(), remove: async () => { delete (fm.fleetConfig as any).instances.w; } };
     any.statuslineWatcher = { unwatch() {} };
     await fm.removeInstance("w", authorizeExplicitInstanceRemoval("dashboard-confirmed"));
     // Read straight from the file: what every device gets from now on (not just this read's filter).
     expect([kept, new WebPrefsStore(dir, { exists: () => true }).read().values["nav.favorites"]]).toEqual([["w", "x"], ["x"]]);
+  });
+
+  it.each(["removed", "replacement", "recreated", "failed"])("#5444 team replies after last member removal (%s)", async outcome => {
+    const dir = tmp();
+    vi.stubEnv("AGEND_HOME", dir);
+    const { authorizeExplicitInstanceRemoval } = await import("../src/instance-removal.js");
+    const fm = new fleetManagerModule.FleetManager(dir);
+    const internal = fm as any;
+    const teams = { gone: { members: ["w"] }, kept: { members: ["w", "x"] } };
+    fm.fleetConfig = { instances: { w: { working_directory: dir }, x: { working_directory: dir } }, teams } as never;
+    for (const team of Object.keys(teams)) expect(fm.webPrefs.updateReplies("team:" + team, [team]).ok).toBe(true);
+    internal.lifecycle = { refuseUncommittedWork: async () => {}, daemons: new Map(), remove: async () => {
+      if (outcome === "failed") throw new Error("save failed");
+      if (outcome === "replacement") internal.fleetConfig.instances.w = { working_directory: dir };
+      else delete internal.fleetConfig.instances.w;
+      if (outcome === "recreated") teams.gone = { members: ["x"] };
+    } };
+    internal.statuslineWatcher = { unwatch() {} };
+    const removal = fm.removeInstance("w", authorizeExplicitInstanceRemoval("dashboard-confirmed"));
+    if (outcome === "failed") await expect(removal).rejects.toThrow("save failed");
+    else await removal;
+    if (outcome !== "recreated") expect(teams).not.toHaveProperty("gone");
+    teams.gone = { members: ["x"] };
+    const reopened = new WebPrefsStore(dir, { exists: () => true });
+    expect(reopened.quickReplies("x", ["gone"])).toEqual(["failed", "recreated"].includes(outcome) ? ["gone"] : []);
+    expect(reopened.quickReplies("x", ["kept"])).toEqual(["kept"]);
   });
 
   it("#1677 r1: an instance named \"constructor\" is removed like any other — its favorite goes (own key, not the inherited one)", async () => {
@@ -100,7 +126,7 @@ describe("the host: nav.favorites", () => {
     instances.x = { working_directory: dir };
     fm.fleetConfig = { instances } as never;
     const w = fm.webPrefs.write(OPERATOR, fm.webPrefs.parsePatch({ "nav.favorites": ["constructor", "x"] }).ok ? new Map([["nav.favorites", ["constructor", "x"]]]) : new Map());
-    any.lifecycle = { daemons: new Map(), remove: async () => { fm.fleetConfig = { instances: { x: { working_directory: dir } } } as never; } };
+    any.lifecycle = { refuseUncommittedWork: async () => {}, daemons: new Map(), remove: async () => { fm.fleetConfig = { instances: { x: { working_directory: dir } } } as never; } };
     any.statuslineWatcher = { unwatch() {} };
     await fm.removeInstance("constructor", authorizeExplicitInstanceRemoval("dashboard-confirmed"));
     expect([w.ok, new WebPrefsStore(dir, { exists: () => true }).read().values["nav.favorites"]]).toEqual([true, ["x"]]);

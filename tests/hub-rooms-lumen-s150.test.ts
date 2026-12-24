@@ -65,7 +65,7 @@ describe("1. another person's words are a bubble on the left", () => {
       expect(of(/^陳主任$/).className).toContain("msg-person");
       expect(of(/^陳主任$/).className).toContain("agent");                 // left, as the thread draws others
       expect(msgs(pg).filter((m) => m.classList.contains("user")).every((m) => !m.classList.contains("msg-person"))).toBe(true);
-      expect(msgs(pg).filter((m) => /'s agent$/.test(m.querySelector(".sender")?.textContent || "")).every((m) => !m.classList.contains("msg-person"))).toBe(true);
+      expect(msgs(pg).filter((m) => m.querySelector('.sender [data-room-source="agend"]')).every((m) => !m.classList.contains("msg-person"))).toBe(true);
     } finally { await restore(); }
   });
 });
@@ -128,7 +128,7 @@ describe("5. the header menu: Leave room", () => {
     const { pg, restore } = await hubAt("/ui/hub?room=room-rd");
     try {
       const items = await menuItems(pg);
-      expect(items.map((b) => b.textContent.trim())).toEqual(["Leave room"]);
+      expect(items.map((b) => b.textContent.trim())).toEqual(["Leave room", "Open in a new window"]);   // M-4398
       fire(items[0], "click");
       await until(() => !pg.root.querySelector(".hub-room-page"));
       expect(pg.window.location.search).toBe("");

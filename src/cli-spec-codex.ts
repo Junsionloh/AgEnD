@@ -1,5 +1,5 @@
 /** Codex (OpenAI). See cli-capability.ts for what each capability means. Built-ins only: part of the Runtime bundle. */
-import { notYetBuilt, toVerify, yes, type CliSpec } from "./cli-capability.js";
+import { byDesign, notYetBuilt, toVerify, yes, type CliSpec } from "./cli-capability.js";
 
 export const CODEX_SPEC = {
   id: "codex",
@@ -8,7 +8,7 @@ export const CODEX_SPEC = {
       binary: "codex", command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
       unattended: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh",
     }),
-    update: yes({ binary: "codex", command: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh -s -- --release {version}" }),
+    update: yes({ binary: "codex", command: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh -s -- --release {version}", nativeMigration: "select" }),
     chatLogin: yes({ aliases: [], mode: "device-code" }),
     dashboardSignIn: yes({ named: true }),
     structuredSignIn: yes({ argv: ["codex", "login", "--device-auth"], rank: 2, ends: "success-line", screen: "login-flow", answer: "code", named: false }),
@@ -18,8 +18,11 @@ export const CODEX_SPEC = {
     namedAccounts: yes({ env: "CODEX_HOME", home: "redirect-files", carry: "keeps" }),
     signOut: yes({ binary: "codex", args: ["logout"] }),
     keepAlive: yes(),
+    /** M-4553 (#5301): its own compactions are recorded in a transcript AgEnD reads (the soul.md reminder follows them). */
+    transcriptCompactions: yes(),
     accountCard: yes({ rank: 1 }),
     usage: yes({ providerId: "codex", name: "Codex", rank: 1, profileRows: true, hostRows: false, pools: "single", windows: ["session", "weekly", "monthly"] }),
+    idleSessionCheckpoint: byDesign("Codex discovers its session from rollout files and checkpoints on lifecycle transitions rather than idle polling."),
   },
   runtime: {
     provider: yes({

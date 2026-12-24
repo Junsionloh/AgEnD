@@ -10,14 +10,14 @@ import { Icon } from "/assets/ui-icons.js";
 register("hubfiles", {
   en: { attach: "Attach files", off: "This agent can't receive files yet.", uploading: "Uploading…", remove: "Remove {0}",
     failed: "{0} wasn't attached: {1}", tooMany: "At most {0} files per question.", tooLarge: "it is over 20 MB",
-    typeNotAllowed: "this type isn't allowed (PNG, JPEG, GIF, WebP, PDF, text, Markdown, CSV, JSON, Word, Excel, PowerPoint, HTML)",
+    typeNotAllowed: "until this agent's AgEnD is updated, it takes only some types (PNG, JPEG, GIF, WebP, PDF, text, Markdown, CSV, JSON, Word, Excel, PowerPoint, HTML)",
     imageMismatch: "it isn't the image its name says", empty: "it is empty", busy: "too many files are waiting; send or remove some first",
     unavailable: "the agent can't receive files right now", other: "the Hub refused it ({0})", waitUpload: "Wait until the files are uploaded.",
     held: "This agent can't receive files right now. Send again when it can, or remove the files to send only the text.",
     reload: "Reload the page to attach files." },
   "zh-TW": { attach: "附加檔案", off: "這個 Agent 目前還不能接收檔案。", uploading: "上傳中…", remove: "移除 {0}",
     failed: "{0} 沒有附加：{1}", tooMany: "每個問題最多 {0} 個檔案。", tooLarge: "超過 20 MB",
-    typeNotAllowed: "不支援這種類型（PNG、JPEG、GIF、WebP、PDF、純文字、Markdown、CSV、JSON、Word、Excel、PowerPoint、HTML）",
+    typeNotAllowed: "這個 Agent 的 AgEnD 更新前只支援部分類型（PNG、JPEG、GIF、WebP、PDF、純文字、Markdown、CSV、JSON、Word、Excel、PowerPoint、HTML）",
     imageMismatch: "內容不是檔名所說的圖片", empty: "檔案是空的", busy: "等待中的檔案太多，請先送出或移除一些",
     unavailable: "Agent 目前無法接收檔案", other: "Hub 拒絕了這個檔案（{0}）", waitUpload: "請等檔案上傳完成。",
     held: "這個 Agent 目前無法接收檔案。等它可以接收時再送出，或移除檔案只送出文字。",
@@ -38,13 +38,15 @@ export const pageCarriesFiles = (client, store) => !!(client && client.filesV1 =
 /**
  * A Hub file ({ id: uuid, name, size, mime, url }) as the shared thread draws an attachment: its id as the 32 hex digits
  * the renderer accepts, its room URL (same origin, so the thread's link, image and text card read it there), and an
- * image (by its server-checked type) as a photo. Anything else is not drawn.
+ * image (by its server-checked type) as a photo. Anything else is not drawn. A type the Hub doesn't show itself
+ * (#5845: octet-stream, whatever the name says) is a download only: no text card, player or preview.
  */
 export function hubFileAttachment(f) {
   if (!f || typeof f.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(f.id)
     || typeof f.url !== "string" || !f.url.startsWith("/hub/v1/rooms/") || f.url.startsWith("//")) return null;
   const image = /^image\/(?:png|jpeg|gif|webp)$/.test(f.mime || "");
-  return { id: f.id.replace(/-/g, ""), name: String(f.name || "file"), size: Number(f.size) || 0, mime: f.mime, url: image ? `${f.url}/inline` : f.url, ...(image ? { kind: "photo" } : {}) };
+  return { id: f.id.replace(/-/g, ""), name: String(f.name || "file"), size: Number(f.size) || 0, mime: f.mime, url: image ? `${f.url}/inline` : f.url, ...(image ? { kind: "photo" } : {}),
+    ...(f.mime === "application/octet-stream" ? { downloadOnly: true } : {}) };
 }
 
 /** Why the server refused an upload, in words. */
@@ -55,6 +57,19 @@ export function uploadRefusal(r) {
   return key ? hf(key) : hf("other", (r && (r.code || r.status)) || "?");
 }
 
+const uploadControllers = new Map();
+const pendingUploads = new Set();
+const discardedUploads = new Set();
+/** M-4524: abort an in-flight upload (removed from the composer, stalled, or cancelled on its sending bubble)
+ *  and mark queued files discarded so later iterations in uploadChosen never start them. */
+export function abortUpload(key) {
+  if (pendingUploads.has(key)) discardedUploads.add(key);
+  const ac = uploadControllers.get(key);
+  if (!ac) return;
+  uploadControllers.delete(key);
+  try { ac.abort(); } catch { /* already aborted */ }
+}
+
 /**
  * Upload chosen files one at a time; `files` is the composer's list of { key, name, size, state: "uploading" | "ready",
  * id? }. Every admitted file takes its place in the list at once, before the first upload, so choices that overlap
@@ -62,21 +77,46 @@ export function uploadRefusal(r) {
  * sent, and nothing more starts once `alive()` is false (the room was left). Returns the refusals, one line each (the
  * chips of refused files are removed).
  */
-export async function uploadChosen(client, roomId, fileList, { current, set, alive = () => true }) {
+export async function uploadChosen(client, roomId, fileList, { current, set, alive = () => true, live = null, patch = null, failed = null }) {
+  // M-4396: a chip sent while it uploads goes on in its message's bubble. `live(key)`: still wanted (in the box or in a
+  // bubble); `patch(key, fields)`: where it is now; `failed(key, text)`: true when a bubble took the failure (else the box's
+  // own: the chip goes and the refusal is said). Each defaults to the box alone, as before. The bar moves with
+  // `loaded` / `total` (the client reports them).
+  const inBox = (key) => current().some((f) => f.key === key);
+  const wanted = live || inBox;
+  // Prism on #5159: a file a bubble took (sent while it uploads) goes on after the room is left — its message is still
+  // being sent; the box's own files stop there, as before.
+  const going = (key) => alive() || (!!live && live(key) && !inBox(key));
+  const put = patch || ((key, fields) => set(current().map((f) => (f.key === key ? { ...f, ...fields } : f))));
   const chosen = [...(fileList || [])], refusals = [];
   const room = Math.max(0, MAX_FILES - current().length);
   if (chosen.length > room) refusals.push(hf("tooMany", MAX_FILES));
   const admitted = chosen.slice(0, room).map((file) => ({ file, key: `${Date.now()}-${Math.random().toString(36).slice(2)}` }));
   // M-3311 (3): a long paste's chip keeps its text, for the Fleet chat's 「改為文字」 (PendingFiles' onAsText).
-  if (admitted.length) set([...current(), ...admitted.map(({ file, key }) => ({ key, name: file.name, size: file.size, state: "uploading", ...(pastedTexts.has(file) ? { text: pastedTexts.get(file) } : {}) }))]);
-  for (const { file, key } of admitted) {
-    if (!alive()) break;
-    if (!current().some((f) => f.key === key)) continue;
-    let r;
-    try { r = await client.upload(roomId, file); } catch { r = { ok: false, status: 0, code: "unreachable" }; }
-    if (!alive()) break;
-    if (r && r.ok && r.file) set(current().map((f) => (f.key === key ? { ...f, state: "ready", id: r.file.id, name: r.file.name, size: r.file.size, mime: r.file.mime, url: r.file.url } : f)));
-    else { set(current().filter((f) => f.key !== key)); refusals.push(hf("failed", file.name, uploadRefusal(r))); }
+  if (admitted.length) set([...current(), ...admitted.map(({ file, key }) => ({ key, name: file.name, size: file.size, state: "uploading", file, loaded: 0, total: file.size || 0, ...(pastedTexts.has(file) ? { text: pastedTexts.get(file) } : {}) }))]);
+  for (const { key } of admitted) pendingUploads.add(key);
+  try {
+    for (const { file, key } of admitted) {
+      if (discardedUploads.has(key)) { discardedUploads.delete(key); continue; }
+      if (!going(key)) continue;
+      if (!wanted(key)) continue;
+      let r, last = 0;
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      if (ac) uploadControllers.set(key, ac);
+      const onProgress = (loaded, total) => { const at = Date.now(); if (at - last < 80 && loaded < total) return; last = at; if (going(key) && wanted(key)) put(key, { loaded, total: total || file.size || 0 }); };
+      try { r = await client.upload(roomId, file, { onProgress, ...(ac ? { signal: ac.signal } : {}) }); }
+      catch { r = { ok: false, status: 0, code: ac?.signal.aborted ? "aborted" : "unreachable" }; }
+      finally { if (ac && uploadControllers.get(key) === ac) uploadControllers.delete(key); }
+      if (ac?.signal.aborted) { discardedUploads.delete(key); continue; }
+      if (!going(key)) continue;
+      if (r && r.ok && r.file) put(key, { state: "ready", id: r.file.id, name: r.file.name, size: r.file.size, mime: r.file.mime, url: r.file.url, loaded: r.file.size || file.size || 0, total: r.file.size || file.size || 0 });
+      else {
+        const text = hf("failed", file.name, uploadRefusal(r));
+        if (!(failed && failed(key, text))) { set(current().filter((f) => f.key !== key)); refusals.push(text); }
+      }
+    }
+  } finally {
+    for (const { key } of admitted) { pendingUploads.delete(key); discardedUploads.delete(key); }
   }
   return refusals;
 }

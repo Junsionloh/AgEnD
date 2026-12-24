@@ -1,15 +1,17 @@
 /**
  * M-4302 P2 (docs/design/agent-secrets.md §4): an agent asks a person for a secret (`reply { secret_request }`). The
- * store's rules (one open ask per person, 5 an hour, 15 minutes, one answer); the Discord button → form, before anything
- * acknowledges the click, and the form's value handed only to the fleet; the fleet's reply path and answer on a real
+ * store limits, private button instructions, the web-only save and a real
  * FleetManager with a scratch agent folder; the web chat's answer route; the history's live-only card. A canary value
  * is checked to be nowhere but the file.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { hubReception } from "../src/hub-secret-policy.js";
+import { queueAgentSecretNotice } from "../src/agent-secret-notice.js";
+import { AgentSecretStore } from "../src/agent-secret-store.js";
 const logged: unknown[] = [];
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>(),
   spawn: () => { throw Error("No process"); }, execFileSync: () => { throw Error("No CLI"); }, execSync: () => { throw Error("No CLI"); }, spawnSync: () => { throw Error("No CLI"); } }));
@@ -118,10 +120,10 @@ describe("Fable's P1 follow-ups", () => {
     expect(ownerOnly({ uid: 8, mode: 0o100600 }, 7), "another user's").toBe(false);
     expect(ownerOnly({ uid: 8, mode: 0o100600 }, null), "no uids here").toBe(true);
   });
-  it("the example command quotes the path as one shell word, a ' in it included", () => {
+  it("the agent notice points to the CLI and preserves the secret name", () => {
     expect(shellQuoted("/a/b c")).toBe("'/a/b c'");
     expect(shellQuoted("/a/b'c")).toBe("'/a/b'\\''c'");
-    expect(agentSecretSavedLine("Ann", "gh", "/w/it's/.agend-secrets/gh")).toContain(`"$(cat '/w/it'\\''s/.agend-secrets/gh')"`);
+    expect(agentSecretSavedLine("Ann", "gh", "top_secret")).toContain("agend secret exec --env VAR=gh.<field> -- cmd");
   });
 });
 
@@ -140,21 +142,13 @@ describe("§4.3 the Discord adapter", () => {
     customId: `${SECRET_ASK_BUTTON_PREFIX}${id}`, guildId: "g", channelId: "t", message: { id: "m1" }, user: { id: "u1" },
     deferUpdate: vi.fn().mockResolvedValue(undefined), showModal: vi.fn().mockResolvedValue(undefined), reply: vi.fn().mockResolvedValue(undefined), ...over,
   });
-  it("the asked person's click: the form is the click's first answer (no deferUpdate), with one masked-length field", async () => {
+  it("answers privately without opening a modal", async () => {
     const a = adapter();
-    const callback = vi.fn();
-    a.on("callback_query", callback);
-    a.on("secret_request_click", (e: any) => e.showModal("A secret for w", "gh"));
+    a.on("secret_request_click", (e: any) => { expect(e.showModal).toBeUndefined(); e.notice("Open the dashboard"); });
     const i = button("ab".repeat(16));
     (a as any).client.emit("interactionCreate", i);
-    await vi.waitFor(() => expect(i.showModal).toHaveBeenCalledOnce());
-    expect(i.deferUpdate).not.toHaveBeenCalled();
-    expect(callback, "never a reply-button click").not.toHaveBeenCalled();
-    const modal = (i.showModal.mock.calls[0]![0] as { toJSON(): any }).toJSON();
-    expect(modal.custom_id).toBe(`${SECRET_ASK_MODAL_PREFIX}${"ab".repeat(16)}`);
-    expect(modal.title).toBe("A secret for w");
-    const field = modal.components[0].components[0];
-    expect(field).toMatchObject({ custom_id: "value", label: "gh", required: true, min_length: 1, max_length: 4000 });
+    await vi.waitFor(() => expect(i.reply).toHaveBeenCalledWith({ content: "Open the dashboard", flags: 64 }));
+    expect(i.showModal).not.toHaveBeenCalled();
   });
   it("someone else's click: told privately; nobody listening: acknowledged so Discord does not show a failure", async () => {
     const a = adapter();
@@ -170,23 +164,15 @@ describe("§4.3 the Discord adapter", () => {
     (b as any).client.emit("interactionCreate", j);
     await vi.waitFor(() => expect(j.deferUpdate).toHaveBeenCalledOnce());
   });
-  it("the form's answer: a private deferred reply, the value handed to the fleet, its outcome edited in; nothing logged", async () => {
-    const a = adapter();
-    const spies = (["log", "info", "warn", "error", "debug"] as const).map(m => vi.spyOn(console, m).mockImplementation(() => {}));
-    const got: any[] = [];
-    a.on("secret_request_submit", (e: any) => { got.push({ id: e.id, userId: e.userId, value: e.value }); e.done("Saved \"gh\"."); });
-    const deferReply = vi.fn().mockResolvedValue(undefined), editReply = vi.fn().mockResolvedValue(undefined);
-    (a as any).client.emit("interactionCreate", {
-      isButton: () => false, isModalSubmit: () => true, isStringSelectMenu: () => false, isChatInputCommand: () => false,
-      customId: `${SECRET_ASK_MODAL_PREFIX}${"ab".repeat(16)}`, guildId: "g", channelId: "t", user: { id: "u1" },
-      fields: { getTextInputValue: (k: string) => (k === "value" ? CANARY : "") }, deferReply, editReply,
-    });
-    await vi.waitFor(() => expect(editReply).toHaveBeenCalledOnce());
-    expect(deferReply.mock.calls[0]![0]).toMatchObject({ flags: 64 });
-    expect(got).toEqual([{ id: "ab".repeat(16), userId: "u1", value: CANARY }]);
-    expect(editReply.mock.calls[0]![0]).toEqual({ content: "Saved \"gh\"." });
-    for (const s of spies) expect(JSON.stringify(s.mock.calls)).not.toContain(CANARY);
-    expect(JSON.stringify(logged)).not.toContain(CANARY);
+  it("ignores the fields of a legacy modal", async () => {
+    const a = adapter(), read = vi.fn(() => CANARY), submit = vi.fn();
+    a.on("secret_request_submit", submit);
+    const i = button("", { isButton: () => false, isModalSubmit: () => true,
+      customId: SECRET_ASK_MODAL_PREFIX + "ab".repeat(16), fields: { getTextInputValue: read } });
+    (a as any).client.emit("interactionCreate", i);
+    await vi.waitFor(() => expect(i.reply).toHaveBeenCalled());
+    expect(read).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 });
 
@@ -203,7 +189,8 @@ function discordLike(rec: Rec): ChannelAdapter {
     on() { return this; },
   } as unknown as ChannelAdapter;
 }
-function fleet(opts: { windows?: boolean } = {}) {
+function fleet(opts: { windows?: boolean; instance?: string } = {}) {
+  const instance = opts.instance ?? "w";
   const dir = scratch(), work = scratch();
   const fm = new FleetManager(dir);
   fleets.push(fm);
@@ -211,13 +198,13 @@ function fleet(opts: { windows?: boolean } = {}) {
   const rec: Rec = { sends: [], edits: [] };
   const adapter = discordLike(rec);
   const channel = { id: "dc", type: "discord", mode: "topic", bot_token_env: "X", group_id: "guild", access: { mode: "locked", allowed_users: ["ann", "bob"], max_pending_codes: 0, code_expiry_minutes: 0 } } as unknown as ChannelConfig;
-  any.fleetConfig = { channels: [channel], defaults: {}, instances: { w: { working_directory: work, topic_id: "42", channel_id: "dc", ...(opts.windows ? { runtime: "windows" } : {}) } } };
+  any.fleetConfig = { channels: [channel], defaults: {}, instances: { [instance]: { working_directory: work, topic_id: "42", channel_id: "dc", ...(opts.windows ? { runtime: "windows" } : {}) } } };
   const world = new AdapterWorld("dc", adapter, new AccessManager(channel.access as any, join(dir, "access.json")), channel);
   world.botUserId = "bot-self";
   any.worlds.set("dc", world);
   any.adapter = adapter;
   const answers: any[] = [];
-  any.instanceIpcClients.set("w", { send: (m: unknown) => { answers.push(m); return true; } });
+  any.instanceIpcClients.set(instance, { send: (m: unknown) => { answers.push(m); return true; } });
   any.getInstanceIdle = () => true; any.clearCancelButton = () => {}; any.reactDone = () => {};
   any.deliverToInstance = vi.fn(async () => true);
   const notices: Array<{ set: any; key: string; text: string }> = [];
@@ -227,16 +214,16 @@ function fleet(opts: { windows?: boolean } = {}) {
   any.emitSseEvent = (event: string, data: any) => { sse.push({ event, data }); realEmit(event, data); };
   const reply = async (args: Record<string, unknown>) => {
     const before = answers.length;
-    await any.handleOutboundFromInstance("w", { tool: "reply", args: { chat_id: "guild", ...args }, fleetRequestId: `r${before}` });
+    await any.handleOutboundFromInstance(instance, { tool: "reply", args: { chat_id: "guild", ...args }, fleetRequestId: `r${before}` });
     await vi.waitFor(() => expect(answers.length).toBeGreaterThan(before));
     return answers[answers.length - 1];
   };
-  return { fm, any, rec, sse, notices, reply, work, dir };
+  return { fm, any, rec, sse, notices, reply, work, dir, instance };
 }
 const askIdOf = (rec: Rec) => String(rec.sends.at(-1)!.opts.replyButtons[0].id).slice(SECRET_ASK_BUTTON_PREFIX.length);
 function everywhere(h: ReturnType<typeof fleet>) {
   for (const [what, v] of [["sends", h.rec.sends], ["edits", h.rec.edits], ["sse", h.sse], ["notices", h.notices], ["logs", logged]] as const) expect(JSON.stringify(v), what).not.toContain(CANARY);
-  const history = join(h.dir, "workspaces", "w", "web-chat.json");
+  const history = join(h.dir, "workspaces", h.instance, "web-chat.json");
   if (existsSync(history)) expect(readFileSync(history, "utf8")).not.toContain(CANARY);
 }
 
@@ -246,17 +233,29 @@ describe("§4.1 the fleet: reply { secret_request }", () => {
     const answer = await h.reply({ text: "I need a token.", secret_request: { name: "gh", for: "Ann@dc#ann" } });
     expect(answer.error).toBeUndefined();
     const sent = h.rec.sends[0]!;
-    expect(sent.text).toBe("I need a token.\n\n🔒 w asks Ann for the secret \"gh\". It's saved to a private file for w, and the value is never posted here.");
-    expect(sent.opts.replyButtons).toEqual([{ id: expect.stringMatching(/^sr:[0-9a-f]{32}$/), label: "Enter secret" }]);
+    expect(sent.text).toBe("I need a token.\n\n🔒 w asks Ann for the secret \"gh\". AgEnD saves it encrypted for w.");
+    expect(sent.opts.replyButtons).toEqual([{ id: expect.stringMatching(/^sr:[0-9a-f]{32}$/), label: "Open web form" }]);
     const id = askIdOf(h.rec);
     expect(h.any.secretRequests().get(id)).toMatchObject({ messageId: "msg-1-last", person: { adapterId: "dc", userId: "ann", name: "Ann" }, place: { adapterId: "dc", chatId: "guild" } });
     const msg = h.sse.find(e => e.event === "message" && e.data.role === "agent")!.data;
     expect(msg.secretRequest).toEqual({ id, name: "gh", for: "Ann", replaces: false, state: "open", where: "discord" });
     expect(h.fm.webChatHistory.list("w").at(-1)!.secretRequest).toEqual(msg.secretRequest);
   });
+  it("does not treat a suggested level as permission or re-use an old replacement approval", async () => {
+    const h = fleet(), store = new AgentSecretStore(h.fm.dataDir, "w");
+    store.put("gh", "original", { level: "secret", savedBy: "person:dc:ann" });
+    const ask = { name: "gh", for: "Ann@dc#ann", level: "secret" };
+    expect((await h.reply({ text: "x", secret_request: ask })).error).toContain("reason");
+    await h.reply({ text: "x", secret_request: { ...ask, reason: "fill form" } });
+    expect(h.fm.webChatHistory.list("w").at(-1)?.secretRequest).toMatchObject({ replaces: true, level: "secret" });
+    store.put("gh", "replaced", { level: "secret", savedBy: "person:dc:ann", replace: true });
+    const result = await h.fm.answerSecretRequest(askIdOf(h.rec), { adapterId: "web", userId: "ann", ownerAdapter: "dc" }, CANARY);
+    expect(result).toHaveProperty("refused");
+    expect(store.get("gh", "raw")).toBe("replaced");
+  });
   it("a saved name: the line says it replaces it", async () => {
     const h = fleet();
-    mkdirSync(join(h.work, SECRETS_DIR), { recursive: true }); writeFileSync(join(h.work, SECRETS_DIR, "gh"), "old");
+    new AgentSecretStore(h.fm.dataDir, "w").put("gh", "old", { savedBy: "fixture" });
     await h.reply({ text: "x", secret_request: { name: "gh", for: "Ann@dc#ann" } });
     expect(h.rec.sends[0]!.text).toContain("It replaces the saved \"gh\".");
   });
@@ -321,20 +320,63 @@ describe("§4.1 the fleet: reply { secret_request }", () => {
 });
 
 describe("§4.1 the fleet: the answer", () => {
-  it("its person answers: saved 0600, the agent told the path (never the value), the card edited, the web chat's ask saved", async () => {
+  it("requests, uses and retires a secret for a mixed-script instance", async () => {
+    const instance = "demo-開發-t123", h = fleet({ instance });
+    const answer = await h.reply({ text: "Token", secret_request: { name: "gh", for: "Ann@dc#ann" } });
+    expect(answer.error).toBeUndefined();
+    expect(await h.fm.answerSecretRequest(askIdOf(h.rec), { adapterId: "dc", userId: "ann" }, CANARY)).toMatchObject({ ok: true });
+    const store = new AgentSecretStore(h.dir, instance);
+    expect(store.use("gh").fields.raw).toBe(CANARY);
+    const policy = hubReception(store, () => ({ directProof: true, roomProof: false }));
+    const prior = policy.reset();
+    policy.update({ ...prior, mode: "direct" }, () => true);
+    h.fm.resetHubReception(instance, h.any.fleetConfig.instances[instance]);
+    expect(policy.current()).toMatchObject({ mode: "off", generation: expect.not.stringMatching(prior.generation) });
+    h.any.updateTrial = {};
+    expect(() => h.fm.assertInstanceRemovable(instance)).toThrow();
+    h.any.updateTrial = null;
+    h.fm.commitInstanceRemoval(instance, () => {});
+    expect(existsSync(store.directory)).toBe(false);
+    everywhere(h);
+  });
+
+  it("drains notices once and stays quiet on idle ticks for Chinese and mixed IDs", () => {
+    const instance = "測試", h = fleet({ instance });
+    h.any.fleetConfig.instances["qa-審查-t456"] = {};
+    new AgentSecretStore(h.dir, "ascii").put("key", CANARY, { savedBy: "owner" });
+    const deliver = vi.fn();
+    h.any.deliverOwnerNotice = deliver;
+    vi.useFakeTimers();
+    h.any.startAgentSecrets(h.any.fleetConfig);
+    try {
+      vi.advanceTimersByTime(10_000);
+      expect(JSON.stringify(logged)).not.toContain("could not send an agent secret notice");
+      const store = new AgentSecretStore(h.dir, instance);
+      store.put("key", CANARY, { savedBy: "owner" });
+      queueAgentSecretNotice(store, { kind: "split", name: "key", fields: ["value"] });
+      vi.advanceTimersByTime(20_000);
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(instance));
+      expect(JSON.stringify(deliver.mock.calls)).not.toContain(CANARY);
+      expect(JSON.stringify(logged)).not.toContain("could not send an agent secret notice");
+    } finally {
+      clearInterval(h.any.secretNoticeTimer);
+    }
+  });
+
+  it("its person answers: saved 0600, the agent told how to use it, the card edited, the web chat's ask saved", async () => {
     const h = fleet();
     await h.reply({ text: "I need a token.", secret_request: { name: "gh", for: "Ann@dc#ann" } });
     const id = askIdOf(h.rec);
     expect(await h.fm.answerSecretRequest(id, { adapterId: "dc", userId: "ann" }, CANARY)).toEqual({ ok: true, name: "gh" });
-    const path = join(h.work, SECRETS_DIR, "gh");
-    expect(readFileSync(path, "utf8")).toBe(CANARY);
+    const store = new AgentSecretStore(h.fm.dataDir, "w"), path = join(store.directory, "gh.enc");
+    expect(store.use("gh").fields.raw).toBe(CANARY);
     expect(lstatSync(path).mode & 0o777).toBe(0o600);
     expect(h.notices).toEqual([{ set: { instance: "w", adapterId: "dc", chatId: "guild", threadId: "42" }, key: `secret:${id}`,
-      text: `🔒 Ann saved the secret "gh" you asked for at ${path}. Use it from the file, for example "$(cat '${path}')" in a command. Don't print it, echo it or put it in a message.` }]);
-    expect(h.rec.edits).toEqual([{ chatId: "guild", messageId: "msg-1-last", threadId: "42", text: "I need a token.\n\n🔒 Ann saved \"gh\"." }]);
+      text: expect.stringContaining("agend secret exec --env VAR=gh.<field> -- cmd") }]);
+    expect(h.rec.edits).toEqual([{ chatId: "guild", messageId: "msg-1-last", threadId: "42", text: "I need a token.\n\n🔒 Ann saved \"gh\". Top secret" }]);
     expect(h.fm.webChatHistory.list("w").at(-1)!.secretRequest?.state).toBe("saved");
     expect(await h.fm.answerSecretRequest(id, { adapterId: "dc", userId: "ann" }, "again"), "answered once").toEqual({ refused: "gone" });
-    expect(readFileSync(path, "utf8")).toBe(CANARY);
+    expect(store.use("gh").fields.raw).toBe(CANARY);
     everywhere(h);
   });
   it("anyone else, or a bad value: refused, nothing saved, the ask still open", async () => {
@@ -361,21 +403,19 @@ describe("§4.1 the fleet: the answer", () => {
     expect(h.fm.webChatHistory.list("w").at(-1)!.secretRequest?.state).toBe("expired");
     expect(await h.fm.answerSecretRequest(id, { adapterId: "dc", userId: "ann" }, CANARY)).toEqual({ refused: "gone" });
   });
-  it("over the Discord adapter's events: the click shows the form to its person only; the form's value is saved", async () => {
-    const h = fleet();
-    const bus = new EventEmitter();
+  it("gives private instructions and binds a web answer to the original platform", async () => {
+    const h = fleet(), bus = new EventEmitter();
     h.any.bindSecretRequestEvents(bus, "dc", () => true);
-    await h.reply({ text: "x", secret_request: { name: "gh", for: "Ann@dc#ann" } });
-    const id = askIdOf(h.rec);
-    const seen: string[] = [];
-    bus.emit("secret_request_click", { id, userId: "bob", showModal: () => seen.push("modal:bob"), notice: (t: string) => seen.push(`notice:${t}`) });
-    bus.emit("secret_request_click", { id, userId: "ann", showModal: (title: string, label: string) => seen.push(`modal:${title}:${label}`), notice: () => seen.push("notice:ann") });
-    expect(seen).toEqual(["notice:This ask is for Ann.", "modal:A secret for w:gh"]);
-    const wrong = new Promise<string>((r) => bus.emit("secret_request_submit", { id, userId: "bob", value: CANARY, done: r }));
-    expect(await wrong, "a form someone else submitted").toBe("This ask is for Ann.");
-    const done = new Promise<string>((r) => bus.emit("secret_request_submit", { id, userId: "ann", value: CANARY, done: r }));
-    expect(await done).toBe("Saved \"gh\". The agent was told where it is.");
-    expect(readFileSync(join(h.work, SECRETS_DIR, "gh"), "utf8")).toBe(CANARY);
+    await h.reply({ text: "x", secret_request: { name: "gh", for: "Ann@dc#ann", purpose: "upload", level: "secret", reason: "fill form", expects: ["Account ID"] } });
+    const id = askIdOf(h.rec), notice = vi.fn();
+    bus.emit("secret_request_click", { id, userId: "ann", notice });
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("dashboard"));
+    expect(bus.listenerCount("secret_request_submit")).toBe(0);
+    expect(h.fm.webChatHistory.list("w").at(-1)?.secretRequest).toMatchObject({ purpose: "upload", reason: "fill form", expects: ["Account ID"] });
+    const actor = { adapterId: "web", userId: "ann", savedBy: "person:dc:ann" };
+    expect(await h.fm.answerSecretRequest(id, { ...actor, ownerAdapter: "tg" }, CANARY)).toEqual({ refused: "not_for_you" });
+    expect(await h.fm.answerSecretRequest(id, { ...actor, ownerAdapter: "dc" }, CANARY)).toMatchObject({ ok: true });
+    expect(new AgentSecretStore(h.fm.dataDir, "w").use("gh").level).toBe("top_secret");
     everywhere(h);
   });
 });
@@ -421,6 +461,31 @@ function webAsk(h: ReturnType<typeof webRig>, userId = "admin") {
 }
 
 describe("§4.2 POST /ui/secret-request", () => {
+  it("refuses answers during the trial without creating a key or consuming the request", async () => {
+    const h = webRig(), r = webAsk(h), who = webSession(h);
+    const body = { instance: "general", id: r.id, value: CANARY };
+    h.s.updateTrial = { attemptId: "trial" };
+    expect(await post(h, who, body)).toMatchObject({ status: 503, body: { error: "secret_request_updating" } });
+    expect(existsSync(join(h.fm.dataDir, "agent-secrets"))).toBe(false);
+    expect(existsSync(join(h.fm.dataDir, "secret-keys"))).toBe(false);
+    expect(h.notices).toEqual([]);
+    h.s.updateTrial = null;
+    expect(await post(h, who, body)).toMatchObject({ status: 200, body: { saved: true, name: "gh" } });
+  });
+  it("an answered ask keeps a replacement top secret even if the submission includes a lower level", async () => {
+    const h = webRig(), who = webSession(h), r = webAsk(h);
+    const store = new AgentSecretStore(h.fm.dataDir, "general");
+    store.put("gh", "existing-fixture", { savedBy: "owner", level: "top_secret" });
+
+    const response = await post(h, who, { instance: "general", id: r.id, value: CANARY, level: "secret" });
+
+    // An intervening save cannot be overwritten by an outstanding ask.
+    expect(response.status).not.toBe(200);
+    expect(store.use("gh")).toMatchObject({ level: "top_secret", fields: { raw: "existing-fixture" } });
+    expect(() => store.get("gh", "raw")).toThrow("refused");
+    expect(h.notices).toHaveLength(0);
+    expect(response.out + JSON.stringify(h.notices)).not.toContain(CANARY);
+  });
   it("is on the public link's route list (the handler's authority decides)", () => {
     expect(isPublicWebRoute("POST", "/ui/secret-request")).toBe(true);
   });
@@ -428,9 +493,9 @@ describe("§4.2 POST /ui/secret-request", () => {
     const h = webRig(), r = webAsk(h);
     const a = await post(h, webSession(h), { instance: "general", id: r.id, value: CANARY });
     expect(a).toMatchObject({ status: 200, body: { saved: true, name: "gh" } });
-    expect(readFileSync(join(h.work, SECRETS_DIR, "gh"), "utf8")).toBe(CANARY);
+    expect(new AgentSecretStore(h.fm.dataDir, "general").use("gh").fields.raw).toBe(CANARY);
     expect(h.notices).toHaveLength(1);
-    expect(h.notices[0]).toContain(join(h.work, SECRETS_DIR, "gh"));
+    expect(h.notices[0]).toContain("agend secret exec --env VAR=gh.<field> -- cmd");
     expect(a.out + JSON.stringify(h.notices) + JSON.stringify(logged)).not.toContain(CANARY);
   });
   it.each([

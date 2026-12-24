@@ -92,6 +92,10 @@ export interface BarrierAgent {
   process: string;
   /** The daemon's own process status, for the paused-and-stopped skip `hubUpdateIdle` already uses. */
   daemonProcess?: string;
+  /** M-5324: paused with nothing running: its pause has settled, or it was already paused when the fleet started. */
+  asleep?: boolean;
+  /** A wake of it is under way, whatever `process` reads: a cold wake clears the pause marker before its daemon exists. */
+  wakeInFlight?: boolean;
   execution: string;
   phase?: string;
   workerBusy?: boolean;
@@ -103,6 +107,8 @@ export interface BarrierAgent {
   pendingIdleGated?: boolean;
   webEchoTail?: boolean;
   workLease?: boolean;
+  /** M-4446: the daemon holds a message in its paste queue (waiting for the CLI to start, or for its prompt). */
+  pasteQueued?: boolean;
 }
 
 /**
@@ -144,17 +150,45 @@ export function barrierIdle(snap: BarrierSnapshot): boolean {
   if (barrierRefusal(snap)) return false;
   if (snap.outboxInFlight) return false;
   for (const agent of snap.agents) {
+    // A cold wake can clear the pause marker before it creates a daemon.
+    if (agent.wakeInFlight) return false;
     if (agent.process === "stopped" || agent.process === "crashed") continue;
     if (agent.process === "paused" && (agent.daemonProcess === "stopped" || agent.daemonProcess === "crashed")) continue;
     if (agent.workerBusy || agent.workerInFlight) return false;
     if (agent.restartInFlight || agent.stopInFlight || agent.handOffInFlight || agent.ipcConnectInFlight) return false;
     if (agent.pendingIdleGated || agent.webEchoTail) return false;
     if (agent.workLease) return false;
+    if (agent.pasteQueued) return false;
+    if (agent.process === "paused" && agent.asleep) continue;
     if (agent.process !== "running") return false;
     if (agent.phase === "waiting") continue;
     if (agent.execution !== "idle") return false;
   }
   return true;
+}
+
+/**
+ * M-5314: a manual update (a person's own start) never waits for agents to finish: working agents are interrupted, as a
+ * restart interrupts them, and a pause window holds back only idle-waited and scheduled updates. Everything else that
+ * refuses the attempt still does.
+ */
+export function manualRefusal(snap: BarrierSnapshot): BarrierRefusal | null {
+  return barrierRefusal({ ...snap, inPause: false });
+}
+
+/**
+ * M-5314: something is being handed over right now (a message to an agent, a reply to a channel, an agent's own restart or wake).
+ * A manual update gives it a moment (update-idle-wait.ts waitForManualStart); the barrier itself doesn't refuse for it.
+ * An agent working, or a message that waits for that agent to be idle, is not a hand-off.
+ */
+export function handOffUnderWay(snap: BarrierSnapshot): boolean {
+  return snap.outboxInFlight || snap.agents.some(agent => {
+    if (agent.wakeInFlight) return true;
+    if (agent.process === "stopped" || agent.process === "crashed") return false;
+    if (agent.process === "paused" && (agent.daemonProcess === "stopped" || agent.daemonProcess === "crashed")) return false;
+    return !!(agent.workerInFlight || agent.restartInFlight || agent.stopInFlight || agent.handOffInFlight || agent.ipcConnectInFlight
+      || agent.webEchoTail || agent.pasteQueued);
+  });
 }
 
 /** A pane payload that would start or continue an agent turn. Schedule triggers and control commands are not. */
@@ -209,15 +243,20 @@ export function updateTrialRefusal(): Error & { code: string; retryAfterMs: numb
 /**
  * §2.3 / §2.6 (rev 15, Fable #4536): when the fleet walks the hand-back — keyed on durable facts, never on the latest
  * substep (a re-restart of the old fleet journals `start-planned`/`start-acknowledged` while the wait goes on): the
- * attempt is `abandoning`, its history has `restart-old` and lacks `hand-back`, and this fleet (`own`: its handoff nonce
- * and pid) is the attempt's consumed, not-dead `old` generation. A stale or replaced old fleet never walks.
+ * attempt's history in its way-back stage has `restart-old` and lacks `hand-back`, and this fleet (`own`: its handoff
+ * nonce and pid) is that stage's consumed, not-dead generation. A stale or replaced old fleet never walks.
+ * - `abandoning`: the `old` generation (the fleet that never stopped, or abandon's restart of it);
+ * - `rolling-back` (S-261, the #5177 proof run; design §10 "on a rollback… through the existing hand-back"): the
+ *   `rollback` generation — the previous version restarted after a trial that didn't prove itself takes the attempt's
+ *   held inbox (the old fleet's items and the trial's) and deferred jobs back, the same way.
  */
 export function handbackDue(attempt: AttemptRecord, own: { nonce: string; pid: number }): boolean {
-  if (attempt.stage !== "abandoning") return false;
-  const steps = attempt.history.filter(h => h.stage === "abandoning").map(h => h.substep);
+  const gen = attempt.stage === "abandoning" ? "old" : attempt.stage === "rolling-back" ? "rollback" : null;
+  if (!gen) return false;
+  const steps = attempt.history.filter(h => h.stage === attempt.stage).map(h => h.substep);
   if (!steps.includes("restart-old") || steps.includes("hand-back")) return false;
   const fleets = (Array.isArray(attempt.fleets) ? attempt.fleets : []) as { gen: string; nonce: string; pid?: number; consumed?: boolean; dead?: boolean }[];
-  return fleets.some(g => g.gen === "old" && g.nonce === own.nonce && g.consumed === true && !g.dead && g.pid === own.pid);
+  return fleets.some(g => g.gen === gen && g.nonce === own.nonce && g.consumed === true && !g.dead && g.pid === own.pid);
 }
 
 export interface HandbackPorts {
@@ -240,7 +279,7 @@ export interface WaitOpts {
   idle: () => boolean;
   sleep: (ms: number) => Promise<void>;
   now?: () => number;
-  /** `agend update --now` and the card's Update now: one look, no sleep. */
+  /** One look, no sleep. */
   once?: boolean;
 }
 
@@ -296,14 +335,15 @@ export class QuiescenceBarrier implements QuiescenceGate {
    * Fence and check again, with no await. The flag is set, the predicate runs, and only then does this return.
    * Busy or refused: the flag is cleared before any file is written. Idle: the outbox prefix is written while the
    * attempt is still `opened`, and the flag stays up. This does not advance the stage.
+   * `manual` (M-5314): a person started this update, so working agents and a pause window don't refuse it.
    */
-  secondCheck(snap: BarrierSnapshot): "held" | "busy" | "refused" {
+  secondCheck(snap: BarrierSnapshot, manual = false): "held" | "busy" | "refused" {
     if (!this.attempt) throw new Error("no attempt is bound");
     if (this.attempt.stage !== "opened") throw new Error(`the prefix is written at opened, not ${this.attempt.stage}`);
     if (this.flag) throw new Error("the fence is already up");
     this.flag = true;
-    const refusal = barrierRefusal(snap);
-    if (refusal || !barrierIdle(snap)) {
+    const refusal = manual ? manualRefusal(snap) : barrierRefusal(snap);
+    if (refusal || (!manual && !barrierIdle(snap))) {
       this.flag = false;
       return refusal ? "refused" : "busy";
     }

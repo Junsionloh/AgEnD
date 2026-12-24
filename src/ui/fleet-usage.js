@@ -9,7 +9,10 @@ import { t, register } from "/assets/app-i18n.js";
 import { Empty, ErrorState, Skeleton } from "/assets/ui-states.js";
 import { Icon } from "/assets/ui-icons.js";
 import { money, tokens } from "./fleet-cache.js";
-import { timeText } from "/assets/clock-text.js";
+import { dateTimeText, timeText } from "/assets/clock-text.js";
+import { usageText } from "/assets/usage-meter.js";
+import { accountUsageQuery, windowWord } from "/assets/usage-window.js";
+import { cliLabel } from "./cli-picker.js";
 
 register("fusage", {
   en: {
@@ -68,19 +71,19 @@ register("fusage", {
     refresh: "重新整理",
     notMeasured: "未量測", nm_credit_billed: "Kiro 以點數計費，不記錄 token", nm_unsupported: "AgEnD 目前還讀不到這個 CLI 的用量", nm_no_data: "尚未讀到任何資料",
     shared: "與 {0} 共用工作目錄，無法分辨各自的對話紀錄",
-    empty: "還沒有任何紀錄", emptyHint: "用量從 Claude Code、Codex、Grok、Muse、OpenCode 與 Antigravity 讀取，Kiro 則為估算，自 fleet 啟動起計。",
+    empty: "還沒有任何紀錄", emptyHint: "用量從 Claude Code、Codex、Grok、Muse、OpenCode 與 Antigravity 讀取，Kiro 則為估算，自 Fleet 啟動起計。",
     blocked: "公開連結上不提供", blockedHint: "只有在設定 → 網頁儀表板裡開啟「透過公開連結提供用量報告」時，公開連結才會提供用量；這個設定要在執行 AgEnD 的那台電腦上、直接開啟的儀表板裡變更。",
     openSettings: "在那台電腦上開啟設定 → 網頁儀表板",
     partialDays: "每日明細從 {0} 起：這段期間更早的日子資料列太多，無法一次送出。上方的各列與總計涵蓋整段期間；趨勢、熱度圖與 CSV 則從 {0} 開始。",
     csvFrom: "下載 CSV（從 {0} 起）",
     noDaily: "這段期間沒有每日明細：連最近的一天，資料列都超過一次回答能帶的數量，而不完整的一天絕不會被當成那一天顯示。上方的各列與總計是完整的；趨勢、熱度圖與 CSV 需要每日明細，所以不顯示。",
-    zoneChanged: "fleet 的時區曾經變更：這些日子分別依 {0} 計算。每一天保留它當初計算時的時區，所以跨兩個時區的日子會分別列出各部分（見熱度圖）。之後的日子依 {1} 計算。",
+    zoneChanged: "Fleet 的時區曾經變更：這些日子分別依 {0} 計算。每一天保留它當初計算時的時區，所以跨兩個時區的日子會分別列出各部分（見熱度圖）。之後的日子依 {1} 計算。",
     dayTokens: "{0} 個 token", partNotPriced: "部分未定價",
     trendUnpriced: "未定價，所以不在這些長條裡：{0}。它們的 token 列在各列與熱度圖中。",
     off: "用量已關閉", offHint: "已設定 web.usage_panel: false。",
     trend: "每日趨勢", trendTokens: "token（這裡沒有任何已定價的用量）", others: "其他", heatmap: "每日總計",
     h_idle: "{0}：已讀取，沒有用量", h_gap: "{0}：未收集", h_day: "{0}：{1}", keyGap: "未收集", keyIdle: "已讀取，沒有用量", keyUsed: "有用量（顏色越濃，token 越多）", scale: "最高的一天：{0}", earlier: "← 往左捲動可看較早的日子",
-    trendLabel: "前 {1} 名與其他的每日{0}，{2} 至 {3}。", trendLabelAll: "{1} 個 agent 的每日{0}，{2} 至 {3}。", heatLabel: "{0} 天；{1} 天有用量，{2} 天未收集。",
+    trendLabel: "前 {1} 名與其他的每日{0}，{2} 至 {3}。", trendLabelAll: "{1} 個 Agent 的每日{0}，{2} 至 {3}。", heatLabel: "{0} 天；{1} 天有用量，{2} 天未收集。",
     zoneNote: "日期依 {0}，以整點小時計。", teamsNote: "Team 依目前設定。",
     noRows: "這段期間沒有任何紀錄。",
   },
@@ -94,7 +97,8 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const n = (v) => Number(v || 0).toLocaleString("en-US");
 
 /** The query for a choice of range and grouping. */
-export function usageQuery({ range, group, from, to }) {
+export function usageQuery({ range, group, from, to, hours }) {
+  if (range === "hours" && hours) return `/ui/usage-report?${accountUsageQuery(hours, group)}`;
   const q = new URLSearchParams({ range, group });
   if (range === "custom") { q.set("from", from); q.set("to", to); }
   return `/ui/usage-report?${q}`;
@@ -109,7 +113,7 @@ export function amountText(r) {
 export function keyText(group, key) {
   if (group === "team" && key === "") return tu("noTeam");
   if (key === "unknown") return tu("unknown");
-  return key;
+  return group === "backend" ? cliLabel(key) : key;
 }
 const writes = (r) => (r.cacheWrite5m || 0) + (r.cacheWrite1h || 0) + (r.cacheWrite || 0);
 
@@ -349,7 +353,7 @@ const profileText = (p) => (p === "unrecorded" ? tu("profileUnrecorded") : p);
 
 function Row({ r, group, max, measure, cols }) {
   const share = max > 0 ? Math.max(0.01, measure(r) / max) : 0;
-  const meta = [r.backends.join(", "), r.models.join(", "), r.profiles.map(profileText).join(", ")].filter(Boolean).join(" · ");
+  const meta = [r.backends.map(cliLabel).join(", "), r.models.join(", "), r.profiles.map(profileText).join(", ")].filter(Boolean).join(" · ");
   const m = rowMarks(r);
   // Estimated rows (Kiro): every number is an estimate — "≈" before each, the reason in its tooltip.
   const num = (text) => (m.est ? html`${mark("≈", tu("t_estimated"), "us-mark us-approx")}${text}` : text);
@@ -437,10 +441,13 @@ export function UsageReport({ report, choice, setChoice, refresh, fetchedAt }) {
       <label>${tu("from")} <input type="date" value=${draft.from} max=${draft.to} onInput=${(e) => setDraft({ ...draft, from: e.target.value })} /></label>
       <label>${tu("to")} <input type="date" value=${draft.to} min=${draft.from} onInput=${(e) => setDraft({ ...draft, to: e.target.value })} /></label>
       <button type="submit" class="btn btn-sm">${tu("apply")}</button></form>` : null}
+    ${report.range.hours ? html`<p class="note">${tu("g_profile")} · ${cliLabel(report.range.hours.backend)} · ${profileText(report.range.hours.profile)}${report.range.hours.pool ? " · " + (report.range.hours.pool === "Claude & others" ? usageText(report.range.hours.pool, { key: "usage.metric.agy_claude_others" }) : report.range.hours.pool) : ""}
+      · ${dateTimeText(report.range.hours.fromMs)} – ${dateTimeText(report.range.hours.toMs)}
+      ${report.range.hours.fromMs % 3_600_000 ? html`<br />${windowWord("boundary")}` : null}</p>` : null}
     <p class="us-basis" role="note" title=${tu("basisMore")}>${tu("basis", report.pricesChecked)}</p>
     ${noDaily ? html`<p class="us-partial" role="status">${tu("noDaily")}</p>` : report.dailyTruncated ? html`<p class="us-partial" role="status">${tu("partialDays", report.dailyFrom)}</p>` : null}
     ${zones ? html`<p class="us-partial" role="status">${tu("zoneChanged", zones.join(", "), report.zone)}</p>` : null}
-    <p class="note us-fresh">${tu("updated", timeText(fetchedAt, { hour: "2-digit", minute: "2-digit" }, []))} · ${Number.isFinite(since) ? tu("since", new Date(since).toLocaleDateString()) : tu("notYet")} · ${tu("zoneNote", report.zone)}${group === "team" ? ` ${tu("teamsNote")}` : ""}
+    <p class="note us-fresh">${tu("updated", timeText(fetchedAt, { hour: "2-digit", minute: "2-digit" }, []))}${report.range.hours ? "" : ` · ${Number.isFinite(since) ? tu("since", new Date(since).toLocaleDateString()) : tu("notYet")}`} · ${tu("zoneNote", report.zone)}${group === "team" ? ` ${tu("teamsNote")}` : ""}
       ${report.scanning.active && (!report.scanning.caughtUp || report.scanning.pendingBytes > 0) ? html` <span class="us-scan" role="status">${tu("scanning")} <button type="button" class="btn btn-sm" onClick=${refresh}>${tu("refresh")}</button></span>` : null}</p>
     ${empty ? html`<${Empty} icon="chart" title=${tu("empty")} hint=${tu("emptyHint")} />` : html`
       <dl class="us-totals card">
@@ -460,8 +467,8 @@ export function UsageReport({ report, choice, setChoice, refresh, fetchedAt }) {
       <${Trend} report=${report} dates=${dates} />
       <${Heatmap} report=${report} dates=${dates} />`}
     ${report.notMeasured.length || report.shared.length ? html`<section class="us-rest" aria-labelledby="us-rest-h"><h3 id="us-rest-h">${tu("notMeasured")}</h3>
-      <ul class="rows">${report.notMeasured.map((m) => html`<li key=${m.name} class="row-item"><span class="grow strong mono">${m.name}</span><span class="muted">${m.backend} · ${tu(`nm_${m.reason}`)}</span></li>`)}
-      ${report.shared.map((m) => html`<li key=${m.name} class="row-item"><span class="grow strong mono">${m.name}</span><span class="muted">${m.backend} · ${tu("shared", m.with.join(", "))}</span></li>`)}</ul></section>` : null}
+      <ul class="rows">${report.notMeasured.map((m) => html`<li key=${m.name} class="row-item"><span class="grow strong mono">${m.name}</span><span class="muted">${cliLabel(m.backend)} · ${tu(`nm_${m.reason}`)}</span></li>`)}
+      ${report.shared.map((m) => html`<li key=${m.name} class="row-item"><span class="grow strong mono">${m.name}</span><span class="muted">${cliLabel(m.backend)} · ${tu("shared", m.with.join(", "))}</span></li>`)}</ul></section>` : null}
   </div>`;
 }
 
@@ -470,7 +477,16 @@ export function UsageReport({ report, choice, setChoice, refresh, fetchedAt }) {
  * key, 404 with web.usage_panel: false.
  */
 export function UsageTab({ lease }) {
-  const [choice, setChoice] = useState({ range: "7d", group: "instance", from: "", to: "" });
+  const [choice, setChoice] = useState(() => {
+    const query = new URLSearchParams(globalThis.location?.search || "");
+    const ordinary = { range: "7d", group: "instance", from: "", to: "" };
+    if (query.get("range") !== "hours") return ordinary;
+    const fromMs = Number(query.get("fromMs")), toMs = Number(query.get("toMs"));
+    const backend = query.get("backend"), profile = query.get("profile");
+    if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs <= 0 || fromMs >= toMs || !backend || !profile) return ordinary;
+    const pool = query.get("pool");
+    return { ...ordinary, range: "hours", hours: { fromMs, toMs, backend, profile, ...(pool ? { pool } : {}) } };
+  });
   const [version, setVersion] = useState(0);
   const [state, setState] = useState(null);
   const seq = useRef(0);

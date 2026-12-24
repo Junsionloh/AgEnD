@@ -21,7 +21,7 @@ import { agendVersion } from "../agent-whats-new.js";
 import { CLASSIC_RESTRICTED_TOOLS } from "../contact-auth-types.js";
 import { writeFileSync, readFileSync, unlinkSync } from "node:fs";
 import { IpcClient } from "./ipc-bridge.js";
-import { TOOLS, withComposites, expandCompositeCall } from "./mcp-tools.js";
+import { TOOLS, withComposites, expandCompositeCall, unknownToolArgument } from "./mcp-tools.js";
 import { CANVAS_WORKER_EXPERIMENTAL_MESSAGE, isCanvasWorkerTool } from "../web-experimental.js";
 import { readDashboardOff, watchDashboardOff } from "../dashboard-live.js";
 import { readConnectorMenu, watchConnectorMenu, type ConnectorMenu } from "../connector-menu.js";
@@ -102,7 +102,7 @@ const pendingRequests = new Map<
 
 const DURABLE_OPERATION_TOOLS = new Set([
   "hub_room_post", "hub_set_intro",
-  "send_to_instance",
+  "send_to_assistant", "send_to_instance",
   "broadcast",
   "report_result",
   "delegate_task",
@@ -362,6 +362,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
     }
   }
+  const unknown = unknownToolArgument(req.params.name, args);
+  if (unknown) return { content: [{ type: "text", text: unknown }], isError: true };
   // This process is the MCP caller's child and survives FleetManager/Daemon
   // IPC round-trips long enough to return the same key on timeout/error.
   const operationId = DURABLE_OPERATION_TOOLS.has(req.params.name) ? randomUUID() : undefined;

@@ -72,14 +72,14 @@ describe("what the Hub page reaches", () => {
     }
     return seen;
   }
-  it("only Hub modules and /assets/: the panel's core, never Files & changes or Share", () => {
+  it("only Hub modules, shared strings and /assets/ for the panel", () => {
     const urls = [...closure().keys()];
     for (const u of urls) {
       if (u.startsWith("/assets/")) expect([u, isServedAsset(u.slice(8))]).toEqual([u, true]);
       else expect([u, HUB_UI_MODULES.includes(u.replace(/^\/ui\/js\//, ""))]).toEqual([u, true]);
     }
-    expect(urls).toEqual(expect.arrayContaining(["/ui/js/hub-preview.js", "/assets/preview-panel.js", "/assets/preview-panel-actions.js"]));
-    expect(urls.filter((u) => /workspace-panel|page-share/.test(u))).toEqual([]);
+    expect(urls).toEqual(expect.arrayContaining(["/ui/js/hub-preview.js", "/assets/preview-panel.js", "/assets/preview-panel-actions.js", "/assets/page-share-strings.js"]));
+    expect(urls.filter((u) => /workspace-panel|page-share-dialog/.test(u))).toEqual([]);
   });
 });
 
@@ -144,6 +144,56 @@ describe("a Hub room's HTML page in the side panel", () => {
   const $ = (pg: AppPage, sel: string) => pg.root.querySelector(sel) as any;
   /** A card's button: chat-thread sets its onclick (the mini DOM's click() runs listeners only). */
   const press = async (el: any) => { if (typeof el.onclick === "function") el.onclick(); else el.click(); await settle(10); };
+
+  it("binds a completed direct answer to its server message ID for sharing", async () => {
+    const { toThreadMessages } = await import("/ui/js/hub-room-thread.js");
+    const { roomPreviewSharing } = await import("/ui/js/hub-preview.js");
+    const answerId = `${R1}:answer`;
+    const thread: Array<{ roomMessage?: string; shareablePreview?: boolean }> = toThreadMessages([
+      { id: R1, author: { kind: "person", id: "member", name: "Asker" }, text: "Please make a page", at: 1 },
+      { id: answerId, author: { kind: "agent", id: "agent", name: "Atlas" }, text: "<p>Page</p>", replyTo: R1, at: 2 },
+      { id: R2, author: { kind: "agent", id: "agent", name: "Atlas" }, text: "<p>Room post</p>", at: 3 },
+    ], { meId: "member", ids: new Map(), direct: true });
+    const client = { previewShareScope: () => "test-scope" };
+    const open = { key: "page", n: 0 };
+    const resolve = roomPreviewSharing(client, R1, "direct", true)!;
+    expect(resolve(open, thread.find(message => message.roomMessage === answerId))?.input).toEqual({
+      kind: "direct", room: R1, answer: answerId, page: { kind: "fence", index: 0 },
+    });
+    expect(resolve(open, thread.find(message => message.roomMessage === R2))).toBeNull();
+  });
+
+  it.each(["en", "zh-TW"])("explains Hub share refusals in the open dialog (%s)", async lang => {
+    const pg = page();
+    mounted.push(pg);
+    i18n.setLang(lang, { store: false });
+    const { HubShareButton } = await import("/ui/js/hub-preview-sharing.js");
+    let code = "invalid";
+    const api = {
+      previewShares: async () => ({ ok: true, canShare: true, shares: [] }),
+      createPreviewShare: async () => ({ ok: false, code }),
+    };
+    await pg.mount(h(HubShareButton, { preview: { client: api, scope: "test", input: {}, key: "file" }, Icon: () => null }));
+    await until(() => $(pg, "button.btn-sm"));
+    await press($(pg, "button.btn-sm"));
+    for (const [refusal, en, zh] of [
+      ["invalid", "recognize this page", "辨識這個頁面"],
+      ["not-found", "original reply", "原本的回覆"],
+      ["denied", "permission", "權限"],
+      ["unauthenticated", "Sign in", "重新登入"],
+      ["duration", "shorter", "較短"],
+      ["empty", "empty", "空的"],
+      ["unavailable", "later", "稍後"],
+      ["unreachable", "connection", "網路連線"],
+      ["too_many", "10", "10"],
+      ["too_large", "8 MB", "8 MB"],
+      ["unexpected-code", "couldn't be shared", "無法分享這個頁面"],
+    ] as const) {
+      code = refusal;
+      await press($(pg, ".dlg-actions .btn-primary"));
+      expect($(pg, '[role="alert"]').textContent, refusal).toContain(lang === "en" ? en : zh);
+    }
+  });
 
   it("Open in panel: the room's panel where the rail was, without Share; Reply about this page fills the composer once; info brings the rail back", async () => {
     const pg = await openRoom();

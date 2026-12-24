@@ -5,7 +5,7 @@ import { z } from "zod";
 import { HubProtocolError, hash, plain, uuid, person, token, validated, parseStrictJson } from "../validation.js";
 import { canonicalArguments, personKeyString, sha256 } from "../identity.js";
 import type { HubRequestContext, PersonKey, HubActor } from "../types.js";
-import type { HubTransportStore } from "../store.js";
+import { addHubFleet, freeHubFleetPlaces, type HubTransportStore } from "../store.js";
 import type { HubAuditStore } from "../audit/index.js";
 import type { HubPairingNotices } from "../pairing-notices.js";
 import type { HubGroupAuthorization, HubGroupPermit } from "../group-policy/authorization.js";
@@ -34,6 +34,7 @@ export class CompanyJoinCodeRefusal extends HubProtocolError {
 }
 const pushPayload = z.strictObject({ label: plain(120).refine(s => s.trim().length > 0), stateHash: hash,
   invitation: z.string().max(8192).nullable(), code: z.string().max(16).nullable().optional(), supersedes: z.strictObject({ fleetId: uuid, credential: token }).optional() });
+const REDEEM_WINDOW_MS = 300_000;
 const redeemPayload = z.strictObject({ verifier: verifierSchema });
 const ackPayload = redeemPayload.extend({ credentialHash: hash, profileDigest: hash, journalCommitId: uuid });
 export interface CompanyJoinOptions {
@@ -47,6 +48,9 @@ export interface CompanyJoinOptions {
   refreshAuthorization?(): void;
   management?: Pick<HubManagementAuthority, "require">;
 }
+/** The audit rows that say when a Fleet joined. The partial index below holds only these: SQLite uses it only while the
+ * query repeats this exact text, and an existing Hub keeps the index it has, so a changed list needs a new index name. */
+const FLEET_JOINED = "action IN('pairing.claimed','company-join.group-approved','company-join.admin-approved','company-join.code-approved') AND result='allowed'";
 export class HubCompanyJoin {
   readonly records: CompanyJoinRecords;
   readonly codes: HubEnrolmentCodes;
@@ -54,7 +58,10 @@ export class HubCompanyJoin {
   private sealer?: ReturnType<typeof createJoinSealer>;
   constructor(private readonly options: CompanyJoinOptions) {
     this.directoryEpoch = readHubSessionEpoch(options.db);
-    this.records = new CompanyJoinRecords(options.db, () => this.now());
+    // An optional query accelerator only (as hub_direct_pending): built once at mount, without raising the schema floor.
+    // Without it, a Fleet whose join was never recorded, or is past retention, costs a read of all its audit rows.
+    options.db.exec(`CREATE INDEX IF NOT EXISTS hub_audit_fleet_joined ON hub_audit(fleet_id) WHERE ${FLEET_JOINED}`);
+    this.records = new CompanyJoinRecords(options.db, () => this.now(), record => this.session(record));
     this.codes = new HubEnrolmentCodes({ db: options.db, home: options.home, hubId: options.identity.hubId, now: () => this.now(),
       audit: (action, codeId, use, actor) => this.audit(action, use?.requestId ?? codeId, use?.owner ?? actor ?? this.options.administrator, use?.fleetId, codeId) });
   }
@@ -100,7 +107,7 @@ export class HubCompanyJoin {
     validated(uuid, id);
     const row = this.options.db.prepare("SELECT source FROM hub_group_resources WHERE resource_key=?").get(JSON.stringify(["fleet", id, 1])) as
       { source: "group" | "manual" | "code" } | undefined;
-    const issued = this.options.db.prepare("SELECT at FROM hub_audit WHERE fleet_id=? AND action IN('pairing.claimed','company-join.group-approved','company-join.admin-approved','company-join.code-approved') AND result='allowed' ORDER BY sequence LIMIT 1")
+    const issued = this.options.db.prepare(`SELECT at FROM hub_audit WHERE fleet_id=? AND ${FLEET_JOINED} ORDER BY sequence LIMIT 1`)
       .get(id) as { at: number } | undefined;
     return { source: row?.source ?? null, createdAt: issued?.at ?? null };
   }
@@ -193,7 +200,7 @@ export class HubCompanyJoin {
     const scopeProof = await this.options.groups.validateCodeScope(body.scope, { requestId: ctx.requestId, current: () => { actor.assertCurrent(); return true; } }, actor.person);
     actor.assertCurrent();
     return this.atomic(() => { actor.assertCurrent(); scopeProof.assertCurrent(); if (!this.control().enabled || this.control().revision !== revision) throw new HubProtocolError("revoked");
-      const result = { ...this.codes.create(actor.person, body), freeFleetRows: Math.max(0, 256 - this.options.store.read().fleets.length) }; actor.assertCurrent(); scopeProof.assertCurrent(); if (!this.control().enabled || this.control().revision !== revision) throw new HubProtocolError("revoked"); return result;
+      const result = { ...this.codes.create(actor.person, body), freeFleetRows: freeHubFleetPlaces(this.options.store.read()) }; actor.assertCurrent(); scopeProof.assertCurrent(); if (!this.control().enabled || this.control().revision !== revision) throw new HubProtocolError("revoked"); return result;
     });
   }
   async listCodes(ctx: HubRequestContext) {
@@ -231,12 +238,14 @@ export class HubCompanyJoin {
         const row = this.options.db.prepare("SELECT id FROM hub_enrolment_codes WHERE id=?").get(r.enrolmentCodeId!);
         if (r.outerDeadline <= this.now() || r.stage === "identity-approved" && (r.redeemDeadline === null || r.redeemDeadline <= this.now())) this.end(r, "expired");
         else if (!row || this.codes.state(this.codes.get(r.enrolmentCodeId!)) !== "live") this.endCode(r);
+        else if (r.stage === "identity-approved" && !this.session(r)) this.end(r, "authority");
       }
     });
   }
   private codeReservations(id: string, except?: string): number {
-    return (this.options.db.prepare("SELECT count(*) n FROM hub_company_join_requests r WHERE json_extract(body,'$.enrolmentCodeId')=? AND stage='identity-approved' AND outer_deadline>? AND json_extract(body,'$.redeemDeadline')>? AND id<>? AND NOT EXISTS(SELECT 1 FROM hub_enrolment_code_uses u WHERE u.request_id=r.id)")
-      .get(id, this.now(), this.now(), except ?? "") as { n: number }).n;
+    const rows = this.options.db.prepare("SELECT id FROM hub_company_join_requests r WHERE json_extract(body,'$.enrolmentCodeId')=? AND stage='identity-approved' AND outer_deadline>? AND json_extract(body,'$.redeemDeadline')>? AND id<>? AND NOT EXISTS(SELECT 1 FROM hub_enrolment_code_uses u WHERE u.request_id=r.id)")
+      .all(id, this.now(), this.now(), except ?? "") as { id: string }[];
+    return rows.filter(row => this.session(this.records.get(row.id))).length;
   }
   private codeGrant(c: EnrolmentCode) { return { codeId: c.id, approvedBy: c.createdBy, scope: c.scope, perPersonFleets: c.perPersonFleets }; }
   private source(r: JoinRecord) { return r.enrolmentCodeId ? "code" as const : r.invitationId ? "manual" as const : "group" as const; }
@@ -432,7 +441,7 @@ export class HubCompanyJoin {
       if (!invitation && (code ? this.records.retained(true) >= 256 : transport.pairings.filter(p => p.expiresAt > this.now()).length + this.retained() >= 48)) throw new HubProtocolError("backpressure");
       if (!invitation && automaticFleetSlots(transport, owner, this.now(), this.records.reservations(owner)) - Number(!!old) >= permit.maxFleets) throw new CompanyJoinLimit();
       const at = this.now();
-      expected = { ...r, owner, sessionId: actor.sessionId, approvedAt: at, redeemDeadline: Math.min(at + 60_000, r.outerDeadline),
+      expected = { ...r, owner, sessionId: actor.sessionId, approvedAt: at, redeemDeadline: Math.min(at + REDEEM_WINDOW_MS, r.outerDeadline),
         stage: "identity-approved", reason: null, version: r.version + 1 };
       this.records.save(expected, r.version);
       this.audit("company-join.identity-approved", ctx.requestId, owner, undefined, r.enrolmentCodeId ?? undefined);
@@ -444,6 +453,20 @@ export class HubCompanyJoin {
   private end(r: JoinRecord, reason: NonNullable<JoinRecord["reason"]>): JoinRecord {
     const next: JoinRecord = { ...r, stage: r.issuedHash ? "undeliverable" : "ended", reason, receipt: null, version: r.version + 1 };
     this.records.save(next, r.version); return next;
+  }
+  /** A signed-out session can never redeem its unissued reservations. Called in the sign-out transaction. */
+  sessionEnded(sessionId: string): void {
+    if (!this.options.db.inTransaction) throw new HubProtocolError("uncertain");
+    const rows = this.options.db.prepare("SELECT id FROM hub_company_join_requests WHERE stage='identity-approved' AND json_extract(body,'$.sessionId')=?")
+      .all(sessionId) as { id: string }[];
+    for (const { id } of rows) this.end(this.records.get(id), "authority");
+  }
+  private retireApproval(r: JoinRecord): void {
+    this.atomic(() => {
+      if (r.stage !== "identity-approved" || !this.records.current(r)) return;
+      this.end(r, "authority");
+      this.audit("company-join.admission-refused", r.binding.requestId, r.owner ?? undefined);
+    });
   }
   private endCode(r: JoinRecord): void {
     if (!r.enrolmentCodeId || r.issuedHash || !["pending", "identity-approved"].includes(r.stage)) throw new HubProtocolError("uncertain");
@@ -563,10 +586,16 @@ export class HubCompanyJoin {
     if (this.exact(b).enrolmentCodeId) this.maintainCodes();
     let expected = this.expire(this.exact(b));
     if (expected.stage === "issued") return this.reveal(expected); // SAME result, never enrollment
-    if (expected.stage !== "identity-approved" || !expected.owner) throw new HubProtocolError("expired");
+    if (expected.stage !== "identity-approved" || !expected.owner) {
+      throw new HubProtocolError(!expected.issuedHash && expected.reason === "authority" ? "revoked" : "expired");
+    }
     const owner = expected.owner;
     const live = () => this.live(expected) && expected.redeemDeadline !== null && this.now() < expected.redeemDeadline;
-    if (!live()) throw new HubProtocolError("revoked");
+    const revoked = () => {
+      if (!this.session(expected)) this.retireApproval(expected);
+      throw new HubProtocolError("revoked");
+    };
+    if (!live()) revoked();
     const sealer = this.seal();
     let permit, eligibility;
     const code = expected.enrolmentCodeId ? this.codes.live(expected.enrolmentCodeId) : null;
@@ -576,8 +605,16 @@ export class HubCompanyJoin {
       permit = code ? await this.options.groups.prepareCodeEnrollment(this.resource(expected), this.codeGrant(code), context) : invitation ? await this.options.groups.prepareManualEnrollment(this.resource(expected), invitation.claims.approvedBy, context)
         : await this.options.groups.prepareEnrollment(this.resource(expected), context);
     }
-    catch (error) { if (!live()) throw new HubProtocolError("revoked"); return this.groupError(error); }
-    if (permit.source !== this.source(expected) || !expected.invitationId && permit.maxFleets < 1) throw new HubProtocolError("denied");
+    catch (error) {
+      if (!live()) revoked();
+      if (error instanceof HubGroupAuthorizationError && error.reason === "denied"
+        || error instanceof HubGroupEnrollmentRefusal && error.outcome === "denied") this.retireApproval(expected);
+      return this.groupError(error);
+    }
+    if (permit.source !== this.source(expected) || !expected.invitationId && permit.maxFleets < 1) {
+      this.retireApproval(expected);
+      throw new HubProtocolError("denied");
+    }
     const credential = randomBytes(32).toString("hex"), issuedHash = sha256(credential);
     let replaced = false, consumedCode: EnrolmentCode | null = null;
     const finalCode = () => { if (consumedCode) this.codes.assertConsumed(consumedCode, { requestId: b.requestId, fleetId: b.fleetId, owner }); };
@@ -587,12 +624,11 @@ export class HubCompanyJoin {
       if (code) { consumedCode = this.codes.assertDefinition(code); this.codes.consume(consumedCode, { requestId: b.requestId, fleetId: b.fleetId, owner }); }
       eligibility.assertCurrent(); permit.assertCurrent(); if (!live()) throw new HubProtocolError("revoked");
       this.options.store.mutate({ at: this.now(), requestId: b.requestId, actor: { kind: "person", person: owner },
-        fleetId: b.fleetId, action: expected.enrolmentCodeId ? "company-join.code-approved" : expected.invitationId ? "company-join.admin-approved" : "company-join.group-approved", result: "allowed", ...(expected.enrolmentCodeId ? { codeId: expected.enrolmentCodeId, reasonCode: "code" } : {}) }, state => {
+        fleetId: b.fleetId, action: expected.enrolmentCodeId ? "company-join.code-approved" : expected.invitationId ? "company-join.admin-approved" : "company-join.group-approved", result: "allowed", ...(expected.enrolmentCodeId ? { codeId: expected.enrolmentCodeId, reasonCode: "code" } : {}) }, (state, database) => {
         if (!live()) throw new HubProtocolError("revoked");
         const old = this.superseded(expected, state, owner);
         if (!expected.invitationId && automaticFleetSlots(state, owner, this.now(), this.records.reservations(owner, b.requestId)) - Number(!!old) >= permit.maxFleets) throw new CompanyJoinLimit();
-        if (state.fleets.length >= 256 || state.fleets.some(f => f.id === b.fleetId)) throw new HubProtocolError("backpressure");
-        state.fleets.push({ id: b.fleetId, owner, credentialHash: issuedHash, generation: 1, status: "active", label: expected.label });
+        addHubFleet(state, database, { id: b.fleetId, owner, credentialHash: issuedHash, generation: 1, status: "active", label: expected.label });
       }, () => { eligibility.assertCurrent(); permit.assertCurrent(); if (!live()) throw new HubProtocolError("revoked"); finalCode(); });
       permit.commit(this.options.db);
       const source = this.provenance({ ...expected, owner });

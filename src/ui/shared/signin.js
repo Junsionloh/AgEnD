@@ -264,6 +264,9 @@
   function showForm() {
     $("checking").hidden = true;
     $("form").hidden = false;
+    // Nobody is signed in here: unsent text an earlier page set aside (page-reload.js ASIDE_PREFIX) can go back to no one.
+    // Only now — while the session is still being checked, it may be that person's.
+    try { for (const k of Object.keys(localStorage)) if (k.startsWith("agend.aside.v1.")) localStorage.removeItem(k); } catch { /* storage blocked: nothing was kept */ }
     // A sign-out the server could not make durable says so here, once (agend-auth.js signOut).
     try {
       const note = sessionStorage.getItem("agend_signout_note");
@@ -463,6 +466,8 @@
       // Signed out, this answers 401 — and the browser logs that request in red in DevTools. That is expected: the
       // probe asks "is there a session?", and no is a normal answer here (decided against reshaping the auth API).
       const r = await fetch("/auth/session", { credentials: "same-origin", cache: "no-store" });
+      // M-5444: no sign-in here any more: a chat copy it left (chat-copy.js DB_NAME) can't be read by anyone, and goes.
+      if (r.status === 401) { try { window.indexedDB?.deleteDatabase("agend-chat-copy"); } catch { /* storage refused */ } }
       return r.ok;
     } catch { return false; }
   }

@@ -1,9 +1,13 @@
+import { HUB_ROOM_FILE_COUNT_CAPABILITY } from "../room-file-count-model.js";
+import { HUB_ROOM_REPLIED_FILES_CAPABILITY } from "../room-replied-files-model.js";
+import { HUB_ROOM_POST_FILES_CAPABILITY } from "../room-post-files-model.js";
+import { HUB_QUESTION_WITHDRAW_CAPABILITY } from "../question-withdraw-model.js";
 import { OWNER_QUESTION_MIGRATION, OwnerQuestionDecisions, type OwnerQuestionGate, type OwnerQuestionInbox } from "../member/owner-question-decision.js";
 import { HUB_SHARING_WAIT_CAPABILITY, type HubSharingWait } from "../sharing-wait-model.js";
 import { clearHubReadStatements } from "../read-statement.js";
 import type { HubHeldCloseOutcome } from "../question-close-model.js";
 import { HUB_QUESTION_CLOSE_CAPABILITY } from "../question-close-model.js";
-import { recordPolicyWait, readSharingPolicy } from "../member/sharing-policy.js";
+import { recordPolicyWait, readSharingPolicy, sharingAnswerOnly } from "../member/sharing-policy.js";
 import { HUB_NO_REPLY_RECEIPT_CAPABILITY } from "../receipt-reason.js";
 import {HubRoomAskerStore} from "../member/room-asker-store.js";
 import {HUB_ROOM_ASKER_IDENTITY_CAPABILITY} from "../room-asker-identity-model.js";
@@ -66,7 +70,7 @@ import { readHubDisplayName } from "../display-name.js";
 import { refreshHubDisplayName } from "../member/display-name.js";
 import { HubMemberFiles } from "../member/attachments.js";
 import { createHubPairingNoticeInbox, HUB_PAIRING_INBOX_MIGRATION } from "../member/pairing-notices.js";
-import { HUB_PAIRING_NOTICE_REVIEW_CAPABILITY, HUB_RESTART_NOTICE_CAPABILITY, HUB_ASKER_NAME_CAPABILITY, HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_POST_CAPABILITY, HUB_FLEET_UPDATE_CAPABILITY, HUB_WELCOME_WIDE_CAPABILITY } from "../protocol.js";
+import { HUB_PAIRING_NOTICE_REVIEW_CAPABILITY, HUB_ACCESS_NOTICE_CAPABILITY, HUB_RESTART_NOTICE_CAPABILITY, HUB_ASKER_NAME_CAPABILITY, HUB_OPTIONAL_CAPABILITIES, HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_POST_CAPABILITY, HUB_FLEET_UPDATE_CAPABILITY, HUB_WELCOME_WIDE_CAPABILITY } from "../protocol.js";
 import { createRoomStatePublisher, HubRoomAskAdapter, HUB_ROOM_ASK_MIGRATION, HUB_ROOM_CONTEXT_RECEIPTS_MIGRATION, verifyRoomAskJournal,
   type AgentStateInput, type RoomAskLink, type RoomStateLink } from "../member/room-ask.js";
 import { HubRoomPostAdapter, isShareLapsed, verifyRoomPostJournal } from "../member/room-post.js";
@@ -154,6 +158,7 @@ export interface HubMemberFactoryOptions {
   /** The member link as S3c's pairing view shows it: online after reconciliation; refused/invalid saved links remain visible for their exact profile. */
   linkState?(state: "online" | "offline" | "revoked" | "rejected", profileDigest?: string | null): void;
   /** M-3887 S3: the Hub said it restarts for an update (hub.restarting); the host shows it while the link is down. */
+  accessPending?(item: { id: string; since: number } | null, origin?: string): void;
   hubRestarting?(notice: { version: string; expectedBy: number }): void;
   report(code: HubHoldCode, detail: string): void;
   /**
@@ -194,6 +199,12 @@ export interface HubRepresentativeHost {
   attachQuestionEnded?(ended: ((agent: string, correlationId: string | null, except?: string) => void) | null): void;
   attachQuestionDelivered?(delivered:((agent:string,correlationId:string)=>void)|null):void;
   attachQuestionSettled?(read: ((agent: string, correlationId: string) => boolean) | null): void;
+  /**
+   * M-4399 PR2: the Hub says the asker withdrew a question this agent may be answering (`correlationId`). Stop the agent's
+   * turn only if it is answering exactly that question now; change nothing else. Absent: this Fleet never offers
+   * question-withdraw-v1, so the Hub never sends it (a late answer is discarded there).
+   */
+  stopHubTurn?(agent: string, correlationId: string, current?: () => boolean): Promise<"stopped" | "dropped" | "not-current" | "unavailable">;
   /** M-3127: the `react` hook for a room question's correlation id (null: detached). Absent: this Fleet has none. */
   attachReacts?(handler: ((input: { correlationId: string; caller: string; emoji: string; callerCurrent(): boolean; requestScope?:import("../../request-hub-output.js").RequestHubOutputScope }) => Promise<HubReportOutcome> | null) | null): void;
 }
@@ -329,7 +340,7 @@ export async function sendSharingPolicyWait(link: HubMemberLink, requestId: stri
 
 /**
  * S5's receive routing for the member link (agreed with S1, hub-s51-compose): question → admit → the receipt on the
- * same link, answering the question's own requestId; revoke → fence; receipt (the Hub's ACK) → journal.acknowledge;
+ * same link, answering the question's own requestId; receipt (the Hub's ACK) → journal.acknowledge;
  * anything else is refused. Never ordinary fleet delivery.
  */
 /** M-3313: hand a received frame's content to the Fleet's look (sawText) — never throwing into the link's routing. */
@@ -355,6 +366,7 @@ export function createMemberReceive(deps: {
   ownerWaiting?(messageId: string, exposureId: string): boolean;
   askerNames?: Pick<HubAskerNames, "remember">;
   /** M-3887 S3: see HubMemberFactoryOptions.hubRestarting. */
+  accessPending?(item: { id: string; since: number } | null, origin?: string): void;
   hubRestarting?(notice: { version: string; expectedBy: number }): void;
 }) {
   return async (frame: Exclude<HubServerFrame, { type: "welcome" }>, l: HubMemberLink): Promise<void> => {
@@ -386,7 +398,6 @@ export function createMemberReceive(deps: {
         await sendSharingPolicyWait(l, frame.requestId, { scope: "direct", messageId: question.identity.messageId, exposureId: question.identity.exposureId, waiting: deps.policyWaiting(question.identity.messageId) });
       return;
     }
-    if (frame.type === "revoke") return deps.admission.fence(frame.payload);
     if (frame.type === "receipt") return deps.journal.acknowledge(frame.payload);
     if (frame.type === "error" && (frame.payload.code === "denied" || frame.payload.code === "unavailable")) {
       // The Hub may refuse publication independently of the saved member credential.
@@ -399,6 +410,10 @@ export function createMemberReceive(deps: {
     if ((frame.type === "pairing.notice" || frame.type === "pairing.notice-v2" || frame.type === "pairing.notice-v3") && deps.notices) return deps.notices.receive(frame.payload, l);
     if (frame.type === "relocate" && deps.relocate) return deps.relocate(frame.payload, frame.requestId, l);
     // M-3887 S3: a notice only; nothing to answer. Without a host to show it, it is dropped (never a link error).
+    if (frame.type === "access.pending") {
+      if (deps.live() && l.current()) deps.accessPending?.(frame.payload.first);
+      return;
+    }
     if (frame.type === "hub.restarting") { try { deps.hubRestarting?.(frame.payload); } catch { /* display only */ } return; }
     deps.log("warn", "Hub frame not expected on the member", { type: frame.type });
     throw new HubStateError("service-unavailable", `unexpected ${frame.type} frame`);
@@ -653,6 +668,7 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
           const view = readSharingPolicy(db, exposureId, local.consentId);
           return !view.legacy && !view.policy;
         },
+        sharingAnswerOnly: (exposureId: string) => sharingAnswerOnly(db, exposureId, exposures.localExposure(exposureId)?.consentId),
         policyWait(messageId: string, exposureId: string, consentId: string, admittedAt?: number) {
           if (recordPolicyWait(db, messageId, exposureId, consentId, now(), admittedAt)) sharingAttentionChanged();
         },
@@ -728,6 +744,7 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
           return { agent: local.agent, consentId: local.consentId, revision: local.exposure.revision, token: consent.token, contactLimit: local.contactLimit !== false };
         },
         deliver: input => options.representative.deliver(input), ...(memberFiles ? { files: memberFiles } : {}),
+        agentRunning: agent => { const state = options.representative.readState?.(agent); return !state || state instanceof Promise || state.process === "running"; },
         ...(options.representative.updateHeld ? { updateHeld: options.representative.updateHeld } : {}) });
       function pendingOwnerQuestions() {
         return decisions.waiting().flatMap(key => {
@@ -922,6 +939,7 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
       }
       const receive = createMemberReceive({ ownerWaiting: (id, exposureId) => decisions.isWaiting("direct", id, exposureId), policyWaiting: id => service.policyWaiting(id), admission, journal, live, log: options.log, notices, sawText: options.sawText, askerNames,
         publicationRefused: (requestId, code) => sender.refused(requestId, code),
+        accessPending: first => options.accessPending?.(first, webNow()),
         hubRestarting: notice => options.hubRestarting?.(notice),
         relocate: async (statement, requestId, l) => {
           if (!live() || !l.current() || !profileDigest) return;
@@ -944,7 +962,14 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
       options.attachAgentIntro?.(intro);
       teardown.add("agent introductions",()=>{intro.close();options.attachAgentIntro?.(null);});
       const api = exposureMods.api.createHubMemberExposureApi({
-        policySaved: () => { sharingAttentionChanged(); service.pump(); },
+        // M-4353: every question held for this share's policy goes on now: one-to-one by the pump, room asks on the link they came by.
+        policySaved: (exposureId) => {
+          const waiting = (db.prepare("SELECT count(*) AS n FROM hub_sharing_waits WHERE exposure_id=? AND expires_at>?").get(exposureId, now()) as { n: number }).n;
+          sharingAttentionChanged(); service.pump();
+          for (const r of room.releasePolicyWaits()) if (online) void sendSharingPolicyWait(online, randomUUID(), { scope: "room", messageId: r.messageId, exposureId: r.exposureId, waiting: false })
+            .catch(() => options.log("info", "Hub sharing progress awaits the next question replay"));
+          return waiting;
+        },
         store: exposures,
         // P1 representative agent (docs/design/hub-representative-agent.md): the owner shares a configured agent.
         agents: options.agents,
@@ -973,7 +998,7 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
         roomMentionFeedback:!!options.roomNotify,
         home: options.home,
         hubId,
-        capabilities: memberLinkCapabilities({ updates: !!updates, askerIdentity: !!askerStore, roomAsk: !!options.representative.readState, roomPost: !!(options.attachAgentRooms && options.roomNotify) }),
+        capabilities: memberLinkCapabilities({ updates: !!updates, askerIdentity: !!askerStore, roomAsk: !!options.representative.readState, roomPost: !!(options.attachAgentRooms && options.roomNotify), withdraw: !!options.representative.stopHubTurn }),
         memberOrigin: profile.hub.memberOrigin,
         revocationFloor: () => journal.revocationVersion(),
         // #3429 B: a pending relocation's `to` first, then the anchor; a relocation state that does not verify: none.
@@ -1045,6 +1070,14 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
             return Promise.resolve();
           }
           if (frame.type === "room.answer-ack") { room.acknowledge(frame.payload, roomLink(l)); return Promise.resolve(); }
+          // M-4399 PR2: its asker withdrew a question this Fleet holds (on this link: only its own deliveries are found).
+          // Stop the answering agent's turn only when that turn is exactly this question; anything else is logged, unchanged.
+          if (frame.type === "question.withdraw") {
+            // A notice: the link is never held on the stop (the daemon waits for its pane lock).
+            void withdrawHubTurn(frame.payload, [room, service], options.representative.stopHubTurn, () => roomLink(l).current())
+              .then(outcome => options.log(outcome === "failed" ? "warn" : "info", "Hub question withdrawn by its asker", { messageId: frame.payload.messageId, outcome }));
+            return Promise.resolve();
+          }
           // M-3127: a reaction's result — a refusal is logged; nothing is retried (a gesture, not an answer).
           if (frame.type === "room.react-result") { if (!frame.payload.ok) options.log("warn", "Hub room reaction not taken", { messageId: frame.payload.messageId, reason: frame.payload.code }); return Promise.resolve(); }
           return receive(frame, l);
@@ -1169,8 +1202,42 @@ export function createHubMemberFactory(options: HubMemberFactoryOptions) {
  * The optional link features this member offers in its hello (exported so M-3940's negotiation test uses the real list).
  * welcome-caps-v2: this member reads a welcome longer than 32 names.
  */
-export function memberLinkCapabilities(f: { updates: boolean; askerIdentity: boolean; roomAsk: boolean; roomPost: boolean }): string[] {
-  return [...HUB_OPTIONAL_CAPABILITIES, HUB_PAIRING_NOTICE_REVIEW_CAPABILITY, HUB_WELCOME_WIDE_CAPABILITY, HUB_NO_REPLY_RECEIPT_CAPABILITY, HUB_SHARING_WAIT_CAPABILITY, HUB_RESTART_NOTICE_CAPABILITY,
+/**
+ * M-4399 PR2: a question.withdraw from this Fleet's Hub link. Find the agent turn this Fleet gave that exact question (a
+ * room delivery, else a 1:1 question; each checks the room) and ask the host to stop it — which it does only if that is
+ * the agent's turn now. Nothing else is touched; the outcome is for the log. Fable #5158: only from the current link (a frame
+ * that arrives on a link already replaced is ignored, as room.answer-ack is).
+ */
+export type HubWithdrawOutcome = "stopped" | "dropped" | "withdrawn-queued" | "not-current" | "unavailable" | "not-found" | "failed" | "stale-link";
+/** M-4399 PR3: a source also ends that one question when it never reached the agent (dropped, or still queued here). */
+export interface HubWithdrawSource {
+  withdrawnTurn(messageId: string, roomId: string): { agent: string; correlationId: string } | null;
+  withdrawDropped?(messageId: string, roomId: string, correlationId: string): void;
+  withdrawQueued?(messageId: string, roomId: string): boolean;
+}
+export async function withdrawHubTurn(payload: { roomId: string; messageId: string },
+  sources: readonly HubWithdrawSource[],
+  stop: HubRepresentativeHost["stopHubTurn"], current: () => boolean = () => true): Promise<HubWithdrawOutcome> {
+  try {
+    if (!current()) return "stale-link";
+    for (const source of sources) {
+      const turn = source.withdrawnTurn(payload.messageId, payload.roomId);
+      if (!turn) continue;
+      // The link stays a condition up to the key itself (Prism #5158): the stop may wait for the agent's pane.
+      const outcome = stop ? await stop(turn.agent, turn.correlationId, current) : "unavailable";
+      // PR3: handed to the agent's daemon but dropped from its queue before its turn: the row ends here too.
+      if (outcome === "dropped") source.withdrawDropped?.(payload.messageId, payload.roomId, turn.correlationId);
+      return outcome;
+    }
+    // No known live turn. End only the matching queued entry or uncertain hold.
+    if (!current()) return "stale-link";
+    for (const source of sources) if (source.withdrawQueued?.(payload.messageId, payload.roomId)) return "withdrawn-queued";
+    return "not-found";
+  } catch { return "failed"; }
+}
+export function memberLinkCapabilities(f: { updates: boolean; askerIdentity: boolean; roomAsk: boolean; roomPost: boolean; withdraw?: boolean }): string[] {
+  return [...HUB_OPTIONAL_CAPABILITIES, HUB_PAIRING_NOTICE_REVIEW_CAPABILITY, HUB_WELCOME_WIDE_CAPABILITY, HUB_NO_REPLY_RECEIPT_CAPABILITY, HUB_SHARING_WAIT_CAPABILITY, HUB_RESTART_NOTICE_CAPABILITY, HUB_ACCESS_NOTICE_CAPABILITY,
+    ...(f.withdraw ? [HUB_QUESTION_WITHDRAW_CAPABILITY] : []),
     ...(f.updates ? [HUB_FLEET_UPDATE_CAPABILITY, HUB_ASKER_NAME_CAPABILITY, HUB_QUESTION_CLOSE_CAPABILITY, ...(f.askerIdentity ? [HUB_ROOM_ASKER_IDENTITY_CAPABILITY] : []), ...(f.roomAsk && f.roomPost ? [HUB_DIRECT_POST_CAPABILITY] : [])] : []),
-    ...(f.roomAsk ? [HUB_ROOM_ASK_CAPABILITY, ...(f.roomPost ? [HUB_ROOM_POST_CAPABILITY] : [])] : [])];
+    ...(f.roomAsk ? [HUB_ROOM_ASK_CAPABILITY, HUB_ROOM_FILE_COUNT_CAPABILITY, HUB_ROOM_REPLIED_FILES_CAPABILITY, ...(f.roomPost ? [HUB_ROOM_POST_CAPABILITY, HUB_ROOM_POST_FILES_CAPABILITY] : [])] : [])];
 }

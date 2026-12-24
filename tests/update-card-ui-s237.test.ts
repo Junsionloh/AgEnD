@@ -311,6 +311,19 @@ describe("M-3770 1.4: Settings → Version and update", () => {
     expect(reqs.find(r => r.url === "/ui/update/check")?.body).toEqual({ loginPath: true });
   });
 
+  it("shows compatibility updates off by default and sends only the switch", async () => {
+    const { UpdateSection } = await import("/ui/js/settings-update.js");
+    answer = r => r.url === "/ui/update" ? { body: ADMIN({ card: CARD({ state: "offered" }) }) }
+      : r.url === "/api/settings/fleet" ? { body: { instances: {} } }
+      : r.url === "/api/settings/fleet/updates" ? { body: { ok: true } } : undefined;
+    await p.mount(h(UpdateSection, {})); await settle(10);
+    const toggle = () => p.root.querySelector('.uc-controls input[role="switch"]') as HTMLInputElement;
+    expect(toggle().checked).toBe(false);
+    expect(toggle().closest("label")?.textContent).toContain("six hours");
+    toggle().checked = true; toggle().dispatchEvent(new Event("change")); await settle(6);
+    await vi.waitFor(() => expect(toggle().checked).toBe(true));
+    expect(reqs.filter(r => r.url === "/api/settings/fleet/updates").map(r => r.body)).toEqual([{ compatibility: true }]);
+  });
   it("the state, Updates on this machine, the pause windows and Advanced → PUT /api/settings/fleet/updates", async () => {
     const { UpdateSection } = await import("/ui/js/settings-update.js");
     answer = r => (r.url === "/ui/update" ? { body: ADMIN({ card: CARD({ state: "not-now", notNowUntil: Date.UTC(2026, 11, 2, 9) }),
@@ -476,11 +489,38 @@ describe("M-3770 1.4: the words", () => {
     i18n.setLang("en", { store: false });
     void all;
   });
+  it.each(["poll", "check", "dismiss", "newer poll"])("keeps the right failed notice and count when %s finishes last", async last => {
+    const app = await import("/assets/app-store.js");
+    app.appStore.set({ chatOwner: null, ready: true, needsLoaded: true, needs: [], instances: [], proposals: [], connections: 0 });
+    const newer = last === "dismiss" || last === "newer poll";
+    const failed = (failureId: string) => ADMIN({ card: CARD({ state: "failed", failureId }) });
+    upd.updateStore.set({ info: failed("A") });
+    const count = () => shell.needsCount(app.appStore.get());
+    expect(count()).toBe(1);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const original = globalThis.fetch;
+    globalThis.fetch = async url => {
+      const dismiss = url === "/ui/update/answer";
+      if (dismiss === (last === "dismiss")) await wait;
+      return Response.json(dismiss ? { card: null } : failed(newer ? "B" : "A"));
+    };
+    try {
+      const read = last === "check" ? upd.checkUpdateNow() : upd.refreshUpdate();
+      const dismiss = uc.answerCard({ action: "dismiss", failureId: "A" }, upd.cardDeps);
+      await (last === "dismiss" ? read : dismiss);
+      release();
+      await Promise.all([read, dismiss]);
+      expect(upd.updateStore.get().info.card).toEqual(newer ? failed("B").card : null);
+      expect(count()).toBe(newer ? 1 : 0);
+    } finally { release(); globalThis.fetch = original; }
+  });
+
   it("Needs you counts the update item like any other: no empty state above it, in the page's count and the badge; gone when resolved (#4487 review P2)", async () => {
     const app = await import("/assets/app-store.js");
     const panel = await import("/ui/js/panel-needs.js");
     app.appStore.set({ chatOwner: null, ready: true, needsLoaded: true, needs: [], instances: [], proposals: [], connections: 0 });
-    upd.updateStore.set({ info: ADMIN({ card: CARD({ state: "failed", failed: { cause: "network", rolledBack: true } }) }) });
+    upd.updateStore.set({ info: ADMIN({ card: CARD({ state: "failed", failureId: "attempt", failed: { cause: "network", rolledBack: true } }) }) });
     await p.mount(h(panel.NeedsPanel, { navKey: "needs|s237" })); await settle(6);
     const body = () => p.root.textContent ?? "";
     expect(body()).toContain("Update failed: the update source could not be reached.");
@@ -488,6 +528,11 @@ describe("M-3770 1.4: the words", () => {
     expect(body()).toContain("1 waiting");
     expect(shell.needsCount(app.appStore.get())).toBe(1);
     expect(p.document.title.startsWith("(1) "), p.document.title).toBe(true);                   // the tab's title too (#4487 review P3)
+    answer = r => r.url === "/ui/update/answer" ? { body: { card: null } } : undefined;
+    await press("Dismiss");
+    expect(answers().map(r => r.body)).toEqual([{ action: "dismiss", failureId: "attempt" }]);
+    expect(body()).toContain("Nothing needs you right now");
+    expect(shell.needsCount(app.appStore.get())).toBe(0);
     upd.updateStore.set({ info: ADMIN({ preflight: { class: "stop", checkedAt: 1, pressHere: false, checks: [{ id: "P9", ok: false, code: "container" }] } }) }); await settle(6);
     expect(body()).toContain("AgEnD runs in a container; update the image.");
     expect(p.root.querySelectorAll(".uc-needs").length).toBe(1);                     // once, never twice
@@ -581,7 +626,7 @@ describe("M-3967: Update now on the web card, its words, and the dialog stepping
     expect(dialog()).toBeNull();                                            // the card's dialog stepped aside: one dialog at a time
     const q = open().find((d) => (d.textContent ?? "").includes("now?"));
     expect(q?.querySelector(".dlg-title")?.textContent).toBe("Update AgEnD to 2.4.1 now?");
-    expect(q?.querySelector(".confirm-text")?.textContent).toBe("3 agents are working (Example helper, Sample writer and 1 more). They stop for a few minutes while AgEnD restarts, then pick up where they were.");
+    expect(q?.querySelector(".confirm-text")?.textContent).toBe("3 agents are working (Example helper, Sample writer and 1 more). They stop for a few minutes while AgEnD restarts. Some may need you to tell them to continue afterwards.");
     ([...q.querySelectorAll("button")] as any[]).find((b) => b.textContent === "Cancel").click(); await settle(10);
     expect(dialog()).not.toBeNull();                                        // Cancel: the card is back
     expect(posts()).not.toContain("/ui/update/answer");
@@ -589,11 +634,11 @@ describe("M-3967: Update now on the web card, its words, and the dialog stepping
   it("zh-TW: the same words as the chat card", async () => {
     const { tForLocale } = await import("../src/locale.js");
     expect(tForLocale("zh-TW", "update.chatcard.now_title", "2.4.1")).toBe("現在就把 AgEnD 更新到 2.4.1？");
-    expect(tForLocale("zh-TW", "update.chatcard.now_body", 3, "A、B，另有 1 個")).toBe("有 3 個 Agent 正在工作（A、B，另有 1 個）。AgEnD 重新啟動時會停下幾分鐘，之後從原處繼續。");
+    expect(tForLocale("zh-TW", "update.chatcard.now_body", 3, "A、B，另有 1 個")).toBe("有 3 個 Agent 正在工作（A、B，另有 1 個）。AgEnD 重新啟動時會停下幾分鐘。更新後，有些可能需要你請它繼續。");
     const { readFileSync } = await import("node:fs");
     const ui = readFileSync("src/ui/shared/update-card-ui.js", "utf8");
-    expect(ui).toContain('nowTitle: "現在就把 AgEnD 更新到 {0}？", nowBody: "有 {0} 個 Agent 正在工作（{1}）。AgEnD 重新啟動時會停下幾分鐘，之後從原處繼續。"');
-    expect(ui).toContain('nowTitle: "Update AgEnD to {0} now?", nowBody: "{0} agents are working ({1}). They stop for a few minutes while AgEnD restarts, then pick up where they were."');
+    expect(ui).toContain('nowTitle: "現在就把 AgEnD 更新到 {0}？", nowBody: "有 {0} 個 Agent 正在工作（{1}）。AgEnD 重新啟動時會停下幾分鐘。更新後，有些可能需要你請它繼續。"');
+    expect(ui).toContain('nowTitle: "Update AgEnD to {0} now?", nowBody: "{0} agents are working ({1}). They stop for a few minutes while AgEnD restarts. Some may need you to tell them to continue afterwards."');
   });
 });
 
@@ -617,12 +662,12 @@ describe("S-277: the Update now question's singular, and the phone banner while 
     const dlg = p.root.querySelector(".update-card-dialog");
     ([...(dlg?.querySelectorAll("button") ?? [])] as any[]).find((b) => b.textContent === "Update now").click(); await settle(10);
     const q = ([...p.root.querySelectorAll("dialog.dlg")] as any[]).find((d) => (d.textContent ?? "").includes("now?"));
-    expect(q?.querySelector(".confirm-text")?.textContent).toBe("1 agent is working (Example helper). It stops for a few minutes while AgEnD restarts, then picks up where it was.");
+    expect(q?.querySelector(".confirm-text")?.textContent).toBe("1 agent is working (Example helper). It stops for a few minutes while AgEnD restarts. You may need to tell it to continue afterwards.");
     ([...q.querySelectorAll("button")] as any[]).find((b) => b.textContent === "Cancel").click(); await settle(10);
     const { tForLocale } = await import("../src/locale.js");
-    expect(tForLocale("en", "update.chatcard.now_body_one", 1, "Example helper")).toBe("1 agent is working (Example helper). It stops for a few minutes while AgEnD restarts, then picks up where it was.");
-    expect(tForLocale("en", "update.chatcard.now_body", 2, "A and B")).toBe("2 agents are working (A and B). They stop for a few minutes while AgEnD restarts, then pick up where they were.");
-    expect(tForLocale("zh-TW", "update.chatcard.now_body_one", 1, "A")).toBe("有 1 個 Agent 正在工作（A）。AgEnD 重新啟動時會停下幾分鐘，之後從原處繼續。");
+    expect(tForLocale("en", "update.chatcard.now_body_one", 1, "Example helper")).toBe("1 agent is working (Example helper). It stops for a few minutes while AgEnD restarts. You may need to tell it to continue afterwards.");
+    expect(tForLocale("en", "update.chatcard.now_body", 2, "A and B")).toBe("2 agents are working (A and B). They stop for a few minutes while AgEnD restarts. Some may need you to tell them to continue afterwards.");
+    expect(tForLocale("zh-TW", "update.chatcard.now_body_one", 1, "A")).toBe("有 1 個 Agent 正在工作（A）。AgEnD 重新啟動時會停下幾分鐘。更新後，可能需要你請它繼續。");
   });
 
   it("phone: the top line is hidden while the /update card (and its question) is open, and back once it closes; desktop keeps it", async () => {

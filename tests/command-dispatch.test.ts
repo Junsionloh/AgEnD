@@ -82,6 +82,8 @@ const EXPECTED: Record<string, Row> = {
   start: { fleet: refuse("classic.topic_bound"), general: refuse("classic.topic_bound"), classic: refuse("classic.already_active"), none: ALL },
   stop: classicOnly(CLASSIC_ADMIN, NO_AGENT),                                             // was: anyone (Discord; "the guild allowlist is the boundary"). Telegram always needed a ClassicBot admin — and ONLY that, not a fleet admin
   chat: classicOnly(ALL, NO_AGENT_START),
+  subtopic: { general: refuse("subtopic.channel"), fleet: FLEET_ADMIN, classic: FLEET_ADMIN, none: refuse("subtopic.channel") },
+  q: { general: ALL, fleet: ALL, classic: NO_AGENT, none: NO_AGENT },
   load: classicOnly(CLASSIC_ADMIN, NO_AGENT_START),                                       // unchanged: ClassicBot admins only
   pause: agentChannels(FLEET_ADMIN, CHANNEL_ADMIN_IN_CLASSIC, NO_AGENT),                  // Discord, in a ClassicBot channel: was classic admin only (a fleet admin was refused). Telegram still is.
   wake: agentChannels(FLEET_ADMIN, CHANNEL_ADMIN_IN_CLASSIC, NO_AGENT),
@@ -178,6 +180,8 @@ async function rig(opts: { primaryMode?: "open" | "locked"; ownerGone?: boolean;
   anyFm.handleClassicStartSlash = marks("start");
   anyFm.handleClassicStop = async () => { reached.push("stop"); return "ok:stop"; };
   anyFm.handlePauseWakeSlash = async (data: { command: string; respond(text: string): Promise<unknown> }) => { reached.push(data.command); await data.respond(`ok:${data.command}`); };
+  anyFm.handleSubTopicSlash = marks("subtopic");
+  anyFm.handleQuickReplySlash = marks("q");
   anyFm.handleSlashSave = marks("save");
   anyFm.handleModelSlash = marks("model");
   anyFm.handleBackendSlash = marks("backend");
@@ -368,9 +372,12 @@ describe("the pure rule", () => {
     expect(refused.asked).toEqual([]);                     // a command that does not apply never asks who is calling
   });
 
-  it("a fleet-admin command says 'disabled' only when the adapter lists no admin at all, and only if it has such a reply", () => {
+  it("a fleet-admin command says 'disabled' only when the adapter lists no admin at all: its own wording if it has one, else the shared no-admins reply", () => {
     expect(decideCommand(commandSpec("update")!, "none", checks({ fleetAdmin: "disabled" }).c)).toEqual({ allow: false, reply: ["update.disabled"] });
-    expect(decideCommand(commandSpec("doctor")!, "none", checks({ fleetAdmin: "disabled" }).c)).toEqual({ allow: false, reply: ["not_authorized"] });
+    expect(decideCommand(commandSpec("doctor")!, "none", checks({ fleetAdmin: "disabled" }).c)).toEqual({ allow: false, reply: ["admin.no_fleet_admins", "doctor"] });
+    // M-5028: /subtopic in a fleet agent's channel, on an adapter whose allowlist is empty, names the key to set.
+    expect(decideCommand(commandSpec("subtopic")!, "fleet", checks({ fleetAdmin: "disabled" }).c)).toEqual({ allow: false, reply: ["admin.no_fleet_admins", "subtopic"] });
+    expect(decideCommand(commandSpec("subtopic")!, "fleet", checks({ fleetAdmin: "denied" }).c)).toEqual({ allow: false, reply: ["admin.required"] });
     expect(decideCommand(commandSpec("update")!, "none", checks({ fleetAdmin: "denied" }).c)).toEqual({ allow: false, reply: ["not_authorized"] });
     expect(decideCommand(commandSpec("update")!, "none", checks({ fleetAdmin: "ok" }).c)).toEqual({ allow: true });
   });
@@ -385,7 +392,7 @@ describe("the lock emoji is generated from the table", () => {
   it("is on exactly the commands that ask for more than 'anyone' somewhere", () => {
     const locked = COMMANDS.filter(isLocked).map(c => c.name).sort();
     expect(locked).toEqual(
-      ["clear", "collab", "compact", "dashboard", "doctor", "effort", "load", "login", "model", "backend", "pause", "profile", "restart", "save", "status", "stop", "update", "visibility", "wake"].sort(),
+      ["clear", "collab", "compact", "dashboard", "doctor", "effort", "load", "login", "model", "backend", "pause", "profile", "restart", "save", "status", "stop", "subtopic", "update", "visibility", "wake"].sort(),
     );
     for (const spec of COMMANDS) expect(slashLock(spec.name), spec.name).toBe(isLocked(spec) ? "🔒 " : "");
     expect(slashLock("not-a-command")).toBe("");
@@ -414,6 +421,8 @@ describe("the lock emoji is generated from the table", () => {
       for (const locale of ["en", "zh-TW"] as const) {
         setLocale(locale);
         for (const [key, ...args] of replies) expect(t(key, ...args), `${locale} ${spec.name} ${key}`).not.toBe(key);
+        // M-5028: the reply a fleet-admin command gives when its adapter lists no admins, for every command without its own.
+        expect(t("admin.no_fleet_admins", spec.name), `${locale} no-admins ${spec.name}`).not.toBe("admin.no_fleet_admins");
       }
     }
     setLocale("en");
@@ -580,4 +589,38 @@ describe("/collab acts in the scope that was authorized (a channel in both the C
     await r.emit("discord", "collab", "fleetAdmin", "classic");
     expect(r.collab).toEqual({ fleet: [], classic: ["classic-1", "classic-1"] });      // once per admin
   });
+});
+
+it("#5444 /q resolves current choices for authorized speakers and delivers the full text through normal ingress", async () => {
+  const { fm } = await rig({ primaryMode: "locked" });
+  const adapter = fm.adapters.get("discord")!;
+  const choices = adapter.suggestReplies!;
+  const full = "A".repeat(2000);
+  expect(fm.webPrefs.updateReplies("agent:worker", [full]).ok).toBe(true);
+  expect(choices("G1", "T1", "stranger")).toEqual([]);
+  expect(choices("G2", "T1", "admin")).toEqual([]);
+  expect(choices("G1", "C1", "admin")).toEqual([]);
+  expect(fm.adapters.get("second")!.suggestReplies!("G2", "T1", "ops")).toEqual([]);
+  const [choice] = choices("G1", "T1", "admin");
+  expect(choice.name).toContain("A".repeat(40));
+  expect(choice.value.length).toBeLessThanOrEqual(100);
+  const receive = vi.fn(), respond = vi.fn(async () => "msg");
+  const f = fm as any;
+  delete f.handleQuickReplySlash; // Use the real handler instead of the command-table probe.
+  f.handleInboundMessage = receive;
+  const send = (message: string) => f.dispatchSlash({ command: "q", channelId: "T1", guildId: "G1", userId: "admin",
+    username: "Pat", options: { message }, respond, humanOrigin: { event_id: "123" } }, "discord", adapter);
+  await send("arbitrary text");
+  expect(receive).not.toHaveBeenCalled();
+  await send(choice.value);
+  expect(receive).toHaveBeenCalledWith(expect.objectContaining({ source: "discord", adapterId: "discord", chatId: "G1",
+    threadId: "T1", userId: "admin", messageId: "msg", text: full, humanOrigin: { event_id: "123" } }));
+  respond.mockImplementationOnce(async () => { fm.webPrefs.updateReplies("agent:worker", ["updated"]); return "msg"; });
+  await send(choice.value);
+  await send(choice.value);
+  expect(receive).toHaveBeenCalledTimes(1);
+  expect(respond).toHaveBeenLastCalledWith(t("slash.q_current"));
+  expect(choices("G1", "T1", "admin")[0].name).toContain("updated");
+  fm.adapters.delete("discord");
+  expect(choices("G1", "T1", "admin")).toEqual([]);
 });

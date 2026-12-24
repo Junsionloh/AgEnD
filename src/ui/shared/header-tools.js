@@ -5,86 +5,20 @@
 //       narrower one, ◔ opens the dialog.
 // The size is one attribute on the root (data-text-size); CSS turns it into one custom property the chat, Details and
 // Fleet read (#1300: no style attribute). View's terminal multiplies its fitted size by VIEW_SCALE, as its density did.
-import { html, useEffect, useState } from "./app-html.js";
+import { html, useEffect, useLayoutEffect, useState } from "./app-html.js";
 import { t } from "./app-i18n.js";
 import { appStore, createStore, useStore } from "./app-store.js";
 import { Icon } from "./ui-icons.js";
 import { UsageBody, UsageCompactToggle, UsageDialog } from "./usage-dialog.js";
 import { RailFrame } from "./side-rail.js";
-
-export const TEXT_SIZE_KEY = "agend_text_size";
-export const VIEW_FIT_KEY = "agend_view_fit";
-/** #1869: set once this device's View Fit was put back (a size chosen on another page used to turn it off). */
-export const VIEW_FIT_RESTORED_KEY = "agend_view_fit_1869";
-const LEGACY_DENSITY_KEY = "agend_view_density";
-export const TEXT_SIZES = ["s", "m", "l"];
-/** View's terminal: its fitted size times this (S / M / L are View's old compact / – / comfortable). */
-export const VIEW_SCALE = { s: 0.8, m: 1, l: 1.25 };
+import { TextSizeButton } from "./text-size.js";
+export {
+  TEXT_SIZE_KEY, VIEW_FIT_KEY, VIEW_FIT_RESTORED_KEY, TEXT_SIZES, VIEW_SCALE,
+  loadTextSize, textSizeStore, initTextSize, setTextSize, setViewFit, TextSizeButton,
+} from "./text-size.js";
 
 const read = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k, v) => { try { localStorage.setItem(k, v); } catch { /* this page only */ } };
-
-/**
- * This device's choice: `agend_text_size` (+ View's Fit), else — once — from View's `agend_view_density`:
- * comfortable → L, compact → S (Fit off); fit, or nothing → M with View on Fit (View's default, as before).
- * #1869: until then any page's S / M / L also turned View's Fit off, so a Fit off from before is put back once.
- */
-export function loadTextSize() {
-  let size = read(TEXT_SIZE_KEY), fit = read(VIEW_FIT_KEY);
-  if (!TEXT_SIZES.includes(size)) {
-    const legacy = read(LEGACY_DENSITY_KEY);
-    size = legacy === "comfortable" ? "l" : legacy === "compact" ? "s" : "m";
-    fit = legacy === "comfortable" || legacy === "compact" ? "0" : "1";
-    write(TEXT_SIZE_KEY, size); write(VIEW_FIT_KEY, fit); write(VIEW_FIT_RESTORED_KEY, "1");
-  }
-  if (read(VIEW_FIT_RESTORED_KEY) !== "1") {
-    if (fit === "0") { fit = "1"; write(VIEW_FIT_KEY, fit); }
-    write(VIEW_FIT_RESTORED_KEY, "1");
-  }
-  return { size, viewFit: fit !== "0" };
-}
-
-export const textSizeStore = createStore({ size: "m", viewFit: true });
-function apply(st) { try { document.documentElement.dataset.textSize = st.size; } catch { /* no document */ } }
-textSizeStore.subscribe(apply);
-let listeningOn = null;     // the window whose storage events it follows (one page, one window)
-/** A page load: this device's choice, on the root; another tab's choice follows (the storage event). */
-export function initTextSize() {
-  const st = loadTextSize();
-  textSizeStore.set(st);
-  apply(st);
-  if (typeof window !== "undefined" && window !== listeningOn && typeof window.addEventListener === "function") {
-    listeningOn = window;
-    window.addEventListener("storage", (e) => { if (!e || e.key === TEXT_SIZE_KEY || e.key === VIEW_FIT_KEY || e.key === null) textSizeStore.set(loadTextSize()); });
-  }
-}
-/**
- * A size chosen anywhere is the size everywhere. View's Fit is left only from View's own Aa (`view`): a size chosen on
- * another page keeps View on Fit (#1869).
- */
-export function setTextSize(size, { view = false } = {}) {
-  if (!TEXT_SIZES.includes(size)) return;
-  write(TEXT_SIZE_KEY, size);
-  if (view) write(VIEW_FIT_KEY, "0");
-  textSizeStore.set((s) => ({ size, viewFit: view ? false : s.viewFit }));
-}
-export function setViewFit() { write(VIEW_FIT_KEY, "1"); textSizeStore.set((s) => ({ ...s, viewFit: true })); }
-
-/**
- * Aa: S → M → L → S; on View, Fit → S → M → L → Fit. Every page's button is as wide as its widest name (Fit's
- * included): switching pages or sizes never moves the controls beside it.
- */
-export function TextSizeButton({ view = false }) {
-  const st = useStore(textSizeStore);
-  const cur = view && st.viewFit ? "fit" : st.size;
-  const order = view ? ["fit", ...TEXT_SIZES] : TEXT_SIZES;
-  const next = order[(order.indexOf(cur) + 1) % order.length];
-  const name = t(`app.textSize_${cur}`);
-  const label = t("app.textSize", name);
-  return html`<button type="button" class="btn btn-ghost btn-sm hd-text" onClick=${() => (next === "fit" ? setViewFit() : setTextSize(next, { view }))}
-    title=${label} aria-label=${label}><${Icon} name="type" size=${16} /><span class="hide-narrow" aria-hidden="true"><span class="hd-text-names">${
-      ["fit", ...TEXT_SIZES].map(k => html`<span key=${k} class=${k === cur ? "on" : undefined}>${t(`app.textSize_${k}`)}</span>`)}</span></span></button>`;
-}
 
 /** Whether the fleet serves the usage panel: the page says so (data-usage-panel); "0" only when turned off. */
 export function usageOffered() {
@@ -119,6 +53,35 @@ export function useRailWidth() {
 }
 
 /**
+ * M-5465: the rail starts where the page's header ends (app.css reads --rail-top). Followed, because the header can wrap
+ * to a second row, a notice can stand above it, and a page brings its own.
+ */
+function useRailTop(shown) {
+  useLayoutEffect(() => {
+    if (!shown || typeof ResizeObserver !== "function" || typeof MutationObserver !== "function") return undefined;
+    const main = document.querySelector(".shell > .main"), rail = document.querySelector('.shell > .u-rail[data-trust="usage"]');
+    if (!main || !rail) return undefined;
+    const child = (el, name) => (el ? [...el.children].find((c) => c.classList.contains(name)) ?? null : null);
+    let head = null;
+    const place = () => {
+      if (head) rail.style.setProperty("--rail-top", `${head.getBoundingClientRect().bottom - main.getBoundingClientRect().top}px`);
+      else rail.style.removeProperty("--rail-top");
+    };
+    const sizes = new ResizeObserver(place);                    // the page's height moves when something appears above it
+    const parts = new MutationObserver(() => watch());
+    const watch = () => {
+      const panel = child(main, "panel"); head = child(panel, "panel-head");
+      sizes.disconnect(); parts.disconnect();
+      for (const el of [main, panel]) if (el) parts.observe(el, { childList: true });
+      for (const el of [panel, head]) if (el) sizes.observe(el);
+      place();
+    };
+    watch();
+    return () => { sizes.disconnect(); parts.disconnect(); };
+  }, [shown]);
+}
+
+/**
  * The rail: beside the page on a wide screen, on the pages with ◔, while this device shows it. Its reads are its own
  * lease: they go on across navigation and end when it is hidden, the screen narrows, or it goes.
  */
@@ -127,7 +90,9 @@ export function UsageRail({ route }) {
   const { open } = useStore(usageRailStore);
   const { instances = [] } = useStore(appStore);
   const instance = instances.find(item => item.name === route?.instance);
-  if (!wide || !open || !route || !RAIL_PANELS.includes(route.panel) || !usageOffered() || instance?.capabilities?.usage === false) return null;
+  const shown = !!(wide && open && route && RAIL_PANELS.includes(route.panel) && usageOffered() && instance?.capabilities?.usage !== false);
+  useRailTop(shown);
+  if (!shown) return null;
   return html`<${RailFrame} trust="usage" label=${t("view.usage.title_plain")} title=${t("view.usage.title")} tools=${html`<${UsageCompactToggle} />`}
     closeLabel=${t("app.usageHide")} onClose=${() => setUsageRail(false)}><${UsageBody} owner="usage-rail" /></${RailFrame}>`;
 }

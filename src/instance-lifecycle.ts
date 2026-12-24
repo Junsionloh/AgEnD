@@ -6,20 +6,36 @@ import { NativePaneCrashBudget } from "./native-pane-crash-budget.js";
 import { localWindowsCliEnabled, remoteRuntimeEnabled } from "./runtime-switches.js";
 import type { RuntimePaneSnapshot } from "./runtime-pane-protocol.js";
 import type { InteractionOwner } from "./backend/types.js";
+import { pinCreator, renewProvenance, stampChild, type CreatorPin } from "./instance-provenance.js";
+import { clearReportingParent } from "./reporting-lines.js";
 import { SettingsExecution, settingsUndo, undoSettingsPaths, type SettingsUndo } from "./settings-transaction.js";
 import { instanceTeams } from "./team-membership.js";
 import { classifyInstanceChange } from "./instance-config-impact.js";
 import type { ActiveDecisionRow } from "./daemon.js";
 import { measureSyncWork } from "./sync-work-attribution.js";
 import { hostFacts, hostIds } from "./cli-registry.js";
+import type { InstanceRunner } from "./adapters/types.js";
+type Daemon = InstanceType<typeof import("./daemon.js").Daemon>;
+import { AcpRunner } from "./adapters/acp/acp-runner.js";
+import { AcpAdapter } from "./adapters/acp/acp-adapter.js";
+import { acpProfileFor } from "./adapters/acp/profiles.js";
+import { buildAcpLaunch, acpTraceSink } from "./adapters/acp/launch.js";
+import { adapterOf, requestContextTmuxRunner } from "./adapters/registry.js";
+import { adapterConfigOf, selectAdapter } from "./adapters/select.js";
 import { REMOVED_BACKENDS, isRemovedBackend, removedBackendMessage } from "./backend/removed.js";
-import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync, statSync } from "node:fs";
+import { activeSince, subTopicOf } from "./sub-topic.js";
+
+/** M-4759: a sub-topic's tool_set is its parent's as the start read it; anything else (a named one, a parent changed since)
+ *  creates nothing. */
+export const SUB_TOPIC_TOOL_SET_REFUSAL = "The sub-topic takes its parent's tool_set, and the parent's changed since it was started.";
+import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync, statSync, lstatSync, renameSync, mkdtempSync } from "node:fs";
 import { ensureInstanceDir } from "./private-dir.js";
 import { assertNoSessionOomStop } from "./session-oom-stop.js";
 import { execFileSync } from "node:child_process";
 import { execFile } from "./child-process.js";
 import { join, basename, dirname, resolve, sep as pathSep } from "node:path";
-import { access, unlink } from "node:fs/promises";
+import { access, unlink, rm } from "node:fs/promises";
+import { ownWorkspace, checkWorkspace, WORKSPACE_REFUSAL } from "./sub-topic-workspace.js";
 import { getAgendHome, ensureWorkspaceGit } from "./paths.js";
 import type { InstanceConfig, FleetConfig } from "./types.js";
 import type { TopicDeleteOutcome } from "./instance-topic-delete.js";
@@ -44,20 +60,23 @@ import { thinkingOn } from "./log-service.js";
 import type { TmuxControlClient } from "./tmux-control.js";
 import type { FleetInstructionsParams } from "./instructions.js";
 import type { DeliveryStatus } from "./status-emojis.js";
-import { clearPausedMarker, hasPausedMarker, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
-import { antigravityCapKey, reportProviderRateLimit } from "./usage/provider-alerts.js";
+import { clearPausedMarker, hasPausedMarker, isOpenCodeLimit, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker, type PauseReason, type WakeReason } from "./pause-marker.js";
+import { antigravityCapKey, bindAntigravityLogin, reportProviderRateLimit } from "./usage/provider-alerts.js";
 import { isFleetStartCommandLine } from "./fleet-lock.js";
 import { GENERAL_PAUSE_ERROR, isGeneralInstance, GENERAL_NAME } from "./general-instance.js";
 import { resolveToolSet, toolSetGrantRefusal } from "./tool-permissions.js";
 import { BACKEND_AUTH_CHECKS, checkAuthStatus, LOGIN_FLOWS } from "./login-flows.js";
-import { CHAT_PROFILE_LOGIN_BACKENDS, credentialHomeSpec, credentialProfileLaunch, credentialProfileLoginCommand, instanceCredentialProfile } from "./backend/credential-profile.js";
-import { managedClaudeAuthVerdict } from "./claude-credential-launch.js";
+import { CHAT_PROFILE_LOGIN_BACKENDS, credentialHomeSpec, credentialProfileStoreHome, credentialProfileLaunch, credentialProfileLoginCommand, instanceCredentialProfile } from "./backend/credential-profile.js";
+import { managedClaudeAuthVerdict, claudeSubscriptionSuppressed } from "./claude-credential-launch.js";
+import { currentReading } from "./usage/codex-generation.js";
 import { fetchClaudeUsage, fetchCodexUsage, type ProviderUsage } from "./usage/providers.js";
 import type { CapacityNudgePauseGuard } from "./daemon.js";
 import type { SpawnGate } from "./spawn-gate.js";
 import type { StormWindow } from "./storm-window.js";
 import type { BackendOutageTracker } from "./backend-outage.js";
-import { assertExplicitInstanceRemoval, authorizeExplicitInstanceRemoval, type ExplicitInstanceRemoval } from "./instance-removal.js";
+import { AgentProcessRunningError, assertExplicitInstanceRemoval, assertRemovalGranted, authorizeExplicitInstanceRemoval, RemovalGrantEndedError, UncommittedWorktreeError, WorktreeInUseError, type ExplicitInstanceRemoval } from "./instance-removal.js";
+import { worktreeInUse } from "./worktree-in-use.js";
+import { worktreeChanges } from "./worktree-changes.js";
 import type { DeliveryOutbox } from "./delivery-outbox.js";
 import { WINDOWS_CREATE_REFUSED, isNativePaneInstance, isWindowsInstance } from "./native-instance-registry.js";
 import {
@@ -69,6 +88,39 @@ import {
 } from "./delivery-reconciliation.js";
 
 import { noPlaceMarkers, placeRef } from "./topic-link.js";
+
+/** M-4350: where a worktree waits while it is checked for removal, and its marker: fixed, so startup finds both. */
+export const worktreeAside = (path: string): string => `${path}.agend-removing`;
+export const worktreeAsideMarker = (path: string): string => `${path}.agend-removing.json`;
+/** The pane's process group captured before stop. A surviving or unreadable group blocks removal. */
+export interface AgentProcessGroup { pid: number }
+
+async function processGroupGone(group: AgentProcessGroup, current: () => void): Promise<boolean> {
+  const end = performance.now() + 2_000;
+  for (;;) {
+    current();
+    try { process.kill(-group.pid, 0); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    if (performance.now() >= end) return false;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+interface PreparedWorktreeRemoval {
+  restore(): Promise<void>;
+  finish(): Promise<void>;
+}
+
+/** The reason AgEnD locks a worktree with while it removes it; only a lock with this reason is ever AgEnD's to unlock. */
+const AGEND_WORKTREE_LOCK = "agend-removing";
+/** Unlocks a worktree (git's record: its gitdir) only when the lock is AgEnD's own, never anyone else's. */
+async function unlockOwnWorktree(gitdir: string): Promise<void> {
+  const { readFile, unlink } = await import("node:fs/promises");
+  try { if ((await readFile(join(gitdir, "locked"), "utf8")).trim() === AGEND_WORKTREE_LOCK) await unlink(join(gitdir, "locked")); }
+  catch { /* not locked */ }
+}
+const gitAsync = (args: string[], cwd: string): Promise<unknown> =>
+  new Promise((resolve, reject) => { execFile("git", args, { cwd, timeout: 30_000 }, (err) => err ? reject(err) : resolve(undefined)); });
 
 export { isFleetStartCommandLine } from "./fleet-lock.js";
 
@@ -111,6 +163,7 @@ const BIN_DIRS: Readonly<Record<string, NonNullable<BackendInstallationInfo["bin
   // install.sh: BIN_DIR="${CODEX_INSTALL_DIR:-$HOME/.local/bin}"; codex there is
   // a symlink into ~/.codex/packages/standalone/current/bin (#1092).
   codex: (env, home) => [env.CODEX_INSTALL_DIR, localBin(home)].filter((d): d is string => !!d),
+  opencode2: (_env, home) => [join(home, ".opencode", "agend-v2", "node_modules", ".bin")],
   opencode: (_env, home) => [join(home, ".opencode", "bin")],
   antigravity: (_env, home) => [localBin(home)],
   grok: (env, home) => [env.GROK_BIN_DIR, join(home, ".grok", "bin")].filter((d): d is string => !!d),
@@ -209,10 +262,24 @@ export function getUnsafeInstanceDaemonPidReason(pid: number, dataDir: string): 
  * before the Daemon clones the config). `unknownEnd(ended)`: the start failed and its CLI was not proven gone — the
  * sign-in stays held until `ended()` says so.
  */
-export interface CredentialHold { published(): void; release(): void; current(config: InstanceConfig): boolean; unknownEnd(ended: () => Promise<boolean>): void }
+export interface CredentialHold {
+  reserveProcess?: () => { started(pid: number | null | undefined): void };
+  published(): void;
+  release(): void;
+  current(config: InstanceConfig): boolean;
+  unknownEnd(ended: () => Promise<boolean>): void;
+}
 
 export interface LifecycleContext {
+  resetHubReception?(name: string, config: InstanceConfig): void;
+  commitInstanceRemoval?(name: string, persist: () => void): void;
+  /** M-4539: throws when the removal's commit would refuse (the agent's secret store: writes held, its lock busy).
+   *  Asked before anything is stopped or discarded, so a refusal leaves the agent as it was. */
+  assertInstanceRemovable?(name: string): void;
   assertGeneralBindingStart?(name: string, config: InstanceConfig): void;
+  /** M-5142: a fresh receipt preparation for a kept, never-written message the next CLI sends (FleetManager). */
+  prepareHumanReceiptRedelivery?(name: string, daemon: import("./daemon.js").Daemon,
+    request: { receiptId: string; content: string; meta: Record<string, string> }): string | null;
   /**
    * #3292 (review P1): the credential this start will launch on, held against Keep sign-in alive from before the CLI reads
    * it — waits while a renewal of that same sign-in runs (a Codex refresh token is single-use). `published()` once the
@@ -224,9 +291,13 @@ export interface LifecycleContext {
   reconcileNativePaneBeforeStart?(name: string, daemon: Daemon): Promise<boolean>;
   closeRetainedNativePane?(name: string): Promise<void>;
   nativePanePinnedSession?(name:string):string|null;
+  /** #3731: the sentence that tells a person where to sign `backend` in on this host (the dashboard when it can, else a terminal or /login). */
+  signInHint?(backend: string, label: string): string;
   onNativePaneRecoverySettled?(name:string):void;
   holdNativePaneRecovery?(name:string,error:unknown):boolean;
   setNativePanePaused?(name: string, paused: boolean): void;
+  /** M-5325: a person paused this agent: what it was on before is not something to continue later. */
+  noteStoppedByPerson?(name: string): void;
   invalidateNativeMcp?(name: string): void;
   readonly agentCredentials?: Pick<import("./agent-credentials.js").AgentCredentials, "issue" | "invalidate">;
   readonly fleetConfig: FleetConfig | null;
@@ -279,6 +350,7 @@ export interface LifecycleContext {
   /** Remove instance with full cleanup (scheduler, IPC, routing, config). */
   removeInstance(name: string, authorization: ExplicitInstanceRemoval): Promise<void>;
   touchActivity(name: string): void;
+  lastSubTopicActivity?(name: string): number;
   sendHangNotification(name: string, unchangedForMs?: number): Promise<void>;
   /**
    * Returns whether the notice was dispatched. Production (FleetManager) says
@@ -306,6 +378,8 @@ export interface LifecycleContext {
    */
   /** `profile` (#1699 part 2): the button signs that credential profile in, not the backend's default login. */
   offerBackendLogin?(targetInstance: string, backend: string, profile?: string): Promise<void>;
+  /** Whether the dashboard has a sign-in button for this account now: an older CLI, or one whose version is not known, may have none. */
+  signInFromDashboard?(backend: string, profile: string | null): boolean;
   /**
    * The credential profile an instance's CLI signs in with on `backend` (#1699 follow-up), or null for that backend's
    * default login. Absent: every instance is on the default login (as before profiles).
@@ -320,6 +394,8 @@ export interface LifecycleContext {
   queueKiroIncompatNotice?(name: string, reason: string): void;
   /** True for a dynamic ClassicBot channel instance (not a fleet topic). */
   isClassicInstance?(name: string): boolean;
+  /** M-4417: where notifyInstanceTopic would post for this instance (FleetManager.instanceNoticeRoute). */
+  instanceNoticeRoute?(name: string): "web" | "topic" | "classic" | "fallback" | "none";
   /** All OTHER configured kiro cwd's, fleet + ClassicBot, including stopped
    * instances. Absent means the complete roster cannot be proven (#1624).
    */
@@ -348,15 +424,20 @@ export interface LifecycleContext {
   configureClassicRestriction?(name: string, daemon: Daemon): void;
   /** L supplies C/D while preparing a replacement, before native binding or any startup. */
   configureRequestContextBeforeStart?(name: string, daemon: Daemon, config: InstanceConfig, preparation?: RequestContextStartPreparation): void;
+  classicSubTopicParent?(name: string): InstanceConfig | undefined;
   inheritContactOrigin?(source: string, target: string): void;
   /** Test/integration seam for the non-LLM Codex quota second opinion. */
-  verifyCodexQuota?(): Promise<CodexQuotaVerdict>;
+  verifyCodexQuota?(profile: string | null): Promise<CodexQuotaVerdict>;
   /** Test/integration seam for the non-LLM Claude quota second opinion. */
-  verifyClaudeQuota?(): Promise<ClaudeQuotaVerdict>;
+  verifyClaudeQuota?(profile: string | null): Promise<ClaudeQuotaVerdict>;
   startStatuslineWatcher(name: string): void;
   stopStatuslineWatcher(name: string): void;
   reactMessageStatus(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
   finishDeliveryStatus?(instanceName: string, chatId: string, messageId: string, status: DeliveryStatus, threadId?: string): void;
+  /** #3731: a person's message whose turn an earlier daemon never finished (its reply may be lost): tell them where it was written. */
+  noticeInterruptedTurn?(instanceName: string, message: { chatId: string; messageId: string; threadId?: string; adapterId?: string; ts?: string; startedAt: number }): void;
+  /** A web message that asked to interject went another way (E's; see WebSteerState). */
+  reportSteer?(instanceName: string, messageId: string, steer: "interrupted" | "refused"): void;
   /** #1005: the instance's own status emojis, for the instructions' "avoid these" line. */
   statusEmojiAvoidList?(instanceName: string): string[];
   startPersistedPausedInstance(name: string, transition?: TransitionHandle): Promise<void>;
@@ -404,7 +485,6 @@ export class SupersededStartError extends Error {
  */
 export const PRECLAIM_LEASE_MS = 120_000;
 
-type Daemon = InstanceType<typeof import("./daemon.js").Daemon>;
 
 /**
  * Working directories of the fleet's other instances on `backendName` (#984):
@@ -450,6 +530,11 @@ export interface IncidentEventSource {
 
 /** Arguments accepted by handleCreate — mirrors CreateInstanceArgs in outbound-schemas.ts
  *  plus internal-only fields forwarded by deploy_template (profile-derived). */
+/** M-4349: handleCreate with an exact id answers this when the id is taken. */
+export const EXACT_NAME_TAKEN = "name_taken";
+/** M-4349: handleCreate with an exact id answers this when the door call's authority ended before the config write. */
+export const EXACT_AUTHORITY_ENDED = "authority_ended";
+
 export interface LifecycleCreateArgs {
   runtime?: "wsl" | "windows";
   sandbox?: "read-only" | "workspace-write";
@@ -458,6 +543,8 @@ export interface LifecycleCreateArgs {
   description?: string;
   model?: string;
   backend?: string;
+  /** How the instance runs its CLI (`acp` for grok/antigravity; unset/tmux is the default). */
+  cli_adapter?: "tmux" | "acp";
   /** Backend-specific launch options, e.g. { codex: { provider: "glm" } }. */
   backend_options?: Record<string, Record<string, unknown>>;
   branch?: string;
@@ -472,6 +559,8 @@ export interface LifecycleCreateArgs {
   lightweight?: boolean;
   /** Internal: used by deploy_template when branch is specified to base a new branch off this ref. */
   start_point?: string;
+  /** Display-only parent (#5051): an existing instance, or null/undefined for none. The tool handlers resolve the default. */
+  reports_to?: string | null;
   /** Preserve any other passthrough keys without loss. */
   [key: string]: unknown;
 }
@@ -479,12 +568,16 @@ export interface LifecycleCreateArgs {
 export interface LifecycleDeleteArgs {
   name: string;
   delete_topic?: boolean;
+  /** M-4350: discard the worktree's uncommitted changes (the caller was told about them). */
+  discard_changes?: boolean;
 }
 
 export interface LifecycleReplaceArgs {
   name: string;
   reason?: string;
 }
+
+class ReplacementGrantEndedError extends Error {}
 
 /** Suppress duplicate auth alerts for the same backend within this window. */
 const AUTH_ALERT_COOLDOWN_MS = 5 * 60_000;
@@ -495,6 +588,8 @@ const AUTH_ALERT_COOLDOWN_MS = 5 * 60_000;
  * token-free check answers for all of them.
  */
 const AUTH_VERIFY_CACHE_MS = 60_000;
+/** #5737: a held General's sign-in recheck: one daemon, one hold episode (its `since`). */
+interface GeneralSignInWatch { daemon: unknown; since: number; startedAt: number; checking: boolean; timer: ReturnType<typeof setInterval> }
 
 /**
  * #2872: a one-line notice ("⚠️ Grok weekly limit used up — paused") where it is posted. In the instance's own topic
@@ -532,7 +627,7 @@ type ClaudeUsageResult = Omit<ProviderUsage, "id" | "name">;
  * window prove nothing.
  */
 export function codexQuotaVerdictFromUsage(usage: CodexUsageResult): CodexQuotaVerdict {
-  if (usage.status !== "ok") return "unknown";
+  if (!currentReading(usage) || usage.status !== "ok") return "unknown";
   const windows = usage.metrics.filter(metric =>
     metric.type === "percent"
     && typeof metric.used === "number"
@@ -620,7 +715,7 @@ export const WAKE_UNSUPERVISED_ERROR = "The agent's CLI has stopped and won't re
 
 export class InstanceLifecycle {
   /** Active daemon processes: instanceName → Daemon */
-  readonly daemons = new Map<string, Daemon>();
+  readonly daemons = new Map<string, InstanceRunner>();
   /** M-3302 (#4146): the instances whose last start found their backend's CLI definitely not installed. */
   private readonly missingBinaries = new Map<string, { backend: string; binary: string }>();
   /** M-3302: a start of `name` failed with `err`; when that start had found its binary missing, the failure is that (else null). */
@@ -654,10 +749,10 @@ export class InstanceLifecycle {
    * one in-flight check instead of each spawning their own.
    */
   private authVerifyCache = new Map<string, { at: number; promise: Promise<"valid" | "invalid" | "unknown"> }>();
-  /** Same-tick Codex quota alerts join one live usage probe. */
-  private codexQuotaVerifyInFlight: Promise<CodexQuotaVerdict> | null = null;
-  /** Same-tick Claude quota alerts join one live usage probe. */
-  private claudeQuotaVerifyInFlight: Promise<ClaudeQuotaVerdict> | null = null;
+  /** Only alerts for the same Codex launch account can share a live reading. */
+  private readonly codexQuotaVerifyInFlight = new Map<string | null, Promise<CodexQuotaVerdict>>();
+  /** Only alerts for the same Claude launch account can share a live reading. */
+  private readonly claudeQuotaVerifyInFlight = new Map<string | null, Promise<ClaudeQuotaVerdict>>();
   /**
    * Minimum gap between MCP-revival auto-restarts of one instance. Kept here —
    * not in the daemon — because each restart replaces the daemon object, which
@@ -705,7 +800,7 @@ export class InstanceLifecycle {
   }
 
   /** Seed only the Codex daemon replacing a scheduled capacity retry. */
-  private applyCapacityBackoffBaseline(name: string, backendName: string, daemon: Daemon): void {
+  private applyCapacityBackoffBaseline(name: string, backendName: string, daemon: InstanceRunner): void {
     if (backendName !== "codex") return;
     const baseline = this.capacityBackoffBaselines.get(name);
     if (baseline) daemon.seedErrorPatternOccurrenceCount("model_error", baseline.pattern, baseline.count);
@@ -810,26 +905,32 @@ export class InstanceLifecycle {
     return profile ? `${backend}:${profile}` : backend;
   }
 
-  private verifyCodexQuota(): Promise<CodexQuotaVerdict> {
-    if (this.codexQuotaVerifyInFlight) return this.codexQuotaVerifyInFlight;
-    const verify = this.ctx.verifyCodexQuota ?? (() => verifyCodexQuotaStatus());
-    const promise = verify().catch(() => "unknown" as const);
-    this.codexQuotaVerifyInFlight = promise;
-    void promise.finally(() => {
-      if (this.codexQuotaVerifyInFlight === promise) this.codexQuotaVerifyInFlight = null;
-    });
+  private accountQuota<T extends string>(pending: Map<string | null, Promise<T>>, profile: string | null,
+    probe: () => Promise<T>, fallback: T): Promise<T> {
+    const running = pending.get(profile);
+    if (running) return running;
+    const promise = probe().catch(() => fallback).finally(() => pending.delete(profile));
+    pending.set(profile, promise);
     return promise;
   }
 
-  private verifyClaudeQuota(): Promise<ClaudeQuotaVerdict> {
-    if (this.claudeQuotaVerifyInFlight) return this.claudeQuotaVerifyInFlight;
-    const verify = this.ctx.verifyClaudeQuota ?? (() => verifyClaudeQuotaStatus());
-    const promise = verify().catch(() => "unknown" as const);
-    this.claudeQuotaVerifyInFlight = promise;
-    void promise.finally(() => {
-      if (this.claudeQuotaVerifyInFlight === promise) this.claudeQuotaVerifyInFlight = null;
-    });
-    return promise;
+  private verifyCodexQuota(profile: string | null): Promise<CodexQuotaVerdict> {
+    return this.accountQuota(this.codexQuotaVerifyInFlight, profile, async () => {
+      if (this.ctx.verifyCodexQuota) return this.ctx.verifyCodexQuota(profile);
+      const home = profile === null ? undefined : credentialProfileStoreHome(getAgendHome(), "codex", profile);
+      return verifyCodexQuotaStatus(() => fetchCodexUsage(home));
+    }, "unknown");
+  }
+
+  private verifyClaudeQuota(profile: string | null): Promise<ClaudeQuotaVerdict> {
+    return this.accountQuota(this.claudeQuotaVerifyInFlight, profile, async () => {
+      if (this.ctx.verifyClaudeQuota) return this.ctx.verifyClaudeQuota(profile);
+      // A separate usage-only login cannot disprove a managed credential's CLI alert.
+      const dir = getAgendHome();
+      if (claudeSubscriptionSuppressed(dir, profile)) return "unknown";
+      const home = profile === null ? undefined : credentialProfileStoreHome(dir, "claude-code", profile);
+      return verifyClaudeQuotaStatus(() => fetchClaudeUsage(home, profile === null ? { besideProfiles: true } : { profile }));
+    }, "unknown");
   }
 
   /**
@@ -883,6 +984,95 @@ export class InstanceLifecycle {
    * (re-login once). The per-instance daemon cooldown can't dedupe across
    * instances, so the fleet-level map does it here.
    */
+  /**
+   * #5737: Generals held for an expired sign-in (they cannot pause), each with its token-free recheck. A watch belongs to
+   * one daemon and one hold episode (the hold's `since`): a replaced daemon, or a hold that ended and began again, is a
+   * new episode with a watch of its own.
+   */
+  private generalSignInWatch = new Map<string, GeneralSignInWatch>();
+  /** How often a held General's sign-in is checked (token-free: the CLI's own status, no model call). */
+  private static get GENERAL_SIGNIN_RECHECK_MS(): number { return 60_000; }
+
+  /** The episode `daemon` holds now, or null when it holds none. */
+  private static signInHoldSince(daemon: unknown): number | null {
+    return (daemon as { claudeSignInLostIssue?(): { since: number } | null }).claudeSignInLostIssue?.()?.since ?? null;
+  }
+
+  /** Whether `watch` is still this General's: the same daemon, still live, still in the same hold episode. */
+  private generalWatchCurrent(name: string, watch: GeneralSignInWatch | undefined): watch is GeneralSignInWatch {
+    return !!watch && this.daemons.get(name) === watch.daemon && InstanceLifecycle.signInHoldSince(watch.daemon) === watch.since;
+  }
+
+  /** Retire `name`'s watch when it is no longer current (or `watch` exactly, when given). */
+  private retireGeneralWatch(name: string, watch?: GeneralSignInWatch): void {
+    const current = this.generalSignInWatch.get(name);
+    if (!current || (watch && current !== watch)) return;
+    clearInterval(current.timer);
+    this.generalSignInWatch.delete(name);
+  }
+
+  /** #5737: whether `daemon` (General) already holds for its sign-in under a current watch: it was told once this episode. */
+  private generalHeldNow(name: string, daemon: unknown): boolean {
+    const watch = this.generalSignInWatch.get(name);
+    if (watch && !this.generalWatchCurrent(name, watch)) this.retireGeneralWatch(name, watch);
+    const live = this.generalSignInWatch.get(name);
+    return !!live && live.daemon === daemon;
+  }
+
+  /**
+   * #5737: hold General (`daemon`) for its sign-in and recheck it until a token-free check passes, then restart it (its
+   * CLI holds the old login in memory) and say so once. False when it cannot hold (not a local Claude Code pane, or no
+   * longer this name's daemon): the caller keeps its old path.
+   */
+  private holdGeneralForSignIn(name: string, daemon: unknown): boolean {
+    if (this.daemons.get(name) !== daemon) return false;
+    if (this.generalHeldNow(name, daemon)) return true;
+    if (InstanceLifecycle.signInHoldSince(daemon) === null && !(daemon as { holdForEndedSignIn?(): boolean }).holdForEndedSignIn?.()) return false;
+    const since = InstanceLifecycle.signInHoldSince(daemon);
+    if (since === null) return false;
+    this.retireGeneralWatch(name);
+    this.ctx.logger.warn({ name }, "General's sign-in expired and General cannot pause: its deliveries wait until it signs in again");
+    const watch: GeneralSignInWatch = { daemon, since, startedAt: Date.now(), checking: false, timer: setInterval(() => this.recheckGeneralSignIn(name, watch), InstanceLifecycle.GENERAL_SIGNIN_RECHECK_MS) };
+    watch.timer.unref?.();
+    this.generalSignInWatch.set(name, watch);
+    return true;
+  }
+
+  /**
+   * One recheck, single-flight per watch. Each step re-proves the watch is current (same daemon, same hold episode), so
+   * a hold that ended meanwhile (an answer from the model, a new CLI) is never restarted or announced. The watch stays
+   * through the restart; a restart that fails leaves it to retry on the next tick while the same hold is current.
+   */
+  private recheckGeneralSignIn(name: string, watch: GeneralSignInWatch): void {
+    if (watch.checking) return;
+    if (!this.generalWatchCurrent(name, watch)) { this.retireGeneralWatch(name, watch); return; }
+    watch.checking = true;
+    // A fresh answer each time: the cached "invalid" from the error itself would otherwise outlive the sign-in.
+    const backend = this.backendOf(name);
+    this.authVerifyCache.delete(InstanceLifecycle.loginKey(backend, this.profileOf(name, backend)));
+    void this.verifyAuthError(name).then(async verdict => {
+      if (verdict !== "valid") return;
+      if (!this.generalWatchCurrent(name, watch)) { this.retireGeneralWatch(name, watch); return; }
+      const secs = Math.round((Date.now() - watch.startedAt) / 1000), mins = Math.floor(secs / 60);
+      this.ctx.logger.info({ name, downtime_s: secs }, "General's sign-in works again — restarting it to pick the sign-in up");
+      try { await this.ctx.restartSingleInstance(name); }
+      catch (err) { this.ctx.logger.warn({ err, name }, "General's restart after its sign-in failed; retrying on the next check"); return; }
+      // Prism r2: announce only while this is still the watch on record and the agent that now runs is not held again
+      // (a newer hold took over during the restart: its own watch says when that one ends).
+      const owned = this.generalSignInWatch.get(name) === watch;
+      this.retireGeneralWatch(name, watch);
+      const successor = this.daemons.get(name);
+      const successorHold = successor ? InstanceLifecycle.signInHoldSince(successor) : null;
+      const newerHold = successorHold !== null && !(successor === watch.daemon && successorHold === watch.since);
+      if (!owned || newerHold) {
+        this.ctx.logger.info({ name }, "General restarted after its sign-in, but a newer hold took over — no recovery announced");
+        return;
+      }
+      this.ctx.notifyInstanceTopic(name, t("inst.recovered", name, mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`));
+    }).catch(err => this.ctx.logger.warn({ err, name }, "General sign-in recheck failed"))
+      .finally(() => { watch.checking = false; });
+  }
+
   private notifyAuthErrorOnce(name: string, message: string, notificationTarget = name): void {
     const backend = this.backendOf(name);
     // #1699 follow-up: a credential profile is a login of its own — its own alert, its own instances, its own fix.
@@ -915,13 +1105,28 @@ export class InstanceLifecycle {
       this.notifyIncident(notificationTarget, "auth_error", `🔑 ${t("inst.auth_saved_credential_refused")}\n\nAffects ${scope}. ${t("inst.auth_saved_credential_replace")}`);
       return;
     }
-    const remedy = chatLogin
+    // M-5230: name only a sign-in that works. Chat's /login declines Antigravity (its account is connected on the dashboard,
+    // which wakes its agents) and has no flow for Muse or OpenCode.
+    const flow = LOGIN_FLOWS[backend];
+    const chatSignsIn = !!flow && flow.remoteLogin !== "unsupported";
+    const structured = chatSignsIn ? null : hostFacts(backend, "structuredSignIn");
+    let hasButton = false;
+    if (structured) try { hasButton = this.ctx.signInFromDashboard?.(backend, profile ?? null) === true; } catch { /* not known: say what to do without the button too */ }
+    const remedy = structured && hasButton
+      ? `Press Connect or Reconnect on its account in Settings → AI accounts & keys on the dashboard; \`/login\` does not work for ${backend}.`
+      : structured
+      ? `If its account in Settings → AI accounts & keys on the dashboard has a Connect or Reconnect button, press it. If not, update ${hostFacts(backend, "install")?.binary ?? backend}${structured.minVersion ? ` to ${structured.minVersion} or newer` : ""}, or sign in on the host with \`${profileLogin ?? flow?.command ?? backend}\` and wake the affected instance(s). \`/login\` does not work for ${backend}.`
+      : chatLogin
       // 721ca0c3: never guide a person to type a host command — the chat sign-in is the way.
       ? `Use \`/login ${backend} ${profile}\` to sign that profile in remotely.`
       : profileLogin
       ? `Run \`${profileLogin}\` on the host, then wake the affected instance(s).`
       : backend === "opencode"
         ? "Run `opencode auth login` in a terminal, then wake the affected instance(s)."
+      : backend === "muse"
+        ? "AgEnD has no sign-in for Muse: run `muse login` on the host, then wake the affected instance(s)."
+      : !chatSignsIn
+        ? `AgEnD has no sign-in for ${backend}: sign in to it on the host, then wake the affected instance(s).`
         : `Use \`/login ${backend}\` to re-login remotely.`;
     const shared = profile
       ? "Credentials are shared per profile — one sign-in restores all of them; affected instances pause until then."
@@ -931,7 +1136,7 @@ export class InstanceLifecycle {
     // Only alongside an alert somebody actually saw: a button on its own, or one
     // trailing a suppressed alert, is a control with no explanation next to it. For a profile only where its login
     // runs from chat, and then the button carries the profile — the plain button signs the default login in.
-    if (dispatched && (!profileLogin || chatLogin)) {
+    if (dispatched && chatSignsIn && (!profileLogin || chatLogin)) {
       void (profile ? this.ctx.offerBackendLogin?.(notificationTarget, backend, profile) : this.ctx.offerBackendLogin?.(notificationTarget, backend))
         ?.catch(err => this.ctx.logger.warn({ err, backend, profile }, "Could not offer the re-login button"));
     }
@@ -1015,6 +1220,17 @@ export class InstanceLifecycle {
    * Daemon delivery events → the status reaction on the inbound message. The
    * emoji for each status comes from config (#1005); this only names it.
    */
+  /**
+   * M-5142: a person's message a stop kept before it was written gets a fresh receipt preparation when the next CLI
+   * sends it, so that write settles the person's receipt. No preparation: sent as before, its receipt left as it was.
+   */
+  attachHumanReceiptRedelivery(name: string, daemon: Pick<import("./daemon.js").Daemon, "humanReceiptRedelivery">): void {
+    daemon.humanReceiptRedelivery = (request) => {
+      try { return this.ctx.prepareHumanReceiptRedelivery?.(name, daemon as import("./daemon.js").Daemon, request) ?? null; }
+      catch (err) { this.ctx.logger.warn({ err, name }, "Could not prepare a kept message's receipt for the next CLI"); return null; }
+    };
+  }
+
   attachDeliveryStatusHandlers(name: string, daemon: IncidentEventSource): void {
     daemon.on("message_queued", (data: { chatId: string; messageId: string; threadId?: string }) => {
       this.ctx.reactMessageStatus(name, data.chatId, data.messageId, "queued", data.threadId);
@@ -1024,6 +1240,10 @@ export class InstanceLifecycle {
     daemon.on("message_delivered", (data: { chatId: string; messageId: string; threadId?: string }) => {
       this.ctx.reactMessageStatus(name, data.chatId, data.messageId, "processing", data.threadId);
     });
+    // AGEND-279: a message that asked to interject went another way than first said (the turn was cut short for it; the CLI refused it).
+    daemon.on("message_steered", safeHandler((data: { messageId: string; steer: string }) => {
+      if (data && (data.steer === "interrupted" || data.steer === "refused")) this.ctx.reportSteer?.(name, data.messageId, data.steer);
+    }, this.ctx.logger, `daemon.message_steered[${name}]`));
     daemon.on("message_confirmed", (data: { chatId: string; messageId: string; threadId?: string }) => {
       if (this.ctx.finishDeliveryStatus) this.ctx.finishDeliveryStatus(name, data.chatId, data.messageId, "delivered", data.threadId);
       else this.ctx.reactMessageStatus(name, data.chatId, data.messageId, "delivered", data.threadId);
@@ -1047,6 +1267,27 @@ export class InstanceLifecycle {
       }
       this.ctx.notifyInstanceTopic(name, t("delivery.cancelled_unsent", messages.length, name));
     }, this.ctx.logger, `daemon.human_messages_cancelled[${name}]`));
+    // #3731: an ACP turn an earlier daemon began and never finished (kill -9, OOM, a reboot): its reply may be lost. The person is told once,
+    // where the message was written; the runner removed the record first, so a second start says nothing.
+    daemon.on("human_turn_interrupted", safeHandler((data: { chatId: string; messageId: string; threadId?: string; adapterId?: string; ts?: string; startedAt: number }) => {
+      if (!data || typeof data.messageId !== "string") return;
+      this.ctx.eventLog?.insert(name, "turn_interrupted", { messageId: data.messageId });
+      this.ctx.logger.warn({ name, messageId: data.messageId }, "A message's turn was cut short by a daemon restart — telling the person");
+      this.ctx.noticeInterruptedTurn?.(name, data);
+    }, this.ctx.logger, `daemon.human_turn_interrupted[${name}]`));
+    // M-4446: messages still waiting for the CLI when it stopped, that could not be carried to the next one. Each is
+    // marked ❌ and the person is told once (a web-only fleet: a Notice in the web chat).
+    daemon.on("human_messages_unsent", safeHandler((data: { messages: Array<{ chatId: string; messageId: string; threadId?: string }> }) => {
+      const messages = Array.isArray(data?.messages) ? data.messages : [];
+      if (!messages.length) return;
+      this.ctx.eventLog?.insert(name, "messages_cancelled", { count: messages.length, reason: "stopped" });
+      this.ctx.logger.warn({ name, count: messages.length }, "Messages waiting for the CLI were not carried across its stop — telling the person");
+      for (const m of messages) {
+        if (this.ctx.finishDeliveryStatus) this.ctx.finishDeliveryStatus(name, m.chatId, m.messageId, "failed", m.threadId);
+        else this.ctx.reactMessageStatus(name, m.chatId, m.messageId, "failed", m.threadId);
+      }
+      this.ctx.notifyInstanceTopic(name, t("delivery.unsent_after_stop", messages.length, name));
+    }, this.ctx.logger, `daemon.human_messages_unsent[${name}]`));
     // #3030: messages handed to the busy CLI's own queue that it never took (it went idle without them), or that a
     // restart left unverifiable (its transcript could not be read, so they were not sent again). Each is marked ❌ and
     // the person is told once — never a silent ✅.
@@ -1137,10 +1378,21 @@ export class InstanceLifecycle {
    * `launch` is what the start captured before its first await; without it (a caller that attaches at creation) the live configuration is read now, which is the same moment.
    */
   attachIncidentHandlers(name: string, daemon: IncidentEventSource, launch?: { backend: string; profile: string | null }): void {
+    // #5737 (Prism r1): a deferred auth pause the pane reconfirmed (the token-free check had timed out) cannot land on
+    // General either: it holds for its sign-in instead. The start path's auto-pause handler leaves exactly this case here.
+    daemon.on("auto_pause_requested", safeHandler((data?: { reason?: PauseReason }) => {
+      if (data?.reason !== "auth" || !isGeneralInstance(this.ctx.fleetConfig, name)) return;
+      if (!this.holdGeneralForSignIn(name, daemon)) this.ctx.logger.warn({ name }, "General's reconfirmed auth failure could not be held (not a local Claude Code pane)");
+    }, this.ctx.logger, `autoPauseAuthGeneral[${name}]`));
     // AGEND-250 (#3771 review P2-6): the credential this daemon was LAUNCHED with, fixed at launch. An agent that keeps running after its account was changed in the configuration still runs as,
     // and hits the quota of, the account it started with. AGEND-251: and a change saved while the START was still awaiting is "after the launch" too, backend included.
+    // A missing binding or a Windows runtime is not evidence of a shared host login.
+    const instance = this.ctx.fleetConfig?.instances?.[name];
+    const hostBound = instance ? instance.runtime !== "linux" && !isWindowsInstance(instance) : launch !== undefined;
     const launchedBackend = launch?.backend ?? this.backendOf(name);
     const launchedProfile = launch ? launch.profile : this.profileOf(name, launchedBackend);
+    const agySlot = launchedBackend === "antigravity" ? antigravityCapKey(launchedProfile) : null;
+    const sameAgyLogin = agySlot ? bindAntigravityLogin(agySlot) : undefined;
     if(daemon.usesNativePane?.())daemon.on("native_pane_exited",safeHandler((data:{name:string;snapshot:RuntimePaneSnapshot;owner:InteractionOwner})=>this.nativePaneExited(name,daemon as Daemon,data),this.ctx.logger,`daemon.native_pane_exited[${name}]`));
     daemon.on("capacity_nudge_cancelled", safeHandler((data: { reason: string; target: string }) => {
       const reason = data.reason === "the user cancelled" ? t("inst.codex_retry_cancel_reason_user")
@@ -1292,7 +1544,7 @@ export class InstanceLifecycle {
       this.notifyIncident(name, "muse_relay_exhausted", t("inst.muse_relay_exhausted", name));
     }, this.ctx.logger, `daemon.muse_relay_exhausted[${name}]`));
 
-    daemon.on("mcp_died", safeHandler(async (data: { name: string; pid: number; autoRestart?: boolean; authSuspected?: boolean; neverConnected?: boolean }) => {
+    daemon.on("mcp_died", safeHandler(async (data: { name: string; pid: number; autoRestart?: boolean; authSuspected?: boolean; neverConnected?: boolean; acp?: boolean }) => {
       if (daemon.staleAuthIssue?.()) return; // The instance-specific restart notice already covers this symptom.
       const stormAtDetection = this.ctx.stormWindow?.isActive() === true;
       const incident = this.mcpIncident(name);
@@ -1332,7 +1584,7 @@ export class InstanceLifecycle {
       // agent is doing. With it off, tell the operator what to run, as before.
       if (data.neverConnected) {
         incident.deathNoticeSent = this.notifyIncident(name, "mcp_died",
-          t(data.autoRestart ? "inst.mcp_never_connected_auto" : "inst.mcp_never_connected_manual", name));
+          t(data.acp ? "inst.mcp_never_connected_acp" : data.autoRestart ? "inst.mcp_never_connected_auto" : "inst.mcp_never_connected_manual", name));
         return;
       }
       incident.deathNoticeSent = this.notifyIncident(name, "mcp_died",
@@ -1469,7 +1721,7 @@ export class InstanceLifecycle {
         this.ctx.logger.error({ err, name }, "MCP auto-restart failed"));
     }, this.ctx.logger, `daemon.mcp_restart_requested[${name}]`));
 
-    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-repo-trust" | "claude-account-owner" | "codex-hooks-review"; screen?: string }) => {
+    daemon.on("dialog_parked", safeHandler((data: { name: string; description: string; holdOnly: boolean; kind?: InteractionKind; episode?: number; backend?: string; unrecognised?: boolean; question?: string | null; advice?: "claude-resume" | "claude-account-owner" | "codex-hooks-review" | "claude-mcp-signin"; screen?: string }) => {
       // A CLI dialog the daemon will NOT answer on its own. No assist buttons
       // here on purpose: the General "Confirm" assist sends Enter, and Enter is
       // exactly the destructive default for Claude's resume prompt. The text
@@ -1501,12 +1753,13 @@ export class InstanceLifecycle {
         return;
       }
       const category = data.kind && data.kind !== "dialog" ? interactionCategory(data.kind, data.backend) : null;
-      // #4735: Claude's trust dialog for a whole repository is recognised and held on purpose — its own notice, not "not recognised".
-      const text = category ? t("inst.interaction_parked", label, category) : data.advice === "claude-repo-trust" ? t("inst.dialog_parked_claude_repo_trust", label)
+      const text = category ? t("inst.interaction_parked", label, category) :
         // M-4238: Claude's account dialog — what its choices mean, chosen in the pane.
-        : data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
+        data.advice === "claude-account-owner" ? t("inst.dialog_parked_claude_account", label)
         // M-4272: Codex's hooks review — what to do, in the person's own Codex.
-        : data.advice === "codex-hooks-review" ? t("inst.dialog_parked_codex_hooks_review", label) : data.holdOnly
+        : data.advice === "codex-hooks-review" ? t("inst.dialog_parked_codex_hooks_review", label)
+        // M-4720: an MCP server's sign-in modal — what each choice does, answered in the pane (AgEnD never answers it).
+        : data.advice === "claude-mcp-signin" ? t("inst.dialog_parked_claude_mcp_signin", label) : data.holdOnly
         // #2872: the Claude session-resume advice only for that prompt (it read as nonsense under a grok or kiro dialog).
         ? t("inst.dialog_parked_hold", label, data.description) + (data.advice === "claude-resume" ? " " + t("inst.dialog_parked_hold_claude_resume") : "")
         : t("inst.dialog_parked_stuck", label, data.description) + (data.advice === "claude-resume" ? " " + t("inst.dialog_parked_stuck_claude_resume") : "");
@@ -1514,11 +1767,19 @@ export class InstanceLifecycle {
       this.notifyParked(name, "dialog_parked", text, category ? t("fleet.interaction_parked", place, category) : t("fleet.dialog_parked", place, data.description));
     }, this.ctx.logger, `daemon.dialog_parked[${name}]`));
 
-    // M-4238: an answer AgEnD made that a person would want to see (Claude's account question after AgEnD's own profile
-    // switch): a line on the agent's Log tab, nothing in the channel.
+    // M-4238: an answer AgEnD made that a person would want to see: a line on the agent's Log tab.
     daemon.on("dialog_answer_logged", safeHandler((data: { name: string; event: string; detail: Record<string, unknown> }) => {
       this.ctx.eventLog?.insert(name, data.event, data.detail);
     }, this.ctx.logger, `daemon.dialog_answer_logged[${name}]`));
+    // M-4505: keep confirmed copies in the Log tab without posting to each agent's chat.
+    daemon.on("dialog_answer_confirmed", safeHandler((data: { name: string; event: string; detail: Record<string, unknown> }) => {
+      if (data.event !== "claude_account_copied") return;
+      this.ctx.eventLog?.insert(name, data.event, data.detail);
+    }, this.ctx.logger, `daemon.dialog_answer_confirmed[${name}]`));
+    // M-4417 (Prism #5144): answered, but no fresh proof of the copy: the Log tab says so; nothing in the chat.
+    daemon.on("dialog_answer_unconfirmed", safeHandler((data: { name: string; event: string; detail?: Record<string, unknown> }) => {
+      if (data.event === "claude_account_copied") this.ctx.eventLog?.insert(name, "claude_account_copy_unconfirmed", data.detail ?? {});
+    }, this.ctx.logger, `daemon.dialog_answer_unconfirmed[${name}]`));
 
     // #2897: the held dialog is gone (closed, answered, auto-answered) — its notices go with it.
     daemon.on("dialog_unparked", safeHandler(() => this.ctx.resolveParkedNotice?.(name), this.ctx.logger, `daemon.dialog_unparked[${name}]`));
@@ -1538,6 +1799,10 @@ export class InstanceLifecycle {
     // #2822: a usage-limit hold began or ended — Needs you lists it while it lasts.
     daemon.on("model_observation", () => this.ctx.onAttentionChanged?.(name));
     daemon.on("usage_hold", () => this.ctx.onAttentionChanged?.(name));
+    // M-4600 (#5372): a claude.ai connector sign-in held for the person began or ended — Needs you lists it while it lasts.
+    daemon.on("connector_signin", () => this.ctx.onAttentionChanged?.(name));
+    // M-5386: an idle agent's messages began to be held (or go through again) — Needs you lists it while it lasts.
+    daemon.on("deliveries_held", () => this.ctx.onAttentionChanged?.(name));
     // M-4293: Claude's sign-in ended (or works again) — Needs you offers Connect account while it holds.
     daemon.on("signin_lost", () => this.ctx.onAttentionChanged?.(name));
     daemon.on("signin_held", safeHandler((data: { first: boolean; swallowed: boolean; fromInstance?: string; deliveryId?: string; status?: { chatId: string; messageId: string; threadId?: string } }) => {
@@ -1573,14 +1838,16 @@ export class InstanceLifecycle {
       message: string;
       fleetWide?: boolean;
       verifyQuota?: boolean;
+      accountCap?: boolean;
       quotaAdvisory?: true;
+      openCodeLimit?: import("./opencode2-quota.js").OpenCodeLimit;
       skipUsageVerify?: boolean;
       /** #2872: the person's whole one-line notice, localised (posted instead of inst.notification); `message` stays for logs and webhooks. */
       notice?: string;
       inProgress?: boolean;
       pattern?: RegExp;
     }) => {
-      if (data.type === "stale_auth" && this.daemons.get(name) !== daemon) return;
+      if ((data.type === "stale_auth" || data.openCodeLimit) && this.daemons.get(name) !== daemon) return;
       this.ctx.eventLog?.insert(name, "pty_error", { type: data.type, action: data.action });
       this.ctx.logger.warn({ name, errorType: data.type, action: data.action }, `PTY error: ${data.message}`);
 
@@ -1604,8 +1871,11 @@ export class InstanceLifecycle {
       // API keeps reporting its buckets as barely used while the CLI is blocked
       // (verified live — 0% used and "Individual quota reached" in the same
       // minute). Remember it so /usage can overlay the truth on that row.
-      if (data.type === "quota" && launchedBackend === "antigravity") {
-        reportProviderRateLimit(antigravityCapKey(launchedProfile), data.message);
+      // M-4946: per-pool/plan limits (accountCap === false, e.g. Claude & others
+      // on Google AI Ultra while Gemini is still usable) already show 100% in
+      // their own bucket and must not overwrite the whole account's Usage row.
+      if (data.type === "quota" && data.accountCap !== false && agySlot && sameAgyLogin?.()) {
+        reportProviderRateLimit(agySlot, data.message);
       }
 
       // Codex keeps old errors in pane scrollback. After a restart, the new
@@ -1623,8 +1893,8 @@ export class InstanceLifecycle {
       // ChatGPT-plan feature, so an account that cannot be asked is almost
       // always a plain one, and a wrongly paused reserve wakes with /wake while
       // a missed pause fails silently forever.
-      if (data.type === "quota" && data.action === "pause" && !data.skipUsageVerify && this.backendOf(name) === "codex") {
-        const verdict = await this.verifyCodexQuota();
+      if (data.type === "quota" && data.action === "pause" && !data.skipUsageVerify && launchedBackend === "codex") {
+        const verdict = hostBound ? await this.verifyCodexQuota(launchedProfile) : "unknown";
         this.ctx.logger.info({ name, backend: "codex", decision: verdict === "available" || verdict === "reserve" ? "ignore" : "pause", evidence: `usage-${verdict}` },
           `codex usage-limit decision: decision=${verdict === "available" || verdict === "reserve" ? "ignore" : "pause"} evidence=usage-${verdict}`);
         if (verdict === "available") {
@@ -1648,9 +1918,9 @@ export class InstanceLifecycle {
       // fallback to a local statusline, timeout, or missing credentials remains
       // fail-closed. `verifyQuota` lets a notify-only pattern request the same
       // second opinion without entering the destructive pause action below.
-      if (data.type === "quota" && this.backendOf(name) === "claude-code"
+      if (data.type === "quota" && launchedBackend === "claude-code"
         && (data.action === "pause" || data.verifyQuota)) {
-        const verdict = await this.verifyClaudeQuota();
+        const verdict = hostBound ? await this.verifyClaudeQuota(launchedProfile) : "unknown";
         if (verdict === "available") {
           this.ctx.logger.debug({ name, backend: "claude-code" },
             "quota pattern ignored — live usage has capacity (stale pane history)");
@@ -1671,6 +1941,12 @@ export class InstanceLifecycle {
       let authVerdict: "valid" | "invalid" | "unknown" | undefined;
       if (data.type === "auth_error") {
         const verdict = authVerdict = await this.verifyAuthError(name);
+        // #5737 (Prism r2): General's answer belongs to the daemon that raised the error. Fenced before anything acts on it:
+        // a late "valid" for a replaced daemon must not clear its successor's pending match or login state.
+        if (isGeneralInstance(this.ctx.fleetConfig, name) && this.daemons.get(name) !== daemon) {
+          this.ctx.logger.info({ name }, "auth check answered for a General daemon that has since been replaced — dropped");
+          return;
+        }
         if (verdict === "valid") {
           this.ctx.logger.debug({ name, backend: this.backendOf(name) },
             "auth-error pattern ignored — token-free auth check passed (likely conversation text)");
@@ -1716,7 +1992,9 @@ export class InstanceLifecycle {
       if (data.type === "network" && data.fleetWide) {
         this.noteBackendOutage(name, data.message, notificationTarget);
       } else if (data.type === "auth_error") {
-        if (notificationTarget) this.notifyAuthErrorOnce(name, data.message, notificationTarget);
+        // #5737: a held General was told once for this episode; the hold, not a new 🔑, covers what follows.
+        if (this.generalHeldNow(name, daemon)) this.ctx.logger.info({ name }, "auth error on a General that already waits for its sign-in");
+        else if (notificationTarget) this.notifyAuthErrorOnce(name, data.message, notificationTarget);
       } else if (notificationTarget && !data.quotaAdvisory && data.action !== "backoff_restart" && data.action !== "nudge_continue") {
         // backoff_restart / nudge_continue notifications are handled in the action branch below
         // with per-attempt context (attempt N/max, delay).
@@ -1842,10 +2120,15 @@ export class InstanceLifecycle {
           // /quit before anything looked, and the check would never run. The
           // daemon evaluates at once, so an idle pane is decided now.
           daemon.requestPauseWhenIdle({ reconfirmAuth: true });
+        } else if (data.type === "auth_error" && isGeneralInstance(this.ctx.fleetConfig, name) && this.holdGeneralForSignIn(name, daemon)) {
+          // #5737: pause() refuses General, so the auth pause never landed and a ready prompt "recovered" it on every
+          // message. It holds instead (M-4293): deliveries wait, their senders are told once, and a token-free check
+          // that passes ends it with a restart (the CLI keeps the old login in memory).
         } else {
           // The marker must say auth (2b never auto-wakes a login failure); any
           // other pause-action error is an error pause, not an operator one.
-          const reason: PauseReason = data.type === "stale_auth" ? "stale_auth" : data.type === "auth_error" ? "auth" : data.type === "quota" ? "quota" : "error";
+          const reason: PauseReason = launchedBackend === "opencode2" && isOpenCodeLimit(data.openCodeLimit) ? data.openCodeLimit
+            : data.type === "stale_auth" ? "stale_auth" : data.type === "auth_error" ? "auth" : data.type === "quota" ? "quota" : "error";
           void this.pause(name, reason)
             .catch(err => this.ctx.logger.warn({ err, name }, "auth-error pause failed"))
             .finally(() => { if (!this.isPaused(name)) daemon.requestPauseWhenIdle({ reason }); });
@@ -2014,10 +2297,63 @@ export class InstanceLifecycle {
     runtimeIdentity?: FleetInstructionsParams["runtimeIdentity"],
     transition?: TransitionHandle,
     execution?: SettingsExecution,
-    published?: (daemon: Daemon) => void,
+    published?: (daemon: InstanceRunner) => void,
     requestContextStart?: RequestContextStartPreparation,
   ): Promise<void> {
     return this.runTransition(name, () => this.startInTransition(name, config, topicMode, runtimeIdentity, execution, published, requestContextStart), transition);
+  }
+
+  /**
+   * An `acp` instance's adapter: the CLI's ACP profile, this instance's own MCP server and instructions (read at each
+   * start, so a respawn sees the current decisions), and the runner that hosts it. No backend binary, no tmux.
+   */
+  private buildAcpAdapter(p: {
+    name: string; config: InstanceConfig; instanceDir: string; topicMode: boolean; backendName: string;
+    runtimeIdentity?: FleetInstructionsParams["runtimeIdentity"]; resolvedBinary: string | null;
+    capActiveDecisions: <T extends { scope?: string }>(rows: readonly T[]) => T[];
+    selectRelevantDecisions: <T extends { scope?: string; project_root?: string; team?: string | null; title: string }>(rows: T[], workDir: string, general: boolean, teams: string[]) => T[];
+  }): AcpAdapter {
+    const profile = acpProfileFor(p.backendName);
+    if (!profile) throw new Error(`cli_adapter acp has no profile for backend "${p.backendName}"`);
+    if (!p.resolvedBinary) {
+      throw new Error(`cli_adapter: acp needs the ${profile.binary} binary, and it was not found in PATH. Install ${profile.label}, or set cli_adapter to tmux for this instance.`);
+    }
+    // Only the CLI's own sign-in runs over ACP in this release: a named account (`backend_options.<cli>.credential_profile`) is refused, never run
+    // under the default sign-in instead (config validation refuses it first; this is the backstop).
+    if (p.config.backend_options?.[p.backendName]?.credential_profile !== undefined) {
+      throw new Error(`cli_adapter: acp runs ${profile.label} on its own sign-in only; backend_options.${p.backendName}.credential_profile is not supported over ACP yet. Remove it, or set cli_adapter to tmux for this instance.`);
+    }
+    const identity = p.runtimeIdentity ?? { kind: "fleet-topic" as const, backend: p.backendName, model: p.config.model ?? "default" };
+    let runner!: AcpRunner;
+    return new AcpAdapter({
+      profile,
+      command: p.resolvedBinary,
+      cwd: p.config.working_directory,
+      instanceDir: p.instanceDir,
+      model: p.config.model,
+      effort: (p.config as InstanceConfig & { effort?: string }).effort,
+      skipPermissions: p.config.skipPermissions !== false,
+      ...(this.ctx.signInHint ? { signInHint: (label: string) => this.ctx.signInHint!(p.backendName, label) } : {}),
+      mcpServers: [],
+      logger: this.ctx.logger,
+      // AGEND_ACP_TRACE=1 writes every frame to acp-trace.jsonl in the instance directory (owner-only). A debugging aid.
+      ...(process.env.AGEND_ACP_TRACE === "1" ? { trace: acpTraceSink(p.instanceDir) } : {}),
+      resolveLaunch: () => {
+        const inputs = runner.launchInputs();
+        const decisions = inputs.decisions
+          ? p.capActiveDecisions(p.selectRelevantDecisions([...inputs.decisions] as { title: string; content: string; scope?: string }[], p.config.working_directory, p.config.general_topic === true, inputs.teams))
+          : undefined;
+        decisions?.sort((a, b) => a.title.localeCompare(b.title));
+        return buildAcpLaunch({
+          name: p.name, config: inputs.config, instanceDir: p.instanceDir, runtimeIdentity: identity,
+          decisions: decisions?.map(d => ({ title: d.title, content: d.content })), statusEmojis: inputs.statusEmojis,
+        });
+      },
+      makeRunner: adapter => {
+        runner = new AcpRunner(adapter, { name: p.name, config: p.config, instanceDir: p.instanceDir, topicMode: p.topicMode, backend: p.backendName, logger: this.ctx.logger });
+        return runner;
+      },
+    });
   }
 
   private async startInTransition(
@@ -2026,9 +2362,10 @@ export class InstanceLifecycle {
     topicMode: boolean,
     runtimeIdentity?: FleetInstructionsParams["runtimeIdentity"],
     execution?: SettingsExecution,
-    published?: (daemon: Daemon) => void,
+    published?: (daemon: InstanceRunner) => void,
     requestContextStart?: RequestContextStartPreparation,
   ): Promise<void> {
+    if (config.runtime === "linux" || this.ctx.fleetConfig?.instances[name]?.runtime === "linux") throw Error("Invalid paired Linux assignment");
     const epoch = this.epochOf(name);
     // M-3302 (Fable F1 on #4149): only THIS start's own binary check is evidence. An earlier start's record must never turn a
     // failure before this start's check (General binding, mkdir, instance dir, imports) into "binary missing".
@@ -2066,7 +2403,7 @@ export class InstanceLifecycle {
     // Daemon.start consumes the recovery marker after reading it. A start
     // that fails before reaching the daemon must leave that intent intact.
 
-    const { Daemon } = await import("./daemon.js");
+    const { Daemon, capActiveDecisions, selectRelevantDecisions } = await import("./daemon.js");
     const { createBackend } = await import("./backend/factory.js");
     check();
 
@@ -2087,10 +2424,12 @@ export class InstanceLifecycle {
     // (#1490 row 67). Missing still only logs; start continues. M-3302 (#4146): a definite "not installed" (null) is also
     // remembered for this instance, so a start that then fails is told apart as BackendBinaryMissingError (missingBinaryAt).
     const installation = BACKEND_INSTALLATION_INFO[backendName];
+    let resolvedBinary: string | null = null;
     // alpha: a native Windows pane's CLI is on that PC — nothing to look for on this one.
     if (!native && installation) {
       const { resolveBackendBinary } = await import("./backend-availability.js");
       const path = await resolveBackendBinary(backendName);
+      resolvedBinary = path ?? null;
       noteResolvedBinary(installation.binary, path ?? installation.binary);
       check();
       if (!path) {
@@ -2122,25 +2461,35 @@ export class InstanceLifecycle {
         credentialHold.release(); credentialHold = null;          // a save changed its account while it waited: ask again
       }
     }
-    const backend = native?.backend ?? createBackend(backendName, instanceDir);
-    const daemon = new Daemon(
-      name,
-      config,
-      instanceDir,
-      topicMode,
-      backend,
-      this.ctx.controlClient ?? undefined,
-      this.ctx.logger,
-      runtimeIdentity ?? {
-        kind: "fleet-topic",
-        backend: backendName,
-        model: config.model ?? "default",
+    // A native Windows pane is always the tmux runner's feature set: it never takes another adapter, whatever the config says.
+    const adapter = selectAdapter(backendName, adapterConfigOf(config, !!native), {
+      tmux: () => {
+        const backend = native?.backend ?? createBackend(backendName, instanceDir);
+        const runner = new Daemon(
+          name,
+          config,
+          instanceDir,
+          topicMode,
+          backend,
+          this.ctx.controlClient ?? undefined,
+          this.ctx.logger,
+          runtimeIdentity ?? {
+            kind: "fleet-topic",
+            backend: backendName,
+            model: config.model ?? "default",
+          },
+          this.ctx.spawnGate,
+          this.ctx.stormWindow,
+          this.ctx.backendOutage,
+        );
+        return { runner, backend };
       },
-      this.ctx.spawnGate,
-      this.ctx.stormWindow,
-      this.ctx.backendOutage,
-    );
+      acp: () => this.buildAcpAdapter({ name, config, instanceDir, topicMode, backendName, runtimeIdentity, resolvedBinary, capActiveDecisions, selectRelevantDecisions }),
+    });
+    // The tmux Daemon or an AcpRunner: both have the whole start-up surface used below (see `LaunchSurface`).
+    const daemon = adapter.runner as Daemon;
     launched = daemon;
+    if (credentialHold?.reserveProcess) daemon.reserveCodexProcess = credentialHold.reserveProcess;
     if (this.ctx.configureRequestContextBeforeStart) {
       this.ctx.configureRequestContextBeforeStart(name, daemon, config, requestContextStart);
       check();
@@ -2160,7 +2509,12 @@ export class InstanceLifecycle {
     });
     daemon.setDeliveryOutboxPort(this.ctx.deliveryOutbox ?? undefined);
     daemon.setWorkLeaseCheck(() => this.hasWorkLease(name));
+    const child = subTopicOf(config);
     if (seedNow) daemon.seedActivityNow();
+    else if (child && this.ctx.lastSubTopicActivity) {
+      const last = activeSince(child, this.ctx.lastSubTopicActivity(name));
+      if (last > 0) daemon.seedActivityNow(last);
+    }
     // Read at each spawn, like the peers below: joining or leaving a team changes the next launch's Active Decisions.
     daemon.setDecisionTeams(() => instanceTeams(this.ctx.fleetConfig?.teams, name));
     daemon.setDecisionSource(this.ctx.activeDecisions ? () => this.ctx.activeDecisions!() : undefined);
@@ -2269,6 +2623,8 @@ export class InstanceLifecycle {
 
 
     daemon.on("auto_pause_requested", safeHandler(async (data?: { reason?: PauseReason }) => {
+      // #5737: a deferred auth pause on General is the incident handlers' (attachIncidentHandlers): it holds instead.
+      if (data?.reason === "auth" && isGeneralInstance(this.ctx.fleetConfig, name)) return;
       await this.pause(name, data?.reason ?? "idle");
     }, this.ctx.logger, `autoPause[${name}]`));
 
@@ -2308,9 +2664,11 @@ export class InstanceLifecycle {
     }, this.ctx.logger, `daemon.pty_recovered[${name}]`));
 
     this.attachDeliveryStatusHandlers(name, daemon);
+    this.attachHumanReceiptRedelivery(name, daemon);
 
     this.ctx.setTopicIcon(name, "green");
-    this.ctx.touchActivity(name);
+    // Booting the Fleet is not activity in a child chat. Keep its persisted idle clock.
+    if (seedNow || !child) this.ctx.touchActivity(name);
     // Last: handlers attached and daemon registered, so a held startup incident
     // (pause, notify) finds both.
     (daemon as IncidentEventSource).releaseStartupIncidents?.();
@@ -2343,6 +2701,11 @@ export class InstanceLifecycle {
   }
 
   async pause(name: string, reason: PauseReason = "operator", admission?: CapacityNudgePauseGuard): Promise<void> {
+    await this.pauseOnce(name, reason, admission);
+    if (reason === "operator" && this.isPaused(name)) this.ctx.noteStoppedByPerson?.(name);
+  }
+
+  private async pauseOnce(name: string, reason: PauseReason, admission?: CapacityNudgePauseGuard): Promise<void> {
     this.cancelNativeRecovery(name);
     // Final backstop shared by slash, MCP, Settings, warm-cap, and any future
     // caller. General is the coordinator and must remain resident to route work.
@@ -2427,6 +2790,9 @@ export class InstanceLifecycle {
 
   private async wakeInTransition(name: string, timeoutMs: number, wakeReason: WakeReason, transition: TransitionHandle): Promise<void> {
     assertNoSessionOomStop(this.ctx.getInstanceDir(name));
+    if (wakeReason !== "operator" && this.isPaused(name) && isOpenCodeLimit(readPauseReason(this.ctx.getInstanceDir(name)))) {
+      throw Error(t("opencode2.wake_limit"));
+    }
     const epoch = this.epochOf(name);
     let daemon = this.daemons.get(name);
     if (daemon?.waitForPauseWakeTransition) {
@@ -2520,16 +2886,20 @@ export class InstanceLifecycle {
     return true;
   }
 
-  async stop(name: string, transition?: TransitionHandle, advance?: SettingsStopAdvance): Promise<void> {
+  async stop(name: string, transition?: TransitionHandle, advance?: SettingsStopAdvance,
+    /** M-4372 (#5104 review): a creator delete's grant, asked when the queued stop begins and again right before its
+     *  first step that can't be undone (the delivery fence); a throw before that stops nothing. Its callers ask it right
+     *  before calling. */
+    guard?: () => void, preserveWorkspace = false): Promise<void> {
     // Synchronously, before queueing: a start still spawning must see this and
     // not publish when it finishes (Phase 2a publication fence).
     if (!this.holds(name, transition)) {
       const before = this.epochOf(name); this.invalidate(name); advance?.(before, this.epochOf(name));
     }
-    return this.runTransition(name, () => this.stopInTransition(name, undefined, advance), transition);
+    return this.runTransition(name, () => { guard?.(); return this.stopInTransition(name, undefined, advance, guard, preserveWorkspace); }, transition);
   }
 
-  private async stopInTransition(name: string,nativeOwner?:symbol,advance?:SettingsStopAdvance): Promise<void> {
+  private async stopInTransition(name: string,nativeOwner?:symbol,advance?:SettingsStopAdvance,guard?:()=>void,preserveWorkspace=false): Promise<void> {
     const before = this.epochOf(name); this.invalidate(name,nativeOwner); advance?.(before,this.epochOf(name));
     this.wokeAt.delete(name);
     this.ctx.setTopicIcon(name, "remove");
@@ -2550,6 +2920,9 @@ export class InstanceLifecycle {
     if (daemon) {
       const requestRetirement = this.ctx.requestContextOwnerStopped && daemon.requestContextCallsRequired?.()
         ? await daemon.captureRequestContextRetirement() : null;
+      // M-4372 (#5104 review r4): the fence below can't be undone (it ends the agent's admissions, drafts and calls),
+      // so a creator delete's grant is asked right before it. From the fence on, the stop completes.
+      guard?.();
       let captured: Awaited<ReturnType<typeof capturePendingTargetReconciliation>> | undefined;
       if (this.ctx.deliveryOutbox) {
         daemon.fenceDeliveryWritesForStop();
@@ -2571,7 +2944,11 @@ export class InstanceLifecycle {
       let stopped = false;
       try {
         if (daemon.usesNativePane?.()) await daemon.stop({ nativePane: "close" });
-        else await daemon.stop();
+        else if (preserveWorkspace) await daemon.stop({ preserveWorkspace: true });
+        else {
+          const adapter = adapterOf(daemon);
+          if (adapter) await adapter.stop(); else await daemon.stop();
+        }
         stopped = true;
       } finally {
         if (captured && this.ctx.deliveryOutbox) {
@@ -2600,7 +2977,7 @@ export class InstanceLifecycle {
       // registered a FRESH daemon under this name — deleting by name alone
       // would drop it from supervision while its CLI keeps running.
       if (this.daemons.get(name) === daemon) this.daemons.delete(name);
-      if (requestRetirement) await this.ctx.requestContextOwnerStopped!(name,daemon,requestRetirement.retired);
+      if (requestRetirement) await this.ctx.requestContextOwnerStopped!(name,requestContextTmuxRunner(daemon),requestRetirement.retired);
     } else if (isNativePaneInstance(this.ctx.fleetConfig?.instances[name])) {
       if (!this.ctx.closeRetainedNativePane) throw Error("Retained native pane owner is unavailable; no local PID was signalled");
       await this.ctx.closeRetainedNativePane(name);
@@ -2647,13 +3024,204 @@ export class InstanceLifecycle {
     }
   }
 
-  async remove(name: string, authorization: ExplicitInstanceRemoval, execution?: SettingsExecution, transition?: TransitionHandle): Promise<void> {
+  /**
+   * M-4350: throws UncommittedWorktreeError when removing `name` would discard uncommitted work in its own worktree
+   * (or that can't be read), unless the caller chose to discard it. Nothing is changed either way.
+   */
+  async refuseUncommittedWork(name: string, authorization: ExplicitInstanceRemoval): Promise<void> {
+    if (authorization.discardChanges && authorization.expectedWorktree === undefined) return;
+    const config = this.ctx.fleetConfig?.instances[name];
+    if (!config || config.general_topic) return;
+    const expected = authorization.expectedWorktree;
+    const state = await worktreeChanges(config, this.ctx.getInstanceDir(name), undefined, expected !== undefined);
+    // M-4539 (Carbon, Fable on #5311): nothing uncommitted (a clean worktree, or none left) passes whatever was reviewed:
+    // there is nothing to lose, and a reviewed digest can't match a worktree with no changes. Changes refuse unless the
+    // person reviewed exactly these (a digest, never one that couldn't be made).
+    if (state === null || state.changes === 0) return;
+    if (expected === undefined || state.preview === undefined || state.preview !== expected)
+      throw new UncommittedWorktreeError(name, state.path ?? config.working_directory ?? "", state.changes);
+  }
+
+  /**
+   * M-4350 (#5082 review r3): the removal of a stopped agent's worktree when nobody chose to discard anything. Never
+   * forced, and only what was checked is deleted:
+   * 0. the agent's own process group has exited after normal stop; a surviving group blocks removal;
+   * 1. checked in place (worktree-changes.ts): anything that isn't provably AgEnD's refuses, and nothing changes;
+   * 2. a marker naming the agent (and git's record of the worktree) is written next to it, before anything else changes;
+   * 3. locked in git (`git worktree lock`, reason `agend-removing`): a prune anywhere in the repo, while its folder is
+   *    away, keeps its record; one locked by someone else is not ours to remove (refused). Then the folder is renamed
+   *    to `<path>.agend-removing` in one step:
+   *    a writer going by its path can't reach the copy any more (one already inside it, a shell or an open file,
+   *    still can until the delete);
+   * 4. no process may have the copy open (a shell's current folder, an editor's open file: worktree-in-use.ts; where
+   *    the host can't tell, that is the stated limit), and only then is it checked again, whole: anything written into
+   *    it after that check came from a process that had it open when it was looked for (a new one gets in only by its
+   *    aside name). Anything that counts, an open one, or any failure renames it back (then the lock and the marker
+   *    go) and refuses;
+   * 5. keep the checked copy until the removal is saved. After that, delete the copy, unlock and prune its record.
+   * If AgEnD stops between 3 and 5, startup puts the copy back (restoreInterruptedWorktreeRemovals); it never deletes
+   * it. The execution and the instance are re-checked after every await, before anything moves. Ignored files go with
+   * the worktree, as git's own clean removal takes them.
+   */
+  /** M-4350: the agent's own process group, to be captured before it is stopped (removeWorktreeKeepingWork). */
+  async agentProcessGroup(name: string): Promise<AgentProcessGroup | null> {
+    try {
+      const pid = await this.daemons.get(name)?.processGroup?.();
+      return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? { pid } : null;
+    } catch { return null; }
+  }
+
+  async removeWorktreeKeepingWork(name: string, execution?: SettingsExecution, group?: AgentProcessGroup | null,
+    /** M-4372 (#5104 review): a creator delete's grant is asked at every check here too, the last one right before rm. */
+    authorization?: ExplicitInstanceRemoval): Promise<PreparedWorktreeRemoval | undefined> {
+    const config = this.ctx.fleetConfig?.instances[name];
+    if (!config?.worktree_source || !config.working_directory) return;
+    let superseded = false;
+    const check = (): void => {
+      try {
+        execution?.assert(); if (this.ctx.fleetConfig?.instances[name] !== config) throw new Error("instance removal superseded");
+        if (authorization) assertRemovalGranted(authorization, name);
+      }
+      catch (err) { superseded = true; throw err; }
+    };
+    const path = config.working_directory, source = config.worktree_source, instanceDir = this.ctx.getInstanceDir(name);
+    const aside = worktreeAside(path), marker = worktreeAsideMarker(path);
+    const refused = (changes: number | null) => new UncommittedWorktreeError(name, path, changes);
+    const { readFile, rename, rm, unlink, writeFile } = await import("node:fs/promises"); check();
+    // The agent's own processes (its pane's process group, captured before the stop) have exited before anything is
+    // looked at: whatever they wrote is in the check. Normal stop owns signalling; a group still alive refuses.
+    if (group && !(await processGroupGone(group, check))) { check(); throw new AgentProcessRunningError(name); }
+    check();
+    const expected = authorization?.expectedWorktree;
+    // M-4539 (Carbon, Fable on #5311): no changes pass whatever was reviewed; changes need exactly the reviewed digest.
+    const reviewed = (state: { changes: number | null; preview?: string }) =>
+      state.changes === 0 || (expected !== undefined && state.preview !== undefined && state.preview === expected);
+    const first = await worktreeChanges(config, instanceDir, undefined, expected !== undefined); check();
+    if (!first) return;                                                     // already gone
+    if (!reviewed(first)) throw refused(first.changes);
+    // Only a real worktree is moved (its `.git` is git's pointer file), and never over an earlier attempt's copy.
+    const pointer = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(await readFile(join(path, ".git"), "utf8").catch(() => "")); check();
+    if (!pointer?.[1]?.trim() || existsSync(aside) || existsSync(marker)) throw refused(null);
+    const gitdir = resolve(path, pointer[1].trim());
+    const why = (err: unknown): unknown => superseded || err instanceof UncommittedWorktreeError || err instanceof WorktreeInUseError ? err : refused(null);
+    // The marker first (#5082 review r4): a stop at any later point — locked, renamed aside, deleting — leaves it for
+    // startup, which undoes only what is AgEnD's own.
+    let stage: "none" | "marked" | "locked" | "aside" = "none";
+    const restore = async (): Promise<void> => {
+      if (stage === "aside") {
+        try {
+          if (existsSync(path)) throw new Error("worktree path is in use");
+          await rename(aside, path);
+          stage = "locked";
+        }
+        catch (err) {
+          this.ctx.logger.error({ err, worktree: path, aside }, "Couldn't put a checked worktree back; kept beside it, startup puts it back");
+          return;
+        }
+      }
+      if (stage === "locked") await unlockOwnWorktree(gitdir);
+      if (stage !== "none") await unlink(marker).catch(() => undefined);
+    };
+    try {
+      await writeFile(marker, JSON.stringify({ agent: name, worktree: path, source, gitdir }) + "\n", { flag: "wx" }); stage = "marked"; check();
+      // Locked so a prune anywhere in the repo keeps its record while the folder is away; one someone else locked is
+      // not ours to remove.
+      await gitAsync(["worktree", "lock", "--reason", AGEND_WORKTREE_LOCK, path], source).catch(() => { throw refused(null); });
+      stage = "locked"; check();
+      await rename(path, aside); stage = "aside"; check();
+      // Open in a shell or editor (a current folder or an open file in it): the person is at work there. Back it goes,
+      // no waiting. Looked for BEFORE the last check (#5082 review r5): a process that writes and quits after that
+      // check had it open now. Where this host can't tell (null), the delete goes ahead: the limit the design note states.
+      const open = await worktreeInUse(realpathSync(aside)); check();
+      if (open === true) throw new WorktreeInUseError(name, path);
+      const frozen = await worktreeChanges({ ...config, working_directory: aside }, instanceDir, undefined, expected !== undefined); check();
+      if (!frozen || !reviewed(frozen)) throw refused(frozen ? frozen.changes : null);
+    } catch (err) {
+      await restore();
+      throw why(err);
+    }
+    return {
+      restore,
+      finish: async () => {
+        try { await rm(aside, { recursive: true, force: true }); }
+        catch (err) {
+          this.ctx.logger.error({ err, worktree: path, aside }, "Agent removed; its checked worktree copy was kept beside it");
+          return;
+        }
+        await unlockOwnWorktree(gitdir);
+        await gitAsync(["worktree", "prune"], source).catch(() => undefined);
+        await unlink(marker).catch(() => undefined);
+        this.ctx.logger.info({ worktree: path }, "Removed git worktree (nothing uncommitted)");
+      },
+    };
+  }
+
+  /**
+   * M-4350: startup's half of removeWorktreeKeepingWork. A worktree AgEnD had renamed aside to check (`<path>.agend-
+   * removing`, with its marker naming this agent) when it stopped is renamed back and unlocked. It is never deleted
+   * here: what can't be put back (something is at its path again, or its marker doesn't name this agent) stays where
+   * it is and is said in the log. Never throws.
+   */
+  async restoreInterruptedWorktreeRemovals(): Promise<void> {
+    for (const [name, config] of Object.entries(this.ctx.fleetConfig?.instances ?? {})) {
+      try {
+        if (!config.worktree_source || !config.working_directory) continue;
+        const path = config.working_directory, aside = worktreeAside(path), marker = worktreeAsideMarker(path);
+        if (!existsSync(aside) && !existsSync(marker)) continue;
+        const record = ((): { agent?: unknown; worktree?: unknown } | null => {
+          try { return JSON.parse(readFileSync(marker, "utf8")) as { agent?: unknown; worktree?: unknown }; } catch { return null; }
+        })();
+        if (!record || record.agent !== name || record.worktree !== path) {
+          this.ctx.logger.error({ name, worktree: path, aside, marker }, "A worktree copy set aside for removal has no marker naming this agent; left as it is");
+          continue;
+        }
+        // The folder the marker is about (the copy aside, else the path) must point at the git record the marker names,
+        // before anything moves (#5082 review r5): another record's folder is neither put back nor unlocked.
+        const here = existsSync(aside) ? aside : path;
+        const dotGit = existsSync(join(here, ".git")) ? readFileSync(join(here, ".git"), "utf8") : "";
+        const now = dotGit.startsWith("gitdir: ") ? resolve(here, dotGit.slice("gitdir: ".length).trim()) : null;
+        const named = typeof (record as { gitdir?: unknown }).gitdir === "string" ? (record as { gitdir: string }).gitdir : now;
+        // A copy aside goes back only with a pointer that is there, readable, and the marker's (#5082 review r6).
+        if ((now && named && now !== named) || (here === aside && (!now || !named))) {
+          this.ctx.logger.error({ name, worktree: path, folder: here, marker }, "A worktree set aside for removal doesn't point at the git record its marker names; left as it is, its lock and marker too");
+          continue;
+        }
+        // Stopped before the rename (marked, maybe locked): only AgEnD's own lock goes. Renamed aside: back first.
+        if (existsSync(aside)) {
+          if (existsSync(path)) {
+            this.ctx.logger.error({ name, worktree: path, aside }, "A worktree copy set aside for removal can't go back: its path is in use; both kept");
+            continue;
+          }
+          const { rename } = await import("node:fs/promises");
+          await rename(aside, path);
+          this.ctx.logger.warn({ name, worktree: path }, "Put back a worktree AgEnD had set aside to delete when it stopped (nothing was deleted)");
+        }
+        // Only AgEnD's own lock, on the record the marker names.
+        if (named) await unlockOwnWorktree(named);
+        const { unlink } = await import("node:fs/promises");
+        await unlink(marker).catch(() => undefined);
+      } catch (err) {
+        this.ctx.logger.error({ err, name }, "Couldn't put back a worktree set aside for removal; left as it is");
+      }
+    }
+  }
+
+  async remove(name: string, authorization: ExplicitInstanceRemoval, execution?: SettingsExecution, transition?: TransitionHandle,
+    /** M-4372 (#5104 review): a creator delete's clean-up of what a refusal couldn't give back (schedules, team places,
+     *  Hub consent). It runs once, at the removal's first step that can't be undone, right after a grant check: before a
+     *  worktree discard, else in the commit. From then on the delete completes: the grant isn't asked again. */
+    inCommit?: () => void): Promise<void> {
     // Automatic topology reconciliation must never reach the destructive path.
     assertExplicitInstanceRemoval(authorization);
     this.missingBinaries.delete(name);
     const config = this.ctx.fleetConfig?.instances[name];
     if (!config) return;
-    const check = (): void => { execution?.assert(); if (this.ctx.fleetConfig?.instances[name] !== config) throw new Error("instance removal superseded"); };
+    let committed = false;                                        // past the first step that can't be undone
+    const check = (): void => {
+      execution?.assert(); if (this.ctx.fleetConfig?.instances[name] !== config) throw new Error("instance removal superseded");
+      if (!committed) assertRemovalGranted(authorization, name);
+    };
+    const commitTo = (): void => { check(); if (committed) return; inCommit?.(); committed = true; };
     check();
 
     // Never remove the General instance
@@ -2662,12 +3230,19 @@ export class InstanceLifecycle {
       return;
     }
 
-    // Clean up schedules
-    // Access scheduler through fleetConfig — scheduler is managed by FleetManager
-    // We just clean up instance-related data here
+    // M-4350 (sub-topic chats §3): uncommitted work in the agent's own worktree stops the removal here, before anything
+    // is stopped, unless the caller was told and chose to discard it. Commits are safe either way (the branch stays).
+    // FleetManager asks first too (refuseUncommittedWork), before its own clean-up; this is for every other caller.
+    await this.refuseUncommittedWork(name, authorization); check();
+    // M-4539: the commit's own refusals (the secret store), asked before anything below stops, cleans up or discards.
+    this.ctx.assertInstanceRemovable?.(name);
 
-    // Stop daemon and clean up tmux window (handles both in-memory and orphaned cases)
-    await this.stop(name, transition); check();
+    const effectiveBackend = config.backend ?? this.ctx.fleetConfig?.defaults?.backend;
+    const keepWork = !!(config.worktree_source && config.working_directory && (!authorization.discardChanges || authorization.expectedWorktree !== undefined));
+    // Kiro can unlink a tagged file even after a user edited it. Keep its workspace unchanged until the worktree check.
+    const preserveWorkspace = keepWork && effectiveBackend === "kiro-cli";
+    const group = await this.agentProcessGroup(name); check();
+    await this.stop(name, transition, undefined, () => assertRemovalGranted(authorization, name), preserveWorkspace); check();
 
     // Clean up backend config files (MCP config, instructions, etc.)
     // This is needed even when daemon is not in memory — stop() only calls
@@ -2675,8 +3250,7 @@ export class InstanceLifecycle {
     // entries remain in the working directory and crash new instances.
     // By the effective backend: an instance on the fleet default backend (no per-instance `backend`) has the same
     // files to clean up (#906 review: an inherited kiro left its agent, steering and shared entry behind).
-    const effectiveBackend = config.backend ?? this.ctx.fleetConfig?.defaults?.backend;
-    if (config.working_directory && effectiveBackend) {
+    if (config.working_directory && effectiveBackend && !preserveWorkspace) {
       try {
         const { createBackend } = await import("./backend/factory.js");
         check(); const instanceDir = this.ctx.getInstanceDir(name);
@@ -2700,17 +3274,24 @@ export class InstanceLifecycle {
     }
     // State a backend keeps outside the instance directory (kiro: which conversations it owns, #906) — by the
     // effective backend, so an instance on the fleet default is forgotten too.
-    try {
-      const { createBackend } = await import("./backend/factory.js");
-      check(); const effective = config.backend ?? this.ctx.fleetConfig?.defaults?.backend ?? "claude-code";
-      createBackend(effective, this.ctx.getInstanceDir(name))?.forget?.(name);
-    } catch { /* best effort */ }
+    const forgetBackend = await import("./backend/factory.js").catch(() => undefined);
+    check();
+    const forget = (): void => {
+      try { forgetBackend?.createBackend(effectiveBackend ?? "claude-code", this.ctx.getInstanceDir(name))?.forget?.(name); }
+      catch { /* best effort */ }
+    };
+    if (!preserveWorkspace) forget();
 
-    // Clean up git worktree if applicable
-    if (config.worktree_source && config.working_directory) {
+    if (!keepWork && config.worktree_source && config.working_directory) {
+      // The person chose to discard what is there: git removes it with --force, or rm as the backstop.
       if (!existsSync(config.working_directory)) {
         this.ctx.logger.info({ worktree: config.working_directory }, "Worktree directory already gone, skipping removal");
       } else {
+        // M-4372 (#5104 review r4): the discard can't be undone, so a creator delete commits to it here (its grant asked,
+        // its clean-up done, a refusal of either before anything is discarded), outside the fallback below.
+        // M-4539: and the commit's own refusals once more, right before it (an update trial may have started meanwhile).
+        this.ctx.assertInstanceRemovable?.(name);
+        commitTo();
         try {
           const { execFile: execFileCb } = await import("./child-process.js");
           const { promisify } = await import("node:util");
@@ -2750,16 +3331,61 @@ export class InstanceLifecycle {
       if (this.ctx.instanceIpcClients.get(name) === ipc) this.ctx.instanceIpcClients.delete(name);
     }
 
-    // Remove from routing table (this instance only: #1085, another Telegram
-    // world may own the same topic number)
-    if (config.topic_id != null) {
-      this.ctx.routing.unregister(config.topic_id, name);
+    const prepared = keepWork ? await this.removeWorktreeKeepingWork(name, execution, group, authorization) : undefined;
+    try {
+      check();
+      // Remove from fleet config and save
+      const persist = (): void => {
+        const instances = this.ctx.fleetConfig!.instances;
+        delete instances[name];
+        const children = clearReportingParent(instances, name);
+        try {
+          this.ctx.saveFleetConfig();
+        } catch (error) {
+          instances[name] = config;
+          for (const child of children) child.reports_to = name;
+          throw error;
+        }
+      };
+      // M-4372: check() asks a creator delete's grant the last time, synchronously in the commit (no await before it).
+      // Everything a refused delete couldn't give back happens only here, after it: the caller's clean-up, then routing.
+      const commitAndPersist = (): void => {
+        commitTo();
+        persist();
+      };
+      const commit = (): void => {
+        check();
+        if (this.ctx.commitInstanceRemoval) this.ctx.commitInstanceRemoval(name, commitAndPersist);
+        else commitAndPersist();
+      };
+      if (execution) execution.mutate(commit); else { check(); commit(); }
+    } catch (error) {
+      await prepared?.restore();
+      throw error;
     }
-
-    // Remove from fleet config and save
-    const persist = (): void => { delete this.ctx.fleetConfig!.instances[name]; this.ctx.saveFleetConfig(); };
-    if (execution) execution.mutate(persist); else { check(); persist(); }
+    // Remove only this instance's route after the config commit (#1085).
+    if (config.topic_id != null) this.ctx.routing.unregister(config.topic_id, name);
     clearPausedMarker(this.ctx.getInstanceDir(name));
+    if (preserveWorkspace) forget();
+    // Only detach a dedicated folder after persistence succeeds. Rename before yielding so
+    // delayed cleanup cannot remove a replacement child that later takes this name.
+    if (subTopicOf(config)?.folder === "folder" && !config.worktree_source) {
+      const root = join(getAgendHome(), "sub-topics");
+      const folder = join(root, name);
+      if (dirname(folder) === root && basename(folder) === name && config.working_directory === folder) {
+        try {
+          if (lstatSync(root).isDirectory() && lstatSync(folder).isDirectory()) {
+            const retired = mkdtempSync(join(root, ".retired-"));
+            renameSync(folder, join(retired, "child"));
+            await rm(retired, { recursive: true, force: true });
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") this.ctx.logger.warn({ err, name }, "Sub-topic folder cleanup failed");
+        }
+      }
+    }
+    if (prepared) await prepared.finish();
+    else if (keepWork && config.worktree_source) await gitAsync(["worktree", "prune"], config.worktree_source).catch(() => undefined);
 
     this.ctx.logger.info({ name }, "Instance removed");
   }
@@ -2785,8 +3411,31 @@ export class InstanceLifecycle {
     toolSetCaller?: string,
     originCaller?: string,
     deployedBy?: string,
+    /**
+     * M-4349: the Fleet door's start_agent reserved this exact id. It is used as it is, and a taken id is refused, never
+     * renamed. `marker` is written on the instance (door_operation); `current` is the door call's authority, asked again
+     * right before the config write (after every await), so a revoke during the topic's creation creates nothing.
+     */
+    exact?: { name: string; marker: string; current: () => boolean },
+    /** M-4372 (#5104 review): deploy_template pins its caller once, for all its members (else: pinned here). */
+    deploymentCreator?: CreatorPin | null,
+    /**
+     * M-4350 PR 2: the Fleet starting a sub-topic (sub-topic.ts). Never from tool args. The child gets exactly `name`
+     * (a taken one is refused), no topic of its own on any platform (web only, D5), `parent` and `sub_topic`, and the
+     * parent's CLI, model, account and tool set (`inherited`).
+     */
+    subTopic?: { parent: string; name: string; record: import("./sub-topic.js").SubTopicRecord; inherited: Partial<InstanceConfig>;
+      /** Asked at the commit, with no await before the save: the parent, the caps and the person's admission still hold
+       *  (null), or the refusal text that stops the create. */
+      admit?: () => string | null;
+      /** After the commit, before the CLI starts: the parent's soul.md and skills copied in (§8.1). Never throws out. */
+      beforeStart?: (workDir: string) => void },
   ): Promise<void> {
     const check = (): void => execution?.assert(); check();
+    const exactTaken = (candidate: string) => candidate === GENERAL_NAME || Object.hasOwn(this.ctx.fleetConfig?.instances ?? {}, candidate)
+      || existsSync(this.ctx.getInstanceDir(candidate));
+    if (exact && (exact.name !== sanitizeInstanceName(exact.name) || exactTaken(exact.name))) { respond(null, EXACT_NAME_TAKEN); return; }
+    if (exact && !exact.current()) { respond(null, EXACT_AUTHORITY_ENDED); return; }
     if (args.runtime !== undefined && args.runtime !== "wsl" && args.runtime !== "windows") { respond(null,"Unknown instance runtime"); return; }
     // M-2239 P1-1: a Windows agent is created only from the admin web dashboard (native-instance-api.ts), never through
     // create_instance, deploy_template or any other path that reaches here — an agent holding create_instance could
@@ -2799,10 +3448,35 @@ export class InstanceLifecycle {
       return;
     }
     if (args.sandbox !== undefined) { respond(null,"sandbox is supported only by the Windows runtime"); return; }
+    // #5051: the parent must already be in the fleet; the save's validator asks again at the commit.
+    const reportsTo = args.reports_to ?? undefined;
+    if (reportsTo !== undefined && (typeof reportsTo !== "string" || !Object.hasOwn(this.ctx.fleetConfig?.instances ?? {}, reportsTo))) {
+      respond(null, `reports_to: unknown instance "${String(reportsTo)}"`);
+      return;
+    }
     // Backstop for create_instance and deploy_template: the caller's resolved
     // profile caps the child, including a fleet default copied onto it.
     const grantCaller = originCaller || toolSetCaller || "";
-    if (grantCaller && this.ctx.fleetConfig) {
+    // M-4372 (#5104 review): the authenticated calling agent, pinned at admission (before any await). The child is
+    // credited at the commit only while it is still the same agent: one replaced or re-created meanwhile gets nothing.
+    const creatorPin = deploymentCreator !== undefined ? deploymentCreator
+      : originCaller ? pinCreator(this.ctx.fleetConfig?.instances, originCaller) : null;
+    // M-4759 (the leader's ruling, 12-18): a sub-topic is started only by a person (Start, or accepting a proposal: the
+    // web's admin routes), and it is its parent's copy — the parent's own tool_set, never above it. So the agent grant
+    // cap (#804/#814, for an agent's own create_instance) doesn't apply to it; nothing else may name its tool_set.
+    const resolveParent = () => {
+      if (!subTopic) return;
+      if (subTopic.record.room !== undefined) {
+        const room = this.ctx.classicSubTopicParent?.(subTopic.parent);
+        return room && room.agent_nonce === subTopic.record.room ? room : undefined;
+      }
+      return this.ctx.fleetConfig?.instances && Object.hasOwn(this.ctx.fleetConfig.instances, subTopic.parent) ? this.ctx.fleetConfig.instances[subTopic.parent] : undefined;
+    };
+    if (subTopic) {
+      const parentNow = resolveParent();
+      if (args.tool_set !== undefined || !parentNow || parentNow.tool_set !== subTopic.inherited.tool_set) { respond(null, SUB_TOPIC_TOOL_SET_REFUSAL); return; }
+    }
+    if (grantCaller && this.ctx.fleetConfig && !subTopic) {
       const instances = this.ctx.fleetConfig.instances;
       const creatorConfig = instances && Object.hasOwn(instances, grantCaller) ? instances[grantCaller] : undefined;
       const grantError = toolSetGrantRefusal({
@@ -2838,35 +3512,53 @@ export class InstanceLifecycle {
       }
     }
 
-    // Enforce project_roots boundary when configured. Use realpathSync so
-    // symlinks cannot be used to escape the allowed roots (a directory under
-    // an allowed root that symlinks to `/etc` would otherwise pass the string
-    // prefix check).
     const roots = this.ctx.fleetConfig?.project_roots;
-    if (directory && roots?.length) {
+    const allowedDirectory = (path: string, create = false): boolean => {
+      if (!roots?.length) return true;
       let resolved: string;
       try {
-        resolved = realpathSync(resolve(directory));
+        // Git creates missing parents. Check the nearest existing ancestor, including
+        // the target itself when present. A dangling link must fail realpath.
+        let ancestor = resolve(path);
+        while (create) {
+          try { lstatSync(ancestor); break; }
+          catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT" || dirname(ancestor) === ancestor) throw err;
+            ancestor = dirname(ancestor);
+          }
+        }
+        resolved = realpathSync(ancestor);
+        if (create && !statSync(resolved).isDirectory()) throw new Error();
       } catch {
-        respond(null, `Directory "${directory}" is not accessible`);
-        return;
+        respond(null, `Directory "${path}" is not accessible`);
+        return false;
       }
       const allowed = roots.some(r => {
-        const raw = resolve(r.replace(/^~/, process.env.HOME || "~"));
-        let root: string;
         try {
-          root = realpathSync(raw);
-        } catch {
-          // Root doesn't exist on disk — cannot be a valid boundary.
-          return false;
-        }
-        return resolved === root || resolved.startsWith(root + pathSep);
+          const root = realpathSync(resolve(r.replace(/^~/, process.env.HOME || "~")));
+          return resolved === root || resolved.startsWith(root.endsWith(pathSep) ? root : root + pathSep);
+        } catch { return false; }
       });
-      if (!allowed) {
-        respond(null, `Directory "${directory}" is not under project_roots. Allowed: ${roots.join(", ")}`);
-        return;
-      }
-    }
+      if (!allowed) respond(null, `Directory "${path}" is not under project_roots. Allowed: ${roots.join(", ")}`);
+      return allowed;
+    };
+    // Only the internal sub-topic call may use its own managed Git source and derived destination.
+    const managed = subTopic?.record.folder === "worktree" && directory && ownWorkspace(getAgendHome(), subTopic.parent, directory);
+    const validManaged = (destination?: string): boolean => {
+      try {
+        if (subTopic && branch && !detach && branch === subTopic.record.branch && args.start_point
+          && directory === resolveParent()?.working_directory
+          && destination === join(getAgendHome(), "sub-topics", subTopic.name)) {
+          checkWorkspace(getAgendHome(), subTopic.parent, subTopic.name, true);
+          return true;
+        }
+      } catch { /* refuse on any inaccessible or redirected component */ }
+      respond(null, WORKSPACE_REFUSAL);
+      return false;
+    };
+    if (managed && !validManaged(args.worktree_path)) return;
+    // Folder-kind sub-topics use AgEnD's own empty folder.
+    if (directory && subTopic?.record.folder !== "folder" && !managed && !allowedDirectory(directory)) return;
 
     // Check for duplicate early (before worktree creation) — only when directory is known and no branch
     if (directory && !branch) {
@@ -2876,6 +3568,8 @@ export class InstanceLifecycle {
       if (existingInstance) {
         const [eName, eConfig] = existingInstance;
         if (eName === toolSetCaller) { respond(null, selfToolSetError); return; }
+        // M-4350 PR 2: a sub-topic is a new agent in a folder of its own, never one that already works there.
+        if (subTopic) { respond(null, EXACT_NAME_TAKEN); return; }
         respond({
           success: true,
           status: "already_exists",
@@ -2925,11 +3619,11 @@ export class InstanceLifecycle {
 
         const customPath = args.worktree_path;
         if (customPath) {
-          worktreePath = customPath.replace(/^~/, process.env.HOME || "~");
+          worktreePath = resolve(directory!, customPath.replace(/^~/, process.env.HOME || "~"));
         } else {
           const repoName = basename(directory!);
           const safeBranch = branch.replace(/\//g, "-");
-          worktreePath = join(dirname(directory!), `${repoName}-${safeBranch}`);
+          worktreePath = resolve(dirname(directory!), `${repoName}-${safeBranch}`);
         }
 
         let branchExists = false;
@@ -2960,6 +3654,10 @@ export class InstanceLifecycle {
           return;
         }
 
+        if (managed) {
+          if (branchExists) { respond(null, WORKSPACE_REFUSAL); return; }
+          if (!validManaged(worktreePath)) return;
+        } else if (!allowedDirectory(worktreePath, true)) return;
         const acquired = (): void => { acquiredWorktree = true; workDir = worktreePath!; acquiredDirectory = statSync(workDir); };
         if (detach) {
           await execFileAsync("git", ["worktree", "add", "--detach", worktreePath, branch], { cwd: directory }, acquired);
@@ -2988,6 +3686,8 @@ export class InstanceLifecycle {
       if (existingInstance) {
         const [eName, eConfig] = existingInstance;
         if (eName === toolSetCaller) { respond(null, selfToolSetError); return; }
+        // M-4350 PR 2: a sub-topic is a new agent in a folder of its own, never one that already works there.
+        if (subTopic) { respond(null, EXACT_NAME_TAKEN); return; }
         respond({
           success: true,
           status: "already_exists",
@@ -3012,8 +3712,9 @@ export class InstanceLifecycle {
     const topicDeleter = this.ctx.getForumTopicDeleter?.(adapterId) ?? null;
 
     try {
-      // #2910: a web-only fleet has no topics to create — the agent is reached from the dashboard.
-      const webOnly = this.ctx.isWebOnlyFleet?.() === true;
+      // #2910: a web-only fleet has no topics to create — the agent is reached from the dashboard. M-4350: nor has a
+      // sub-topic, on any fleet (no Telegram topic, D5; Discord threads come in a later PR).
+      const webOnly = this.ctx.isWebOnlyFleet?.() === true || !!subTopic;
       if (!webOnly) { check(); createdTopicId = await this.ctx.createForumTopic(topicName!, adapterId); check(); }
 
       // Use explicit topic_name as name base when provided; fall back to directory basename
@@ -3025,7 +3726,13 @@ export class InstanceLifecycle {
       // (#1305 P1): full topic_id string equality, plus the adapter/world
       // check when the existing entry records one (channel_id). A dir-only
       // collision (no config entry) can never prove that.
-      if (webOnly) {
+      if (exact) {
+        if (exactTaken(exact.name)) throw new Error(EXACT_NAME_TAKEN);   // taken while the topic was created
+        newInstanceName = exact.name;
+      } else if (subTopic) {
+        if (exactTaken(subTopic.name)) throw new Error(EXACT_NAME_TAKEN);
+        newInstanceName = subTopic.name;
+      } else if (webOnly) {
         // No topic to suffix with: the name as asked, else the first free "-2", "-3"…. "general" is never handed out
         // here (#2919 review): that name alone makes an instance the General (its create/start tools, never paused).
         const instances = this.ctx.fleetConfig?.instances ?? {};
@@ -3077,13 +3784,17 @@ export class InstanceLifecycle {
         ...(args.model ? { model: args.model } : {}),
         ...(args.backend ? { backend: args.backend } : {}),
         ...(args.backend_options ? { backend_options: args.backend_options } : {}),
+        // #3731: only "acp" is ever stored (tmux is the default); the web handler validated it against the backend.
+        ...(args.cli_adapter === "acp" ? { cli_adapter: "acp" as const } : {}),
         ...(args.model_failover ? { model_failover: args.model_failover } : {}),
         ...(args.tool_set ? { tool_set: args.tool_set } : {}),
         ...(args.skipPermissions != null ? { skipPermissions: args.skipPermissions } : {}),
         ...(args.lightweight != null ? { lightweight: args.lightweight } : {}),
         ...(args.workflow !== undefined ? { workflow: args.workflow === "false" ? false : args.workflow } : {}),
         ...(args.tags ? { tags: args.tags } : {}),
+        ...(reportsTo !== undefined ? { reports_to: reportsTo } : {}),
         ...(deployedBy ? { deployed_by: deployedBy } : {}),   // M-4283: from deploy_template's caller, never from args
+        ...(exact ? { door_operation: exact.marker } : {}),   // M-4349: from start_agent's reserve, never from args
         ...(worktreePath ? { worktree_source: directory } : {}),
       } as InstanceConfig;
       // Match the loader: a shared model belongs to its declaring backend,
@@ -3098,21 +3809,37 @@ export class InstanceLifecycle {
       const newKiroUi = newInstanceKiroUi(instanceConfig.backend, this.ctx.fleetConfig?.defaults);
       if (newKiroUi) instanceConfig.kiro_ui = newKiroUi;
       Object.assign(instanceConfig, NEW_INSTANCE_CONNECTORS_ONLY);   // S-341, C23
+      // M-4350: a sub-topic is its parent's copy (its CLI, model, account and tool set: D3), and the Fleet's record of it.
+      if (subTopic) Object.assign(instanceConfig, structuredClone(subTopic.inherited), { parent: subTopic.parent, sub_topic: structuredClone(subTopic.record) });
       createdConfig = instanceConfig;
       const beforeCreate = structuredClone(this.ctx.fleetConfig);
       const persist = (): void => {
+        // M-4349: the door call's authority, synchronously before the write (no await between this and the save).
+        if (exact && !exact.current()) throw new Error(EXACT_AUTHORITY_ENDED);
+        // M-4350: a sub-topic's parent, the caps and the starting person, asked again here after every await.
+        const subTopicRefusal = subTopic?.admit?.();
+        if (subTopicRefusal) throw new Error(subTopicRefusal);
         // #3021 review r2: asked again at the commit, after every await — two creates that both saw no General at entry
         // (defaults.general_topic: true) must not both become one.
         if (addsSecondGeneral(this.ctx.fleetConfig as never, { general_topic: instanceConfig.general_topic })) {
           throw new Error("one_general: this fleet already has its General, and a new agent would inherit defaults.general_topic: true — set it to false in the defaults first");
         }
+        this.ctx.resetHubReception?.(newInstanceName!, instanceConfig);
         this.ctx.fleetConfig!.instances[newInstanceName!] = instanceConfig;
+        // M-4372: the caller pinned at admission is the child's creator, written in this same save; a caller that is no
+        // longer that agent credits nothing (the child then has no creator: only itself or General may delete it).
+        if (!stampChild(this.ctx.fleetConfig!.instances, instanceConfig, creatorPin) && creatorPin) {
+          this.ctx.logger.info({ name: newInstanceName, caller: creatorPin.caller }, "The creating agent changed during the create; the new agent has no creator");
+        }
         if (createdTopicId != null) this.ctx.routing.register(createdTopicId, { kind: "instance", name: newInstanceName! });
         try { this.ctx.saveFleetConfig(); }
         finally { createUndo = settingsUndo((this.ctx.getSettingsConfigPath?.() ?? join(this.ctx.dataDir, "fleet.yaml")), beforeCreate, this.ctx.fleetConfig, [["instances", newInstanceName!]]); }
       };
       if (execution) execution.mutate(persist); else persist();
       if (originCaller) this.ctx.inheritContactOrigin?.(originCaller, newInstanceName);
+      if (subTopic?.beforeStart) {
+        try { subTopic.beforeStart(workDir); } catch (err) { this.ctx.logger.warn({ err, name: newInstanceName }, "Sub-topic files were not copied in"); }
+      }
       if (execution) await this.start(newInstanceName, instanceConfig, true, undefined, undefined, execution);
       else await this.start(newInstanceName, instanceConfig, true);
       createdDaemon = this.daemons.get(newInstanceName); check();
@@ -3163,6 +3890,8 @@ export class InstanceLifecycle {
   async handleDelete(
     args: LifecycleDeleteArgs,
     respond: (result: unknown, error?: string) => void,
+    /** M-4372: a creator delete's grant (instance-provenance.ts creatorGrant), asked again before every destructive step. */
+    stillGranted?: () => boolean,
   ): Promise<void> {
     const instanceName = args.name;
     // The user's decision (beta.9): deleting an agent deletes its topic, unless `delete_topic: false` keeps it.
@@ -3179,8 +3908,44 @@ export class InstanceLifecycle {
       return;
     }
 
+    const subTopic = subTopicOf(instanceConfig);
+    const personOnly = "Only a person can discard sub-topic work. Ask them to use the card in Needs you.";
+    if (subTopic && (args.discard_changes === true || subTopic.folder === "folder")) {
+      respond(null, personOnly);
+      return;
+    }
+
     // topic_deleted is the platform's answer, never the request; when the topic stays, topic_reason says why.
-    const topic = await this.ctx.removeInstanceAndTopic(instanceName, authorizeExplicitInstanceRemoval("delete-instance-tool"), { deleteTopic });
+    let topic: TopicDeleteOutcome;
+    try {
+      topic = await this.ctx.removeInstanceAndTopic(instanceName,
+        authorizeExplicitInstanceRemoval("delete-instance-tool", { discardChanges: args.discard_changes === true, ...(stillGranted ? { stillGranted } : {}) }), { deleteTopic });
+    } catch (err) {
+      if (subTopic && (err instanceof UncommittedWorktreeError || err instanceof AgentProcessRunningError)) {
+        respond(null, personOnly);
+        return;
+      }
+      // M-4350: refused before anything stopped. Say what is at stake and how to go ahead; the branch is never touched.
+      if (err instanceof UncommittedWorktreeError) {
+        respond(null, `delete_instance refused: ${err.message}. Commit the work on its branch, or call again with `
+          + `discard_changes: true to discard it (its branch and commits stay).`);
+        return;
+      }
+      if (err instanceof RemovalGrantEndedError) {
+        respond(null, `delete_instance refused: ${err.message}.`);
+        return;
+      }
+      if (err instanceof WorktreeInUseError) {
+        respond(null, `delete_instance refused: ${err.message}. Close it, then call again.`);
+        return;
+      }
+      if (err instanceof AgentProcessRunningError) {
+        respond(null, `delete_instance refused: ${err.message}. Stop it and call again, or call again with discard_changes: true `
+          + `(its branch and commits stay).`);
+        return;
+      }
+      throw err;
+    }
     respond({ success: true, name: instanceName, topic_deleted: topic.deleted, ...(topic.deleted ? {} : { topic_reason: topic.reason }) });
   }
 
@@ -3194,13 +3959,32 @@ export class InstanceLifecycle {
   async handleReplace(
     args: LifecycleReplaceArgs,
     respond: (result: unknown, error?: string) => void,
+    stillGranted?: () => boolean,
+  ): Promise<void> {
+    try {
+      await this.runTransition(args.name, transition => this.replaceInTransition(args, respond, transition, stillGranted));
+    } catch (error) {
+      if (!(error instanceof ReplacementGrantEndedError)) throw error;
+      respond(null, "The replacement stopped because the target or your authority changed. Check the agent's status before trying again.");
+    }
+  }
+
+  private async replaceInTransition(
+    args: LifecycleReplaceArgs,
+    respond: (result: unknown, error?: string) => void,
+    transition: TransitionHandle,
+    stillGranted?: () => boolean,
   ): Promise<void> {
     const instanceName = args.name;
     const reason = args.reason || "replaced";
 
     const oldConfig = this.ctx.fleetConfig?.instances[instanceName];
+    if (stillGranted && !stillGranted()) throw new ReplacementGrantEndedError();
     if (!oldConfig) { respond(null, `Instance not found: ${instanceName}`); return; }
     if (oldConfig.general_topic) { respond(null, "Cannot replace the General instance"); return; }
+    const check = (): void => {
+      if (this.ctx.fleetConfig?.instances[instanceName] !== oldConfig || (stillGranted && !stillGranted())) throw new ReplacementGrantEndedError();
+    };
 
     // 1. Collect handover context from daemon ring buffer (before stopping)
     let handoverContext = "";
@@ -3214,44 +3998,60 @@ export class InstanceLifecycle {
     const topicId = savedConfig.topic_id;
 
     // 3. Stop old instance (reversible — config still in fleet.yaml)
-    await this.stop(instanceName);
+    await this.stop(instanceName, transition, undefined, check);
+    check();
     const oldIpc = this.ctx.instanceIpcClients.get(instanceName);
-    if (oldIpc) { await oldIpc.close(); this.ctx.instanceIpcClients.delete(instanceName); }
-
-    // 4. Remove old config + routing (so new instance can reuse the name/topic)
-    if (topicId != null) this.ctx.routing.unregister(topicId, instanceName);
-    delete this.ctx.fleetConfig!.instances[instanceName];
-    this.ctx.saveFleetConfig();
+    if (oldIpc) {
+      await oldIpc.close();
+      check();
+      if (this.ctx.instanceIpcClients.get(instanceName) === oldIpc) this.ctx.instanceIpcClients.delete(instanceName);
+    }
 
     // 5. Clean instanceDir to avoid stale rotation-state.json / crash-history
     const instanceDir = this.ctx.getInstanceDir(instanceName);
     // The replacement starts a fresh context: forget the conversations the old one owned (kiro, #906).
     try {
       const { createBackend } = await import("./backend/factory.js");
+      check();
       const effective = savedConfig.backend ?? this.ctx.fleetConfig?.defaults?.backend ?? "claude-code";
       createBackend(effective, instanceDir)?.forget?.(instanceName);
-    } catch { /* best effort */ }
+    } catch (error) { if (error instanceof ReplacementGrantEndedError) throw error; }
     try {
       const { rm } = await import("node:fs/promises");
+      check();
       await rm(instanceDir, { recursive: true, force: true });
-    } catch { /* best effort */ }
+    } catch (error) { if (error instanceof ReplacementGrantEndedError) throw error; }
+    check();
 
     // 6. Create new instance with same config, reusing topic AND name: a
     // respawn is not a rename, so an old long name keeps its long form and
     // only genuinely new instances get short names (#1301).
     const newName = instanceName;
     const instanceConfig = { ...savedConfig } as InstanceConfig;
+    // M-4349: the replacement is not the agent a Fleet door operation made, so it never carries that operation's marker
+    // (its first task, if still waiting, then fails instead of reaching the replacement). A rollback restores it.
+    delete instanceConfig.door_operation;
+    // M-4372: nor is it the agent its creator made, or the creator of the old one's children: a fresh nonce of its own
+    // and no creator, in the same save (a rollback restores the old entry, nonces included).
+    renewProvenance(instanceConfig);
+    const ownsReplacement = () => this.ctx.fleetConfig?.instances[newName] === instanceConfig;
     try {
+      this.ctx.resetHubReception?.(newName, instanceConfig);
+      // Commit the replacement under the old entry's grant. Its own config keeps the topic, name and secret partition.
+      if (topicId != null) this.ctx.routing.unregister(topicId, instanceName);
       this.ctx.fleetConfig!.instances[newName] = instanceConfig;
       if (topicId != null) this.ctx.routing.register(topicId, { kind: "instance", name: newName });
       this.ctx.saveFleetConfig();
 
-      await this.start(newName, instanceConfig, true);
+      await this.start(newName, instanceConfig, true, undefined, transition);
+      if (!ownsReplacement()) throw new ReplacementGrantEndedError();
       await this.ctx.connectIpcToInstance(newName);
+      if (!ownsReplacement()) throw new ReplacementGrantEndedError();
 
       // 7. Send handover context via fleet_inbound (standard message delivery path)
       if (handoverContext) {
         await new Promise(r => setTimeout(r, 3_000));
+        if (!ownsReplacement()) throw new ReplacementGrantEndedError();
         const newIpc = this.ctx.instanceIpcClients.get(newName);
         if (newIpc) {
           const handoverMsg = `[system:handover]\nYou are replacing instance "${instanceName}" (reason: ${reason}).\n\n${handoverContext}\n\nResume work based on this context. Do NOT reply to this message — wait for the next user message.`;
@@ -3273,7 +4073,9 @@ export class InstanceLifecycle {
       });
     } catch (err) {
       // Rollback: restore old instance config (new instance failed to start)
-      if (this.daemons.has(newName)) await this.stop(newName).catch(() => {});
+      if (!ownsReplacement()) throw new ReplacementGrantEndedError();
+      if (this.daemons.has(newName)) await this.stop(newName, transition).catch(() => {});
+      if (!ownsReplacement()) throw new ReplacementGrantEndedError();
       delete this.ctx.fleetConfig!.instances[newName];
       // Restore old config so user doesn't lose both instances
       this.ctx.fleetConfig!.instances[instanceName] = savedConfig;

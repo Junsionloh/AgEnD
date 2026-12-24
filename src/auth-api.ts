@@ -32,8 +32,9 @@ import { gatewayRequestContext, isWebRequestCurrent } from "./web-request-contex
  * See `docs/design/web-unification-secure-login.zh-TW.md` §3.
  */
 import { sendPanelHtml } from "./web-host-guard.js";
-import { assetIntact, assetVersionMark, answerStaleAsset, versionCss, IMMUTABLE_PUBLIC } from "./web-asset-version.js";
-import { readFileSync } from "node:fs";
+import { assetHashMatches, assetIntact, assetVersionMark, answerStaleAsset, isCompressibleAssetType, selectAssetRepresentation, versionCss, IMMUTABLE_PUBLIC, type CompressedAsset } from "./web-asset-version.js";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -44,6 +45,7 @@ import {
   buildSessionCookie,
   hasValidHeaderToken,
   isSameOriginRequest,
+  evaluateWebRequest,
   isSecureRequest,
   readSessionCookies,
   sessionCookieUpgrade,
@@ -178,6 +180,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
   "test-room.css": { file: join("shared", "test-room.css"), type: "text/css; charset=utf-8" },
   // M-2904: Stop in the chat's working bar (linked by panel-chat.js; an older app.css lacks it).
   "chat-work-bar.css": { file: join("shared", "chat-work-bar.css"), type: "text/css; charset=utf-8" },
+  "chat-motion.css": { file: join("shared", "chat-motion.css"), type: "text/css; charset=utf-8" },
   "host-install.css": { file: join("shared", "host-install.css"), type: "text/css; charset=utf-8" },
   "subagent-row.css": { file: join("shared", "subagent-row.css"), type: "text/css; charset=utf-8" },
   "tokens.css": { file: join("shared", "tokens.css"), type: "text/css; charset=utf-8" },
@@ -193,28 +196,29 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
   // Preact + htm (shared/vendor/vendor.json, byte-checked). Static code with no data, like signin.js; the panels that
   // need a session stay behind the gate under /ui/js/ and are reached only by a dynamic import.
   ...Object.fromEntries([
-    "app.js", "app-html.js", "app-i18n.js", "clock-text.js", "app-route.js", "app-nav.js", "app-ctx.js", "app-stream.js", "app-store.js",
-    "model-observation.js", "app-shell.js", "app-session.js", "web-authorize.js", "device-roles.js", "app-needs.js", "app-install.js", "app-swipe.js", "text-undo.js", "composer-focus.js", "ui-confirm.js", "ui-dialog.js", "ui-menu.js", "ui-states.js", "ui-icons.js", "ui-toast.js",
+    "app.js", "hub-app.js", "shell-core.js", "hub-shell.js", "text-size.js", "grapheme.js",
+    "app-html.js", "app-i18n.js", "clock-text.js", "prompt-words.js", "app-route.js", "app-nav.js", "app-ctx.js", "app-stream.js", "status-changes.js", "app-store.js",
+    "model-observation.js", "app-shell.js", "app-session.js", "web-authorize.js", "device-roles.js", "app-needs.js", "needs-read.js", "app-install.js", "app-swipe.js", "text-undo.js", "composer-focus.js", "ui-confirm.js", "ui-dialog.js", "ui-menu.js", "ui-states.js", "ui-icons.js", "ui-toast.js",
     // #3822: the in-place "this tab is older than AgEnD — reload" prompt the Outlet and lazy panels show (static, no data).
     "stale-tab.js",
     "module-warm.js",
     // M-3328: a module's later stylesheets and pictures under the page's version (static, no data).
     "asset-url.js",
     // #1408 step 2: View is public (an anonymous reader opens it under web.view_access: open), loaded on demand.
-    "panel-view.js", "view-strings.js",
+    "panel-view.js", "view-strings.js", "acp-mode-shared.js",
     // Claude history in the View: its renderer, loaded by View when a Claude agent's View is scrolled up (static code; the
     // history is read through the pane's own route and gate).
     "view-history.js",
     // alpha.2 (N1): the sidebar's one instance list, and View's roster read it shows to an anonymous reader.
-    "instance-nav.js", "view-roster-store.js",
+    "instance-nav.js", "view-roster-store.js", "reporting-tree.js",
     // #1523 N2: the instance view switch (Chat | View | Details), in Chat's, View's and Details' headers.
-    "instance-switch.js", "chat-workspace-model.js", "chat-workspace-memory.js", "pane-geometry.js",
+    "instance-switch.js", "chat-workspace-model.js", "chat-workspace-memory.js", "chat-workspace-gestures.js", "pane-geometry.js",
     // #1523 N3: every page's header tools (text size, usage), the usage dialog they open, and the read stream it shares with View.
     "header-tools.js", "usage-dialog.js", "usage-meter.js", "read-stream.js",
     // M-3443: the one info icon (ⓘ), used by the usage dialog and Settings.
     "info-tip.js",
     // M-4002: the usage rows' ⓘ that lists each login's agents (from the page's own status frame).
-    "usage-agents.js",
+    "usage-agents.js", "usage-window.js",
     // M-3492/M-3493: 最新's fade after scrolling, one behaviour for the Fleet chat and the Hub's threads.
     "jump-idle.js",
     // M-3166: a phone's ⋯ sheet on an agent's pages (Chat, View, Log, Details) — static code, no data.
@@ -224,7 +228,9 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // #1665: the host-kept preferences and their browser cache.
     "app-prefs.js",
     // M-2738: the update line and its confirmation (static code; the update state is read behind the gate).
-    "app-update.js",
+    "app-update.js", "top-notice.js", "strip-text.js",
+    // M-4381 PR2: a reload only when the page can't be trusted, keeping unsent text (static code and words; no data).
+    "page-reload.js",
     // M-3770 1.4: the update card — its line, answers, pre-flight words and Settings controls (static code; the card is read behind the gate).
     "update-card-ui.js",
     // #2726: the setup host's words and codes in both languages (static tables, no data), for the Setup wizard and Apply.
@@ -247,10 +253,18 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     "connector-prompt.js",
     // The computer's display name, in a module of its own so a tab opened before an upgrade loads it fresh (Chat imports it).
     "machine-name.js",
+    // M-4428: an agent's context window and last automatic compaction (the sidebar, Details and the ring; Chat imports it).
+    "context-window.js",
+    // M-4428 PR3: the chat's compaction line (Chat imports it).
+    "compaction-divider.js",
+    // M-4466: the effort an agent runs at, the level its CLI reports marked as the default (the sidebar, Details, Chat, Settings).
+    "effort-shown.js",
+    // M-4398: the pop-out window handshake (no page's imports), shared by the Fleet chat's pop-out and the Hub's.
+    "popout-handshake.js",
     // Hub PR A (#3226): the chat's drawing, shared by the fleet's chat and the Hub's (static code; messages are read
     // behind each listener's own gate): the thread, its Markdown renderer and previews, times, the composer and WorkBar,
     // the right-hand rail's frame and a page head. Their old /ui/js/ paths re-export them for tabs opened before.
-    "chat-thread.js", "chat-render.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-composer.js", "side-rail.js", "page-head.js",
+    "chat-thread.js", "chat-render.js", "chat-copy.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-composer.js", "side-rail.js", "page-head.js",
     // S-152: a message's menu (right-click, a phone's long press, swipe to reply), the Hub's rooms too. Its old /ui/js/ path
     // re-exports it.
     "chat-msg-actions.js",
@@ -265,7 +279,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // with it from the fleet's /ui/js/preview-panel.js; the Hub never loads those.
     "preview-panel.js", "preview-panel-actions.js", "preview-versions.js", "preview-pages.js",
     // …and the chat's words (static tables), so the Hub draws the same thread in the same words.
-    "chat-strings.js", "chat-md-strings.js",
+    "chat-strings.js", "chat-md-strings.js", "page-share-strings.js",
     "preact.module.js", "preact-hooks.module.js", "htm.module.js",
     // #3008: the QR code of an authenticator's setup (qrcode-generator 2.0.4, MIT; shared/vendor/vendor.json, byte-checked).
     // Static code, no data — the secret is drawn by Settings behind the gate; loaded only when an app is being set up.
@@ -349,21 +363,75 @@ export function bypassesWebGate(
   const method = req.method ?? "GET";
   if (method === "GET" && req.url === "/health") return true;
   if (method === "POST" && req.url === "/agent") return true;
+  // M-4320 (#5053): the Fleet's Muse door — one MCP route for a bound owner
+  // token. Its own bearer check is the gate, so it skips the session gate here;
+  // the web-api route still refuses quick tunnels and re-checks the binding.
+  if (method === "POST" && path === "/mcp/fleet") return true;
   if (isAuthPath(path)) return true;
   return (method === "GET" || method === "HEAD") && config?.web?.view_access !== "session" && isViewRead(path);
 }
 
+type PublicAssetEntry = { mtimeMs: number; size: number; sha256: string; asset: CompressedAsset; cssVersion?: string; cssAsset?: CompressedAsset };
+const publicAssetCache = new Map<string, PublicAssetEntry>();
+function cachedPublicAsset(file: string): PublicAssetEntry {
+  const path = join(__dirname, "ui", file);
+  const stat = statSync(path);
+  const known = publicAssetCache.get(file);
+  if (known && known.mtimeMs === stat.mtimeMs && known.size === stat.size) return known;
+  const body = readFileSync(path);
+  const hashBytes = createHash("sha256").update(body).digest();
+  const baseEtag = `"${hashBytes.toString("base64url")}"`;
+  const entry: PublicAssetEntry = { mtimeMs: stat.mtimeMs, size: stat.size, sha256: hashBytes.toString("hex"), asset: { raw: body, baseEtag } };
+  publicAssetCache.set(file, entry);
+  return entry;
+}
+
 /**
  * AgEnD Hub P1: one public, inert asset by its /assets/ name — what a Hub's own listener serves of the app's static
- * closure. It reads no cookie, session or request header. Returns false when there is no such asset.
+ * closure. It reads no cookie, session or request header (except Accept-Encoding / If-None-Match for static caching).
+ * Returns false when there is no such asset.
  */
-export function servePublicAsset(res: ServerResponse, name: string): boolean {
+export function servePublicAsset(res: ServerResponse, name: string, req?: IncomingMessage): boolean {
   const asset = Object.prototype.hasOwnProperty.call(ASSETS, name) ? ASSETS[name] : undefined;
   if (!asset) return false;
+  const mark = req ? assetVersionMark(req) : undefined;
+  if (mark && !mark.current) { answerStaleAsset(res, `/assets/${name}`); return true; }
   try {
-    const body = readFileSync(join(__dirname, "ui", asset.file));
-    res.writeHead(200, { "Content-Type": asset.type, "X-Content-Type-Options": "nosniff" });
-    res.end(body);
+    const entry = cachedPublicAsset(asset.file);
+    if (mark && !assetHashMatches(asset.file, entry.sha256)) { answerStaleAsset(res, `/assets/${name}`); return true; }
+    let target = entry.asset;
+    if (mark && asset.type.startsWith("text/css")) {
+      if (entry.cssVersion !== mark.version || !entry.cssAsset) {
+        entry.cssVersion = mark.version;
+        const cssBody = Buffer.from(versionCss(entry.asset.raw.toString("utf-8"), mark.version), "utf-8");
+        const cssEtag = `"${createHash("sha256").update(cssBody).digest("base64url")}"`;
+        entry.cssAsset = { raw: cssBody, baseEtag: cssEtag };
+      }
+      target = entry.cssAsset;
+    }
+    const compressible = isCompressibleAssetType(asset.type);
+    const rep = compressible
+      ? selectAssetRepresentation(target, req?.headers["accept-encoding"])
+      : { body: target.raw, encoding: "identity" as const, etag: target.baseEtag };
+    const headers: Record<string, string> = {
+      "Content-Type": asset.type,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": mark ? IMMUTABLE_PUBLIC : "no-cache",
+      ETag: rep.etag,
+      ...(compressible ? { Vary: "Accept-Encoding" } : {}),
+    };
+    const match = req?.headers["if-none-match"];
+    if (!mark && typeof match === "string" && match.split(",").some(tag => tag.trim() === rep.etag)) {
+      res.writeHead(304, headers);
+      res.end();
+      return true;
+    }
+    res.writeHead(200, {
+      ...headers,
+      ...(rep.encoding !== "identity" ? { "Content-Encoding": rep.encoding } : {}),
+      "Content-Length": String(rep.body.length),
+    });
+    res.end(req?.method === "HEAD" ? undefined : rep.body);
     return true;
   } catch { return false; }
 }
@@ -436,6 +504,17 @@ export function handleAuthRequest(
   // ── `/` is a door, not a page: everything about who may enter is decided at /ui ──
   if (path === "/") {
     if (method !== "GET" && method !== "HEAD") { json(res, 405, { error: "method not allowed" }); return true; }
+    // M-5149: the installed app starts here, and the redirect was a round trip of every start. A member's request that /ui
+    // would let in is /ui's from here on — its gate still decides, as for the address itself. Anyone else (a guest too:
+    // their page keeps its own address) is sent there as before.
+    if (method === "GET" && ctx.webSessions) {
+      const app = new URL(url); app.pathname = "/ui";
+      const may = evaluateWebRequest(gateReq, app, ctx.webToken ?? null, ctx.webSessions, { touch: false });
+      if (may.kind === "allow" && may.via === "session" && may.session.tier !== "guest") {
+        url.pathname = "/ui"; req.url = `/ui${url.search}`;
+        return false;
+      }
+    }
     res.writeHead(302, { Location: "/ui", "Cache-Control": "no-store" });
     res.end();
     return true;

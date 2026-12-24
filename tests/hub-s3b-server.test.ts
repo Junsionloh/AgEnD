@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { s3bRig, WEB_ORIGIN } from "./helpers/hub-s3b-rig.js";
 import { readHubCookie, hubCookieName } from "../src/hub/sessions.js";
 import { HUB_SHELL_DROPS } from "../src/web-api.js";
-import { verifyAsker, operationDigest } from "../src/hub/identity.js";
+import { verifyAsker, verifyLease, operationDigest } from "../src/hub/identity.js";
 import type { HubFleetExposure as HubExposure, HubServerFrame, PersonKey } from "../src/hub/types.js";
 
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -232,6 +232,36 @@ describe("Hub catalog mirror and grants (S3b)", () => {
   });
 });
 
+describe("M-5221: an administrator reads what a Fleet shares, and stops one", () => {
+  it("only an administrator reads it: name, id, revision and state, nothing about who asks", async () => {
+    const r = rig = await s3bRig();
+    const { e, link, a, o, roomId } = await world(r), ad = await r.signIn("admin");
+    const url = `/hub/v1/admin/fleets/${link.fleetId}/exposures`, list = async () => (await r.call(ad, "GET", url)).json;
+    const fleets = (work: (all: any[]) => void) => r.store.mutate({ requestId: randomUUID(), at: Date.now(), actor: { kind: "local-host" }, action: "fixture", result: "completed" }, state => { work(state.fleets); });
+    fleets(all => all.push({ id: link.fleetId, owner: link.owner, generation: 1, status: "active", credentialHash: "a".repeat(64) }));
+    await r.call(a, "POST", `/hub/v1/rooms/${roomId}/messages`, { idempotencyKey: randomUUID(), text: "A private question" });
+    expect((await r.call(null, "GET", url)).status).toBe(401);
+    expect((await r.call(a, "GET", url)).status).toBe(403);
+    expect((await r.call(o, "GET", url)).status).toBe(403);             // the Fleet's own owner has their own page
+    expect((await r.call(ad, "POST", url)).status).toBe(405);
+    expect((await r.call(ad, "GET", `/hub/v1/admin/fleets/${randomUUID()}/exposures`)).status).toBe(404);
+    expect(await list()).toEqual({ agents: [{ id: e.id, name: e.displayName, revision: 1, state: "published" }] });
+    // Stop: a stale revision is refused, the right one holds this version, and the asker is refused.
+    expect((await r.call(o, "POST", `/hub/v1/admin/exposures/${e.id}/freeze`, { revision: 1 })).status).toBe(403);
+    expect((await r.call(ad, "POST", `/hub/v1/admin/exposures/${e.id}/freeze`, { revision: 2 })).status).toBe(409);
+    expect((await list()).agents[0].state).toBe("published");
+    expect((await r.call(ad, "POST", `/hub/v1/admin/exposures/${e.id}/freeze`, { revision: 1 })).status).toBe(200);
+    expect((await list()).agents).toEqual([{ id: e.id, name: e.displayName, revision: 1, state: "frozen" }]);
+    expect((await r.call(a, "POST", `/hub/v1/rooms/${roomId}/messages`, { idempotencyKey: randomUUID(), text: "again" })).status).toBe(403);
+    // Its owner shares a newer version: listed as shared again. Withdrawn: not listed.
+    await r.http.receive(r.frame("exposure.snapshot", { revision: 2, exposures: [{ ...e, revision: 2, policyDigest: "c".repeat(64) }] }, link) as never, link);
+    expect((await list()).agents).toMatchObject([{ revision: 2, state: "published" }]);
+    await r.http.receive(r.frame("exposure.snapshot", { revision: 3, exposures: [] }, link) as never, link);
+    expect(await list()).toEqual({ agents: [] });
+    fleets(all => { all[0].status = "revoked"; }); expect((await r.call(ad, "GET", url)).status).toBe(404);
+  });
+});
+
 describe("Hub rooms, dispatch, leases and answers (S3b)", () => {
   it("commits a question before 'queued', dedups by key, and refuses a changed body", async () => {
     rig = await s3bRig();
@@ -349,6 +379,25 @@ describe("Hub rooms, dispatch, leases and answers (S3b)", () => {
     expect(read.json.entries[0]).toMatchObject({ question: "Q3?", answer: text, receipt: { stage: "answered" } });
   });
 
+  it("refuses an expired Hub release even when the skewed Fleet accepts the original lease at its future edge", async () => {
+    let now = Date.now();
+    rig = await s3bRig({ now: () => now });
+    const { a, roomId, link } = await world(rig);
+    rig.setTransport(false);
+    const ask = await rig.call(a, "POST", `/hub/v1/rooms/${roomId}/messages`, { idempotencyKey: randomUUID(), text: "Question" });
+    const messageId = ask.json.receipt.messageId, answerId = randomUUID(), text = "Answer", contentDigest = sha(text);
+    const request = { messageId, operationId: randomUUID(), exposureRevision: 1, phase: "release-answer" as const, answer: { answerId, contentDigest } };
+    const response = await rig.http.receive(rig.frame("authorize.request", request, link) as never, link) as any;
+    expect(response.payload.ok).toBe(true);
+    const lease = response.payload.lease;
+    expect(lease.expiresAt - now).toBe(4_000);
+    expect(verifyLease(lease, request, { linkEpoch: link.linkEpoch, revocationVersion: rig.store.read().revocationVersion, now: lease.expiresAt - 7_000 })).toEqual(lease);
+    now = lease.expiresAt;
+    await expect(rig.http.receive(rig.frame("answer", { messageId, answerId, text, contentDigest, releaseLease: lease }, link) as never, link))
+      .rejects.toMatchObject({ code: "expired" });
+    expect(rig.db.prepare("SELECT answer_ref FROM hub_messages WHERE id=?").get(messageId)).toEqual({ answer_ref: null });
+  });
+
   it("a release lease is spent only on the link it was issued on (a replaced link's lease is refused)", async () => {
     rig = await s3bRig();
     const { a, roomId, link, fleetId, owner } = await world(rig);
@@ -454,6 +503,67 @@ describe("Hub administration and pairing (S3b)", () => {
     const view = await rig.call(ad, "GET", "/hub/v1/admin/overview");
     expect(view.json.pairings[0]).toMatchObject({ ownerConfirmed: true, adminApproved: true, owner: { name: "olivia", login: "olivia" } });
     void owner; void WEB_ORIGIN;
+  });
+
+  it("M-5415: owner cancellation counts misses and successes per person across IDs and sessions for one minute", async () => {
+    let now = Date.now();
+    const r = rig = await s3bRig({ now: () => now });
+    r.addPerson("olivia"); r.addPerson("bo");
+    const o = await r.signIn("olivia"), otherSession = await r.signIn("olivia"), b = await r.signIn("bo"), ad = await r.signIn("admin");
+    const make = async (login: string) => (await r.call(ad, "POST", "/hub/v1/admin/pairings", { login })).json.pairingId;
+    const first = await make("olivia"), second = await make("olivia"), theirs = await make("bo");
+    const cancel = (who: typeof o, id: string) => r.call(who, "POST", `/hub/v1/pairings/${id}/cancel`);
+    expect((await cancel({ ...o, csrf: "wrong" }, first)).status).toBe(403);
+    expect((await cancel(o, theirs)).status).toBe(404);
+    for (let i = 0; i < 8; i++) expect((await cancel(o, randomUUID())).status).toBe(404);
+    expect((await cancel(o, first)).status).toBe(200);
+    const revision = r.store.read().revision;
+    now += 59_999;
+    expect((await cancel(otherSession, second)).status).toBe(429);
+    expect(r.store.read().revision).toBe(revision);
+    expect((await cancel(b, theirs)).status).toBe(200);
+    now++;
+    expect((await cancel(otherSession, second)).status).toBe(200);
+    const events = (r.db.prepare("SELECT value FROM audit_rows").all() as { value: string }[])
+      .map(row => JSON.parse(row.value)).filter(event => event.action === "pairing.owner-cancelled");
+    expect(events.filter(e => e.result === "allowed").map(e => e.codeId)).toEqual([first, theirs, second]);
+    expect(events.filter(e => e.result === "denied")).toHaveLength(9);
+  });
+
+  it("M-5221: a person cancels their own pairing before it connects, whoever made the code, and nobody else's", async () => {
+    const r = rig = await s3bRig();
+    r.addPerson("olivia"); r.addPerson("bo");
+    const o = await r.signIn("olivia"), b = await r.signIn("bo"), ad = await r.signIn("admin");
+    const make = async () => (await r.call(ad, "POST", "/hub/v1/admin/pairings", { login: "olivia" })).json;
+    const mine = async (who = o) => (await r.call(who, "GET", "/hub/v1/pairings")).json;
+    const cancel = (who: typeof o, id: string) => r.call(who, "POST", `/hub/v1/pairings/${id}/cancel`);
+    // A code nobody has used: listed apart from the ones to confirm, with no code and no fingerprint.
+    const first = await make();
+    expect(await mine()).toEqual({ pairings: [], unused: [{ id: first.pairingId, expiresAt: first.expiresAt }] });
+    expect(await mine(b)).toEqual({ pairings: [], unused: [] });
+    expect((await cancel(b, first.pairingId)).status).toBe(404);
+    expect((await cancel(ad, first.pairingId)).status).toBe(404);          // an administrator's own "mine" is not this person's
+    expect((await r.call(o, "GET", `/hub/v1/pairings/${first.pairingId}/cancel`)).status).toBe(405);
+    expect((await r.call({ ...o, csrf: "wrong" }, "POST", `/hub/v1/pairings/${first.pairingId}/cancel`)).status).toBe(403);
+    expect((await mine()).unused).toHaveLength(1);
+    expect((await cancel(o, first.pairingId)).status).toBe(200);
+    expect(() => r.pairing.pair({ code: first.code })).toThrow();        // the code no longer works
+    expect((await cancel(o, first.pairingId)).status).toBe(404);
+    // One in use, confirmed by its owner and approved by the administrator, but not connected yet.
+    const second = await make(), pending = r.pairing.pair({ code: second.code }), fingerprint = pending.fingerprint;
+    expect(await mine()).toMatchObject({ pairings: [{ id: pending.pairingId, fingerprint }], unused: [] });
+    expect((await r.call(o, "POST", `/hub/v1/pairings/${pending.pairingId}/confirm`, { fingerprint })).status).toBe(200);
+    expect((await r.call(ad, "POST", `/hub/v1/admin/pairings/${pending.pairingId}/approve`, { fingerprint })).status).toBe(200);
+    expect((await cancel(o, pending.pairingId)).status).toBe(200);
+    await expect(r.pairing.claim({ pairingId: pending.pairingId, fleetId: pending.fleetId, claimSecret: pending.claimSecret })).rejects.toThrow();
+    expect(r.store.read().fleets).toEqual([]); expect(await mine()).toEqual({ pairings: [], unused: [] });
+    // One that connected is a Fleet: cancelling finds nothing, and the Fleet stays.
+    const third = await make(), done = r.pairing.pair({ code: third.code });
+    await r.call(o, "POST", `/hub/v1/pairings/${done.pairingId}/confirm`, { fingerprint: done.fingerprint });
+    await r.call(ad, "POST", `/hub/v1/admin/pairings/${done.pairingId}/approve`, { fingerprint: done.fingerprint });
+    expect((await r.pairing.claim({ pairingId: done.pairingId, fleetId: done.fleetId, claimSecret: done.claimSecret })).status).toBe("approved");
+    expect((await cancel(o, done.pairingId)).status).toBe(404);
+    expect(r.store.read().fleets).toMatchObject([{ id: done.fleetId, status: "active" }]);
   });
 });
 

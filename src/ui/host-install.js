@@ -46,8 +46,8 @@ register("hostinstall", {
     started: "正在安裝 {0}…", confirm: "在 AgEnD 主機上安裝 {0}",
     err_unsupported: "這個 CLI 不能從這裡安裝。", err_already: "這台主機已經安裝 {0}。",
     err_busy: "另一個安裝或登入正在進行。請等它結束，或先取消它。", err_cli_self_updating: "{0} 正在自行更新，請過幾分鐘再試。", err_shutting_down: "AgEnD 正在關閉。",
-    err_not_allowed: "只有在這台機器或它的網路上登入的 fleet 管理員，才能安裝 CLI。",
-    err_install_needs_a_local_admin: "只有在這台機器或它的網路上登入的 fleet 管理員，才能安裝 CLI。",
+    err_not_allowed: "只有在這台機器或它的網路上登入的 Fleet 管理員，才能安裝 CLI。",
+    err_install_needs_a_local_admin: "只有在這台機器或它的網路上登入的 Fleet 管理員，才能安裝 CLI。",
     err_install_not_over_public_link: "公開連結上不能安裝。請在執行 AgEnD 的機器上開啟儀表板。",
     err_failed: "安裝無法開始。", err_other: "沒有成功。",
     cardLabelUpdate: "在這台 AgEnD 電腦上更新 {0}", err_expired: "安裝沒有在時限內確認。", err_rejected: "安裝已被拒絕。", err_stale: "安裝開始前設定已經改變。請再試一次。",
@@ -150,7 +150,7 @@ register("hostinstall", {
     err_not_npm: "這裡的 Claude Code 不是用 npm 安裝的，不需要切換。",
     err_still_npm: "還沒有 Claude Code 的原生安裝：請先改用原生安裝，再移除 npm 那份。",
     err_no_npm_copy: "沒有 npm 安裝的 Claude Code 可以移除。",
-    err_npm_busy: "這台電腦上有另一個 npm 正在安裝或更新套件（可能是 agent 的 Claude Code 在自行更新）。沒有移除任何東西，請過幾分鐘再試。",
+    err_npm_busy: "這台電腦上有另一個 npm 正在安裝或更新套件（可能是 Agent 的 Claude Code 在自行更新）。沒有移除任何東西，請過幾分鐘再試。",
   },
 });
 const th = (k, ...v) => t(`hostinstall.${k}`, ...v);
@@ -216,7 +216,7 @@ async function startHostCli(path, backend, labelKey, extra = {}) {
   if (hostInstallStore.get().starting) return false;
   hostInstallStore.set({ starting: backend });
   let r;
-  try { r = await confirmedWrite(path, { body: { backend, ...extra }, label: th(labelKey, backend), displaySummary: () => [th(labelKey, backend)], onPending: revealPending }); }
+  try { r = await confirmedWrite(path, { body: { backend, ...extra }, label: th(labelKey, backend), ...(labelKey === "codexSwitch" || (backend === "codex" && labelKey === "npmRemove") ? {} : { displaySummary: () => [th(labelKey, backend)] }), onPending: revealPending }); }
   catch { r = { ok: false, body: null }; }
   finally { hostInstallStore.set({ starting: null }); }
   if (r.ok && r.body && r.body.install) { started++; hostInstallStore.set({ loaded: true, run: r.body.install }); return true; }
@@ -224,6 +224,25 @@ async function startHostCli(path, backend, labelKey, extra = {}) {
   void refreshHostInstall();
   return false;
 }
+register("hostinstall", {
+  en: {
+    codexMultiple: "More than one Codex installation was found. Agents on this computer use {0}.",
+    codexSwitch: "Switch to standalone Codex",
+    err_codex_standalone_unverified: "AgEnD couldn't verify standalone Codex at its audited version. Install that version on this computer, then try again.",
+    err_codex_agents_running: "Stop the Codex agents on this computer before removing the npm copy, then try again.",
+    codexSwitchOk: "This Fleet now uses standalone Codex for new sessions.",
+    codexNpmRemoved: "The npm copy of Codex was removed.",
+  },
+  "zh-TW": {
+    codexMultiple: "偵測到多個 Codex 安裝。這台電腦上的 Agent 使用 {0}。",
+    codexSwitch: "改用獨立版 Codex",
+    err_codex_standalone_unverified: "AgEnD 無法驗證獨立版 Codex 是否為稽核版本。請在這台電腦安裝該版本後再試一次。",
+    err_codex_agents_running: "移除 npm 那份之前，請先停止這台電腦上的 Codex Agent，然後再試一次。",
+    codexSwitchOk: "這個 Fleet 的新工作階段現在會使用獨立版 Codex。",
+    codexNpmRemoved: "已移除 npm 安裝的 Codex。",
+  },
+});
+
 export const startHostInstall = (backend) => startHostCli("/ui/host-install", backend, "confirm");
 /** Update `backend` on the host to the audited release (AGEND-136). */
 /** AGEND-154 (Prism P2-1 on #3552): the update to the vendor's latest (`latest`, the one named exception) says so in the request — `acceptLatestUnaudited: true` — which is what lets the server run it; a page without this line sends `{ backend }`, and the server refuses. */
@@ -283,13 +302,16 @@ export function VersionLine({ row, label, blocked = false }) {
     : u.state === "current" ? th("verCurrent", installed, u.audited)
     : u.state === "newer" ? th("verNewer", installed, u.audited)
     : u.via === "self" ? th("verSelf", installed, u.audited)
-    : th("verBehind", installed, u.audited);
+    : row.codexInstall?.switch ? null : th("verBehind", installed, u.audited);
   const run = runFor(state, row.backend);
   const updating = !!run && run.phase === "running" && run.mode === "update";
   const buttonLabel = u.latest ? th("updateLatest") : th("update", u.audited);
   return html`<div class="s-account-version" data-cli-update=${u.state} data-via=${u.via} data-latest=${u.latest ? "1" : "0"}>
-    <p class="note s-account-why">${text}</p>
-    ${u.button ? html`<span class="s-actions"><button type="button" class="btn btn-sm btn-primary s-account-update" aria-label=${`${label} — ${buttonLabel}`} disabled=${blocked || installRunning(state)} onClick=${() => { void startHostUpdate(row.backend, !!u.latest); }}>${updating ? th("updating") : buttonLabel}</button></span>` : null}
+    ${text ? html`<p class="note s-account-why">${text}</p>` : null}
+    ${u.button && !row.codexInstall?.switch ? html`<span class="s-actions"><button type="button" class="btn btn-sm btn-primary s-account-update" aria-label=${`${label} — ${buttonLabel}`} disabled=${blocked || installRunning(state)} onClick=${() => { void startHostUpdate(row.backend, !!u.latest); }}>${updating ? th("updating") : buttonLabel}</button></span>` : null}
+    ${row.codexInstall?.activePath ? html`<p class="note s-account-why">${th("codexMultiple", row.codexInstall.activePath)}</p>` : null}
+    ${row.codexInstall?.switch ? html`<span class="s-actions"><button type="button" class="btn btn-sm btn-primary s-account-native-switch" disabled=${blocked || installRunning(state)} onClick=${() => { void startHostCli("/ui/host-native-switch", "codex", "codexSwitch"); }}>${th("codexSwitch")}</button></span>` : null}
+    ${row.codexInstall?.removeNpm ? html`<span class="s-actions"><button type="button" class="btn btn-sm btn-primary s-account-npm-remove" disabled=${blocked || installRunning(state)} onClick=${() => { void startHostCli("/ui/host-npm-remove", "codex", "npmRemove"); }}>${th("npmRemove")}</button></span>` : null}
     ${row.npmLeftover && row.backend === "claude-code" && !(runFor(state, row.backend) && runFor(state, row.backend).claude && runFor(state, row.backend).claude.npmLeftover) ? html`<div class="s-account-native" data-npm-left="1">
       <p class="note s-account-why">${th("npmLeft", row.npmLeftover.dir)}</p>
       <span class="s-actions"><button type="button" class="btn btn-sm btn-primary s-account-npm-remove" disabled=${blocked || installRunning(state)} onClick=${() => { void startHostNpmRemove(); }}>${th("npmRemove")}</button></span>
@@ -321,7 +343,11 @@ export function HostInstallRun({ backend, label }) {
   const switching = run.mode === "native" || run.mode === "remove-npm";
   const c = run.claude || null;
   let npmLeft = null;
-  if (switching) {
+  if (switching && backend === "codex") {
+    if (run.phase === "ok" && run.verified) { cls = "signin-ok"; text = th(run.mode === "native" ? "codexSwitchOk" : "codexNpmRemoved"); }
+    else if (run.phase === "running") text = th(run.mode === "native" ? "codexSwitch" : "npmRemove");
+    else text = th("err_other");
+  } else if (switching) {
     if (run.phase === "running") text = run.mode === "native" ? th("runningNative", run.targetVersion || "?", run.startedOn) : th("runningNpmRemove", run.startedOn);
     else if (run.phase === "ok" && run.mode === "native") {
       if (!c || !c.path) { cls = "signin-message"; text = th("nativeUnverified"); }

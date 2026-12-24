@@ -1,5 +1,6 @@
 export type RoomPresence = "online" | "idle" | "working" | "paused" | "offline" | "later";
 export type RoomSystemEvent = { kind: "direct-reopened" | "room-created" | "member-joined" | "admin-joined" | "poll-closed" | "app-rate-limited"; name: string }
+  | { kind: "secret-sent"; name: string; agent: string }
   | { kind:"purpose-changed";name:string;purpose:string }
   | { kind: "office-changed"; name: string; enabled: boolean }
   | { kind: "office-style-changed"; name: string; style: string }
@@ -8,7 +9,7 @@ export interface RoomMessage {
   id: string; roomId: string; at: number;
   /** Committed group-room order; an answer receives its final position when it arrives. Older/direct rows may omit it. */
   sequence?: number;
-  author: { kind: "person" | "agent" | "assistant" | "system"; id: string; name: string; owner?: { name: string }; agentKind?: "fleet" | "personal"; via?: { id: string; name: string; kind?: "app" | "agent" } };
+  author: { kind: "person" | "agent" | "assistant" | "system"; id: string; name: string; owner?: { name: string }; agentKind?: "fleet" | "personal" | "external"; via?: { id: string; name: string; kind?: "app" | "agent" } };
   /** Structured viewer-localized system sentence; text remains a cached-client fallback. */
   system?: RoomSystemEvent;
   proactive?: true;
@@ -19,13 +20,14 @@ export interface RoomMessage {
   text: string; mentions: string[]; replyTo?: string; idempotencyKey?: string;
   files?: { id: string; name: string; size: number; mime: string; url: string }[];
   warning?: "assistant-unavailable";
-  ask?: { total: number; answered: number; working: number; later: number; failed?: number; blocked?: number; reason?: "share-needs-reshare" | "finished-without-answer" | "owner-stopped-sharing" | "expired" | "retired" | "unavailable" | "interrupted" | "unknown" };
+  /** M-4399: `withdrawn` answers ended because the asker withdrew the question (counted in neither failed nor blocked). */
+  ask?: { total: number; answered: number; working: number; later: number; failed?: number; blocked?: number; withdrawn?: number; /** M-5127 */ withdrawnBy?: "other"; reason?: "share-needs-reshare" | "finished-without-answer" | "owner-stopped-sharing" | "expired" | "retired" | "unavailable" | "interrupted" | "unknown" | "withdrawn" };
   answerTo?: string;
   /** A completed reaction has no text bubble and is never a pending worker. */
   acknowledgedByReaction?: true;
   /** The immediate question's person-member id (same identity as room.me.id), never an agent owner's id. */
   askedBy?: string;
-  reasonCode?: "sharing-policy-wait" | "sharing-policy-expired" | "sharing-owner-decision" | "sharing-owner-expired" | "access-ended" | "owner-declined" | "finished-without-answer" | "owner-stopped-sharing" | "share-needs-reshare";
+  reasonCode?: "sharing-policy-wait" | "sharing-policy-released" | "sharing-policy-expired" | "sharing-owner-decision" | "sharing-owner-expired" | "access-ended" | "owner-declined" | "finished-without-answer" | "owner-stopped-sharing" | "share-needs-reshare" | "asker-withdrawn";
   stage?: "queued" | "working" | "answered" | "not-answered";
   /** M-3951, a 1:1 question (the asker's own): the Hub's receipt stage its delivery mark shows (Fleet chat ticks). */
   receiptStage?: import("../types.js").HubReceiptStage;

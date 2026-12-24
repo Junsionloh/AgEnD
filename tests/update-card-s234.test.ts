@@ -49,7 +49,7 @@ function harness(over: Partial<UpdateCardDeps> = {}) {
   const deps: UpdateCardDeps = {
     dataDir: dir, now: () => now, settings: () => settings, busyNames: () => names,
     agentsIdle: () => agentsIdle, externalBusy: () => externalBusy,
-    launchNow, launchHubNow, cancelHub, launchIdle, currentVersion: () => null, ...over,
+    launchNow, launchHubNow, cancelHub, launchIdle, currentVersion: () => "2.3.0", ...over,
   };
   let card = new UpdateOfferCard(deps);
   cards.push(card);
@@ -82,6 +82,79 @@ const hubRow = (id: string, version: string, state: IdleUpdate["state"], at: num
   ({ id, version, createdAt: at, expiresAt: at + 86_400_000, updatedAt: at, state, reason: null });
 
 describe("S-234 one update offer", () => {
+  it("clears only the superseded Hub wait instead of reopening its offer", () => {
+    const h = harness();
+    const wait = hubRow("hub-wait", "2.4.0-beta.17", "waiting", h.now());
+    h.card.observeHub(wait);
+    h.card.observeHub({ ...wait, id: "another", state: "cancelled", reason: "already-current" });
+    expect(h.card.view()?.state).toBe("waiting-idle");
+    h.card.observeHub({ ...wait, state: "cancelled", reason: "already-current" });
+    expect(h.card.view()).toBeNull();
+    h.reopen();
+    expect(h.card.view()).toBeNull();
+  });
+
+  it.each(["offered", "not-now", "pick-time", "when-idle", "orphan"])("M-4476 drops a persisted %s before the first check", async state => {
+    let running = "2.4.4-beta.16";
+    const h = harness({ currentVersion: () => running });
+    h.setIdle(false);
+    h.offer("2.4.4-beta.17");
+    if (state !== "offered") {
+      const body: UpdateAnswerBody = state === "pick-time" ? { action: "pick-time", at: h.now() + 60000 }
+        : { action: state === "not-now" ? "not-now" : "when-idle" };
+      expect((await answer(h, "old", body)).ok).toBe(true);
+    }
+    const file = join(h.dir, "update-card.json");
+    expect(existsSync(file)).toBe(true);
+    if (state === "orphan") rmSync(file);
+    running = "2.4.4-beta.19";
+    h.reopen();
+    expect(existsSync(file)).toBe(false);
+    h.setNow(h.now() + 120000);
+    h.setIdle(true);
+    h.card.tick();
+    expect(h.card.view()).toBeNull();
+    expect(await answer(h, "stale", { action: "now", confirm: CONFIRM })).toMatchObject({ status: 409, body: { key: "card_changed" } });
+    expect(h.launchNow).not.toHaveBeenCalled();
+    expect(h.launchIdle).not.toHaveBeenCalled();
+    h.offer("2.4.4-beta.20");
+    expect(h.card.view()).toMatchObject({ state: "offered", version: "2.4.4-beta.20" });
+    expect((await answer(h, "fresh", { action: "when-idle" })).ok).toBe(true);
+    expect(h.launched).toEqual(["2.4.4-beta.20"]);
+  });
+
+  it("M-4476 checks the target on receipt and again on an answer without a read", async () => {
+    let running = "2.4.4-beta.9";
+    const h = harness({ currentVersion: () => running });
+    h.offer("2.4.4-beta.10");
+    h.offer("2.4.4-beta.9");
+    h.offer("2.4.4-beta.8");
+    expect(h.card.view()?.version).toBe("2.4.4-beta.10");
+    running = "2.4.4-beta.10";
+    expect((await answer(h, "old", { action: "now", confirm: CONFIRM })).status).toBe(409);
+    expect(h.launchNow).not.toHaveBeenCalled();
+    running = "2.4.4";
+    h.offer("2.4.4-beta.19");
+    expect(h.card.view()).toBeNull();
+  });
+
+  it("M-4476 refuses unknown versions and stale Hub waits, keeping an active run and its outcome", async () => {
+    let running: string | null = null;
+    const h = harness({ currentVersion: () => running });
+    h.offer();
+    expect(h.card.view()).toBeNull();
+    running = "2.4.0";
+    h.offer("garbage");
+    h.card.observeHub(hubRow("old", "2.4.0-beta.1", "waiting", h.now()));
+    expect(h.card.view()).toBeNull();
+    h.card.observeHub(hubRow("old", "2.4.0-beta.1", "updating", h.now()));
+    expect(h.card.view()?.state).toBe("updating");
+    h.card.observeHub(hubRow("old", "2.4.0-beta.1", "done", h.now()));
+    expect(h.card.view()?.state).toBe("done");
+    expect((await answer(h, "again", { action: "now", confirm: CONFIRM })).status).toBe(409);
+    expect(h.launchNow).not.toHaveBeenCalled();
+  });
+
   it("keeps the newest version, survives a reopen, and drops only a quiet offer", () => {
     const h = harness();
     h.offer("2.4.0-beta.1", { notes: "first" });
@@ -436,10 +509,12 @@ describe("S-234 one update offer", () => {
   });
 
   it("reopening onto the installed version is done, and a restart-stage marker is rolled back", async () => {
-    const done = harness({ currentVersion: () => "2.4.0-beta.1" });
+    let running = "2.4.0-beta.0";
+    const done = harness({ currentVersion: () => running });
     done.offer("2.4.0-beta.1");
     expect((await answer(done, "wait", { action: "when-idle" })).ok).toBe(true);
     await vi.waitFor(() => expect(done.launched).toEqual(["2.4.0-beta.1"]));
+    running = "2.4.0-beta.1";
     done.reopen();
     expect(done.card.view()?.state).toBe("done");
 
@@ -493,4 +568,84 @@ describe("S-234 one update offer", () => {
     expect(updatesFromRaw({ mode: "nope", maxIdleWait: 0, pin: "  2.4.0-beta.1  ", pause: [{ days: [1], from: "10:00", to: "10:00" }] })).toEqual({ pin: "2.4.0-beta.1" });
     expect(updatesFromRaw(undefined)).toBeUndefined();
   });
+});
+
+describe("failed update notices (M-4703)", () => {
+  const target = "2.5.0-alpha.2";
+  function fail(h: H) {
+    h.card.beginRun(target);
+    h.card.settleRunning({ state: "failed" });
+  }
+
+  it.each([
+    ["2.5.0-alpha.3", target, "2.5.0-alpha.3"],
+    ["2.5.0-alpha.3", "2.5.0-alpha.3", null],
+    [undefined, target, null],
+    [undefined, "2.5.0-alpha.3", target],
+  ] as const)("settles a failed marker targeting %s across restart on %s", (version, running, expected) => {
+    let current = "2.5.0-alpha.1";
+    const h = harness({ currentVersion: () => current });
+    h.card.beginRun(target);
+    h.card.noteMarker({ startedAt: h.now(), stage: "failed", version });
+    current = running;
+    const card = h.reopen().view();
+    if (expected) expect(card).toMatchObject({ state: "failed", version: expected });
+    else expect(card).toBeNull();
+  });
+
+  it("clears the persisted failure at boot before the first view, and on a later read", () => {
+    let current: string | null = "2.5.0-alpha.1";
+    const h = harness({ currentVersion: () => current });
+    const file = join(h.dir, "update-card.json");
+    fail(h);
+    current = null;
+    h.reopen();
+    expect(h.card.view()?.state).toBe("failed");
+    current = target;
+    h.reopen();
+    expect(existsSync(file)).toBe(false);
+    expect(h.card.view()).toBeNull();
+    current = "2.5.0-alpha.3";
+    fail(h);
+    expect(h.card.view()?.state).toBe("failed");
+    current = target;
+    expect(h.card.view()).toBeNull();
+    expect(existsSync(file)).toBe(false);
+    h.card.beginRun(target);
+    expect(h.card.view()?.state).toBe("updating");
+  });
+
+  it("dismisses only the observed failure with current authority, even if preflight blocks installing", async () => {
+    const h = harness({ preflight: () => ({ preflight: {} }) });
+    fail(h);
+    const body = { action: "dismiss", failureId: h.card.view()?.failureId };
+    expect(body.failureId).toBeTruthy();
+    expect((await h.card.answer("revoked", "A", body, () => false)).status).toBe(403);
+    expect(h.card.view()?.state).toBe("failed");
+    h.card.beginRun(target);
+    expect((await h.card.answer("running", "A", body)).status).toBe(409);
+    h.card.settleRunning({ state: "failed" });
+    expect((await h.card.answer("missing", "A", { action: "dismiss" })).status).toBe(409);
+    const failureId = h.card.view()?.failureId;
+    expect((await h.card.answer("stale", "A", body)).status).toBe(409);
+    expect(await h.card.answer("fresh", "A", { action: "dismiss", failureId })).toEqual({ ok: true, status: 200, card: null });
+    expect(h.reopen().view()).toBeNull();
+    expect(h.launchNow).not.toHaveBeenCalled();
+    expect(h.cancelHub).not.toHaveBeenCalled();
+  });
+});
+
+it("M-4707: chat never settles a Hub or idle-queue launch from an unrelated progress record", async () => {
+  const hub = harness(), local = harness();
+  const version = "2.4.0-beta.1";
+  hub.card.observeHub(hubRow(randomUUID(), version, "updating", hub.now()));
+  local.offer(version);
+  await answer(local, "wait", { action: "when-idle" });
+  local.card.tick();
+  await vi.waitFor(() => expect(local.card.view()?.state).toBe("updating"));
+  for (const h of [hub, local]) {
+    h.setNow(h.now() + LEFTOVER_RUN_GRACE_MS);
+    h.card.reconcileChatRun({ startedAt: h.now(), stage: "complete", version });
+    expect(h.card.view()?.state).toBe("updating");
+  }
 });

@@ -3,10 +3,12 @@ import type { TranscriptEvents } from "./transcript-sources.js";
 import type { TranscriptTurnEvent } from "./transcript-turns.js";
 import { claudeFollowRecords, type FollowObservation } from "./workspace-follow-records.js";
 import { isClaudeMainRecord, type ClaudeModelRecord } from "./claude-model-observation.js";
+import type { Compaction } from "./compaction-divider.js";
 export interface ClaudePromptObservation { at: number | null; fromNewInput: boolean }
 
 export type TranscriptRecordEvent =
   | ["tool_use", string, unknown] | ["tool_result", string, unknown]
+  | ["connector_auth_call", string, string, number | null]
   | ["assistant_text", string] | ["model_answer"] | ["system_informational", string, number | null]
   | ["api_error", string, number | null, number | null, string | null] | ["user_prompt", ClaudePromptObservation?]
   | ["codex_model_status", "unavailable" | "available", string | undefined]
@@ -14,7 +16,8 @@ export type TranscriptRecordEvent =
   | ["claude_session_refused", string, number]
   | ["workspace_follow", FollowObservation]
   | ["model_observation", ClaudeModelRecord, undefined, boolean]
-  | ["background_task", "started" | "ended", string];
+  | ["background_task", "started" | "ended", string]
+  | ["compaction", Compaction];
 export interface CodexRecordState { appliedModel?: string; openTurnId: string; openTurn: string | null; turnKnown: boolean }
 const CODE_MODE_HOST_SPAWN_FAILED = /^failed to spawn code-mode host (\/[^\n]*)\/bin\/codex-code-mode-host: No such file or directory \(os error 2\)$/;
 
@@ -211,6 +214,13 @@ export function claudeTranscriptRecord(entry: any, emit: (...event: TranscriptRe
     for (const block of contents) {
       if (block.type === "tool_use") {
         emit("tool_use", block.name ?? "unknown", block.input ?? {});
+        // M-4600 (#5372): a claude.ai connector's `authenticate` call. It returns only once the connector is connected
+        // on the account (claude.ai or the Claude app) — the turn waits, silently, until then. Its own event, so a resumed
+        // transcript's history never seeds a live sign-in (the monitor drops it as history); `at`: when Claude wrote it.
+        if (typeof block.name === "string" && typeof block.id === "string" && /^mcp__claude_ai_.+__authenticate$/.test(block.name)) {
+          const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+          emit("connector_auth_call", block.name, block.id, Number.isFinite(at) ? at : null);
+        }
       } else if (block.type === "tool_result") {
         emit("tool_result", block.tool_use_id ?? "unknown", block.content);
         if (entry.isSidechain !== true && typeof block.tool_use_id === "string" && ASYNC_AGENT_LAUNCHED.test(toolResultText(block.content).trimStart())) {

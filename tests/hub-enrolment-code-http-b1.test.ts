@@ -28,9 +28,9 @@ async function exclude(r: Awaited<ReturnType<typeof companyJoinRig>>, admin: Joi
   const saved = await r.call(admin, "PUT", path, { policy, previewDigest: preview.body.previewDigest }); expect(saved.status, saved.text).toBe(200);
   return preview.body;
 }
-async function begin(r: Awaited<ReturnType<typeof companyJoinRig>>, code: string | null, invitation: string | null = null) {
+async function begin(r: Awaited<ReturnType<typeof companyJoinRig>>, code: string | null, invitation: string | null = null, fleetId: string = randomUUID()) {
   const meta = (await r.call(null, "GET", "/hub/v1/join/metadata")).body, keys = generateKeyPairSync("ed25519"), state = randomBytes(32).toString("hex"), verifier = randomBytes(32).toString("base64url");
-  const binding = { hub: meta.hub, fleetOrigin: "http://127.0.0.1:4444", requestId: randomUUID(), operationId: randomUUID(), fleetId: randomUUID(),
+  const binding = { hub: meta.hub, fleetOrigin: "http://127.0.0.1:4444", requestId: randomUUID(), operationId: randomUUID(), fleetId,
     publicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString(), verifierS256: pkceChallenge(verifier) };
   const command = async (purpose: JoinPurpose, payload = {}) => {
     const c = await r.call(null, "POST", "/hub/v1/join/challenge", { binding, purpose }, { Origin: undefined }); expect(c.status).toBe(200);
@@ -67,6 +67,26 @@ describe("B1 enrolment-code protected routes and actual join", () => {
     const codeText = code.code.replace("-", "");
     for (const table of ["hub_company_join_requests", "hub_group_resources", "hub_group_resource_events", "hub_pairing_notices", "hub_audit"]) expect(JSON.stringify(r.db.prepare(`SELECT * FROM ${table}`).all())).not.toContain(codeText);
     expect(readFileSync(join(r.home, "hub/secrets/enrolment-code.key"), "utf8")).not.toContain(codeText);
+  });
+  it("M-5210: revoked Fleets take no place; one that made room cannot come back under its id, and the code stays unused", async () => {
+    const { r, admin } = await world(), carol = { realm: "corp", objectId: r.people.find(p => p.login === "carol")!.id };
+    const rows = (n: number, status: "active" | "revoked") => Array.from({ length: n }, () => ({ id: randomUUID(), owner: carol, status,
+      credentialHash: status === "active" ? randomBytes(32).toString("hex") : null, generation: status === "active" ? 1 : 2 }));
+    const seed = [...rows(200, "revoked"), ...rows(56, "active")];
+    r.deps.store.mutate({ at: Date.now(), requestId: randomUUID(), actor: { kind: "local-host" }, action: "fixture.fleets", result: "completed" }, s => { s.fleets.push(...seed); });
+    const code = await make(r, admin, { perPersonFleets: 2 }); expect(code.freeFleetRows).toBe(200);
+    const uses = () => (r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id) as { uses: number }).uses;
+    const a = await begin(r, code.code); expect((await a.approve("dan")).status).toBe(200);
+    const issued = await a.redeem(); expect(issued.status, issued.text).toBe(200); expect(uses()).toBe(1);
+    const state = r.deps.store.read(); expect(state.fleets).toHaveLength(256);
+    expect(state.fleets.find(f => f.id === a.binding.fleetId)).toMatchObject({ status: "active", generation: 1 });
+    expect(r.db.prepare("SELECT fleet_id FROM hub_retired_fleets").all()).toEqual([{ fleet_id: seed[0]!.id }]);
+    for (const [login, used] of [["dan", seed[0]!.id], ["alice", seed[1]!.id]] as const) {
+      const again = await begin(r, code.code, null, used); expect((await again.approve(login)).status).toBe(200);
+      const refused = await again.redeem(); expect(refused.status, refused.text).toBe(429); expect(refused.body.credential).toBeUndefined();
+    }
+    expect(uses()).toBe(1); expect(r.deps.store.read().fleets.map(f => f.id)).toEqual(state.fleets.map(f => f.id));
+    expect(r.deps.audit.verifyChain()).toMatchObject({ ok: true });
   });
   it("non-admin/unauthenticated calls and code-plus-invitation refuse without creating an offer", async () => {
     const { r, admin } = await world(), carol = await r.signIn("carol"), path = "/hub/v1/admin/enrolment-codes";
@@ -215,16 +235,127 @@ describe("B1 enrolment-code protected routes and actual join", () => {
     expect(r.db.prepare("SELECT count(*) n FROM hub_enrolment_code_uses").get()).toEqual({ n: 0 });
   });
   it("expired redemption reservations release code capacity without any Fleet status poll", async () => {
-    // This tests a one-minute reservation, not the code's end-of-day expiry (CI can cross midnight).
+    // This tests a five-minute reservation, not the code's end-of-day expiry (CI can cross midnight).
     const nearMidnight = new Date(); nearMidnight.setHours(23, 59, 30, 0); let now = nearMidnight.getTime();
     const { r, admin } = await world(false, () => now), code = await make(r, admin, { maxUses: 1, expires: "1h" }), a = await begin(r, code.code);
     expect((await a.approve("carol")).status).toBe(200);
-    now += 60_001;
+    now += 300_000;
     const b = await begin(r, code.code); expect((await b.approve("dan")).status).toBe(200);
     const old = JSON.parse((r.db.prepare("SELECT body FROM hub_company_join_requests WHERE id=?").get(a.binding.requestId) as any).body);
     expect(old).toMatchObject({ stage: "ended", reason: "expired" });
     expect((await b.redeem()).status).toBe(200);
     expect((await a.redeem()).status).toBeGreaterThanOrEqual(400);
+    expect(r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id)).toEqual({ uses: 1 });
+  });
+  it("code expiry retires an approved reservation before its redeem deadline", async () => {
+    let now = Date.now();
+    const { r, admin } = await world(false, () => now), code = await make(r, admin, { expires: "1h", maxUses: 1 });
+    now = code.expiresAt - 30_000;
+    const a = await begin(r, code.code);
+    expect((await a.approve("carol")).status).toBe(200);
+    expect(r.deps.companyJoin!.records.retained(true)).toBe(1);
+    now = code.expiresAt;
+    expect((await a.redeem()).status).toBe(410);
+    expect((await a.command("status")).body).toMatchObject({ state: "ended", reason: "code-ended", issued: false });
+    expect(r.deps.companyJoin!.records.retained(true)).toBe(0);
+    expect(r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id)).toEqual({ uses: 0 });
+  });
+  it.each(["cancel", "sign out", "policy deny", "directory recheck"])("%s releases the last code reservation", async reason => {
+    const { r, admin } = await world(), code = await make(r, admin, { maxUses: 1 });
+    const first = await begin(r, code.code), browser = await first.openBrowser("carol");
+    expect((await r.call(browser, "POST", "/hub/v1/join/approve", { requestId: first.binding.requestId })).status).toBe(200);
+    const service = r.deps.companyJoin!;
+    expect(service.records.retained(true)).toBe(1);
+    if (reason === "cancel") expect((await first.command("cancel")).status).toBe(200);
+    if (reason === "sign out") expect((await r.call(browser, "DELETE", "/hub/v1/session")).status).toBe(200);
+    if (reason === "policy deny") await exclude(r, admin, "carol");
+    if (reason === "directory recheck") {
+      r.people.find(p => p.login === "carol")!.eligible = false;
+      expect((await first.redeem()).status).toBe(403);
+    }
+    expect(service.records.get(first.binding.requestId).stage).toBe("ended");
+    expect(service.records.retained(true)).toBe(0);
+    const next = await begin(r, code.code);
+    expect((await next.approve("dan")).status).toBe(200);
+    expect((await first.redeem()).status).toBeGreaterThanOrEqual(400);
+    expect((await next.redeem()).status).toBe(200);
+    expect(r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id)).toEqual({ uses: 1 });
+  });
+  it.each(["before replacement approval", "during replacement approval"] as const)(
+    "ending a session without sign-out %s frees the code slot",
+    async when => {
+      const { r, admin } = await world();
+      const code = await make(r, admin, { maxUses: 1 });
+      const first = await begin(r, code.code);
+      expect((await first.approve("carol")).status).toBe(200);
+      const next = await begin(r, code.code);
+      const service = r.deps.companyJoin!;
+      const approval = service.records.get(first.binding.requestId);
+      expect(approval).toMatchObject({ stage: "identity-approved", sessionId: expect.any(String) });
+      expect(service.records.retained(true)).toBe(1);
+      const endSession = () => {
+        const changed = r.db.prepare("UPDATE hub_sessions SET state='ended' WHERE id=? AND state='active'").run(approval.sessionId);
+        expect(changed.changes).toBe(1);
+      };
+      if (when === "before replacement approval") {
+        endSession();
+      } else {
+        // End the old session after maintenance, before the replacement checks the code quota.
+        const groups = r.deps.groups!;
+        const prepare = groups.prepareCodeEnrollment.bind(groups);
+        vi.spyOn(groups, "prepareCodeEnrollment").mockImplementationOnce(async (...args) => {
+          const permit = await prepare(...args);
+          expect(service.records.get(first.binding.requestId).stage).toBe("identity-approved");
+          endSession();
+          return permit;
+        });
+      }
+
+      expect((await next.approve("dan")).status).toBe(200);
+      if (when === "before replacement approval") {
+        expect(service.records.get(first.binding.requestId)).toMatchObject({ stage: "ended", reason: "authority" });
+      }
+      expect((await first.redeem()).status).toBe(403);
+      expect((await next.redeem()).status).toBe(200);
+      expect(r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id)).toEqual({ uses: 1 });
+    },
+  );
+  it("a definitive enrollment refusal releases the slot while a temporary directory failure preserves it", async () => {
+    const { r, admin } = await world(true);
+    const policy = (await r.call(admin, "GET", "/hub/v1/admin/group-policy")).body.policy;
+    const group = policy.groups[0];
+    const code = await make(r, admin, { maxUses: 1, scope: { kind: "group", ...group.group, dn: group.dn } });
+    const first = await begin(r, code.code);
+    expect((await first.approve("carol")).status).toBe(200);
+    const service = r.deps.companyJoin!;
+    const approval = service.records.get(first.binding.requestId);
+
+    const checkEligibility = vi.spyOn(r.directory, "checkEligibility");
+    checkEligibility.mockResolvedValueOnce({ eligible: false, reason: "unavailable" });
+    expect((await first.redeem()).status).toBe(503);
+    expect(service.records.get(first.binding.requestId)).toEqual(approval);
+    expect(service.records.retained(true)).toBe(1);
+
+    // The person is still eligible and signed in, but no longer belongs to the code's group.
+    const carol = r.people.find(p => p.login === "carol")!;
+    const priorGroups = [...carol.groups!];
+    carol.groups = [...r.people.find(p => p.login === "dan")!.groups!];
+    checkEligibility.mockRestore();
+    const denied = await first.redeem();
+    expect(denied.status, JSON.stringify({ body: denied.body, stage: service.records.get(first.binding.requestId).stage })).toBe(403);
+    expect(r.db.prepare("SELECT state FROM hub_sessions WHERE id=?").get(approval.sessionId)).toEqual({ state: "active" });
+    expect(service.records.get(first.binding.requestId)).toMatchObject({ stage: "ended", reason: "authority" });
+    expect(service.records.retained(true)).toBe(0);
+    expect(r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id)).toEqual({ uses: 0 });
+
+    carol.groups = priorGroups;
+    const next = await begin(r, code.code);
+    expect((await next.approve("alice")).status).toBe(200);
+    const checkAgain = vi.spyOn(r.directory, "checkEligibility").mockResolvedValueOnce({ eligible: false, reason: "unavailable" });
+    expect((await next.redeem()).status).toBe(503);
+    checkAgain.mockRestore();
+    expect((await next.redeem()).status).toBe(200);
+    expect((await first.redeem()).status).toBe(403);
     expect(r.db.prepare("SELECT uses FROM hub_enrolment_codes WHERE id=?").get(code.id)).toEqual({ uses: 1 });
   });
   it("the approval audit cannot retire the code and leave an approved reservation", async () => {

@@ -10,52 +10,14 @@ import { Dialog } from "/assets/ui-dialog.js";
 import { toast } from "/assets/ui-toast.js";
 import { clockFormat } from "/assets/clock-text.js";
 
-register("pshare", {
-  en: {
-    share: "Share page", shareTitle: "Make a link anyone can open to see this page, for a limited time",
-    shared: "Shared until {0}", sharedTitle: "This page is shared: see or stop it",
-    title: "Share this page", what: "Anyone with the link can open “{0}” from {1}'s reply ({2}).",
-    runs: "It runs the page's own scripts in their browser, apart from this dashboard. They see the page only — not the chat, the agent or the fleet.",
-    snapshot: "The link shows the page as it is now; a later version needs a new link. The chat is told when it starts and ends.",
-    cdn: "This page may load libraries from cdnjs / jsDelivr; viewers' browsers will request them.",
-    how: "For", create: "Share", creating: "Starting the link…", cancel: "Cancel", close: "Close",
-    made: "Anyone with this link can open the page until {0}. It is shown only now: copy it.", copy: "Copy link", copied: "Link copied",
-    stop: "Stop sharing", stopAll: "Stop all", stopping: "Stopping…", stopped: "The page is no longer shared.", untitled: "this page",
-    nowShared: "Shared until {0}. Stop sharing ends the link at once.",
-    m15: "15 minutes", h1: "1 hour", h8: "8 hours", h24: "24 hours",
-    e_disabled: "Page share links are off on this fleet (web.page_share.enabled: false).",
-    e_duration: "That is longer than this fleet allows (web.page_share.max_hours).", e_too_many: "At most 10 pages can be shared at once: stop one first.",
-    e_too_large: "This page is too large to share (over 8 MB): download it instead.", e_page_gone: "This page is no longer in the chat's history.",
-    e_message_gone: "This page is no longer in the chat's history.", e_not_an_agent_page: "Only a page an agent sent can be shared.",
-    e_rate: "Cloudflare is limiting new quick tunnels right now. Try again in a few minutes.", e_tunnel: "The share link's tunnel did not start ({0}). Try again later.",
-    failed: "The link could not be made.",
-    cardTitle: "Shared pages", cardHint: "Links to single agent pages, made from the HTML preview panel's Share page. Each ends at its time; stop one to end it now.",
-    none: "No pages are shared.", from: "from {0}", ends: "until {0}",
-  },
-  "zh-TW": {
-    share: "分享頁面", shareTitle: "建立一個連結，讓任何人在限定時間內開啟這個頁面",
-    shared: "分享到 {0}", sharedTitle: "這個頁面正在分享：查看或停止",
-    title: "分享這個頁面", what: "拿到連結的人都能開啟 {1} 回覆裡的「{0}」（{2}）。",
-    runs: "頁面本身的腳本會在對方的瀏覽器執行，與這個儀表板分開。對方只看得到這個頁面——看不到對話、agent 或 fleet。",
-    snapshot: "連結顯示的是頁面現在的樣子；之後的新版本需要新的連結。開始與結束分享時會告知這個對話。",
-    cdn: "這個頁面可能從 cdnjs / jsDelivr 載入函式庫；觀看者的瀏覽器會向它們發出請求。",
-    how: "時間", create: "分享", creating: "正在啟動連結…", cancel: "取消", close: "關閉",
-    made: "拿到這個連結的人可以開啟頁面到 {0}。連結只會顯示這一次：請複製。", copy: "複製連結", copied: "已複製連結",
-    stop: "停止分享", stopAll: "全部停止", stopping: "正在停止…", stopped: "這個頁面已停止分享。", untitled: "這個頁面",
-    nowShared: "分享到 {0}。按「停止分享」會立即結束連結。",
-    m15: "15 分鐘", h1: "1 小時", h8: "8 小時", h24: "24 小時",
-    e_disabled: "這個 fleet 已關閉頁面分享連結（web.page_share.enabled: false）。",
-    e_duration: "超過這個 fleet 允許的時間（web.page_share.max_hours）。", e_too_many: "同時最多分享 10 個頁面：先停止一個。",
-    e_too_large: "這個頁面太大（超過 8 MB），無法分享：請改用下載。", e_page_gone: "對話紀錄裡已經沒有這個頁面。",
-    e_message_gone: "對話紀錄裡已經沒有這個頁面。", e_not_an_agent_page: "只能分享 agent 傳來的頁面。",
-    e_rate: "Cloudflare 目前限制新的臨時通道，請過幾分鐘再試。", e_tunnel: "分享連結的通道沒有啟動（{0}），請稍後再試。",
-    failed: "無法建立連結。",
-    cardTitle: "分享中的頁面", cardHint: "單一 agent 頁面的連結，可在 HTML 預覽面板的「分享頁面」建立。每個連結到時間就結束；停止可立即結束。",
-    none: "目前沒有分享中的頁面。", from: "來自 {0}", ends: "到 {0} 為止",
-  },
+import { tunnelText } from "./share-tunnel.js";
+import { DURATIONS, tp } from "/assets/page-share-strings.js";
+export { DURATIONS } from "/assets/page-share-strings.js";
+// M-5208: a Stop or a list read that failed. Here, not in the shared page-share-strings.js: a tab open across an update keeps that one.
+register("pshareFail", {
+  en: { stop: "The link couldn't be stopped. Try again.", stopAll: "The links couldn't be stopped. Try again.", load: "The share links couldn't be loaded." },
+  "zh-TW": { stop: "無法停止這個分享連結，請再試一次。", stopAll: "無法停止這些分享連結，請再試一次。", load: "無法載入分享連結。" },
 });
-const tp = (k, ...v) => t(`pshare.${k}`, ...v);
-export const DURATIONS = [["m15", 15], ["h1", 60], ["h8", 480], ["h24", 1440]];
 const JSON_HEADERS = { "Content-Type": "application/json" };
 const when = (ms) => { try { return clockFormat({ hour: "2-digit", minute: "2-digit" }, undefined).format(new Date(ms)); } catch { return ""; } };
 /** The end of a share for the bar: the time today, with the day when it is not today (a share may last 24 h). */
@@ -65,36 +27,53 @@ const whenLong = (ms) => { try { return clockFormat({ month: "short", day: "nume
 /** What a refusal says (the host's `error` and `reason`). */
 export function refusalText(d) {
   const e = d && d.error;
-  if (e === "tunnel") return d.reason === "rate-limited" ? tp("e_rate") : tp("e_tunnel", d.reason || "unknown");
+  if (e === "tunnel") return d.reason === "rate-limited" ? tp("e_rate") : tunnelText(d.reason);
   return ["disabled", "duration", "too_many", "too_large", "page_gone", "message_gone", "not_an_agent_page"].includes(e) ? tp(`e_${e}`) : tp("failed");
 }
 
 // ── The open page shares, one read for the page (an admin's; anyone else gets null) ──
-let state = { loaded: false, canShare: false, enabled: false, cdn: false, shares: [] };
+// `listed`: the host has answered with the list; `failed`: the last read did not, so `shares` is the last known list (M-5208).
+let state = { loaded: false, listed: false, failed: false, canShare: false, enabled: false, cdn: false, shares: [] };
+const RETRY_MS = 30_000;
 const subs = new Set();
 let reading = null, expiry = null;
 function set(next) { state = next; for (const fn of [...subs]) { try { fn(state); } catch { /* one listener's error stops no other */ } } }
-/** Read the open shares again (after a change; at the soonest end). `get`: fetch. */
-export function refreshPageShares(get = globalThis.fetch) {
+/**
+ * Read the open shares again (after a change; at the soonest end). `get`: fetch. Resolves to whether the host answered
+ * with the list. M-5208: a read that fails proves nothing ended, so the shares known stay, except those `ended` names
+ * (the host said they ended); only a session that is no admin's, or a fleet that never offered them, has none.
+ */
+export function refreshPageShares(get = globalThis.fetch, ended = () => false) {
   if (reading) return reading;
   reading = (async () => {
     const auth = globalThis.AgendAuth;
     const admin = !!(auth && typeof auth.canWrite === "function" && (await Promise.resolve(auth.canWrite()).catch(() => false)) === true);
-    let d = null;
-    if (admin) { try { const r = await get("/ui/page-share", { method: "GET", headers: JSON_HEADERS }); d = r.ok ? await r.json() : null; } catch { d = null; } }
-    const shares = d && Array.isArray(d.shares) ? d.shares : [];
-    set({ loaded: true, canShare: admin && !!d && d.enabled !== false, enabled: !!d && d.enabled !== false, cdn: !!d && d.cdn === true, shares });
-    // Read again when the soonest one ends, so its "Shared until" goes without a reload.
+    const over = !admin && typeof auth?.sessionEnded === "function" && auth.sessionEnded() === true;
+    let d = null, notOffered = false;
+    if (admin) { try { const r = await get("/ui/page-share", { method: "GET", headers: JSON_HEADERS }); notOffered = r.status === 403 || r.status === 404; d = r.ok ? await r.json() : null; } catch { d = null; } }
+    const read = !!d && Array.isArray(d.shares);
+    if (read) set({ loaded: true, listed: true, failed: false, canShare: d.enabled !== false, enabled: d.enabled !== false, cdn: d.cdn === true, shares: d.shares });
+    else if (over || (admin && (state.listed || !notOffered))) set({ ...state, loaded: true, failed: true, shares: state.shares.filter((s) => !ended(s)) });
+    else set({ loaded: true, listed: false, failed: false, canShare: false, enabled: false, cdn: false, shares: [] });
+    const shares = state.shares;
+    // Read again when the soonest one ends, so its "Shared until" goes without a reload; after a failed read, in a while.
     if (expiry) clearTimeout(expiry);
+    expiry = null;
     const soonest = Math.min(...shares.map((s) => s.expiresAt));
-    if (Number.isFinite(soonest)) expiry = setTimeout(() => { expiry = null; refreshPageShares(get); }, Math.max(1000, soonest - Date.now() + 1000));
+    if (Number.isFinite(soonest) && !over) expiry = setTimeout(() => { expiry = null; refreshPageShares(get); }, state.failed ? RETRY_MS : Math.max(1000, soonest - Date.now() + 1000));
+    return read;
   })().finally(() => { reading = null; });
   return reading;
 }
-/** The open shares, read once per page and on every change. */
+/** A read begun after a change: one already under way may still answer with the list from before it. */
+async function readAgain(get, ended) {
+  while (reading) await reading;
+  return refreshPageShares(get, ended);
+}
+/** The open shares, read once per page (again after a failed read) and on every change. */
 export function usePageShares(get) {
   const [st, setSt] = useState(state);
-  useEffect(() => { subs.add(setSt); if (!state.loaded) refreshPageShares(get); return () => { subs.delete(setSt); }; }, []);
+  useEffect(() => { subs.add(setSt); if (!state.loaded || state.failed) refreshPageShares(get); return () => { subs.delete(setSt); }; }, []);
   return st;
 }
 /** The open share of a block `from` ({ boot, id, fence | att }) in `instance`, or null. */
@@ -104,9 +83,20 @@ export function shareOf(shares, instance, from) {
     && (from.att ? s.from.att === from.att : s.from.fence === from.fence)) || null;
 }
 
+/**
+ * End a share (or "all"); resolves to whether it ended (M-5208). Only the host says so: it answers how many it ended, or
+ * that the share is not open any more, or — its answer lost on the way — the list read next no longer has it.
+ */
 async function stopShare(id, get = globalThis.fetch) {
-  try { await get(`/ui/page-share/${id}`, { method: "DELETE", headers: JSON_HEADERS }); } catch { /* the list is read again */ }
-  await refreshPageShares(get);
+  const named = (s) => id === "all" || s.id === id;
+  let ended = false;
+  try {
+    const r = await get(`/ui/page-share/${id}`, { method: "DELETE", headers: JSON_HEADERS });
+    const d = await r.json();
+    ended = r.ok ? d.revoked > 0 : r.status === 404 && d.error === "not_found";
+  } catch { /* the list says */ }
+  const read = await readAgain(get, (s) => ended && named(s));
+  return ended || (read && !state.shares.some(named));
 }
 
 /**
@@ -119,6 +109,7 @@ export function PageShareDialog({ block, share = null, get = globalThis.fetch, o
   const [busy, setBusy] = useState(false);
   const [made, setMade] = useState(null);
   const [error, setError] = useState("");
+  const [notStopped, setNotStopped] = useState(false);
   const create = async () => {
     setBusy(true); setError("");
     try {
@@ -128,9 +119,15 @@ export function PageShareDialog({ block, share = null, get = globalThis.fetch, o
       if (r.ok && d && typeof d.url === "string") setMade(d); else setError(refusalText(d));
     } catch { setError(tp("failed")); }
     setBusy(false);
-    refreshPageShares(get);
+    readAgain(get);
   };
-  const stop = async (id) => { setBusy(true); await stopShare(id, get); setBusy(false); toast(tp("stopped")); onClose(); };
+  const stop = async (id) => {
+    setBusy(true); setNotStopped(false);
+    const ended = await stopShare(id, get);
+    setBusy(false);
+    if (!ended) { setNotStopped(true); return; }                 // still shared: the dialog stays, with Stop sharing to press again
+    toast(tp("stopped")); onClose();
+  };
   const copy = async () => { try { await navigator.clipboard.writeText(made.url); toast(tp("copied")); } catch { /* the link is on screen to copy by hand */ } };
   const open = made ? made.share : share;
   const name = block.title || tp("untitled");
@@ -156,6 +153,7 @@ export function PageShareDialog({ block, share = null, get = globalThis.fetch, o
               ${DURATIONS.map(([k, m]) => html`<option key=${k} value=${String(m)}>${tp(k)}</option>`)}
             </select></label>`}
       ${error ? html`<p class="err os-err ps-err" role="alert">${error}</p>` : null}
+      ${notStopped && open ? html`<p class="err os-err ps-not-stopped" role="alert">${t("pshareFail.stop")}</p>` : null}
     </div>
   <//>`;
 }
@@ -164,11 +162,18 @@ export function PageShareDialog({ block, share = null, get = globalThis.fetch, o
 export function PageSharesCard({ get = globalThis.fetch }) {
   const st = usePageShares(get);
   const [busy, setBusy] = useState(false);
-  if (!st.loaded || !st.canShare && !st.shares.length) return null;     // not kept on this fleet, or not this session's
-  const stop = async (id) => { setBusy(true); await stopShare(id, get); setBusy(false); };
+  const [failedId, setFailedId] = useState("");
+  if (!st.loaded || !st.failed && !st.canShare && !st.shares.length) return null;     // not kept on this fleet, or not this session's
+  const stop = async (id) => { setBusy(true); setFailedId(""); const ended = await stopShare(id, get); setBusy(false); if (!ended) setFailedId(id); };
+  const retry = async () => { setBusy(true); await readAgain(get); setBusy(false); };
+  const notStopped = failedId === "all" ? st.shares.length > 0 : st.shares.some((s) => s.id === failedId);
   return html`<section class="card os-card ps-card"><h3>${tp("cardTitle")}</h3>
-    <p class="note">${st.enabled ? tp("cardHint") : tp("e_disabled")}</p>
-    ${!st.shares.length ? html`<p class="muted os-none">${tp("none")}</p>` : html`<div class="os-list">
+    <p class="note">${st.enabled || !st.listed ? tp("cardHint") : tp("e_disabled")}</p>
+    ${notStopped || st.failed ? html`<div class="os-fail">
+      ${notStopped ? html`<p class="err ps-not-stopped" role="alert">${t(failedId === "all" ? "pshareFail.stopAll" : "pshareFail.stop")}</p>` : null}
+      ${st.failed ? html`<div class="os-row os-unread" role="alert"><span class="os-what err">${t("pshareFail.load")}</span>
+        <button type="button" class="btn btn-sm" disabled=${busy} onClick=${retry}>${t("app.retry")}</button></div>` : null}</div>` : null}
+    ${!st.shares.length ? st.failed ? null : html`<p class="muted os-none">${tp("none")}</p>` : html`<div class="os-list">
       <ul class="os-rows">${st.shares.map((s) => html`<li key=${s.id} class="os-row">
         <span class="os-what"><strong>${s.title || tp("untitled")}</strong>
           <span class="muted"> · ${tp("from", s.instance)} · ${tp("ends", whenLong(s.expiresAt))}</span></span>

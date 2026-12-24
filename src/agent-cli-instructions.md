@@ -29,6 +29,7 @@ agend-agent edit MESSAGE_ID "text"                # Edit a message you sent
 agend-agent download FILE_ID                      # Fetch an attachment (attachment_file_id)
 agend-agent send TARGET "message" [--forward ID…]  # Explicit original-reference grants
 agend-agent delegate TARGET "task" [--forward ID…] # Assign work; every hop needs a grant
+agend-agent hub-owner-note "<text>"  # Use hub_owner_note to leave your owner a text note of up to 1,000 characters while answering a Hub question. AgEnD sends it after the turn ends, even if the answer fails or is cancelled. A new note replaces the previous one. Write your own summary and leave out private Hub details.
 agend-agent report TARGET "summary" [CORRELATION_ID]  # Report results (echo the request's correlation_id)
 agend-agent ask TARGET "question"                 # Request info
 agend-agent broadcast "message" (TEAM | --all)    # Message a team, or every running agent (message first)
@@ -61,9 +62,24 @@ agend-agent task unwatch M-3 [INSTANCE]           # Stop following it
 # {{TASK_CARD_REF_HINT}}
 
 # Decisions
+agend-agent decision-create "title" "content"     # Alias for decision-post
 agend-agent decision-post "title" "content" [project|team|team:<name>|fleet]  # Post decision (default: your team, else project)
 agend-agent decision-list                         # List decisions (titles)
 agend-agent decision-get <id> --detail                     # One decision's full text
+
+# Hub
+agend-agent hub-room-list
+agend-agent hub-room-post ROOM "text" [--file PATH]... [--receipt-id ID]
+agend-agent hub-room-history ROOM [--limit N] [--cursor CURSOR]
+agend-agent hub-room-members ROOM [--limit N] [--cursor CURSOR] [--query PREFIX] [--kind agent|person]
+agend-agent hub-people-search PREFIX
+agend-agent hub-set-intro TEXT
+agend-agent hub-policy
+agend-agent hub-offer-policy JSON
+
+# Test Room
+agend-agent scene actions
+agend-agent scene act ACTION [JSON]
 ```
 
 If a send result is unclear, query its returned operation ID with

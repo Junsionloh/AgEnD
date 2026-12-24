@@ -52,6 +52,100 @@ const rowOf = (backend: string, acct: string) => card(backend).querySelector(`.s
 const text = (el: any) => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
 
 describe("Settings → Agents → Accounts (#3212)", () => {
+  it.each([false, true])("Default setup-token keeps its users and shows only sourced meters (connected %s)", async connected => {
+    i18n.setLang("en", { store: false });
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[0],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected, defaultTarget: "@default-12345678-1234-1234-1234-123456789abc-3",
+        ...(connected ? { plan: "team", meterSource: "subscription", unconfirmed: true } : {}) },
+    }] }] };
+    await mount();
+    const el = card("claude-code");
+    expect(text(el)).toContain("Usage sign-in");
+    expect(text(el)).toContain(connected ? "Disconnect" : "Connect");
+    expect(text(el)).not.toContain("@default");
+    expect(text(el)).not.toContain("Renew now");
+    expect(text(el).includes("37%")).toBe(connected);
+    if (connected) expect(text(el)).toContain("AgEnD can't confirm");
+  });
+
+  it.each(["en", "zh-TW"])("an expired access token with a refresh grant offers sign-in again while renewal is pending (%s)", async language => {
+    i18n.setLang(language, { store: false });
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[2],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected: false, renewalPending: true, canRenew: true, keepAlive: true, plan: "team", lastOutcome: "transient" },
+    }] }] };
+    await mount();
+    const line = rowOf("claude-code", "work").querySelector("[data-usage-signin=pending]");
+    expect(text(line?.querySelector(".s-auth-state"))).toBe(language === "en" ? "Renewal pending" : "等待更新");
+    expect(text(line.querySelector(".s-actions"))).toContain(language === "en" ? "Sign in again" : "重新登入");
+    expect(text(line.querySelector("[data-usage-signin-pending]"))).toContain("Claude");
+    expect(text(line.querySelector("[data-usage-renew]"))).toBe(language === "en" ? "Renew now" : "立即更新");
+    expect(text(line.querySelector("[data-usage-renew-hint]"))).toContain("OK");
+    const actions = line.querySelector(".s-actions");
+    const buttons = [...actions.querySelectorAll(".btn")];
+    expect(text(actions.querySelector("[data-usage-renew-hint] small"))).toBe(language === "en" ? "This uses a little of your quota." : "這會用掉少量額度。");
+    expect(buttons.map(button => button.className)).toEqual(["btn btn-sm btn-primary", "btn btn-sm", "btn btn-sm btn-ghost"]);
+    expect(buttons[0]).toBe(line.querySelector("[data-usage-renew]"));
+    expect(text(line.querySelector(".s-account-title-left small"))).toContain("team");
+    for (const selector of ["[data-usage-signin-pending]", "[data-usage-renew-hint]"]) {
+      const help = line.querySelector(selector);
+      const tip = help.querySelector('[role="tooltip"]');
+      expect(tip.hidden).toBe(true);
+      fire(help.querySelector(".info-tip-btn"), "click"); await settle(2);
+      expect(tip.hidden).toBe(false);
+      fire(p.document, "keydown", { key: "Escape" }); await settle(2);
+      expect(tip.hidden).toBe(true);
+    }
+    expect(line.querySelector(".s-usage-signin-keep .check input").checked).toBe(true);
+    expect(line.querySelector(".s-usage-signin-keep .check .info-tip")).toBeNull();
+    expect(line.querySelector("[data-usage-signin-ended]")).toBeNull();
+  });
+  it("hides the cost and renewal hint when renewal is unavailable", async () => {
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[2],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected: false, canRenew: false },
+    }] }] };
+    await mount();
+    const line = rowOf("claude-code", "work").querySelector("[data-usage-signin=none]");
+    expect(text(line.querySelector(".btn-primary"))).toBe("Connect");
+    expect(line.querySelector("[data-usage-renew]")).toBeNull();
+    expect(line.querySelector("[data-usage-renew-hint]")).toBeNull();
+    expect(text(line)).not.toContain("quota");
+  });
+  it("only a Renew now press posts the manual request and pending exposes Sign in again", async () => {
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[2],
+      credential: { source: "managed", kind: "setup-token", state: "verified" },
+      usageSignin: { connected: true, canRenew: true, keepAlive: true },
+    }] }] };
+    const sent: unknown[] = [];
+    (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
+      if (url !== "/ui/accounts/claude-usage") return fetchFake(url);
+      sent.push(JSON.parse(String(init?.body)));
+      return { ok: true, json: async () => ({ result: "pending" }) };
+    };
+    try {
+      await mount();
+      const line = () => rowOf("claude-code", "work").querySelector("[data-usage-signin]");
+      expect(sent).toEqual([]);
+      expect(text(line())).not.toContain("Sign in again");
+      fire(line().querySelector("[data-usage-renew]"), "click");
+      await settle(8);
+      expect(sent).toEqual([{ profile: "work", renew: true }]);
+      expect(text(line())).toContain("Sign in again");
+    } finally { (globalThis as any).fetch = fetchFake; }
+  });
+  it.each(["en", "zh-TW"])("labels an external setup-token without hiding the account meter (%s)", async language => {
+    i18n.setLang(language, { store: false });
+    view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[0], envSetupToken: true, usageSubscription: "ended" }] }] };
+    await mount();
+    const row = rowOf("claude-code", "default");
+    expect(text(row.querySelector(".s-auth-state"))).toBe(language === "en" ? "connected" : "已連接");
+    expect(text(row.querySelector(".s-account-meta-bar .tag"))).toBe(language === "en" ? "Agents: setup-token" : "Agent：setup-token");
+    expect(text(row.querySelector("[data-usage-subscription]"))).toBe(language === "en" ? "Usage needs a sign-in" : "查看用量需要登入");
+    expect(text(row.querySelector(".s-account-usage"))).toBe(language === "en" ? "7d37%" : "本週37%");
+    expect(row.querySelector(".s-account-signout")).toBeNull();
+  });
   it("M-2825: an ended sign-in's badge says to reconnect — 「需要重新連接」 / needs reconnecting — not just 'not connected'", async () => {
     view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[1], profile: "helenwu", reconnect: true }, VIEW.clis[0]!.rows[1]] }] };
     await mount();
@@ -137,7 +231,7 @@ describe("Settings → Agents → Accounts (#3212)", () => {
     await p.mount(h(A.AccountSelect, { id: "ag-account", backend: "claude-code", value: "", onChange: (v: string) => { picked = v; } }));
     await settle(8);
     const opts = [...p.root.querySelectorAll("#ag-account option")] as any[];
-    expect(opts.map((o) => [o.value ?? o.getAttribute("value") ?? "", text(o), !!o.disabled])).toEqual([["", "Fleet default (default connection)", false], ["personal", "personal — not connected", true], ["work", "work", false]]);
+    expect(opts.map((o) => [o.value ?? o.getAttribute("value") ?? "", text(o), !!o.disabled])).toEqual([["", "Fleet default (default connection)", false], ["default", "Default connection", false], ["personal", "personal — not connected", true], ["work", "work", false]]);
     const sel = p.root.querySelector("#ag-account"); sel.value = "work"; fire(sel, "change"); await settle(2);
     expect(picked).toBe("work");
   });
@@ -153,4 +247,46 @@ describe("Settings → Agents → Accounts (#3212)", () => {
         .toEqual([true, "Accounts", true]); }
     finally { (globalThis as any).fetch = fetchFake; }
   });
+});
+
+it.each(["en", "zh-TW"])("Default usage card agrees with the dialog after a failed renewal (#5675, %s)", async lang => {
+  i18n.setLang(lang, { store: false });
+  view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[0],
+    credential: { source: "managed", kind: "setup-token", state: "verified" },
+    usageSignin: { connected: false, defaultTarget: "@default-12345678-1234-1234-1234-123456789abc-3",
+      renewalPending: true, keepAlive: true, meterSource: "agent", lastOutcome: "transient" },
+  }] }] };
+  await mount();
+  const line = card("claude-code").querySelector("[data-usage-signin]");
+  // M-5059: a pending Default sign-in reads as a named one's ("Renewal pending"), no longer "Sign in again".
+  expect(text(line.querySelector(".s-auth-state"))).toBe(lang === "en" ? "Renewal pending" : "等待更新");
+  expect(text(line.querySelector(".btn-primary"))).toBe(lang === "en" ? "Sign in again" : "重新登入");
+  expect(line.querySelector("[data-usage-renew]")).toBeNull();
+});
+
+it.each(["en", "zh-TW"])("a due Default usage sign-in offers Renew now, as a named one (M-5059, %s)", async lang => {
+  i18n.setLang(lang, { store: false });
+  view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[0],
+    credential: { source: "managed", kind: "setup-token", state: "verified" },
+    usageSignin: { connected: false, defaultTarget: "@default-12345678-1234-1234-1234-123456789abc-3",
+      renewalPending: true, canRenew: true, keepAlive: true, meterSource: "agent" },
+  }] }] };
+  await mount();
+  const line = card("claude-code").querySelector("[data-usage-signin]");
+  expect(text(line.querySelector(".s-auth-state"))).toBe(lang === "en" ? "Renewal pending" : "等待更新");
+  expect(text(line.querySelector("[data-usage-renew]"))).toBe(lang === "en" ? "Renew now" : "立即更新");
+  expect(line.querySelector("[data-usage-renew]").classList.contains("btn-primary")).toBe(true);
+  expect(line.querySelector("[data-usage-renew-hint]")).not.toBeNull();
+});
+
+it.each(["en", "zh-TW"])("an ended Default usage sign-in still asks to sign in again (M-5059, %s)", async lang => {
+  i18n.setLang(lang, { store: false });
+  view = { clis: [{ ...VIEW.clis[0], rows: [{ ...VIEW.clis[0]!.rows[0],
+    credential: { source: "managed", kind: "setup-token", state: "verified" },
+    usageSignin: { connected: false, ended: true, defaultTarget: "@default-12345678-1234-1234-1234-123456789abc-3", keepAlive: true },
+  }] }] };
+  await mount();
+  const line = card("claude-code").querySelector("[data-usage-signin]");
+  expect(text(line.querySelector(".s-auth-state"))).toBe(lang === "en" ? "Sign in again" : "需要重新登入");
+  expect(line.querySelector("[data-usage-renew]")).toBeNull();
 });

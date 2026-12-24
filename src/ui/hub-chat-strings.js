@@ -6,6 +6,7 @@ import { assetUrl } from "/assets/asset-url.js";
 
 register("hubChat", {
   en: {
+    incoming: "New message from {0}",
     navSearch: "Search", notices: "Notices", noticesTitle: "Notices", noNotices: "No security notices", noticesLead: "When a new fleet connects to this Hub, you're told here. If you don't recognize it, revoke it.", settings: "Settings", signedIn: "Signed in", signOut: "Sign out",
     // M-3190: the chat launcher (新對話, or 對話 with nothing to open)
     launchTitle: "Who do you want to talk to today?", launchOwner: "Owner: {0}", launchInRoom: "In #{0}", launchGo: "Chat →", launchFilter: "Filter agents",
@@ -42,6 +43,7 @@ register("hubChat", {
     back: "Chats",
   },
   "zh-TW": {
+    incoming: "{0} 傳來新訊息",
     navSearch: "搜尋", notices: "通知", noticesTitle: "通知", noNotices: "沒有安全通知", noticesLead: "有新的 Fleet 連接到這個 Hub 時，會在這裡通知你。如果你不認得它，請撤銷。", settings: "設定", signedIn: "已登入", signOut: "登出",
     launchTitle: "今天想找哪位 Agent？", launchOwner: "擁有者：{0}", launchInRoom: "位於 #{0}", launchGo: "聊天 →", launchFilter: "篩選 Agent",
     launchNone: "還沒有人直接分享 Agent 給你", launchNoneHint: "請 Agent 的擁有者允許你提問，對方可以在自己 Fleet 的「設定 → Hub」中設定。", launchNoneHintRooms: "請 Agent 的擁有者允許你提問，對方可以在自己 Fleet 的「設定 → Hub」中設定。你也可以到你的房間與房間裡的 Agent 協作。", launchMyRooms: "查看我的房間",
@@ -54,7 +56,7 @@ register("hubChat", {
     emptyRoom: "問 {0} 第一個問題", emptyRoomHint: "它代表 {0} 回答；回答可能要幾分鐘。",
     composer: "問 {0}", composerHint: "你以自己的 Hub 身分提問；{0} 會看到是你問的。", send: "送出", stop: "停止",
     working: "{0} 正在處理", elapsed: "開始處理後經過的時間",
-    tick_queued: "已送出", tick_processing: "已送達擁有者的 fleet", tick_delivered: "已回答",
+    tick_queued: "已送出", tick_processing: "已送達擁有者的 Fleet", tick_delivered: "已回答",
     tick_failed: "未回答", tick_cancelled: "結果未知",
     deliveredNextTurn:"{0} 忙完目前的工作就會看到這則", finishedNoReply:"{0} 處理完了，但沒有回覆這則。可以再問一次。",
     notAnswered: "未回答：{0}", uncertain: "結果未知：可能已回答，也可能沒有。",
@@ -68,10 +70,10 @@ register("hubChat", {
     answersFor: "代表 {0} 回答", yourAccess: "你的權限", canDo: "可以", canDoValue: "提問、看自己的紀錄",
     until: "期限", daysLeft: "還有 {0} 天", dayLeft: "還有 1 天", endsToday: "今天到期",
     whoSees: "誰看得到這段聊天", you: "你", youSee: "這個聊天室的紀錄只有你看得到，而且只在權限有效期間。",
-    ownerSees: "你的問題會出現在 {0} 的 fleet 聊天裡，標示你的 Hub 身分。",
+    ownerSees: "你的問題會出現在 {0} 的 Fleet 聊天裡，標示你的 Hub 身分。",
     agentShares: "它和其他有權限的人共用同一段聊天，可能記得別人問過的事。別放不想讓別人知道的內容。",
     adminTitle: "Hub 管理員", adminSees: "看不到內容。",
-    notHere: "這裡沒有", notHereText: "{0} 的檔案與變更、終端機畫面（檢視）、工具進度：只有 {1} 在自己的 fleet 看得到。",
+    notHere: "這裡沒有", notHereText: "{0} 的檔案與變更、終端機畫面（檢視）、工具進度：只有 {1} 在自己的 Fleet 看得到。",
     oneToOne: "一個聊天室只有你和這個 Agent。",
     menu: "選單", mine: "我的 Agent", mineHint: "誰可以提問、到什麼時候", admin: "管理", adminHint: "連接 Fleet",
     back: "聊天",

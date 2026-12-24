@@ -14,8 +14,8 @@ import { appStore, createStore } from "./app-store.js";
 import { register, t } from "./app-i18n.js";
 // M-3749: a tab that retains an older app-i18n.js still words the missing-MCP item (registered by its consumer, too).
 register("app", {
-  en: { needs_reason_mcp_missing: "MCP servers missing after an AI account switch", needs_mcp_missing_detail: "{0} ({1} → {2})", needs_mcp_missing_sep: ", ", needs_reason_grok_free_usage: "Grok's free usage is used up. Press Shift+x in its View tab to close the upgrade offer." },
-  "zh-TW": { needs_reason_mcp_missing: "切換 AI 帳號後缺少 MCP 伺服器", needs_mcp_missing_detail: "{0}（{1} → {2}）", needs_mcp_missing_sep: "、", needs_reason_grok_free_usage: "Grok 的免費用量已用完。到這個 Agent 的「檢視」分頁按 Shift+x 關閉升級畫面。" },
+  en: { needs_reason_deliveries_held: "Messages are not reaching this agent", needs_deliveries_held_step: "It looks idle, but AgEnD can't confirm it is ready, so its messages have waited over 10 minutes. If this doesn't clear, restart the agent.", needs_reason_connector_signin: "Waiting for an MCP sign-in", needs_connector_signin_detail: "{0}: {1}", needs_connector_signin_step: "connect it in claude.ai's connector settings or the Claude app, signed in to the same account", needs_reason_mcp_missing: "MCP servers missing after an AI account switch", needs_mcp_missing_detail: "{0} ({1} → {2})", needs_mcp_missing_sep: ", ", needs_reason_grok_free_usage: "Grok's free usage is used up. Press Shift+x in its View tab to close the upgrade offer." },
+  "zh-TW": { needs_reason_deliveries_held: "訊息送不到這個 Agent", needs_deliveries_held_step: "它看起來閒置，但 AgEnD 無法確認它可以接收，訊息已經等了超過 10 分鐘。如果一直沒有恢復，請重新啟動這個 Agent。", needs_reason_connector_signin: "等待 MCP 登入", needs_connector_signin_detail: "{0}：{1}", needs_connector_signin_step: "請用同一個帳號，在 claude.ai 的連接器設定或 Claude App 中連接它", needs_reason_mcp_missing: "切換 AI 帳號後缺少 MCP 伺服器", needs_mcp_missing_detail: "{0}（{1} → {2}）", needs_mcp_missing_sep: "、", needs_reason_grok_free_usage: "Grok 的免費用量已用完。到這個 Agent 的「檢視」分頁按 Shift+x 關閉升級畫面。" },
 });
 
 const STORE_KEY = "agend_needs_notify";
@@ -69,10 +69,26 @@ export const configDetail = (item) => {
   if (item.modelSwitch) return modelSwitchText(item.modelSwitch);
   // M-3749: the missing MCP servers in the page's language (zh: 「、」 and 「（）」).
   if (item.mcpMissing && Array.isArray(item.mcpMissing.names)) return t("app.needs_mcp_missing_detail", item.mcpMissing.names.join(t("app.needs_mcp_missing_sep")), item.mcpMissing.from, item.mcpMissing.to);
+  // M-4600 (#5372): the connectors the turn waits on, and where to connect them.
+  if (item.connectorSignin && Array.isArray(item.connectorSignin.connectors)) return t("app.needs_connector_signin_detail", item.connectorSignin.connectors.join(t("app.needs_mcp_missing_sep")), t("app.needs_connector_signin_step"));
+  if (item.reason === "deliveries_held") return t("app.needs_deliveries_held_step");   // M-5386
   const issue = item.configIssue;
   return issue ? t(`app.config_history_${issue.mode === "fallback" ? "fallback" : issue.time ? "edit" : "no_history"}`, issue.file, issue.line, issue.column, issue.reason, issue.time || "") : item.detail;
 };
-export const reasonText = (item) => t(`app.needs_reason_${item.kiroChoice ? "kiro_choice" : item.reason}`);
+// M-4350 PR 2 (leader copy PASS, F): a sub-topic due for deletion with uncommitted work — its title names it and where.
+register("subTopicNeeds", {
+  en: { title: "Sub-topic {0} has uncommitted changes in {1}", body: "It is due to be deleted. Its branch {0} stays either way.",
+    files: "Files to commit ({0})", privateFiles: "Some files weren't committed automatically because they may be private. Review them in the worktree and commit them there yourself.",
+    keep: "Keep", commit: "Commit to the branch", discard: "Discard", kept: "Kept. The folder stays at {0}.",
+    unchecked: "AgEnD can't check what this worktree holds (for example, a nested repository), so Discard keeps it. Clean it up in {0} yourself, then choose Discard again." },
+  "zh-TW": { title: "子主題 {0} 在 {1} 有尚未提交的變更", body: "它即將被刪除。不論選哪一項，分支 {0} 都會保留。",
+    files: "將提交的檔案（{0}）", privateFiles: "有些檔案可能含機密，沒有自動提交。請在工作資料夾裡檢查後自行提交。",
+    keep: "保留", commit: "提交到分支", discard: "捨棄", kept: "已保留，資料夾仍在 {0}。",
+    unchecked: "AgEnD 無法檢查這個 worktree 的內容（例如裡面有另一個儲存庫），所以「捨棄」會保留它。請自行到 {0} 清理，再選一次「捨棄」。" },
+});
+register("app", { en: { needs_reason_compatibility: "Automatic compatibility updates" }, "zh-TW": { needs_reason_compatibility: "自動相容性更新" } });
+export const reasonText = (item) => item.subTopicPending ? t("subTopicNeeds.title", item.subTopicPending.title, item.subTopicPending.path)
+  : t(`app.needs_reason_${item.kiroChoice ? "kiro_choice" : item.reason}`);
 
 let stop = null;
 

@@ -14,12 +14,13 @@
  * - Local-host repair sign-in is reserved: P1 refuses it (requireAdmin is the configured administrator's current
  *   directory identity).
  */
+import { readHubSqlRow, runHubSql } from "./read-statement.js";
 import { hubAcceptsOrigin } from "./web-aliases.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { HubProtocolError } from "./validation.js";
 import { personKeyString } from "./identity.js";
-import type { HubActor, HubRequestContext, PersonKey } from "./types.js";
+import type { HubActor, HubRequestContext, PersonKey, SignInResult } from "./types.js";
 import { recentHubDirectoryAuthentication, prepareHubDirectorySessionRotation, completeHubDirectorySessionRotation, type HubDirectorySessionRotation } from "./session-directory-transition.js";
 import type { HubDirectoryDecisionRequest } from "./settings-directory-decision.js";
 import { HUB_ELIGIBILITY_STALE_MS, type HubCore } from "./http/core.js";
@@ -27,7 +28,7 @@ import { HUB_SESSION_DEFAULT_LIMITS, hubSessionLimits, withinHubSessionLimits } 
 
 /** Absolute and idle lifetimes of a Hub session by default; the administrator's own are in hub_session_limits (M-3592). */
 /** Sign-in attempts: per login label in a window, and in flight in all. */
-const SIGNIN_WINDOW = 5 * 60_000, SIGNIN_PER_LOGIN = 5, SIGNIN_INFLIGHT = 8;
+const SIGNIN_WINDOW = 5 * 60_000, SIGNIN_PER_LOGIN = 5, SIGNIN_INFLIGHT = 8, SIGNIN_KEYS = 4096;
 const LOGIN_MAX = 256, PASSWORD_MAX = 1024;
 
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -62,31 +63,55 @@ export function hubClearCookie(hubId: string): string {
 interface SessionRow { id: string; person: string; realm: string; object_id: string; display_name: string; login_label: string; created_at: number; seen_at: number; expires_at: number; state: string; directory_epoch: number }
 export interface HubSessionView { sessionId: string; person: PersonKey; displayName: string; login: string; admin: boolean; csrf: string }
 
-interface AccountAttemptBudget { since: number; count: number; pending: number }
+interface AttemptBudget { since: number; count: number; pending: number }
+type Budgets = Map<string, AttemptBudget>;
+interface Reservation { budgets: Budgets; key: string; budget: AttemptBudget }
+
+/** Reserve before awaiting the directory so concurrent attempts cannot overbook the last slot. */
+function reserveAttempt(budgets: Budgets, key: string, now: number): Reservation | "full" | "limited" {
+  let budget = budgets.get(key);
+  if (budget && now - budget.since >= SIGNIN_WINDOW) {
+    // Let the old binds settle in their own window before starting the next one.
+    if (budget.pending) return "limited";
+    budget.since = now;
+    budget.count = 0;
+    budgets.delete(key);
+    budgets.set(key, budget); // Keep windows ordered by start time.
+  }
+  if (!budget) {
+    if (budgets.size >= SIGNIN_KEYS) {
+      // At most SIGNIN_INFLIGHT older entries can be pending. Reclaim just the slot we need.
+      for (const [id, item] of budgets) {
+        if (now - item.since < SIGNIN_WINDOW) break;
+        if (item.pending) continue;
+        budgets.delete(id);
+        break;
+      }
+      if (budgets.size >= SIGNIN_KEYS) return "full";
+    }
+    budget = { since: now, count: 0, pending: 0 };
+    budgets.set(key, budget);
+  }
+  if (budget.count + budget.pending >= SIGNIN_PER_LOGIN) return "limited";
+  budget.pending++;
+  return { budgets, key, budget };
+}
+
+function settleAttempt(attempt: Reservation, result?: SignInResult) {
+  const { budgets, key, budget } = attempt;
+  budget.pending--;
+  if (result?.ok) budget.count = 0;
+  else if (result && result.reason !== "unavailable" && result.reason !== "backpressure") budget.count++;
+  if (!budget.pending && !budget.count) budgets.delete(key);
+}
 
 export class HubSessions {
-  private readonly failures = new Map<string, { since: number; count: number }>();
-  private readonly accountFailures = new Map<string, AccountAttemptBudget>();
+  private readonly failures: Budgets = new Map();
+  private readonly accountFailures: Budgets = new Map();
   private signingIn = 0;
 
-  /** Aliases share one bounded, private password-attempt budget. Pending binds reserve capacity too. */
-  private reserveAccount(person: PersonKey): { key: string; budget: AccountAttemptBudget } | undefined {
-    const key = digest(personKeyString(person)), now = this.core.now();
-    let budget = this.accountFailures.get(key);
-    if (budget && now - budget.since >= SIGNIN_WINDOW) { budget.since = now; budget.count = 0; }
-    if (!budget) {
-      if (this.accountFailures.size >= 4096) {
-        for (const [id, item] of this.accountFailures) {
-          if (!item.pending && now - item.since >= SIGNIN_WINDOW) this.accountFailures.delete(id);
-        }
-        if (this.accountFailures.size >= 4096) return undefined;
-      }
-      budget = { since: now, count: 0, pending: 0 }; this.accountFailures.set(key, budget);
-    }
-    if (budget.count + budget.pending >= SIGNIN_PER_LOGIN) return undefined;
-    budget.pending++; return { key, budget };
-  }
   constructor(private readonly core: HubCore) {}
+  private attemptTime(): number { return this.core.deps.signInClock?.() ?? performance.now(); }
   private get hubId() { return this.core.deps.config.hubId; }
   isAdmin(person: PersonKey): boolean { return personKeyString(person) === personKeyString(this.core.deps.config.administrator); }
 
@@ -98,37 +123,33 @@ export class HubSessions {
       || login.length > LOGIN_MAX || password.length > PASSWORD_MAX) throw new HubProtocolError("invalid");
     const label = login.trim();
     const key = digest(label.toLowerCase()), now = this.core.now();
-    const f = this.failures.get(key);
-    if (f && now - f.since < SIGNIN_WINDOW && f.count >= SIGNIN_PER_LOGIN) throw new HubProtocolError("backpressure");
     if (this.signingIn >= SIGNIN_INFLIGHT) throw new HubProtocolError("backpressure");
+    const loginAttempt = reserveAttempt(this.failures, key, this.attemptTime());
+    // Unverified names cannot exhaust access for everyone. At capacity, skip tracking
+    // new labels only. The in-flight limit and resolved-account checks still apply.
+    if (loginAttempt === "limited") throw new HubProtocolError("backpressure");
     this.signingIn++;
-    let result: Awaited<ReturnType<typeof this.core.deps.directory.signIn>> | undefined;
-    let account: ReturnType<HubSessions["reserveAccount"]>;
+    let result: SignInResult | undefined;
+    let account: Reservation | undefined;
     try {
       result = await this.core.directoryLogin(label, () => this.core.deps.directory.signIn(label, password, person => {
         if (account) return false; // a driver cannot reserve twice for one attempt
-        account = this.reserveAccount(person); return account !== undefined;
+        const attempt = reserveAttempt(this.accountFailures, digest(personKeyString(person)), this.attemptTime());
+        if (attempt === "full" || attempt === "limited") return false;
+        account = attempt;
+        return true;
       }));
     } finally {
       this.signingIn--;
-      if (account) {
-        const { key: accountKey, budget } = account;
-        budget.pending--;
-        if (result?.ok) budget.count = 0;
-        else if (result && result.reason !== "unavailable" && result.reason !== "backpressure") budget.count++;
-        if (!budget.pending && !budget.count) this.accountFailures.delete(accountKey);
-      }
+      if (loginAttempt !== "full") settleAttempt(loginAttempt, result);
+      if (account) settleAttempt(account, result);
     }
     this.core.atomic(() => undefined); // held old-directory results cannot mint a new-epoch session
     if (!result.ok) {
       if (result.reason === "unavailable") throw new HubProtocolError("unavailable");
       if (result.reason === "backpressure") throw new HubProtocolError("backpressure");
-      const cur = this.failures.get(key);
-      if (!cur || now - cur.since >= SIGNIN_WINDOW) this.failures.set(key, { since: now, count: 1 }); else cur.count++;
-      if (this.failures.size > 4096) for (const [k, v] of this.failures) if (now - v.since >= SIGNIN_WINDOW) this.failures.delete(k);
       throw new HubProtocolError("denied");
     }
-    this.failures.delete(key);
     const person = result.person.key, id = personKeyString(person);
     const token = randomBytes(32).toString("hex"), sessionId = randomUUID();
     const displayName = (result.person.displayName || result.person.login || label).slice(0, 256);
@@ -136,16 +157,16 @@ export class HubSessions {
       const { absoluteMs } = hubSessionLimits(db);                // M-3592: the administrator's limit at sign-in
       // A person row is created only by successful directory sign-in. Its first insertion is the durable claim
       // witness; checking it in this same transaction keeps concurrent sign-ins from claiming/auditing twice.
-      const firstAdmin = this.isAdmin(person) && !db.prepare("SELECT 1 FROM hub_people WHERE person=?").get(id);
-      db.prepare(`INSERT INTO hub_people(person, realm, object_id, display_name, login_label, status, last_checked_at) VALUES(?,?,?,?,?,'active',?)
-        ON CONFLICT(person) DO UPDATE SET display_name=excluded.display_name, login_label=excluded.login_label, status='active', last_checked_at=excluded.last_checked_at`)
-        .run(id, person.realm, person.objectId, displayName, result.person.login.slice(0, LOGIN_MAX), now);
+      const firstAdmin = this.isAdmin(person) && !readHubSqlRow(db, "SELECT 1 FROM hub_people WHERE person=?", id);
+      runHubSql(db, `INSERT INTO hub_people(person, realm, object_id, display_name, login_label, status, last_checked_at) VALUES(?,?,?,?,?,'active',?)
+        ON CONFLICT(person) DO UPDATE SET display_name=excluded.display_name, login_label=excluded.login_label, status='active', last_checked_at=excluded.last_checked_at`,
+        id, person.realm, person.objectId, displayName, result.person.login.slice(0, LOGIN_MAX), now);
       this.core.dropKeptGroups(db, id);   // M-4150 B (Fable R2, #4805): a sign-in reads the person's AD groups again
-      db.prepare("INSERT INTO hub_sessions(token_hash, id, person, created_at, seen_at, expires_at, state, directory_epoch) VALUES(?,?,?,?,?,?,'active',?)")
-        .run(digest(token), sessionId, id, now, now, now + absoluteMs, this.core.directoryEpoch);
-      db.prepare("INSERT INTO hub_session_authentication VALUES(?,?,?)").run(sessionId, this.core.directoryEpoch, now);
+      runHubSql(db, "INSERT INTO hub_sessions(token_hash, id, person, created_at, seen_at, expires_at, state, directory_epoch) VALUES(?,?,?,?,?,?,'active',?)",
+        digest(token), sessionId, id, now, now, now + absoluteMs, this.core.directoryEpoch);
+      runHubSql(db, "INSERT INTO hub_session_authentication VALUES(?,?,?)", sessionId, this.core.directoryEpoch, now);
       if (typeof origin === "string" && origin !== this.core.deps.config.webOrigin && hubAcceptsOrigin(origin, this.core.deps.config)) {
-        db.prepare("INSERT INTO hub_session_origins(session_id, origin) VALUES(?,?)").run(sessionId, origin);
+        runHubSql(db, "INSERT INTO hub_session_origins(session_id, origin) VALUES(?,?)", sessionId, origin);
       }
       this.core.audit(tx, { requestId: randomUUID(), actor: { kind: "person", person }, action: "session.signed-in", result: "completed" });
       if (firstAdmin) this.core.audit(tx, { requestId: randomUUID(), actor: { kind: "person", person }, action: "administrator.claimed", result: "completed" });
@@ -172,22 +193,22 @@ export class HubSessions {
     if (!token) return null;
     const now = this.core.now();
     try { return this.core.atomic((db) => {
-      const row = db.prepare(`SELECT s.id, s.person, s.created_at, s.seen_at, s.expires_at, s.state, s.directory_epoch, p.realm, p.object_id, p.display_name, p.login_label, o.origin
-        FROM hub_sessions s JOIN hub_people p ON p.person = s.person LEFT JOIN hub_session_origins o ON o.session_id = s.id WHERE s.token_hash = ?`).get(digest(token)) as (SessionRow & { origin: string | null }) | undefined;
+      const row = readHubSqlRow(db, `SELECT s.id, s.person, s.created_at, s.seen_at, s.expires_at, s.state, s.directory_epoch, p.realm, p.object_id, p.display_name, p.login_label, o.origin
+        FROM hub_sessions s JOIN hub_people p ON p.person = s.person LEFT JOIN hub_session_origins o ON o.session_id = s.id WHERE s.token_hash = ?`, digest(token)) as (SessionRow & { origin: string | null }) | undefined;
       if (!row || row.state !== "active" || row.directory_epoch !== this.core.directoryEpoch) return null;
       // M-4300: signed in at one of the Hub's other addresses that is no longer listed: that session ends.
       if (row.origin !== null && !hubAcceptsOrigin(row.origin, this.core.deps.config)) {
-        db.prepare("UPDATE hub_sessions SET state='ended' WHERE id=?").run(row.id);
+        runHubSql(db, "UPDATE hub_sessions SET state='ended' WHERE id=?", row.id);
         return null;
       }
       // M-3592: the administrator's limits now. A lower absolute limit ends a session signed in before it (by its sign-in
       // time); a higher one never lengthens one (its expires_at was set at sign-in).
       const limits = hubSessionLimits(db);
       if (row.expires_at <= now || !withinHubSessionLimits(row, limits, now)) {
-        db.prepare("UPDATE hub_sessions SET state='ended' WHERE id=?").run(row.id);
+        runHubSql(db, "UPDATE hub_sessions SET state='ended' WHERE id=?", row.id);
         return null;
       }
-      if (now - row.seen_at > 60_000) db.prepare("UPDATE hub_sessions SET seen_at=? WHERE id=?").run(now, row.id);
+      if (now - row.seen_at > 60_000) runHubSql(db, "UPDATE hub_sessions SET seen_at=? WHERE id=?", now, row.id);
       const person = { realm: row.realm, objectId: row.object_id };
       return { token, sessionId: row.id, person, displayName: row.display_name, login: row.login_label, admin: this.isAdmin(person), csrf: hubCsrfOf(token) };
     }); } catch (error) {
@@ -200,9 +221,9 @@ export class HubSessions {
   /** Call after the session's current check in the same synchronous turn. */
   streamDeadline(sessionId: string): number | null {
     return this.core.atomic(db => {
-      const row = db.prepare(`SELECT s.created_at, s.seen_at, s.expires_at, p.last_checked_at
+      const row = readHubSqlRow(db, `SELECT s.created_at, s.seen_at, s.expires_at, p.last_checked_at
         FROM hub_sessions s JOIN hub_people p ON p.person=s.person
-        WHERE s.id=? AND s.state='active' AND p.status='active'`).get(sessionId) as
+        WHERE s.id=? AND s.state='active' AND p.status='active'`, sessionId) as
         (Pick<SessionRow, "created_at" | "seen_at" | "expires_at"> & { last_checked_at: number }) | undefined;
       if (!row || !Number.isSafeInteger(row.last_checked_at)) return null;
       const limits = hubSessionLimits(db);
@@ -215,10 +236,10 @@ export class HubSessions {
   signOut(token: string | null): void {
     if (!token) return;
     this.core.atomic((db, tx) => {
-      const row = db.prepare("SELECT s.id, p.realm, p.object_id FROM hub_sessions s JOIN hub_people p ON p.person = s.person WHERE s.token_hash=? AND s.state='active'")
-        .get(digest(token)) as { id: string; realm: string; object_id: string } | undefined;
+      const row = readHubSqlRow(db, "SELECT s.id, p.realm, p.object_id FROM hub_sessions s JOIN hub_people p ON p.person = s.person WHERE s.token_hash=? AND s.state='active'", digest(token)) as { id: string; realm: string; object_id: string } | undefined;
       if (!row) return;
-      db.prepare("UPDATE hub_sessions SET state='ended' WHERE id=?").run(row.id);
+      runHubSql(db, "UPDATE hub_sessions SET state='ended' WHERE id=?", row.id);
+      this.core.deps.companyJoin?.sessionEnded(row.id);
       this.core.audit(tx, { requestId: randomUUID(), actor: { kind: "person", person: { realm: row.realm, objectId: row.object_id } }, action: "session.signed-out", result: "completed" });
     });
   }

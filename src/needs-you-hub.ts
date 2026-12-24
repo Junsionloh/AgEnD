@@ -1,3 +1,7 @@
+import {
+  NEEDS_ACK_PREFIX,
+  promptCallbackPattern,
+} from "./prompts/registry.js";
 /**
  * #1386: the fleet side of "Needs you". One derivation (needs-you.ts), recomputed on change, rendered to:
  * - each world's live message in its General and, optionally, its admins' DMs — only that world's items (§5.0, §5);
@@ -10,32 +14,33 @@
  * channel instead — one live message per lane, the same renderer, its buttons and prompts bound to that message and
  * place. A world's General keeps everything else.
  *
- * The Acknowledge capabilities live in this hub's own registry, not in the fleet's prompt map: the map's walkers
- * (per-instance clear, shutdown retire, prompt expiry) edit the message an entry points at, and the live message must
- * only ever be edited by its own renderer. The checks are the same as every other button's: a 128-bit nonce, bound
- * to the world, chat, thread and message that showed it, and fleet admin of that world.
+ * The prompt window tracks the buttons without editing the live message. Its renderer owns every edit, including
+ * retiring old generations. Each 128-bit nonce is bound to the world, chat, thread and message that showed it.
  */
-import { randomBytes } from "node:crypto";
+import { PromptWindow } from "./prompts/window.js";
+import { PromptReplyReceipts } from "./prompts/reply-receipts.js";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./backend/kiro-engine-ledger.js";
 import type { ChannelAdapter } from "./channel/types.js";
 import { isMessageEditLoss } from "./channel/message-edit-errors.js";
 import {
-  deriveNeedsYou, itemsForWorld, itemsForLane, lanesOf, renderLiveMessage, renderSignature, messageLink, instanceLink,
-  type BackendSignInInput, type DeliveryInput, type InstanceInput, type MissedOfflineInput, type NeedsYouItem, type PromptInput, type TaskInput, type WorldPlace,
+  deliveryDigest, digestAge, deriveNeedsYou, formatQuotaResetTime, itemsForWorld, itemsForLane, lanesOf, quotaDigest, quotaStateHash, renderLiveMessage, renderSignature, messageLink, instanceLink,
+  type BackendSignInInput, type DeliveryInput, type InstanceInput, type MissedOfflineInput, type NeedsYouItem, type PromptInput, type QuotaGroup, type TaskInput, type WorldPlace,
 } from "./needs-you.js";
 import { GroupMembership, topicUrl } from "./topic-link.js";
 import { NeedsYouLiveMessage, canonicalTarget, samePlace, type LiveAcks, type LivePointer, type LiveTarget } from "./needs-you-live.js";
 
-export const NEEDS_ACK_PREFIX = "needs-ack:";
-const ACK_RE = /^needs-ack:([0-9a-f]{32}):(ack|confirm|back|answer)$/;
+const ACK_RE = promptCallbackPattern(NEEDS_ACK_PREFIX, /([0-9a-f]{32}):(ack|confirm|back|answer)$/);
 /** A Send back or Answer prompt waits this long for its reply (monotonic). */
 export const TASK_REPLY_TTL_MS = 10 * 60_000;
 /** Send back / Answer prompts open at once, being sent or waiting for their reply, over every card and person (#2306 review). */
 export const TASK_REPLY_MAX = 32;
 const BACKSTOP_MS = 10_000;
 const ATTENTION_WINDOW_MS = 24 * 60 * 60_000;
+/** M-4863 (#5607): a dismissed quota-account line returns on its own after this ceiling even if nothing else changed. */
+export const QUOTA_ACK_CEILING_MS = 24 * 60 * 60_000;
 /** awaiting_input pings (DM, browser) only once it has lasted this long; the list itself is never delayed (§6.3). */
 export const AWAITING_PING_MIN_MS = 5_000;
 const DM_MIN_MS = 60_000;
@@ -50,6 +55,7 @@ export interface NeedsYouWorld {
 
 export interface NeedsYouHubContext {
   contactSuggestions?(): NeedsYouItem[];
+  compatibilityUpdates?(): NeedsYouItem[];
   hostAlerts?(): NeedsYouItem[];
   dataDir: string;
   /** Wall clock, for item ages and the outbox window. */
@@ -97,10 +103,13 @@ export interface NeedsYouHubContext {
   /** M-3543: shared agents whose Hub share lapsed (their backend or folder changed since they were shared). */
   hubShareLapses?(): import("./needs-you.js").HubShareLapseInput[];
   /** M-4097 P3: open first-policy holds (SharingPolicyAttention.items()). */
+  hubAccess?(): { id: string; since: number; url: string } | undefined;
   hubPolicyHolds?(): import("./needs-you.js").HubPolicyHoldInput[];
   hubHolds?(): import("./needs-you.js").HubHoldInput[];
   runtimeUpdates?(): import("./needs-you.js").RuntimeUpdateAttentionInput[];
   tmuxHolds?(): import("./needs-you.js").TmuxHoldInput[];
+  /** M-4350 PR 2: sub-topics whose deletion waits on a person (SubTopicController.pendingDeletions). */
+  subTopicDeletes?(): import("./sub-topic-controller.js").SubTopicPendingDelete[];
   /**
    * The person's move on a card from the chat: confirm it, send it back with `text` (the reason), or answer its blocked
    * question with `text`. Checked against the version the button showed; the answer is said to the clicker.
@@ -163,22 +172,34 @@ interface AckEntry {
   world: string;
   /** The renderer that minted it: revoking is per renderer, so a replaced one cannot revoke its successor's. */
   owner: symbol;
-  generation: number;
   /** Monotonic deadline: past it the capability is stale, whatever happened to renewals (#1398 review). */
   deadline: number;
+  title: string;
   chatId: string;
   threadId?: string;
   messageId?: string;
   /** What the button does: Acknowledge a delivery, or a person's move on a task card. */
   verb: "ack" | TaskVerb;
   deliveryId?: string;
+  deliveryIds?: readonly string[];
   missedId?: string;
   /** M-3749: Acknowledge dismisses this instance's missing-MCP item. */
   mcpMissing?: true;
+  /** M-4863 (#5607): "Got it" dismisses this account's quota-paused group until state changes or ceiling passes. */
+  quotaAck?: QuotaGroup;
   card?: { code: string; version: number };
   instance: string;
   /** #2352: the lane whose message showed it (absent: General). */
   lane?: string;
+}
+
+interface QuotaAckRecord {
+  stateHash: string;
+  agents: string[];
+  resetsAt: number | null;
+  resumeFailedAgents: string[];
+  dismissedAt: number;
+  by: string;
 }
 
 export interface AckCallback {
@@ -191,8 +212,8 @@ export interface AckCallback {
   ack?(notice?: string): void;
 }
 
-/** What the web receives: the items without their chat coordinates. */
-export type WebNeedsItem = Omit<NeedsYouItem, "promptAt">;
+/** What the web receives: the items without their chat coordinates or internal grouping scratch fields. */
+export type WebNeedsItem = Omit<NeedsYouItem, "promptAt" | "deliveryIds" | "usageAccount">;
 
 /** What a renderer is built for, besides its adapter: platform and group. */
 function placeKey(place: WorldPlace): string {
@@ -213,10 +234,9 @@ export class NeedsYouHub {
   /** Each world's renderer, pinned to the adapter and place it was built for (#1398 review): a replaced adapter or
    *  moved place gets a new renderer, and the old one can no longer publish. */
   private readonly live = new Map<string, { renderer: NeedsYouLiveMessage; adapter: ChannelAdapter; placeKey: string; world: string; lane: string | null }>();
-  private readonly acks = new Map<string, AckEntry>();
-  /** Send back / Answer prompts waiting for the clicker's reply, by `${world}|${chatId}|${messageId}`. */
-  /** Pending replies by where their prompt is (`<chatId>|<messageId>`), whichever bot receives the reply. */
-  private readonly replies = new Map<string, PendingReply>();
+  private readonly acks = new PromptWindow<AckEntry>(() => this.ctx.mono(), 512);
+  private readonly replies = new PromptWindow<PendingReply>(() => this.ctx.mono());
+  private readonly replyReceipts: PromptReplyReceipts;
   /** Prompts on their way: reserved before the send, released when it is posted or fails (#2306 review). */
   private readonly asking = new Set<string>();
   /**
@@ -238,9 +258,13 @@ export class NeedsYouHub {
 
   /** #1990: a DM links into the group only for a confirmed member. */
   private readonly membership: GroupMembership;
+  /** M-4863 (#5607): persisted per-account "Got it" acknowledgements (needs-you-quota-acks.json, mode 0o600). */
+  private readonly quotaAcks = new Map<string, QuotaAckRecord>();
 
   constructor(private readonly ctx: NeedsYouHubContext) {
     this.membership = new GroupMembership({ now: () => ctx.mono() });
+    this.replyReceipts = new PromptReplyReceipts(join(ctx.dataDir, "needs-you-replies.json"), () => ctx.now());
+    this.loadQuotaAcks();
   }
 
   start(): void {
@@ -255,15 +279,136 @@ export class NeedsYouHub {
     this.pending = this.ctx.setTimer(() => { this.pending = null; this.recompute(); }, 0);
   }
 
+  // Keep recent rendered groups across SSE replacements so a click in flight
+  // cannot pick up new arrivals. Unknown/evicted keys never select by agent.
+  private readonly webGroups = new Map<string, readonly string[]>();
+  private readonly webQuotaGroups = new Map<string, QuotaGroup>();
+
+  private quotaAckPath(): string { return join(this.ctx.dataDir, "needs-you-quota-acks.json"); }
+
+  private loadQuotaAcks(): void {
+    try {
+      const parsed = JSON.parse(readFileSync(this.quotaAckPath(), "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      for (const [accountKey, raw] of Object.entries(parsed as Record<string, unknown>)) {
+        const v = raw as Partial<QuotaAckRecord>;
+        if (!v || typeof v !== "object") continue;
+        if (typeof v.stateHash !== "string" || !Array.isArray(v.agents) || !v.agents.every(a => typeof a === "string")) continue;
+        if (v.resetsAt !== null && (typeof v.resetsAt !== "number" || !Number.isFinite(v.resetsAt))) continue;
+        if (!Array.isArray(v.resumeFailedAgents) || !v.resumeFailedAgents.every(a => typeof a === "string")) continue;
+        if (typeof v.dismissedAt !== "number" || !Number.isFinite(v.dismissedAt) || typeof v.by !== "string") continue;
+        this.quotaAcks.set(accountKey, {
+          stateHash: v.stateHash,
+          agents: [...new Set(v.agents)].sort(),
+          resetsAt: v.resetsAt,
+          resumeFailedAgents: [...new Set(v.resumeFailedAgents)].sort(),
+          dismissedAt: v.dismissedAt,
+          by: v.by,
+        });
+      }
+    } catch { /* missing or unreadable: start empty */ }
+  }
+
+  private saveQuotaAcks(): boolean {
+    const out: Record<string, QuotaAckRecord> = {};
+    for (const [k, v] of this.quotaAcks) out[k] = v;
+    try {
+      writeFileAtomic(this.quotaAckPath(), JSON.stringify(out, null, 2) + "\n");
+      return true;
+    } catch (err) {
+      this.ctx.log("warn", "Needs you: could not save quota acknowledgements", { err: String((err as Error)?.message ?? err) });
+      return false;
+    }
+  }
+
+  private isQuotaDismissed(group: QuotaGroup, nowMs: number): boolean {
+    const rec = this.quotaAcks.get(group.accountKey);
+    if (!rec) return false;
+    // Trigger 4: 24 h ceiling.
+    if (nowMs - rec.dismissedAt >= QUOTA_ACK_CEILING_MS) return false;
+    // Trigger 2: known reset time passed while agents are still paused (only if dismissed before that reset).
+    const effectiveReset = rec.resetsAt ?? group.resetsAt;
+    if (effectiveReset !== null && nowMs >= effectiveReset && rec.dismissedAt < effectiveReset) return false;
+    // Trigger 1: another agent on that account ran out of quota.
+    if (group.agents.some(a => !rec.agents.includes(a))) return false;
+    // Trigger 3: quota returned and an agent failed to resume.
+    if (group.resumeFailedAgents.some(a => !rec.resumeFailedAgents.includes(a))) return false;
+    return true;
+  }
+
+  /**
+   * Once seeded, prune accounts whose agents have all resumed (so a future outage re-appears fresh),
+   * and shrink partially-resumed agent sets so a resumed agent running out again triggers return.
+   */
+  private pruneQuotaAcks(): void {
+    if (this.quotaAcks.size === 0) return;
+    const activeByAccount = new Map<string, Set<string>>();
+    const failedByAccount = new Map<string, Set<string>>();
+    for (const item of this.items) {
+      if (item.reason !== "usage_limit" || !item.usageAccount || !item.instance) continue;
+      const key = item.usageAccount.key;
+      let set = activeByAccount.get(key);
+      if (!set) { set = new Set(); activeByAccount.set(key, set); }
+      set.add(item.instance);
+      if (item.usageAccount.resumeFailed) {
+        let fset = failedByAccount.get(key);
+        if (!fset) { fset = new Set(); failedByAccount.set(key, fset); }
+        fset.add(item.instance);
+      }
+    }
+    let changed = false;
+    for (const [accountKey, rec] of [...this.quotaAcks]) {
+      const active = activeByAccount.get(accountKey);
+      if (!active || active.size === 0) {
+        this.quotaAcks.delete(accountKey);
+        changed = true;
+        continue;
+      }
+      const nextAgents = rec.agents.filter(a => active.has(a));
+      const failed = failedByAccount.get(accountKey);
+      const nextFailed = rec.resumeFailedAgents.filter(a => failed?.has(a));
+      if (nextAgents.length === 0) {
+        this.quotaAcks.delete(accountKey);
+        changed = true;
+      } else if (nextAgents.length !== rec.agents.length || nextFailed.length !== rec.resumeFailedAgents.length) {
+        this.quotaAcks.set(accountKey, {
+          ...rec,
+          agents: nextAgents,
+          resumeFailedAgents: nextFailed,
+          stateHash: quotaStateHash(accountKey, nextAgents, nextFailed),
+        });
+        changed = true;
+      }
+    }
+    if (changed) this.saveQuotaAcks();
+  }
+
+  private quotaDigestFor(items: readonly NeedsYouItem[], nowMs: number): NeedsYouItem[] {
+    return quotaDigest(items, nowMs, (group, now) => this.isQuotaDismissed(group, now));
+  }
+
   /** The current list for the web (global, §5.0). */
   webItems(): WebNeedsItem[] {
-    return this.items.map(({ promptAt: _promptAt, ...rest }) => rest);
+    const digested = deliveryDigest(this.quotaDigestFor(this.items, this.ctx.now()));
+    return digested.map(({ promptAt: _promptAt, deliveryIds, usageAccount: _usageAccount, ...row }) => {
+      if (row.quotaGroup) {
+        this.webQuotaGroups.delete(row.id);
+        this.webQuotaGroups.set(row.id, row.quotaGroup);
+        if (this.webQuotaGroups.size > 256) this.webQuotaGroups.delete(this.webQuotaGroups.keys().next().value!);
+      }
+      if (!deliveryIds) return row;
+      const id = "delivery-group:" + createHash("sha256").update(JSON.stringify([row.instance, deliveryIds])).digest("hex");
+      this.webGroups.delete(id);
+      this.webGroups.set(id, deliveryIds);
+      if (this.webGroups.size > 256) this.webGroups.delete(this.webGroups.keys().next().value!);
+      return { ...row, id };
+    });
   }
 
   recompute(): void {
     if (this.stopped) return;
     const now = this.ctx.now();
-    for (const [key, r] of this.replies) if (this.ctx.mono() >= r.deadline) this.replies.delete(key);
+    this.replies.active();
     let deliveries: DeliveryInput[] = [];
     try {
       deliveries = this.ctx.deliveries(new Date(now - ATTENTION_WINDOW_MS).toISOString());
@@ -282,12 +427,14 @@ export class NeedsYouHub {
     }
     let hubHolds: import("./needs-you.js").HubHoldInput[] = [];
     try { hubHolds = this.ctx.hubHolds?.() ?? []; } catch { /* the holds are also in the fleet log */ }
-    this.items = deriveNeedsYou({ prompts: this.ctx.prompts(), instances: this.ctx.instances(), deliveries, tasks, backendSignIns: this.ctx.backendSignIns?.() ?? [], signInKeepAlive: (() => { try { return this.ctx.signInKeepAlive?.() ?? []; } catch { return []; } })(), configIssues: this.ctx.configIssues?.() ?? [], hubExecution, hubHolds, hubShareLapses: (() => { try { return this.ctx.hubShareLapses?.() ?? []; } catch { return []; } })(), hubPolicyHolds: (() => { try { return this.ctx.hubPolicyHolds?.() ?? []; } catch { return []; } })(), runtimeUpdates: this.ctx.runtimeUpdates?.() ?? [], tmuxHolds: (() => { try { return this.ctx.tmuxHolds?.() ?? []; } catch { return []; } })(), missedOffline: this.ctx.missedOffline?.() ?? [], ownerOf: i => this.ctx.ownerOf(i) });
+    this.items = deriveNeedsYou({ prompts: this.ctx.prompts(), instances: this.ctx.instances(), deliveries, tasks, backendSignIns: this.ctx.backendSignIns?.() ?? [], signInKeepAlive: (() => { try { return this.ctx.signInKeepAlive?.() ?? []; } catch { return []; } })(), configIssues: this.ctx.configIssues?.() ?? [], hubExecution, hubHolds, subTopicDeletes: (() => { try { return this.ctx.subTopicDeletes?.() ?? []; } catch { return []; } })(), hubShareLapses: (() => { try { return this.ctx.hubShareLapses?.() ?? []; } catch { return []; } })(), hubAccess: this.ctx.hubAccess?.(), hubPolicyHolds: (() => { try { return this.ctx.hubPolicyHolds?.() ?? []; } catch { return []; } })(), runtimeUpdates: this.ctx.runtimeUpdates?.() ?? [], tmuxHolds: (() => { try { return this.ctx.tmuxHolds?.() ?? []; } catch { return []; } })(), missedOffline: this.ctx.missedOffline?.() ?? [], ownerOf: i => this.ctx.ownerOf(i) });
     try { this.items.push(...(this.ctx.contactSuggestions?.() ?? [])); }
     catch (error) { this.ctx.log("warn", "Could not read Classic contact suggestions", { reason: error instanceof Error ? error.message : "unavailable" }); }
 
+    this.items.push(...(this.ctx.compatibilityUpdates?.() ?? []));
     this.items.push(...(this.ctx.hostAlerts?.() ?? []));
-    const webSig = renderSignature(this.items, now);
+    if (this.seeded) this.pruneQuotaAcks();
+    const webSig = renderSignature(this.quotaDigestFor(this.items, now), now);
     if (webSig !== this.webSignature) {
       this.webSignature = webSig;
       this.ctx.emitSse("needs", { items: this.webItems() });
@@ -319,7 +466,7 @@ export class NeedsYouHub {
     this.seeded = true;
     const saved = settings.liveMessage ? Object.keys(this.readPointers()) : [];
     for (const world of worlds) {
-      const mine = itemsForWorld(this.items, world.id);
+      const mine = this.quotaDigestFor(itemsForWorld(this.items, world.id), now);
       if (seeding) this.dmSeen.set(world.id, new Set(mine.map(i => i.id)));
       if (settings.liveMessage) {
         // General, every lane with cards now, and every lane whose message is still out there (from before a restart,
@@ -329,7 +476,7 @@ export class NeedsYouHub {
         for (const [, pinned] of this.live) if (pinned.world === world.id && pinned.lane !== null) lanes.add(pinned.lane);
         for (const lane of [null, ...[...lanes].filter(l => this.laneUsable(l, world.id))]) {
           const key = liveKey(world.id, lane);
-          const listed = itemsForLane(this.items, world.id, lane);
+          const listed = this.quotaDigestFor(itemsForLane(this.items, world.id, lane), now);
           if (seeding) this.worldSeen.set(key, new Set(listed.map(i => i.id)));
           const seen = this.worldSeen.get(key) ?? new Set<string>();
           const fresh = listed.filter(i => !i.quiet && !seen.has(i.id));
@@ -377,7 +524,28 @@ export class NeedsYouHub {
   }
 
   /** A line's words: why it waits — and for a card, which card and what it asks or lacks (the chat shows no detail). */
-  private lineTitle(item: NeedsYouItem): string {
+  private lineTitle(item: NeedsYouItem, nowMs?: number): string {
+    if (item.deliveryCount) return this.ctx.t("needs.delivery_group", item.deliveryCount);
+    // M-4863 (#5607): one line per quota-paused account with compact agent list and reset status.
+    if (item.quotaGroup) {
+      const now = nowMs ?? this.ctx.now?.() ?? Date.now();
+      const g = item.quotaGroup;
+      const count = g.agents.length;
+      const base = g.resetPassed
+        ? this.ctx.t(count === 1 ? "needs.quota_account_passed_one" : "needs.quota_account_passed", g.accountLabel, count)
+        : g.resetsAt !== null
+          ? this.ctx.t(count === 1 ? "needs.quota_account_resets_one" : "needs.quota_account_resets", g.accountLabel, count, formatQuotaResetTime(g.resetsAt, now))
+          : this.ctx.t(count === 1 ? "needs.quota_account_unknown_one" : "needs.quota_account_unknown", g.accountLabel, count);
+      const sep = this.ctx.t("needs.mcp_missing_sep");
+      const names = g.agents.map(a => this.ctx.instanceName?.(a) || a);
+      const compact = names.length <= 3
+        ? names.join(sep)
+        : [...names.slice(0, 3), this.ctx.t("needs.quota_agents_more", names.length - 3)].join(sep);
+      const failed = g.resumeFailedAgents.length > 0
+        ? this.ctx.t("needs.quota_resume_failed", g.resumeFailedAgents.map(a => this.ctx.instanceName?.(a) || a).join(sep))
+        : "";
+      return [base, compact, failed].filter(Boolean).join(" · ");
+    }
     // #2822: a usage-limit hold names its model in the title (the chat shows no detail line).
     if (item.modelSwitch) {
       const s = item.modelSwitch;
@@ -391,6 +559,13 @@ export class NeedsYouHub {
       return this.ctx.t("needs.mcp_missing_line", this.ctx.t("needs.reason.mcp_missing"),
         this.ctx.t("needs.mcp_missing_detail", m.names.join(this.ctx.t("needs.mcp_missing_sep")), m.from, m.to));
     }
+    // M-4600 (#5372): which connectors the turn waits on, and where to connect them.
+    if (item.connectorSignin) {
+      const c = item.connectorSignin;
+      return this.ctx.t("needs.connector_signin_line", this.ctx.t("needs.reason.connector_signin", c.connectors.join(this.ctx.t("needs.mcp_missing_sep"))),
+        this.ctx.t("needs.connector_signin_step"));
+    }
+    if (item.reason === "deliveries_held") return this.ctx.t("needs.deliveries_held_line", this.ctx.t("needs.reason.deliveries_held"), this.ctx.t("needs.deliveries_held_step"));
     const reason = item.runtimeUpdate ? this.ctx.t("runtime.update.attention") : item.reason === "usage_limit"
       ? this.ctx.t("needs.reason.usage_limit", item.detail || "Claude")
       : this.ctx.t(`needs.reason.${item.kiroChoice ? "kiro_choice" : item.reason}`);
@@ -423,18 +598,19 @@ export class NeedsYouHub {
       // The same world means the same adapter object and place it was built for, not just the same id.
       worldExists: () => ctx.worlds().some(w => w.id === world.id && w.adapter === world.adapter && placeKey(w.place) === placeKey(world.place)),
       content: () => {
-        const mine = itemsForLane(this.items, world.id, lane);
+        const now = ctx.now();
+        const mine = deliveryDigest(this.quotaDigestFor(itemsForLane(this.items, world.id, lane), now));
         const lines = mine.map(item => ({
-          item, title: this.lineTitle(item),
+          item, title: this.lineTitle(item, now),
           link: item.promptAt ? messageLink(world.place, item.promptAt) : instanceLink(world.place, ctx.instanceTopic(item.instance)),
           ...(item.instance && ctx.instanceName ? { name: ctx.instanceName(item.instance) } : {}),
         }));
-        const rendered = renderLiveMessage(lines, ctx.now(), (k, ...a) => ctx.t(k, ...a), lane ? "needs.live_header_lane" : "needs.live_header");
+        const rendered = renderLiveMessage(lines, now, (k, ...a) => ctx.t(k, ...a), lane ? "needs.live_header_lane" : "needs.live_header");
         return { empty: mine.length === 0, ...rendered };
       },
       post: async (target, text, choices) => {
         const sent = await world.adapter.notifyAlert(target.chatId, { type: "needs_you", instanceName: "", message: text, choices },
-          target.threadId ? { threadId: target.threadId } : undefined);
+          { ...(target.threadId ? { threadId: target.threadId } : {}), editable: true });   // M-5189: a list with no button to press is edited too
         return { ...canonicalTarget(target), messageId: sent.messageId };
       },
       edit: async (pointer, text, choices) => {
@@ -446,28 +622,33 @@ export class NeedsYouHub {
       remove: async pointer => { await world.adapter.deleteMessage?.(pointer.chatId, pointer.messageId, pointer.threadId); },
       loadPointer: () => this.readPointers()[key] ?? null,
       savePointer: pointer => this.writePointer(key, pointer),
-      mintAcks: (generation, place, items) => this.mintAcks(world.id, owner, generation, place, items, lane),
+      mintAcks: (_generation, place, items) => this.mintAcks(world.id, owner, place, items, lane),
       revokeAcks: () => this.revokeAcks(owner),
       log: (message, extra) => ctx.log("info", `Needs you: ${message}`, extra),
       text: { stopped: ctx.t("needs.live_stopped"), off: ctx.t("needs.live_off") },
     });
   }
 
-  private mintAcks(world: string, owner: symbol, generation: number, place: LiveTarget & { messageId?: string }, items: NeedsYouItem[], lane: string | null = null): LiveAcks {
+  private mintAcks(world: string, owner: symbol, place: LiveTarget & { messageId?: string }, items: NeedsYouItem[], lane: string | null = null): LiveAcks {
     const minted: AckEntry[] = [];
     const mint = (item: NeedsYouItem, verb: AckEntry["verb"], label: string) => {
-      const nonce = randomBytes(16).toString("hex");
       const entry: AckEntry = {
-        world, owner, generation, deadline: this.ctx.mono() + ACK_TTL_MS, chatId: place.chatId, ...(place.threadId !== undefined ? { threadId: place.threadId } : {}),
+        world, owner,
+        title: (item.card?.code || item.quotaGroup?.accountLabel || (item.instance && (this.ctx.instanceName?.(item.instance) || item.instance)) || item.missedId || "").replace(/[\p{C}]/gu, " ").trim().slice(0, 80),
+        deadline: this.ctx.mono() + ACK_TTL_MS, chatId: place.chatId, ...(place.threadId !== undefined ? { threadId: place.threadId } : {}),
         ...(place.messageId ? { messageId: place.messageId } : {}), verb, instance: item.instance, ...(lane ? { lane } : {}),
+        ...(item.deliveryIds ? { deliveryIds: item.deliveryIds } : {}),
         ...(item.deliveryId ? { deliveryId: item.deliveryId } : {}), ...(item.missedId ? { missedId: item.missedId } : {}), ...(item.card ? { card: { ...item.card } } : {}),
         ...(item.reason === "mcp_missing" ? { mcpMissing: true as const } : {}),
+        ...(item.quotaGroup ? { quotaAck: item.quotaGroup } : {}),
       };
-      this.acks.set(nonce, entry);
+      const nonce = this.acks.mint(entry);
       minted.push(entry);
       return { id: `${NEEDS_ACK_PREFIX}${nonce}:${verb}`, label };
     };
     const choices = items.flatMap(item => {
+      if (item.quotaGroup) return [mint(item, "ack", this.ctx.t("needs.quota_got_it_button", item.quotaGroup.accountLabel))];
+      if (item.deliveryIds) return [mint(item, "ack", this.ctx.t("needs.ack_group", item.deliveryIds.length, item.instance))];
       if (item.deliveryId) return [mint(item, "ack", this.ctx.t("needs.ack_button", item.instance))];
       if (item.missedId) return [mint(item, "ack", this.ctx.t("needs.ack_button", item.instance || item.missedId))];
       if (item.reason === "mcp_missing") return [mint(item, "ack", this.ctx.t("needs.ack_button", item.instance))];
@@ -481,7 +662,7 @@ export class NeedsYouHub {
   }
 
   private revokeAcks(owner: symbol): void {
-    for (const [nonce, e] of this.acks) if (e.owner === owner) this.acks.delete(nonce);
+    this.acks.closeWhere(entry => entry.owner === owner);
   }
 
   // ── Acknowledge ────────────────────────────────────────────────────────────────────────────────────────────
@@ -495,19 +676,27 @@ export class NeedsYouHub {
     if (!data.callbackData.startsWith(NEEDS_ACK_PREFIX)) return false;
     const m = ACK_RE.exec(data.callbackData);
     const found = m ? this.acks.get(m[1]) : undefined;
-    const entry = found && found.verb === m![2] ? found : undefined;
-    if (entry && this.ctx.mono() >= entry.deadline) this.acks.delete(m![1]);
-    // Unknown, revoked, lapsed — or not yet bound to the message its post returned: no authority yet.
-    if (!m || !entry || this.ctx.mono() >= entry.deadline || entry.messageId === undefined) {
-      data.ack?.(this.ctx.t("needs.ack_stale")); return true;
+    const entry = found && found.entry.verb === m?.[2] ? found.entry : undefined;
+    // An unbound post, an unknown nonce, or a stale callback from another place has no authority.
+    if (!entry?.messageId) { data.ack?.(this.ctx.t("needs.ack_stale")); return true; }
+    const wrongPlace = entry.world !== adapterId || !samePlace(entry, data) || data.messageId !== entry.messageId;
+    if (found?.ended) {
+      const title = !wrongPlace && data.userId && this.ctx.isFleetAdmin(data.userId, adapterId) ? entry.title : "";
+      data.ack?.(title ? this.ctx.t("needs.ack_stale_named", title) : this.ctx.t("needs.ack_stale"));
+      return true;
     }
-    const wrongPlace = entry.world !== adapterId || entry.chatId !== data.chatId
-      || (entry.threadId !== undefined && data.threadId !== entry.threadId)
-      || data.messageId !== entry.messageId;
     if (wrongPlace) { data.ack?.(this.ctx.t("buttons.wrong_place")); return true; }
     if (!data.userId || !this.ctx.isFleetAdmin(data.userId, adapterId)) { data.ack?.(this.ctx.t("buttons.admin_only")); return true; }
-    // §5.0: the item must still belong to this world — for a laned card, its lane's world (#2352).
-    if (this.ctx.ownerOf(entry.lane ?? entry.instance) !== adapterId) { data.ack?.(this.ctx.t("needs.ack_not_this_world")); return true; }
+    // §5.0: the item must still belong to this world — for a laned card, its lane's world (#2352);
+    // for an account-level quota group, filter agents to those still owned by this world at click time.
+    const scopedQuotaAck = entry.quotaAck ? (() => {
+      const agents = entry.quotaAck.agents.filter(agent => this.ctx.ownerOf(agent) === adapterId);
+      if (agents.length === 0) return null;
+      const resumeFailedAgents = entry.quotaAck.resumeFailedAgents.filter(agent => this.ctx.ownerOf(agent) === adapterId);
+      return { ...entry.quotaAck, agents, resumeFailedAgents, stateHash: quotaStateHash(entry.quotaAck.accountKey, agents, resumeFailedAgents) };
+    })() : undefined;
+    const ownedByWorld = entry.quotaAck ? scopedQuotaAck !== null : this.ctx.ownerOf(entry.lane ?? entry.instance) === adapterId;
+    if (!ownedByWorld) { data.ack?.(this.ctx.t("needs.ack_not_this_world")); return true; }
     // #2352: and a card must still wait where this button showed it (its lead or dispatcher changed: elsewhere now).
     // #2355 review: read now — the card's route (a lead changed) and the list's place (a lane's topic moved or went).
     if (entry.card && (!this.stillInLane(entry.card.code, entry.lane) || !this.placeStill(adapterId, entry.lane, entry.chatId, entry.threadId))) {
@@ -516,8 +705,14 @@ export class NeedsYouHub {
     const platform = this.ctx.worlds().find(w => w.id === adapterId)?.place.type ?? "chat";
     if (entry.verb === "ack") {
       const who = `${platform}:${data.userId}`;
+      if (scopedQuotaAck) {
+        const outcome = this.acknowledgeQuota(scopedQuotaAck, who);
+        data.ack?.(outcome === "done" ? this.ctx.t("needs.quota_ack_done") : this.ctx.t(`needs.ack_${outcome}`));
+        return true;
+      }
       const outcome = entry.mcpMissing ? this.acknowledgeMcpMissing(entry.instance, who)
         : entry.missedId ? this.acknowledgeMissed(entry.missedId, who)
+        : entry.deliveryIds ? this.acknowledgeGroup(entry.deliveryIds, who)
         : this.acknowledge(entry.deliveryId!, who);
       data.ack?.(this.ctx.t(`needs.ack_${outcome}`));
       return true;
@@ -564,16 +759,13 @@ export class NeedsYouHub {
 
   /** A prompt for this reservation still waits for its reply. */
   private pendingFor(askKey: string): boolean {
-    const now = this.ctx.mono();
-    for (const r of this.replies.values()) if (r.askKey === askKey && now < r.deadline) return true;
+    for (const r of this.replies.active()) if (r.askKey === askKey) return true;
     return false;
   }
 
   /** Prompts still waiting for their reply (lapsed ones go). */
   private livePending(): number {
-    const now = this.ctx.mono();
-    for (const [key, r] of this.replies) if (now >= r.deadline) this.replies.delete(key);
-    return this.replies.size;
+    return [...this.replies.active()].length;
   }
 
   /**
@@ -603,6 +795,10 @@ export class NeedsYouHub {
       const who = by.username ? ` (@${by.username})` : "";
       const text = this.ctx.t(verb === "back" ? "needs.task_back_prompt" : "needs.task_answer_prompt", card.code, who, Math.round(TASK_REPLY_TTL_MS / 60_000));
       const sent = await world.adapter.sendText(entry.chatId, text, entry.threadId !== undefined ? { threadId: entry.threadId } : undefined);
+      const address = { ...canonicalTarget(target), messageId: sent.messageId };
+      // Keep only the address and opener on disk. A post that went stale in flight still needs to refuse a reply.
+      try { this.replyReceipts.remember({ ...address, world: world.id, platform: world.place.type, userId: by.userId, code: card.code }); }
+      catch { this.ctx.log("warn", "Needs you: could not save the reply prompt address", { code: card.code }); }
       // While it was on its way the fleet may have stopped, or the card's instance, the connection or the room moved.
       if (this.stopped || !this.stillHere(target)) return;
       const pending: PendingReply = {
@@ -610,7 +806,7 @@ export class NeedsYouHub {
         userId: by.userId, ...(by.username ? { username: by.username } : {}), verb, code: card.code, version: card.version,
         deadline: this.ctx.mono() + TASK_REPLY_TTL_MS,
       };
-      this.replies.set(`${entry.chatId}|${sent.messageId}`, pending);
+      this.replies.add(this.replyKey(world.place.type, address), pending);
     } catch (err) {
       this.ctx.log("warn", "Needs you: could not ask for a reply", { code: card.code, err: String((err as Error)?.message ?? err) });
     } finally {
@@ -618,41 +814,49 @@ export class NeedsYouHub {
     }
   }
 
-  /**
-   * An inbound message that replies to one of our Send back / Answer prompts, by the admin who clicked: its text is
-   * the reason or the answer, and the message goes no further (true). Anything else — another message, another
-   * person, a lapsed prompt — is not ours (false) and flows on as usual.
-   */
+  private replyKey(platform: string, place: LivePointer): string {
+    return JSON.stringify([platform, place.chatId, place.threadId ?? null, place.messageId]);
+  }
+
+  /** Take one exact reply or explain that its prompt has already ended. Other messages flow on. */
   handleReply(msg: ReplyMessage): boolean {
-    if (!msg.replyTo) return false;
-    // #2306 review: found by where the prompt is, whichever bot received the reply (in a shared Discord guild a
-    // sibling bot's copy may come first), and judged by the prompt's world — its admins, its instance, its connection
-    // and room as they are now — so the answer is taken once, and only with that world's authority.
-    const key = `${msg.chatId}|${msg.replyTo}`;
-    const pending = this.replies.get(key);
-    if (!pending) return false;
-    if (this.ctx.mono() >= pending.deadline) { this.replies.delete(key); return false; }
-    if (msg.userId !== pending.userId || (pending.threadId !== undefined && msg.threadId !== undefined && msg.threadId !== pending.threadId)) return false;
-    if (!this.ctx.isFleetAdmin(msg.userId, pending.world)) return false;
-    if (!this.stillHere(pending)) { this.replies.delete(key); return false; }
-    this.replies.delete(key);
+    if (!msg.replyTo || this.wasTakenReply(msg.chatId, msg.messageId)) return false;
+    // A sibling bot in a shared guild may receive the reply first. The pending prompt's own world grants authority.
+    const worlds = this.ctx.worlds();
+    const receiving = worlds.find(world => world.id === msg.adapterId);
+    if (!receiving) return false;
+    const address = { ...canonicalTarget(msg), messageId: msg.replyTo, platform: receiving.place.type };
+    const key = this.replyKey(address.platform, address);
+    const pending = this.replies.get(key)?.entry;
+    const receipt = this.replyReceipts.get(address);
+    const owner = pending ?? receipt;
+    if (!owner || msg.userId !== owner.userId) return false;
+    const world = worlds.find(world => world.id === owner.world && world.place.type === address.platform);
+    const current = pending && this.stillHere(pending);
+    if (current && !this.ctx.isFleetAdmin(msg.userId, owner.world)) return false;
+    this.replies.close(key);
     if (msg.messageId) {
       this.taken.set(`${msg.chatId}|${msg.messageId}`, this.ctx.mono() + TASK_REPLY_TTL_MS);
       for (const [k, until] of this.taken) if (this.taken.size > 256 || this.ctx.mono() >= until) this.taken.delete(k); else break;
     }
+    if (!pending || !current) {
+      this.replyNotice(receiving.adapter, msg, this.ctx.t("needs.task_reply_ended", owner.code), owner.code);
+      return true;
+    }
     const text = msg.text.trim();
-    const world = this.ctx.worlds().find(w => w.id === pending.world);
     const platform = world?.place.type ?? "chat";
     const outcome = text
       ? this.ctx.taskAction?.({ verb: pending.verb, code: pending.code, version: pending.version, text,
         by: { platform, userId: msg.userId, ...(msg.username ? { username: msg.username } : {}) } }) ?? { ok: false, message: this.ctx.t("needs.task_board_closed") }
       : { ok: false, message: this.ctx.t("needs.task_reply_empty", pending.code) };
     this.poke();
-    if (world) {
-      void world.adapter.sendText(msg.chatId, outcome.message, { ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}), replyTo: msg.messageId })
-        .catch(err => this.ctx.log("warn", "Needs you: could not answer a reply", { code: pending.code, err: String((err as Error)?.message ?? err) }));
-    }
+    if (world) this.replyNotice(world.adapter, msg, outcome.message, pending.code);
     return true;
+  }
+
+  private replyNotice(adapter: ChannelAdapter, msg: ReplyMessage, text: string, code: string): void {
+    void adapter.sendText(msg.chatId, text, { ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}), replyTo: msg.messageId })
+      .catch(err => this.ctx.log("warn", "Needs you: could not answer a reply", { code, err: String((err as Error)?.message ?? err) }));
   }
 
   /**
@@ -669,6 +873,23 @@ export class NeedsYouHub {
 
   /** The web's Acknowledge: any item (the web is global, §5.0). `principal` is "web:<session handle>" or "cli". */
   webAcknowledge(itemId: string, principal: string): { status: 200 | 400 | 404 | 409 | 500; message: string } {
+    if (itemId.startsWith("quota-ack:")) {
+      const group = this.webQuotaGroups.get(itemId);
+      if (!group) return { status: 409, message: this.ctx.t("needs.ack_stale") };
+      const stillActive = this.items.some(i => i.reason === "usage_limit" && i.usageAccount?.key === group.accountKey);
+      if (!stillActive) return { status: 409, message: this.ctx.t("needs.ack_already") };
+      const outcome = this.acknowledgeQuota(group, principal);
+      return {
+        status: outcome === "failed" ? 500 : 200,
+        message: outcome === "done" ? this.ctx.t("needs.quota_ack_done") : this.ctx.t(`needs.ack_${outcome}`),
+      };
+    }
+    if (itemId.startsWith("delivery-group:")) {
+      const ids = this.webGroups.get(itemId);
+      if (!ids) return { status: 409, message: this.ctx.t("needs.ack_stale") };
+      const outcome = this.acknowledgeGroup(ids, principal);
+      return { status: outcome === "failed" ? 500 : 200, message: this.ctx.t(`needs.ack_${outcome}`) };
+    }
     const delivery = /^delivery:([A-Za-z0-9._:-]{1,128})$/.exec(itemId);
     const missed = /^missed:([A-Za-z0-9._:-]{1,128})$/.exec(itemId);
     const mcp = itemId.startsWith("mcp-missing:") ? this.items.find(i => i.id === itemId && i.reason === "mcp_missing") : undefined;
@@ -678,6 +899,46 @@ export class NeedsYouHub {
     const outcome = mcp ? this.acknowledgeMcpMissing(mcp.instance, principal)
       : missed ? this.acknowledgeMissed(itemId, principal) : this.acknowledge(delivery![1], principal);
     return { status: outcome === "failed" ? 500 : 200, message: this.ctx.t(`needs.ack_${outcome}`) };
+  }
+
+  private acknowledgeQuota(group: QuotaGroup, by: string): "done" | "already" | "failed" {
+    const now = this.ctx.now();
+    if (this.isQuotaDismissed(group, now)) return "already";
+    const prev = this.quotaAcks.get(group.accountKey);
+    const prevActive = !!prev
+      && now - prev.dismissedAt < QUOTA_ACK_CEILING_MS
+      && !(prev.resetsAt !== null && now >= prev.resetsAt && prev.dismissedAt < prev.resetsAt);
+    const agents = prevActive ? [...new Set([...prev.agents, ...group.agents])].sort() : [...group.agents].sort();
+    const resumeFailedAgents = prevActive
+      ? [...new Set([...prev.resumeFailedAgents, ...group.resumeFailedAgents])].sort()
+      : [...group.resumeFailedAgents].sort();
+    const next: QuotaAckRecord = {
+      stateHash: quotaStateHash(group.accountKey, agents, resumeFailedAgents),
+      agents,
+      resetsAt: group.resetsAt ?? (prevActive ? prev.resetsAt : null),
+      resumeFailedAgents,
+      dismissedAt: now,
+      by,
+    };
+    this.quotaAcks.set(group.accountKey, next);
+    if (!this.saveQuotaAcks()) {
+      if (prev) this.quotaAcks.set(group.accountKey, prev);
+      else this.quotaAcks.delete(group.accountKey);
+      return "failed";
+    }
+    this.poke();
+    this.ctx.log("info", "Needs you: quota account dismissed", { account: group.accountKey, agents, by });
+    return "done";
+  }
+
+  private acknowledgeGroup(ids: readonly string[], by: string): "done" | "already" | "failed" {
+    let changed = false;
+    for (const id of ids) {
+      const result = this.acknowledge(id, by);
+      if (result === "failed") return result;
+      if (result === "done") changed = true;
+    }
+    return changed ? "done" : "already";
   }
 
   /** done: this call acknowledged it; already: acknowledged, delivered or gone meanwhile; failed: not recorded. */
@@ -766,7 +1027,8 @@ export class NeedsYouHub {
     const world = this.ctx.worlds().find(w => w.id === worldId);
     if (!world || !world.adapter.sendDirect) return;
     // Owned by this world NOW — asked of the fleet per item, not taken from the last derivation (#1398 review r2).
-    const still = this.items.filter(i => ids.has(i.id) && this.ctx.ownerOf(i.instance) === worldId);
+    const worldOwned = () => this.quotaDigestFor(this.items.filter(i => this.ctx.ownerOf(i.instance) === worldId), this.ctx.now());
+    const still = worldOwned().filter(i => ids.has(i.id));
     if (still.length === 0) return;
     this.dmLastAt.set(worldId, this.ctx.mono());
     // #1990: links only for an admin the platform confirms is in the group (a DM reader may not be); a browser URL
@@ -780,7 +1042,7 @@ export class NeedsYouHub {
         const now = this.ctx.worlds().find(w => w.id === worldId);
         if (!now?.adapter.sendDirect || now.adapter !== asked.adapter || placeKey(now.place) !== asked.placeKey) return;
         if (!this.ctx.fleetAdmins(worldId).includes(admin)) return;
-        const current = this.items.filter(i => ids.has(i.id) && this.ctx.ownerOf(i.instance) === worldId);
+        const current = worldOwned().filter(i => ids.has(i.id));
         if (current.length === 0) return;
         // Telegram: only an admin who has started the bot can be messaged; the send fails otherwise, and that is fine.
         return now.adapter.sendDirect(admin, this.dmText(current, now.place, member));
@@ -790,10 +1052,13 @@ export class NeedsYouHub {
 
   /** A DM's text: its items, with links (browser URLs) only when `linked`. */
   private dmText(items: readonly NeedsYouItem[], place: WorldPlace, linked: boolean): string {
-    return [this.ctx.t("needs.dm_header", items.length), ...items.slice(0, 10).map(item => {
+    const now = this.ctx.now();
+    const rows = deliveryDigest(items);
+    return [this.ctx.t("needs.dm_header", rows.length), ...rows.slice(0, 10).map(item => {
       const link = !linked ? undefined
         : item.promptAt ? messageLink(place, item.promptAt) : topicUrl(place, this.ctx.instanceTopic(item.instance));
-      return `• ${item.instance} — ${this.lineTitle(item)}${link ? ` · ${link}` : ""}`;
+      const prefix = item.instance ? `${item.instance} — ` : "";
+      return `• ${prefix}${this.lineTitle(item, now)}${item.deliveryCount ? ` (${digestAge(item, now)})` : ""}${link ? ` · ${link}` : ""}`;
     })].join("\n");
   }
 
@@ -810,3 +1075,5 @@ export class NeedsYouHub {
     this.taken.clear();
   }
 }
+
+export { NEEDS_ACK_PREFIX } from "./prompts/registry.js";

@@ -27,7 +27,7 @@ function harness(backend: StructuredBackend = "codex", lock = new LoginWindowLoc
   const transport = {
     start: vi.fn<StructuredSignInTransport["start"]>().mockResolvedValue(undefined),
     capture: vi.fn(async () => state.pane),
-    status: vi.fn(async () => ({ alive: state.alive, exitCode: 0 })),
+    status: vi.fn<StructuredSignInTransport["status"]>(async () => ({ alive: state.alive, exitCode: 0 })),
     write: vi.fn<StructuredSignInTransport["write"]>().mockResolvedValue(undefined),
     close: vi.fn<StructuredSignInTransport["close"]>().mockResolvedValue(undefined),
   };
@@ -132,6 +132,26 @@ describe("#2599 structured login: commands and named controls", () => {
     expect(await h.act({ kind: "method", choice: "console" })).toBe("accepted");
     expect(h.transport.write.mock.calls[0]![0]).toBe("\x1b[B\r");
   });
+  it("recognizes Kiro 3.11.0's organization prompt and still accepts only a Start URL", async () => {
+    const h = harness("kiro-cli");
+    h.state.pane = fixture("kiro-organization-signin/3.11.0-start-url.pane.txt");
+    await h.session.start();
+    expect(h.view()).toMatchObject({ phase: "start_url", canAct: true });
+    expect(await h.act({ kind: "start_url", value: "user@example.com" })).toBe("invalid");
+    expect(h.transport.write).not.toHaveBeenCalled();
+    expect(await h.act({ kind: "start_url", value: "https://example.awsapps.com/start" })).toBe("accepted");
+    h.state.pane = fixture("kiro-organization-signin/3.11.0-region.pane.txt");
+    await h.session.poll();
+    expect(h.view()).toMatchObject({ phase: "region", canAct: true });
+    expect(await h.act({ kind: "region", value: "us-east-1" })).toBe("accepted");
+    expect(h.transport.write.mock.calls.map(call => call[0])).toEqual(["\x15https://example.awsapps.com/start\r", "\x15us-east-1\r"]);
+  });
+  it("ignores a completed or quoted Kiro organization field", () => {
+    const field = "Enter your work email or start URL";
+    for (const pane of [`✔ ${field} · https://example.awsapps.com/start`, `Example: ${field}`, `${field}\nWaiting`]) {
+      expect(structuredSignInPrompt("kiro-cli", pane).phase).not.toBe("start_url");
+    }
+  });
   it("organization fields submit only to their matching prompt, replacing safe prefilled values", async () => {
     const h = harness("kiro-cli"); h.state.pane = "? Enter Start URL › https://old.awsapps.com/start"; await h.session.start();
     expect(await h.act({ kind: "region", value: "us-east-1" })).toBe("invalid");
@@ -210,6 +230,16 @@ describe("#2599 structured login: authority, episode and cleanup", () => {
       await h.session.poll();
       expect(h.view()).toMatchObject({ phase: "failed", reason: "auth_unconfirmed" });
     }
+  });
+  it("reports an unavailable Claude executable without reusing existing credentials", async () => {
+    const h = harness("claude-code");
+    h.state.pane = "";
+    h.transport.status.mockResolvedValue({ alive: false, exitCode: 126, launchFailure: "cli_unavailable" });
+    h.checkAuth.mockResolvedValueOnce("invalid").mockResolvedValue("valid");
+    await h.session.start();
+    expect(h.view()).toMatchObject({ phase: "failed", reason: "cli_unavailable" });
+    expect(h.checkAuth).toHaveBeenCalledOnce();
+    expect(h.transport.close).toHaveBeenCalledOnce();
   });
   it("completion waits for confirmed teardown and does not release the shared slot early", async () => {
     const h = harness(); await h.session.start(); h.checkAuth.mockResolvedValue("valid"); h.state.pane = "Successfully logged in";

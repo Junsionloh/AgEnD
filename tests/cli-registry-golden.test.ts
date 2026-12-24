@@ -44,8 +44,9 @@ describe("host lists, as they were", () => {
   it("chat's /login names", () => {
     expect(LOGIN_BACKEND_ALIASES).toEqual({
       "claude": "claude-code", "claude-code": "claude-code", "codex": "codex", "grok": "grok", "kiro": "kiro-cli", "kiro-cli": "kiro-cli",
-      "agy": "antigravity", "antigravity": "antigravity", "opencode": "opencode",
+      "agy": "antigravity", "antigravity": "antigravity", "opencode": "opencode", "opencode2": "opencode2",
     });
+    expect(hostIds("idleSessionCheckpoint")).toEqual(["opencode", "opencode2"]);
   });
 
   it("the login flows' safety flags: who may be given a browser terminal or a public link, and who is declined", () => {
@@ -62,7 +63,7 @@ describe("host lists, as they were", () => {
     const probe = (id: string) => (LOGIN_FLOWS[id]?.authCheck ?? BACKEND_AUTH_CHECKS[id])?.argv ?? null;
     expect(Object.fromEntries(CLI_IDS.map(id => [id, probe(id)]))).toEqual({
       "claude-code": ["claude", "auth", "status"], "codex": ["codex", "login", "status"], "kiro-cli": ["kiro-cli", "whoami", "--format", "json"],
-      "antigravity": ["agy", "models"], "grok": ["grok", "models"], "muse": null, "opencode": ["opencode", "auth", "list"],
+      "antigravity": ["agy", "models"], "grok": ["grok", "models"], "muse": null, "opencode": ["opencode", "auth", "list"], "opencode2": null,
     });
     expect(Object.fromEntries(CLI_IDS.map(id => [id, hostFacts(id, "authCheck")?.argv ?? null]))).toEqual(Object.fromEntries(CLI_IDS.map(id => [id, probe(id)])));
     expect(CLI_IDS.filter(authIdentitySupported)).toEqual(["claude-code", "antigravity"]);
@@ -110,15 +111,16 @@ describe("host lists, as they were", () => {
       // AGEND-119: no variable moves agy's home; its account's folder is an argument, and its launch carries `pin` so the sign-in is kept in that folder's file.
       "antigravity": { env: "", kind: "launch-argument" },
     });
-    expect(hostFacts("antigravity", "namedAccounts")).toEqual({ support: "yes", home: "launch-argument", arg: "--app_data_dir", store: "antigravity-oauth-token", pin: { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" }, carry: "handover" });
+    expect(hostFacts("antigravity", "namedAccounts")).toEqual({ support: "yes", home: "launch-argument", arg: "--app_data_dir", store: "antigravity-oauth-token", pin: { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" }, carry: "keeps" });
   });
 
   it("the install table: binary, command and the unattended form", () => {
     expect(Object.fromEntries(Object.entries(BACKEND_INSTALLATION_INFO).map(([id, i]) => [id, { binary: i.binary, install: i.install, ...(i.unattended ? { unattended: i.unattended } : {}) }]))).toEqual({
-      "claude-code": { binary: "claude", install: "curl -fsSL https://claude.ai/install.sh | bash" },
+      "claude-code": { binary: "claude", install: "bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash'" },
       "kiro-cli": { binary: "kiro-cli", install: "curl -fsSL https://cli.kiro.dev/install | bash" },
       "codex": { binary: "codex", install: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", unattended: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh" },
       "opencode": { binary: "opencode", install: "curl -fsSL https://opencode.ai/install | bash" },
+      "opencode2": { binary: "opencode2", install: 'OPENCODE_DISABLE_AUTOUPDATE=1 npm install --global=false --prefix "$HOME/.opencode/agend-v2" --no-save --no-audit --no-fund @opencode/cli@2.6.7' },
       "antigravity": { binary: "agy", install: "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
       "grok": { binary: "grok", install: "curl -fsSL https://x.ai/cli/install.sh | bash" },
       "muse": { binary: "muse", install: 'mkdir -p "$HOME/.local/bin" && curl -fsSL https://api.meta.ai/muse-launcher.sh -o "$HOME/.local/bin/muse" && chmod +x "$HOME/.local/bin/muse" && MUSE_LAUNCHER_INSTALL=1 "$HOME/.local/bin/muse"' },
@@ -128,11 +130,12 @@ describe("host lists, as they were", () => {
   // AGEND-136: the commands the dashboard's Update button runs, literally. `{version}` is filled with the newest AUDITED release (src/cli-audited.ts), never "latest".
   it("host.update: the update commands, each with the audited release in it", () => {
     expect(Object.fromEntries(hostIds("update").map(id => [id, hostFacts(id, "update")]))).toEqual({
-      "claude-code": { support: "yes", binary: "claude", command: "curl -fsSL https://claude.ai/install.sh | bash -s {version}" },
-      "codex": { support: "yes", binary: "codex", command: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh -s -- --release {version}" },
+      "claude-code": { support: "yes", binary: "claude", command: "bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash -s {version}'", nativeMigration: "install" },
+      "codex": { support: "yes", binary: "codex", command: "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh -s -- --release {version}", nativeMigration: "select" },
       "kiro-cli": { support: "yes", binary: "kiro-cli", command: "curl -fsSL https://cli.kiro.dev/install | bash -s -- --version {version} --force" },
       "grok": { support: "yes", binary: "grok", command: "curl -fsSL https://x.ai/cli/install.sh | bash -s {version}" },
       "opencode": { support: "yes", binary: "opencode", command: "curl -fsSL https://opencode.ai/install | bash -s -- --version {version}" },
+      "opencode2": { support: "yes", binary: "opencode2", command: 'OPENCODE_DISABLE_AUTOUPDATE=1 npm install --global=false --prefix "$HOME/.opencode/agend-v2" --no-save --no-audit --no-fund @opencode/cli@{version}' },
       // AGEND-153: the one named exception — no `{version}`: it goes to the newest release the vendor serves, which AgEnD has NOT audited (`release` says so).
       "antigravity": { support: "yes", binary: "agy", command: "agy update", release: "latest-unaudited" },
     });
@@ -151,7 +154,7 @@ describe("host lists, as they were", () => {
 
   it("the usage panel's provider ids, names and order, and which have a row per named account", () => {
     expect(Object.fromEntries(CLI_IDS.map(id => [id, usageProviderIdForBackend(id)]))).toEqual({
-      "claude-code": "claude", "codex": "codex", "kiro-cli": "kiro", "antigravity": "antigravity", "grok": "grok", "muse": "muse", "opencode": null,
+      "claude-code": "claude", "codex": "codex", "kiro-cli": "kiro", "antigravity": "antigravity", "grok": "grok", "muse": "muse", "opencode": null, "opencode2": null,
     });
     expect(hostIdsByRank("usage").map(id => [hostFacts(id, "usage")!.providerId, hostFacts(id, "usage")!.name])).toEqual([
       ["claude", "Claude"], ["codex", "Codex"], ["muse", "Muse"], ["grok", "Grok"], ["kiro", "Kiro"], ["antigravity", "Antigravity"],
@@ -242,7 +245,7 @@ describe("the dashboard scripts' lists, as they were", () => {
   });
 
   it("what a Move between accounts says about the conversation, per CLI", () => {
-    expect(Object.fromEntries(CLI_IDS.map(id => [id, capsOf(id)!.carry]))).toEqual({ "claude-code": "carries", "codex": "keeps", "kiro-cli": "handover", "antigravity": "handover", "grok": null, "muse": null, "opencode": null });
+    expect(Object.fromEntries(CLI_IDS.map(id => [id, capsOf(id)!.carry]))).toEqual({ "claude-code": "carries", "codex": "keeps", "kiro-cli": "handover", "antigravity": "keeps", "grok": null, "muse": null, "opencode": null, "opencode2": null });
     expect(Object.fromEntries(CLI_IDS.map(id => [id, capsOf(id)!.carry]))).toEqual(Object.fromEntries(CLI_IDS.map(id => [id, hostFacts(id, "namedAccounts")?.carry ?? null])));
   });
 

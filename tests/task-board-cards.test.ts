@@ -1129,7 +1129,7 @@ describe("round 7: a comment is formatted as the instance chat's window formats 
     expect(qa(".tl-comment")[1].className, "the person's card").toContain("person");
     i18n.setLang("zh-TW", { store: false });
     await mount(); await open();
-    expect([...qa(".codeblock")[0].querySelectorAll(".cb-head button")].map((x: any) => x.textContent), "in zh-TW").toEqual(["換行", "複製"]);
+    expect([...qa(".codeblock")[0].querySelectorAll(".cb-head button")].map((x: any) => x.textContent), "in zh-TW").toEqual(["自動換行", "複製"]);
     i18n.setLang("en", { store: false });
   });
   it("Copy puts the block's text on the clipboard and says so (then says Copy again); a failure says so", async () => {
@@ -1260,7 +1260,7 @@ describe("round 7: a comment is formatted as the instance chat's window formats 
     expect(text(tag)).toBe("Progress");
     i18n.setLang("zh-TW", { store: false });
     await mount(); await open();
-    const zh = "agent 或成員記下的一行工作紀錄，不是留言";
+    const zh = "Agent 或成員記下的一行工作紀錄，不是留言";
     expect(qa(".tl-filter button").find((b) => text(b).startsWith("進度"))!.getAttribute("title")).toBe(zh);
     expect(q(".tl-log .tl-kind").getAttribute("title")).toBe(zh);
     expect(text(q(".tl-log .tl-kind")), "the label is as it was").toBe("進度");

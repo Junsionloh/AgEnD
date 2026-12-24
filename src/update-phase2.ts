@@ -10,6 +10,10 @@
  *   5. releases the state lease and the locks in reverse.
  * Every effect is injected, so the whole sequence runs against a scratch home with stand-in fleets.
  */
+import { linuxInstallRefusal } from "./linux-runtime-downgrade.js";
+import { updateRequestContextMode, type UpdateRequestContextMode } from "./update-request-context.js";
+import { unresolvedAttemptRefusal } from "./update-phase.js";
+import { readBackLine, t, tForLocale } from "./locale.js";
 import { readFleetLockRecord } from "./fleet-lock.js";
 import { plistProgramArguments } from "./plist-args.js";
 import { acquireHomeUpdateLock } from "./home-update-lock.js";
@@ -17,7 +21,7 @@ import { acquireInstallLock, type InstallLock, type InstallLockDeps } from "./in
 import { identityOf, openingIdentity, ownershipDiff, type OwnedService } from "./install-ownership.js";
 import { acquireServiceLock } from "./service-lock.js";
 import type { Lease } from "./state-lease.js";
-import { defaultJournalIo, newAttemptId, openAttempt, readAttemptRecord, type JournalIo, type LivenessDeps, type ProcessStartRecord } from "./update-journal.js";
+import { defaultJournalIo, newAttemptId, openAttempt, readAttemptRecord, readCurrent, type JournalIo, type LivenessDeps, type ProcessStartRecord } from "./update-journal.js";
 import { runUpdate, type UpdateDeps, type UpdateResult } from "./update-forward.js";
 import { barrierHand, commitHands, installHand, proveHand, refreshServiceDefinition, type InstallHandEnv, type RefreshOutcome } from "./update-hands.js";
 import { drainHand, kitSources, liveHand, updaterManager, waitTakeover, type HostEnv } from "./update-host.js";
@@ -26,6 +30,7 @@ import { readGoBackOffer, runGoBack, type GoBackGuard } from "./update-goback.js
 import { forgetGoBackResult, keepGoBackResult } from "./update-goback-outcome.js";
 import { createWriterBoundMarker, isUpdateInProgress, readUpdateProgress, updateMarkerState } from "./update-marker.js";
 import { isOwnLaunchMarker, launchMarkerOf } from "./update-selection-preflight.js";
+import type { InUse } from "./update-outside.js";
 
 export interface Phase2Input {
   home: string;
@@ -37,6 +42,8 @@ export interface Phase2Input {
   service: OwnedService | null;
   /** The running (old) install's CLI entry, `<package>/dist/cli.js`: the kit's runner is bundled beside it. */
   cliEntry: string;
+  /** M-5314: a person started it (typed, Update now, /update now): it doesn't wait for working agents. False: an idle or automatic one. */
+  manual: boolean;
 }
 
 export interface Phase2Env {
@@ -51,11 +58,32 @@ export interface Phase2Env {
   installEnv: Omit<InstallHandEnv, "readFile">;
   /** §4.4's writers proof, with this updater exempt. */
   proveWritersGone(): { ok: true } | { ok: false; reason: string };
+  /** M-5321: why the service's stop would be for nothing (a program outside it uses the home); null: nothing is. */
+  outsidePrograms?(unit: string, fleetPid: number): InUse | null;
+  /** M-5321: the update goes ahead: called once, just before the running fleet is asked to hold its agents. */
+  beforeHold?(): void;
   /** Abandon's hand-back wait (bounded) until `done()`. */
   waitHandedBack(done: () => boolean): boolean;
   takeLease?: Parameters<typeof drainHand>[2];
   /** The proof's bound (default 90 s; the rig's is shorter). */
   proveMs?: number;
+  /**
+   * S-261 gate (b), asked again under the home update lock (Prism #5177): S-230's persisted mode. Selection read it before
+   * the idle wait; an On that committed since (its activation holds this same lock) must not see an attempt opened, with
+   * or without an old fleet to refuse the barrier. Default: the real reader.
+   */
+  requestContextMode?(home: string): UpdateRequestContextMode;
+  /**
+   * Prism #5177: called once this update holds the home update lock and has found no attempt in the way and request-context
+   * Off — the first point where its update record may be written (no other updater can be mid-update on this home then).
+   */
+  homeHeld?(): void;
+  /**
+   * Prism #5177 (rounds 3–5): the home update lock the caller already holds (taken at `agend update`'s start and kept till
+   * it exits, so every shared record write happens under it). This update's own, never released here; for another install
+   * prefix its record is retargeted in place (`retarget`: the same token, ownership never lapses). Refused: terminal.
+   */
+  heldHome?: { installPrefix: string | null; retarget(installPrefix: string): string | null };
   /**
    * The update receipt's stage (Fable part 5 (d)), in today's words: stopping (the old fleet), downloading (the
    * install), installed, starting (the trial, its proof and the commit — minutes, with the fleet's own hold notice).
@@ -66,7 +94,12 @@ export interface Phase2Env {
 }
 
 export type Phase2Result =
-  | { ran: false; reason: string }
+  /**
+   * `terminal`: an open or unresolved attempt stands in the way — the caller stops; no other updater may run either.
+   * `refused`: the person has something to do first, and no other updater may go on instead.
+   * `said`: the reason in the person's language, where it has one; `reason` stays English, for the record.
+   */
+  | { ran: false; reason: string; said?: string; terminal?: true; refused?: true }
   | { ran: true; result: UpdateResult; refresh?: RefreshOutcome };
 
 export function runTransactionUpdate(i: Phase2Input, x: Phase2Env): Phase2Result {
@@ -77,9 +110,28 @@ export function runTransactionUpdate(i: Phase2Input, x: Phase2Env): Phase2Result
   const releaseAll = () => { lease?.release(); lease = null; for (const l of held.splice(0).reverse()) if (l.ok) l.release(); };
   try {
     // 1. home → prefix → service (§3.4), each proven free or its holder proven gone.
-    const home = acquireHomeUpdateLock(i.home, { spec, installPrefix: i.prefix }, x.lockDeps);
-    if (!home.ok) return { ran: false, reason: home.reason };
-    held.push(home);
+    if (x.heldHome) {
+      if (x.heldHome.installPrefix !== i.prefix) {
+        const why = x.heldHome.retarget(i.prefix);
+        if (why) return { ran: false, terminal: true, reason: why };
+      }
+    } else {
+      const home = acquireHomeUpdateLock(i.home, { spec, installPrefix: i.prefix }, x.lockDeps);
+      if (!home.ok) return { ran: false, reason: home.reason };
+      held.push(home);
+    }
+    // Prism #5177: the journal again under the home lock — the lock every attempt opens under. Open, unresolved or unreadable
+    // is terminal (no updater may run under it); a closing one is finished by openAttempt below.
+    const journal = readCurrent(i.home, io);
+    if (journal.state === "open" || journal.state === "manual" || journal.state === "unknown") {
+      return { ran: false, terminal: true, reason: unresolvedAttemptRefusal(journal.state === "unknown" ? { journal: "unknown" }
+        : { journal: journal.state, attempt: { id: journal.attempt.id, stage: journal.attempt.stage } }) ?? "an update attempt stands in the way" };
+    }
+    const mode = (x.requestContextMode ?? updateRequestContextMode)(i.home);
+    if (mode !== "off") return { ran: false, reason: mode === "on"
+      ? "request-based contact approvals are on"
+      : "whether request-based contact approvals are on can't be read" };
+    x.homeHeld?.();
     const prefix = acquireInstallLock(i.prefix, { spec, agendHome: i.home }, x.lockDeps);
     if (!prefix.ok) return { ran: false, reason: prefix.reason };
     held.push(prefix);
@@ -101,11 +153,14 @@ export function runTransactionUpdate(i: Phase2Input, x: Phase2Env): Phase2Result
     if (!now.ownership.ok) return { ran: false, reason: `the install can't be proven: ${now.ownership.reason}` };
     if (now.tuple.state !== "complete") return { ran: false, reason: `the installed AgEnD can't be read whole: ${now.tuple.reason}` };
     const ownership = now.ownership.value, old = now.tuple.tuple;
+    const inUse = i.service && oldFleet ? x.outsidePrograms?.(i.service.unit, oldFleet.pid) ?? null : null;
+    if (inUse) return { ran: false, ...inUse, refused: true };
     // 2. The attempt, with that fleet as generation `old`.
     const opened = openAttempt(i.home, { id, kind: "update", updater: x.self, from: { name: i.target.name, version: old.version, integrity: old.integrity },
       to: { name: i.target.name, version: i.target.version, integrity: null }, extra: openingIdentity(ownership, old, oldFleet, x.date()) }, io);
-    if (!opened.ok) return { ran: false, reason: opened.reason };
-    x.log(`  Updating AgEnD v${old.version} → v${i.target.version} (update ${id})`);
+    if (!opened.ok) return { ran: false, terminal: true, reason: opened.reason };   // Prism #5177: never a fall-through
+    // The log's reader takes the version from this line (update-launch.ts), so a log keeps it in English.
+    x.log(readBackLine(`  Updating AgEnD v${old.version} → v${i.target.version} (update ${id})`, `  正在將 AgEnD 從 v${old.version} 更新到 v${i.target.version}（更新 ${id}）`));
     // 3. The hands.
     const bin = ownership.binLinks.agend;
     const mailbox = { from: { pid: x.self.pid, token: service.token }, sleep: x.host.sleep, now: x.host.now, log: x.log, io };
@@ -116,9 +171,13 @@ export function runTransactionUpdate(i: Phase2Input, x: Phase2Env): Phase2Result
       // A detached fleet starts as the transaction proved it: the live tuple's Node and entry (Fable part 5 F1).
       manager: updaterManager(i.home, i.service, () => { const t = live().tuple; return t.state === "complete" ? [t.tuple.interpreter, t.tuple.entry] : null; }, x.host),
       waitTakeover: waitTakeover(i.home, x.host),
-      barrier: a => { const b = barrierHand(i.home, oldFleet, mailbox)(a); if (b.ok) x.progress?.("stopping"); return b; },
+      barrier: a => { x.beforeHold?.(); const b = barrierHand(i.home, oldFleet, { ...mailbox, manual: i.manual })(a); if (b.ok) x.progress?.("stopping"); return b; },
       drain: drainHand(i.home, l => { lease = l; }, x.takeLease),
       kit: kitSources(i.cliEntry, x.host),
+      beforeInstall: () => {
+        const reason = linuxInstallRefusal(i.home, old.version, i.target.version);
+        return reason ? { ok: false, reason } : { ok: true };
+      },
       install: () => {
         x.progress?.("downloading");
         const done = installHand({ name: i.target.name, version: i.target.version, packagePath: ownership.packagePath, prefixToken: prefix.token },
@@ -150,21 +209,26 @@ export function runTransactionUpdate(i: Phase2Input, x: Phase2Env): Phase2Result
   }
 }
 
-/** What `agend update` prints for a Phase 2 result, and the one-time notice a refresh warning leaves (Fable). */
-export function phase2Words(r: Phase2Result, version: string): { lines: string[]; exitCode: number; notice: string | null; command?: string } {
-  if (!r.ran) return { lines: [`  ✗ Not updated: ${r.reason}. Nothing was changed.`], exitCode: 1, notice: null };
+/** How an attempt that didn't commit ended, as the last word of its locale key. */
+const ENDED = { refused: "Abandoned", abandoned: "Abandoned", "rolled-back": "RolledBack", manual: "Manual", retry: "Retry" } as const;
+
+/**
+ * What `agend update` prints for a Phase 2 result, and the one-time notice a refresh warning leaves (Fable). The lines are
+ * in the person's language; `record` is a failure's English, for the update's own record (M-5345).
+ */
+export function phase2Words(r: Phase2Result, version: string): { lines: string[]; record: string | null; exitCode: number; notice: string | null; command?: string } {
+  if (!r.ran) return { lines: [`  ✗ ${t("update.terminal.notUpdated", r.said ?? r.reason)}`], record: `✗ ${tForLocale("en", "update.terminal.notUpdated", r.reason)}`, exitCode: 1, notice: null };
   const res = r.result;
   if (!res.ok) {
-    const how = res.outcome === "rolled-back" ? "the previous version runs again" : res.outcome === "abandoned" ? "nothing was changed"
-      : res.outcome === "manual" ? "it needs a person: run `agend update --resolve`" : "it resumes on the next fleet start";
-    return { lines: [`  ✗ Not updated to v${version}: ${res.reason} — ${how}.`], exitCode: 1, notice: null };
+    const key = `update.terminal.update${ENDED[res.outcome]}`;
+    return { lines: [`  ✗ ${t(key, version, res.reason)}`], record: `✗ ${tForLocale("en", key, version, res.reason)}`, exitCode: 1, notice: null };
   }
-  const lines = [`  ✓ Updated to v${version}.`];
+  const lines = [`  ✓ ${t("update.terminal.updated", version)}`];
   const f = r.refresh;
   let notice: string | null = null;
   if (f?.kind === "refreshed" || f?.kind === "unchanged") lines.push(`  ${f.note}`);
-  else if (f) { notice = `${f.warning}. Run \`${f.command}\` to refresh it.`; lines.push(`  ⚠ ${notice}`); return { lines, exitCode: 0, notice, command: f.command }; }
-  return { lines, exitCode: 0, notice };
+  else if (f) { notice = t("update.refresh.notice", f.warning, f.command); lines.push(`  ⚠ ${notice}`); return { lines, record: null, exitCode: 0, notice, command: f.command }; }
+  return { lines, record: null, exitCode: 0, notice };
 }
 
 export interface GoBackInput {
@@ -185,7 +249,7 @@ export interface GoBackInput {
 }
 
 export type GoBackRunResult =
-  | { ran: false; reason: string }
+  | { ran: false; reason: string; said?: string }
   | { ran: true; from: string; result: ReturnType<typeof runGoBack> };
 
 /**
@@ -217,9 +281,17 @@ export function runGoBackUpdate(i: GoBackInput, x: Phase2Env & {
   let lease: Lease | null = null;
   const releaseAll = () => { lease?.release(); lease = null; for (const l of held.splice(0).reverse()) if (l.ok) l.release(); };
   try {
-    const home = acquireHomeUpdateLock(i.home, { spec, installPrefix: prefixPath }, x.lockDeps);
-    if (!home.ok) return { ran: false, reason: home.reason };
-    held.push(home);
+    // Prism #5177 (rounds 3–5): the caller's held home lock, retargeted in place for this install's prefix; else afresh.
+    if (x.heldHome) {
+      if (x.heldHome.installPrefix !== prefixPath) {
+        const why = x.heldHome.retarget(prefixPath);
+        if (why) return { ran: false, reason: why };
+      }
+    } else {
+      const home = acquireHomeUpdateLock(i.home, { spec, installPrefix: prefixPath }, x.lockDeps);
+      if (!home.ok) return { ran: false, reason: home.reason };
+      held.push(home);
+    }
     const prefix = acquireInstallLock(prefixPath, { spec, agendHome: i.home }, x.lockDeps);
     if (!prefix.ok) return { ran: false, reason: prefix.reason };
     held.push(prefix);
@@ -242,6 +314,8 @@ export function runGoBackUpdate(i: GoBackInput, x: Phase2Env & {
     // (a detached update's retained entry has no unit preimage for a service attached since). Refused before anything stops.
     const changed = ownershipDiff(identity.ownership, ownership);
     if (changed.length) return { ran: false, reason: `the install changed since that update (${changed.join(", ")})` };
+    const inUse = i.service && oldFleet ? x.outsidePrograms?.(i.service.unit, oldFleet.pid) ?? null : null;
+    if (inUse) return { ran: false, ...inUse };
     const claimed = x.claimProgress?.() ?? null;
     if (claimed !== null) return { ran: false, reason: claimed };
     // S-329 (Prism #4897 P2-1): which attempt is this web Go back's, recorded by this code (the newer version's) before it
@@ -249,7 +323,7 @@ export function runGoBackUpdate(i: GoBackInput, x: Phase2Env & {
     // a previous web Go back's record instead (Fable #4897). Best effort: neither ever stops the Go back.
     if (i.webReceipt !== undefined) keepGoBackResult(i.home, { startedAt: i.webReceipt, goBackOf: i.committedId, attemptId: id, version: entry.from });
     else forgetGoBackResult(i.home);
-    x.log(`  Going back from AgEnD v${old.version} to v${entry.from} (go-back ${id} of ${i.committedId})`);
+    x.log(`  ${t("update.terminal.backBegun", old.version, entry.from, id, i.committedId)}`);
     const mailbox = { from: { pid: x.self.pid, token: service.token }, sleep: x.host.sleep, now: x.host.now, log: x.log, io };
     const result = runGoBack(i.home, i.committedId, { id, updater: x.self, from: { name, version: old.version, integrity: old.integrity },
       extra: openingIdentity(ownership, old, oldFleet, x.date()) }, {
@@ -258,7 +332,7 @@ export function runGoBackUpdate(i: GoBackInput, x: Phase2Env & {
       plistArgs: plistProgramArguments,
       manager: updaterManager(i.home, i.service, () => { const t = live().tuple; return t.state === "complete" ? [t.tuple.interpreter, t.tuple.entry] : null; }, x.host),
       waitTakeover: waitTakeover(i.home, x.host),
-      barrier: a => { const b = barrierHand(i.home, oldFleet, mailbox)(a); if (b.ok) x.progress?.("stopping"); return b; },
+      barrier: a => { x.beforeHold?.(); const b = barrierHand(i.home, oldFleet, { ...mailbox, manual: true })(a); if (b.ok) x.progress?.("stopping"); return b; },
       drain: drainHand(i.home, l => { lease = l; }, x.takeLease),
       kit: kitSources(i.cliEntry, x.host),
       live,
@@ -277,12 +351,10 @@ export function runGoBackUpdate(i: GoBackInput, x: Phase2Env & {
 
 /** What `agend update --go-back` prints, in Phase 2's words. */
 export function goBackWords(r: GoBackRunResult): { lines: string[]; exitCode: number } {
-  if (!r.ran) return { lines: [`  ✗ Not gone back: ${r.reason}. Nothing was changed.`], exitCode: 1 };
+  if (!r.ran) return { lines: [`  ✗ ${t("update.terminal.notBack", r.said ?? r.reason)}`], exitCode: 1 };
   const res = r.result;
-  if (res.ok) return { lines: [`  ✓ Went back to v${r.from}.`], exitCode: 0 };
-  const how = res.outcome === "refused" || res.outcome === "abandoned" ? "nothing was changed" : res.outcome === "rolled-back" ? "the current version runs again"
-    : res.outcome === "manual" ? "it needs a person: run `agend update --resolve`" : "it resumes on the next fleet start";
-  return { lines: [`  ✗ Not gone back to v${r.from}: ${res.reason} — ${how}.`], exitCode: 1 };
+  if (res.ok) return { lines: [`  ✓ ${t("update.terminal.back", r.from)}`], exitCode: 0 };
+  return { lines: [`  ✗ ${t(`update.terminal.back${ENDED[res.outcome]}`, r.from, res.reason)}`], exitCode: 1 };
 }
 
 /**
