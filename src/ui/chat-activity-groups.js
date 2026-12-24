@@ -53,7 +53,7 @@ const REPLY_TEXT = 200;
 /** A text step with words in it: not blank, not only punctuation (letters, digits and symbols such as emoji count). */
 export const hasSubstance = (s) => s.kind !== "assistant" || /[^\s\p{P}]/u.test(String(s.body == null ? "" : s.body));
 
-/** The CLI's own notice (agy retrying a malformed tool call, AGEND-279): a line in the block, never something the agent said. */
+/** The CLI's own notice (agy retrying a malformed tool call, #3731): a line in the block, never something the agent said. */
 export const isNotice = (s) => s.kind === "state" && s.note === "malformed_call";
 export const rowKeyOf = (x) => `${x.boot}-${x.id}`;
 export const isReplyStep = (s) => s.kind === "tool" && typeof s.tool === "string" && REPLY_TOOL.test(s.tool);

@@ -543,6 +543,8 @@ export interface LifecycleCreateArgs {
   description?: string;
   model?: string;
   backend?: string;
+  /** How the instance runs its CLI (`acp` for grok/antigravity; unset/tmux is the default). */
+  cli_adapter?: "tmux" | "acp";
   /** Backend-specific launch options, e.g. { codex: { provider: "glm" } }. */
   backend_options?: Record<string, Record<string, unknown>>;
   branch?: string;

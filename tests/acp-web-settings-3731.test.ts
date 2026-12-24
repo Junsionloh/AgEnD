@@ -13,6 +13,7 @@ import { handleSettingsRequest, type SettingsApiContext } from "../src/settings-
 import { normalizeSettingsInstancePatch, removesInstanceOverride } from "../src/settings-instance-patch.js";
 import { batchImpact, buildSettingsImpactSchema, classifyInstanceChange, instanceFieldImpact } from "../src/instance-config-impact.js";
 import { settingsChangeDiff } from "../src/settings-change.js";
+import { validateFleetConfig } from "../src/config-validator.js";
 import { noteSettingsWrite } from "../src/settings-transaction.js";
 
 describe("the instance patch", () => {
@@ -55,12 +56,30 @@ describe("what a change costs", () => {
     expect(diff({ backend: "grok" }, { backend: "grok", cli_adapter: "acp" })).toBeNull();
     expect(diff({ backend: "grok", cli_adapter: "acp" }, { backend: "grok" })).toBeNull();
   });
-  it("asking for permissions (skipPermissions: false) applies at once; skipping them (true) waits for an admin", () => {
+  it("asking for permissions (skipPermissions: false) applies at once; skipping them (true) waits for an admin with 'absent' for unset values", () => {
     const acp = { backend: "grok", cli_adapter: "acp" };
     expect(diff(acp, { ...acp, skipPermissions: false })).toBeNull();
-    const on = diff({ ...acp, skipPermissions: false }, { ...acp, skipPermissions: true });
-    expect(on).not.toBeNull();
-    expect(on!.section).toBe("access");
+    const fromFalse = diff({ ...acp, skipPermissions: false }, { ...acp, skipPermissions: true });
+    expect(fromFalse).not.toBeNull();
+    expect(fromFalse!.section).toBe("access");
+    expect(fromFalse!.summary).toContain("fleet.instances.w.skipPermissions: false → true");
+    // Unset -> true keeps base branch's "absent" in both summary text and structured display (never "default").
+    const fromUnset = diff(acp, { ...acp, skipPermissions: true });
+    expect(fromUnset).not.toBeNull();
+    expect(fromUnset!.section).toBe("access");
+    expect(fromUnset!.summary).toContain("fleet.instances.w.skipPermissions: absent → true");
+    expect(fromUnset!.summary.join("\n")).not.toContain("default");
+    const displayJson = JSON.stringify(fromUnset!.summary_i18n);
+    expect(displayJson).toContain("settings_confirm.summary.absent");
+    expect(displayJson).not.toContain("settings_confirm.summary.default");
+    // Non-boolean sensitive values keep the existing unsupported_sensitive_effect rejection.
+    expect(() => diff(acp, { ...acp, skipPermissions: "yes" })).toThrow(/unsupported_sensitive_effect/);
+  });
+  it("invalid web.log_thinking is reported exactly once by validateFleetConfig", () => {
+    const res = validateFleetConfig({ defaults: {}, instances: {}, web: { log_thinking: "yes" } });
+    expect(res.valid).toBe(false);
+    const matches = res.errors.filter((e: { path: string }) => e.path === "web.log_thinking");
+    expect(matches).toHaveLength(1);
   });
 });
 

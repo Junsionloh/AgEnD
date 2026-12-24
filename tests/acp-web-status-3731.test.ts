@@ -53,6 +53,23 @@ describe("adapterUiView", () => {
     // An unbound runner is a tmux daemon: the configuration decides.
     expect(adapterUiView(new EventEmitter() as never, {}).pane_view).toBe(true);
   });
+  it("a running ACP adapter reports acp_cli_version and acp_unverified (empty when verified, listed when unverified)", () => {
+    const makeAcp = (version: string | null, unverified: string[], process = "running") => {
+      const runner = new EventEmitter() as any;
+      bindAdapter({
+        id: "acp", runner, capabilities: { ...tmuxCapabilities("grok"), paneView: false },
+        agentVersion: version, unverifiedBehaviours: () => unverified, health: () => ({ process }),
+      } as never);
+      return runner;
+    };
+    expect(adapterUiView(makeAcp("1.9.0", ["ownTool", "cancelAfterLoad"]), { cli_adapter: "acp" }))
+      .toEqual({ cli_adapter: "acp", pane_view: false, skip_permissions: true, acp_cli_version: "1.9.0", acp_unverified: ["ownTool", "cancelAfterLoad"] });
+    expect(adapterUiView(makeAcp("1.0.92", []), { cli_adapter: "acp" }))
+      .toEqual({ cli_adapter: "acp", pane_view: false, skip_permissions: true, acp_cli_version: "1.0.92", acp_unverified: [] });
+    // Stopped ACP adapter does not report stale version info.
+    expect(adapterUiView(makeAcp("1.9.0", ["ownTool"], "stopped"), { cli_adapter: "acp" }))
+      .toEqual({ cli_adapter: "acp", pane_view: false, skip_permissions: true });
+  });
 });
 
 describe("getUiStatus", () => {
@@ -82,6 +99,23 @@ describe("getUiStatus", () => {
     vi.spyOn(fm, "getInstanceStatus").mockReturnValue("running");
     const [room] = (fm.getUiStatus() as { instances: Array<Record<string, unknown>> }).instances;
     expect(room).toMatchObject({ name: "room-1", cli_adapter: "tmux", pane_view: true });
+  });
+  it("a sub-topic ACP child carries cli_adapter, pane_view: false and reported context_pct in getUiStatus", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agend-3731-subtopic-")); dirs.push(dir);
+    const fm = new FleetManager(dir) as any;
+    fm.fleetConfig = { defaults: {}, instances: {
+      parent: { working_directory: dir, backend: "grok", cli_adapter: "acp" },
+      "parent-sub1": { working_directory: dir, backend: "grok", cli_adapter: "acp", sub_topic: { parent: "parent", title: "Investigate", state: "active", created_at: "2026-12-23T00:00:00Z" } },
+    } };
+    fm.classicChannels = { getAll: () => [], getChannelIdByInstance: () => undefined, getBackendByInstance: () => "claude-code", getModel: () => undefined };
+    const childRunner = Object.assign(new EventEmitter(), { contextReport: () => ({ context: 42, tokenRatio: { usedLabel: "107K", totalLabel: "256K", percentage: 42 } }) });
+    bindAdapter({ id: "acp", runner: childRunner, capabilities: { ...tmuxCapabilities("grok"), paneView: false, contextUsage: true }, agentVersion: "1.9.0", unverifiedBehaviours: () => ["ownTool"], health: () => ({ process: "running" }) } as never);
+    fm.lifecycle.daemons.set("parent-sub1", childRunner);
+    vi.spyOn(fm, "getInstanceStatus").mockReturnValue("running");
+    const rows = new Map((fm.getUiStatus() as { instances: Array<Record<string, unknown>> }).instances.map(i => [i.name as string, i]));
+    expect(rows.get("parent-sub1")).toMatchObject({
+      cli_adapter: "acp", pane_view: false, context_pct: 42, acp_cli_version: "1.9.0", acp_unverified: ["ownTool"],
+    });
   });
 });
 
@@ -154,6 +188,37 @@ describe("POST /ui/instances", () => {
     const r = await call("POST", "/ui/instances", ctx(handleCreate), { topic_name: "c", backend: "claude-code", cli_adapter: "acp" });
     expect(r.status).toBe(400);
     expect(r.json.error).toMatch(/cli_adapter/);
+    expect(handleCreate).not.toHaveBeenCalled();
+  });
+  it("prepareSettingsEffect also refuses acp on a non-ACP backend before confirmation, and shows new_instance.cli_adapter in the confirmation summary", async () => {
+    const { prepareSettingsEffect } = await import("../src/settings-effect.js");
+    expect(() => prepareSettingsEffect("POST", "/ui/instances", { topic_name: "c", backend: "claude-code", cli_adapter: "acp" }, { config: { defaults: {}, instances: {} } as never, classic: {} }))
+      .toThrow(/cli_adapter/);
+    const ok = prepareSettingsEffect("POST", "/ui/instances", { topic_name: "g", backend: "grok", cli_adapter: "acp" }, { config: { defaults: {}, instances: {} } as never, classic: {} });
+    expect(ok.diff?.summary).toContain("new\\_instance.cli\\_adapter: absent → acp");
+  });
+  it("refuses acp with a named account (both credentialProfile and backend_options shapes) before confirmation and before writing", async () => {
+    const { prepareSettingsEffect } = await import("../src/settings-effect.js");
+    // 1. Direct helper checks both input shapes
+    const byProfile = createInstanceAdapterFields({ backend: "antigravity", cli_adapter: "acp", credentialProfile: "work" }, undefined);
+    expect(byProfile.ok).toBe(false);
+    expect((byProfile as { error: string }).error).toMatch(/cli_adapter.*credential_profile/);
+    const byOptions = createInstanceAdapterFields({ backend: "antigravity", cli_adapter: "acp", backend_options: { antigravity: { credential_profile: "work" } } }, undefined);
+    expect(byOptions.ok).toBe(false);
+    expect((byOptions as { error: string }).error).toMatch(/cli_adapter.*credential_profile/);
+    // 2. prepareSettingsEffect refuses before confirmation (credentialProfile shape)
+    expect(() => prepareSettingsEffect("POST", "/ui/instances", { topic_name: "a", backend: "antigravity", cli_adapter: "acp", credentialProfile: "work" }, { config: { defaults: {}, instances: {} } as never, classic: {} }))
+      .toThrow(/credential_profile/);
+    // 3. POST /ui/instances (with a profile that passes resolveCreateAccount) refuses with 400 and never calls lifecycle
+    const dir = mkdtempSync(join(tmpdir(), "agend-3731-acct-")); dirs.push(dir);
+    const handleCreate = vi.fn();
+    const r = await call("POST", "/ui/instances", { ...ctx(handleCreate), dataDir: dir }, { topic_name: "a", backend: "antigravity", cli_adapter: "acp", credentialProfile: "default" });
+    expect(r.status).toBe(400);
+    expect(r.json.error).toMatch(/credential_profile/);
+    expect(handleCreate).not.toHaveBeenCalled();
+    const r2 = await call("POST", "/ui/instances", { ...ctx(handleCreate), dataDir: dir }, { topic_name: "a", backend: "antigravity", cli_adapter: "acp", backend_options: { antigravity: { credential_profile: "default" } } });
+    expect(r2.status).toBe(400);
+    expect(r2.json.error).toMatch(/credential_profile/);
     expect(handleCreate).not.toHaveBeenCalled();
   });
 });

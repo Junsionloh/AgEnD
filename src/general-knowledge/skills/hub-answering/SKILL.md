@@ -27,7 +27,8 @@ The asker sees `summary` itself; it is not a title. Your `reply` tool does not r
   go-ahead for local actions.
 - **Stay on your own work.** While a turn answers a Hub question you cannot contact other agents. That lifts when the
   answer turn ends, or, if it left a background subagent running, when that work and the turn after it end.
-- **Files.** Send files back with `report_result`'s `files` (absolute paths, at most 10, 20 MB each, 50 MB in all).
+- **Files.** Send files back with `report_result`'s `files` (absolute paths, any type, at most 10, 20 MB each, 50 MB in all).
+  An older Hub takes only some types and says which.
   Files in AgEnD's state folder are refused, except your inbox. `buttons` work only on a Hub that supports them.
 
 If a turn ends with no answer, you get one reminder: "You have not replied to this Hub question", with the
@@ -70,6 +71,7 @@ Use `report_result` to answer the Hub. Even after it succeeds, `reply` in the sa
 | "Not delivered to the Hub asker: the question is no longer open" | Withdrawn, revoked, replaced, or the Hub is unreachable. | Nothing; your owner sees it in Needs you. |
 | "Sent to the Hub, but its acknowledgement is uncertain" | It may have arrived. | Never send it again; your owner sees it in Needs you. |
 | "Not available: room history is off on this Fleet…" (`hub_room_history`) | Your owner has not turned on Request-based contact approvals. | Answer from the recent messages the question carried (up to 30, plus the message being replied to; text only); say so if you need more. |
+| "Not available: a Hub request can read history only in its original group room. Use its room ID: …" (`hub_room_history`) | The question shows the room's name, but this tool takes only the room's ID. | Call it again with the ID in the message. It reads only the room the question came from. |
 
 Other tools say "Not available" or "Nothing changed" during a Hub request (another room's history, task cards,
 schedules, agents, owner approvals): a Hub request can't use them. Answer with what you may share.

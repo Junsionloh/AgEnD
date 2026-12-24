@@ -101,7 +101,7 @@ describe("the execution-mode fields", () => {
     const pg = await mountOnly(fields({}));
     expect(text(pg.root.querySelector("label"))).toBe("Execution mode");
     expect(pg.root.querySelectorAll("select option").map((o: any) => [o.value, text(o)])).toEqual([["tmux", "Terminal (tmux)"], ["acp", "ACP (no terminal)"]]);
-    expect(text(pg.root.querySelector(".exec-mode .note"))).toMatch(/live thinking and tool progress in chat.*permission card when permissions are not skipped.*no terminal view and no attach/);
+    expect(text(pg.root.querySelector(".exec-mode .note"))).toMatch(/live thinking and tool progress in chat.*permission card when permissions are not skipped.*no terminal view and you can't connect to a terminal/);
     expect(pg.root.querySelector(".exec-skip")).toBeNull();
   });
   it("choosing a mode reports it", async () => {
@@ -150,18 +150,18 @@ describe("the mode badge", () => {
 });
 
 describe("the confirmation before a switch", () => {
-  it("says the terminal screen is lost going to ACP, and what goes away coming back", async () => {
+  it("says switching starts a new conversation and does not carry over across modes", async () => {
     const { confirmStore } = await import("/assets/ui-confirm.js");
     const toAcp = A.confirmModeSwitch("web-dev", "acp");
     const first = confirmStore.get().queue[0];
-    expect(first.message).toMatch(/web-dev will restart in ACP mode.*terminal screen will be lost.*depends on the CLI/);
+    expect(first.message).toMatch(/web-dev will restart in ACP mode and start a new conversation.*not carried over across modes.*terminal screen will be lost/);
     expect(first.confirmLabel).toBe("Switch and restart");
     const { answerConfirm } = await import("/assets/ui-confirm.js");
     answerConfirm(first.id, true);
     expect(await toAcp).toBe(true);
     const toTmux = A.confirmModeSwitch("web-dev", "tmux");
     const second = confirmStore.get().queue[0];
-    expect(second.message).toMatch(/restart in a terminal.*[Ll]ive thinking and permission buttons go away and a terminal appears.*depends on the CLI/);
+    expect(second.message).toMatch(/restart in terminal mode \(tmux\) and start a new conversation.*not carried over across modes.*Live thinking and permission buttons will go away/);
     answerConfirm(second.id, false);
     expect(await toTmux).toBe(false);
   });
@@ -209,16 +209,16 @@ const pendingStep = (o: Record<string, unknown> = {}) => step("req-1", { kind: "
 describe("a permission request", () => {
   const card = (s: unknown) => h(A.PermissionCard, { step: s, instance: "web dev", fetcher: (u: string, o: unknown) => fetch(u, o as never) });
   const buttons = (pg: AppPage) => Object.fromEntries(pg.root.querySelectorAll(".perm-actions button").map((b: any) => [text(b), !b.disabled]));
-  it("shows what it wants and offers Allow, Deny and Cancel turn while it waits", async () => {
+  it("shows what it wants and offers Allow, Deny and Stop reply while it waits", async () => {
     const pg = await mountOnly(card(pendingStep()));
     expect(text(pg.root.querySelector(".perm-what"))).toBe("Wants to use run_command rm -rf build");
     expect(text(pg.root.querySelector(".perm-title"))).toBe("Run a shell command");
-    expect(buttons(pg)).toEqual({ Allow: true, Deny: true, "Cancel turn": true });
+    expect(buttons(pg)).toEqual({ Allow: true, Deny: true, "Stop reply": true });
     expect(pg.root.querySelectorAll(".perm-actions button")).toHaveLength(3);          // never an *_always choice
     expect(text(pg.root.querySelector(".perm-waiting"))).toBe("Waiting for you");
   });
-  it("Allow answers POST /ui/permission with the request id and 'allow'; Deny 'deny'; Cancel turn 'cancel'", async () => {
-    for (const [label, decision] of [["Allow", "allow"], ["Deny", "deny"], ["Cancel turn", "cancel"]] as const) {
+  it("Allow answers POST /ui/permission with the step id and 'allow'; Deny 'deny'; Stop reply 'cancel'", async () => {
+    for (const [label, decision] of [["Allow", "allow"], ["Deny", "deny"], ["Stop reply", "cancel"]] as const) {
       calls = [];
       const pg = await mountOnly(card(pendingStep()));
       (pg.root.querySelectorAll(".perm-actions button").find((b: any) => text(b) === label) as any).click(); await settle(6);
@@ -240,7 +240,7 @@ describe("a permission request", () => {
     const pg = await mountOnly(card(pendingStep()));
     (pg.root.querySelector(".perm-allow") as any).click(); await settle(6);
     expect(text(pg.root.querySelector(".perm-error"))).toBe("Could not send the answer: no such request");
-    expect(buttons(pg)).toEqual({ Allow: true, Deny: true, "Cancel turn": true });
+    expect(buttons(pg)).toEqual({ Allow: true, Deny: true, "Stop reply": true });
   });
   it("a network failure shows inline too", async () => {
     const pg = await mountOnly(h(A.PermissionCard, { step: pendingStep(), instance: "w", fetcher: async () => { throw new Error("offline"); } }));
@@ -255,22 +255,34 @@ describe("a permission request", () => {
     (pg.root.querySelector(".perm-allow") as any).click(); await settle(4);
     expect(calls).toEqual([]);
   });
-  it("a cancelled turn says so", async () => {
+  it("a stopped reply says so", async () => {
     const pg = await mountOnly(card(pendingStep({ status: "done", note: "cancelled" })));
-    expect(text(pg.root.querySelector(".perm-outcome"))).toBe("Turn cancelled");
+    expect(text(pg.root.querySelector(".perm-outcome"))).toBe("Reply stopped");
   });
-  it("Allow or Deny is off, with why, when the CLI did not offer that once-only choice; Cancel turn still works", async () => {
+  it("Allow or Deny is off, with why, when the CLI did not offer that once-only choice; Stop reply still works", async () => {
     const onlyAlways = OPTIONS.filter(o => o.kind.endsWith("_always"));
     const pg = await mountOnly(card(pendingStep({ options: onlyAlways })));
-    expect(buttons(pg)).toEqual({ Allow: false, Deny: false, "Cancel turn": true });
+    expect(buttons(pg)).toEqual({ Allow: false, Deny: false, "Stop reply": true });
     expect(pg.root.querySelector(".perm-allow")?.getAttribute("title")).toBe("The CLI did not offer this choice");
     expect(A.permissionChoices(pendingStep({ options: onlyAlways }))).toEqual({ allow: null, deny: null });
     expect(A.permissionChoices(pendingStep())).toEqual({ allow: OPTIONS[0], deny: OPTIONS[2] });
     expect(A.permissionChoices({})).toEqual({ allow: null, deny: null });
   });
+  it("guest and public-link viewers (no options from server) get a read-only card with no buttons and no 'Waiting for you'", async () => {
+    for (const [lang, expected] of [["en", "Waiting for a fleet admin"], ["zh-TW", "等待 Fleet 管理員決定"]] as const) {
+      for (const stripped of [pendingStep({ options: undefined }), pendingStep({ options: [] })]) {
+        const pg = await mountOnly(card(stripped), lang);
+        expect(pg.root.querySelector(".perm-actions")).toBeNull();
+        expect(pg.root.querySelectorAll("button")).toHaveLength(0);
+        expect(pg.root.querySelector(".perm-waiting")).toBeNull();
+        expect(text(pg.root.querySelector(".perm-waiting-readonly"))).toBe(expected);
+        await release(pg);
+      }
+    }
+  });
   it("in Traditional Chinese", async () => {
     const pg = await mountOnly(card(pendingStep()), "zh-TW");
-    expect(Object.keys(buttons(pg))).toEqual(["允許", "拒絕", "取消這一輪"]);
+    expect(Object.keys(buttons(pg))).toEqual(["允許", "拒絕", "停止回覆"]);
     expect(text(pg.root.querySelector(".perm-waiting"))).toBe("等你決定");
   });
 });
@@ -413,6 +425,30 @@ describe("the sidebar", () => {
     expect(by("plain").querySelector(".mode-badge")).toBeNull();
     expect(by("plain").getAttribute("title")).not.toContain("Mode:");
   });
+  it("an ACP agent with unverified behaviours shows the unverified badge in the sidebar and ModeBadge with translated gate labels (never raw gate IDs)", async () => {
+    stepAnswers = [ON()];
+    const pg = await logApp([live("agy", { acp_cli_version: "1.9.0", acp_unverified: ["ownTool", "cancelAfterLoad"] })]);
+    const rows = pg.root.querySelectorAll("#instanceList a.inst");
+    const agy = rows.find((a: any) => a.getAttribute("href").endsWith("/agy")) as any;
+    const badge = agy.querySelector(".mode-badge.unverified");
+    expect(text(badge)).toBe("ACP · unverified");
+    const title = badge.getAttribute("title");
+    expect(title).toBe("grok (version: 1.9.0) isn't verified for: recognizing AgEnD tools, stopping a resumed conversation. AgEnD handles these cautiously for now.");
+    expect(title).not.toContain("ownTool");
+    expect(title).not.toContain("cancelAfterLoad");
+    // Same shared helper in zh-TW joins translated labels with 、
+    const { setLang } = await import("/assets/app-i18n.js");
+    setLang("zh-TW", { store: false });
+    expect(A.unverifiedTitle({ backend: "antigravity", acp_cli_version: "1.9.0", acp_unverified: ["ownTool", "cancelAfterLoad"] }))
+      .toBe("agy（版本：1.9.0）尚未驗證：辨識 AgEnD 工具、停止續接的對話。AgEnD 暫時以保守方式處理。");
+    expect(A.unverifiedTitle({ backend: "grok", acp_cli_version: null, acp_unverified: ["asksPermission"] }))
+      .toBe("grok（版本：未知）尚未驗證：權限詢問。AgEnD 暫時以保守方式處理。");
+    setLang("en", { store: false });
+    // Disabled View tab is keyboard-focusable and carries an accessible reason
+    const disabledView = pg.root.querySelector(".inst-switch .seg-item.disabled");
+    expect(disabledView?.getAttribute("tabindex")).toBe("0");
+    expect(disabledView?.getAttribute("aria-label")).toBe("View: No terminal: this agent runs over ACP.");
+  });
 });
 
 describe("View of an agent with no terminal", () => {
@@ -437,16 +473,27 @@ describe("View of an agent with no terminal", () => {
     await settle(10);
     return pg;
   }
-  it("pane_view false: no pane is ever read; the page says why and points to the Log", async () => {
+  it("pane_view false: no pane is ever read; the page says why and guides to Chat and Turn on the Log when Log is off", async () => {
     const pg = await viewOf({});
     expect(calls.filter(c => c.url.startsWith("/api/pane/"))).toEqual([]);
     expect(pg.root.querySelector(".v-term")).toBeNull();
-    expect(text(pg.root.querySelector(".v-nopane .note"))).toMatch(/runs over ACP, so it has no terminal to show.*Log/);
-    expect(pg.root.querySelector(".v-nopane a")?.getAttribute("href")).toBe("/settings/web-dashboard");
+    expect(text(pg.root.querySelector(".v-nopane .note"))).toMatch(/runs over ACP, so it has no terminal to show.*Chat and the Log/);
+    const links = pg.root.querySelectorAll(".v-nopane a");
+    expect(links.map((a: any) => [a.getAttribute("href"), text(a)])).toEqual([["/ui/chat/agy", "Open Chat"], ["/settings/web-dashboard", "Turn on the Log"]]);
   });
-  it("with the Log tab on, the link goes to the agent's Log", async () => {
+  it("with the Log tab on, the links go to the agent's Chat and Open the Log", async () => {
     const pg = await viewOf({}, { logTab: "1" });
-    expect(pg.root.querySelector(".v-nopane a")?.getAttribute("href")).toBe("/ui/log/agy");
+    const links = pg.root.querySelectorAll(".v-nopane a");
+    expect(links.map((a: any) => [a.getAttribute("href"), text(a)])).toEqual([["/ui/chat/agy", "Open Chat"], ["/ui/log/agy", "Open the Log"]]);
+  });
+  it("Needs you awaiting label and chat tour do not assume a terminal", async () => {
+    const { readFileSync } = await import("node:fs");
+    const needsJs = readFileSync("src/ui/panel-needs.js", "utf8");
+    expect(needsJs).not.toContain("At its terminal");
+    expect(needsJs).not.toContain("在終端機上");
+    const chatStr = readFileSync("src/ui/shared/chat-strings.js", "utf8");
+    expect(chatStr).not.toContain("waiting on its terminal");
+    expect(chatStr).not.toContain("在終端機上等你");
   });
   it("a terminal agent's View still reads its pane", async () => {
     const pg = await viewOf({ cli_adapter: "tmux", pane_view: true });

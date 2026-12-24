@@ -205,7 +205,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // M-3328: a module's later stylesheets and pictures under the page's version (static, no data).
     "asset-url.js",
     // #1408 step 2: View is public (an anonymous reader opens it under web.view_access: open), loaded on demand.
-    "panel-view.js", "view-strings.js",
+    "panel-view.js", "view-strings.js", "acp-mode-shared.js",
     // Claude history in the View: its renderer, loaded by View when a Claude agent's View is scrolled up (static code; the
     // history is read through the pane's own route and gate).
     "view-history.js",
@@ -264,7 +264,7 @@ const ASSETS: Readonly<Record<string, { file: string; type: string }>> = {
     // Hub PR A (#3226): the chat's drawing, shared by the fleet's chat and the Hub's (static code; messages are read
     // behind each listener's own gate): the thread, its Markdown renderer and previews, times, the composer and WorkBar,
     // the right-hand rail's frame and a page head. Their old /ui/js/ paths re-export them for tabs opened before.
-    "chat-thread.js", "chat-render.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-composer.js", "side-rail.js", "page-head.js",
+    "chat-thread.js", "chat-render.js", "chat-copy.js", "preview.js", "html-attachment.js", "chat-time.js", "chat-composer.js", "side-rail.js", "page-head.js",
     // S-152: a message's menu (right-click, a phone's long press, swipe to reply), the Hub's rooms too. Its old /ui/js/ path
     // re-exports it.
     "chat-msg-actions.js",

@@ -38,6 +38,7 @@ import {
   SELECTION_MENU_EXPIRY,
   type SelectionMenuPrefix,
 } from "./prompts/registry.js";
+import { loweredFleetWarning } from "./agent-priority.js";
 import { SOUL_AFTER_COMPACT_NOTICE, compactionVisible, soulMemoryKept } from "./soul-after-compact.js";
 import { subTopicOf, SUB_TOPIC_CREATE_REFUSAL, SUB_TOPIC_DEPTH_REFUSAL, SUB_TOPIC_NOTES_CARRY, SUB_TOPIC_REFUSED_TOOLS } from "./sub-topic.js";
 import { answerProposal, sendProposal, settleProposal, PROPOSAL_PREFIX, type ProposalRoute } from "./sub-topic-proposal-discord.js";
@@ -594,7 +595,8 @@ import { CLI_RUNTIME_SWITCH, type CliSwitchWant } from "./backend/cli-runtime-sw
 import { readKiroLedger } from "./backend/kiro-engine-ledger.js";
 import { clearInFlightTurnMarker } from "./turn-resume.js";
 import { clearPausedMarker, isOpenCodeLimit, isQuotaPause, isSignInPause, readPausedAt, readPausedLogin, readPauseReason, writePausedLogin, writePausedMarker } from "./pause-marker.js";
-import { readBackgroundWorkEndedMarker } from "./background-work-ended.js";
+import { readBackgroundWorkEndedMarker, readEndedIdleWork, settleEndedIdleWork } from "./background-work-ended.js";
+import { EndedWorkNotices, ENDED_WORK_KEY, buildEndedWorkNotice } from "./ended-background-work.js";
 import { DEFAULT_WARM_OVERFLOW, WakeCoordinator } from "./wake-coordinator.js";
 import { TargetQueueWorker } from "./target-queue-worker.js";
 import { resolveDeliveryWorkerMode } from "./types.js";
@@ -659,6 +661,7 @@ import { GuestLoginCodes, WebLoginCodes, LOGIN_CODE_TTL_MS } from "./web-login.j
 import { listOptions, scheduleListAnswer, taskListAnswer, taskTitle } from "./agent-list-output.js";
 import { decisionListAnswer } from "./decision-list.js";
 import { CodeRequestLimiter, ReturningDevices, type ReturningDevice } from "./web-returning-device.js";
+import { ChatCopyKeys } from "./web-chat-copy.js";
 import { hubInitializationSession } from "./authority/hub-initialization.js";
 import { companyJoinSession } from "./authority/company-join.js";
 import { allowedHostNames, applyWebSecurityHeaders, hostnameOf, isHostAllowed, LOOPBACK_HOST_NAMES, WEB_HOST_REJECTED_MESSAGE } from "./web-host-guard.js";
@@ -2768,6 +2771,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   deliveryOutbox: DeliveryOutbox | null = null;
   private deliveryOutboxRecovered = false;
   private workingRecovery: WorkingRecoveryCoordinator | null = null;
+  private endedWork: EndedWorkNotices | null = null;
   private workingRecoveryTimer: ReturnType<typeof setInterval> | null = null;
   private workingRecoveryCause: RecoveryCause = "unknown_interruption";
   private workingRecoveryGroup = this.managerBootId;
@@ -2779,7 +2783,13 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   private initializeWorkingRecovery(outbox: DeliveryOutbox): void {
     const store = outbox.workingRecovery;
     this.workingRecoveryCause = store.beginRun(this.managerBootId, process.pid, Date.now());
-    this.workingRecovery = new WorkingRecoveryCoordinator({
+    const live = (name: string) => {
+      const state = this.daemons.get(name)?.getWorkingRecoveryState?.();
+      return state ? { ...state, sharedFolder: this.sharesConversationFolder(name), restricted: this.heldToOutsideRequest(name) } : null;
+    };
+    const laneFree = (name: string) => !this.isInstanceRestarting(name) && !this.activeDurableTargets.has(name)
+      && outbox.countForTarget(name, ["queued", "retry_wait", "delivering", "submission_started", "reconciliation_pending"]) === 0;
+    const recovery = this.workingRecovery = new WorkingRecoveryCoordinator({
       store, now: () => performance.now(), active: () => this.startupComplete && !this.shuttingDown && outbox.isOpen,
       pressure: () => {
         const p = this.memoryPressure.snapshot();
@@ -2787,32 +2797,41 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       }, storm: () => this.stormWindow.isActive(),
       enabled: name => this.recoveryEnabled(name),
       live: name => {
-        const daemon = this.daemons.get(name);
         if (this.sessionOomStopped(name)) return { owner: "", configuration: "", sessionId: null, idle: false,
           paused: false, stopped: true, legacyPending: false, legacyCovered: false, nativeWork: false, cancelled: false, background: null };
-        const state = daemon?.getWorkingRecoveryState?.();
-        return state ? { ...state, sharedFolder: this.sharesConversationFolder(name), restricted: this.heldToOutsideRequest(name) } : null;
+        return live(name);
       },
       card: id => this.scheduler?.db.board.findCard(id) ?? (this.scheduler ? undefined : null),
-      laneFree: name => !this.isInstanceRestarting(name) && !this.activeDurableTargets.has(name)
-        && outbox.countForTarget(name, ["queued", "retry_wait", "delivering", "submission_started", "reconciliation_pending"]) === 0,
+      laneFree,
       owedOpen: (name, id) => outbox.openReplyObligations(name).some(row => row.correlationId === id),
       // The fleet's own reason belongs to what an earlier run left behind; a CLI that died in this run has its own.
       admit: (episode, work, advisory) => outbox.admitWorkingRecovery(episode, buildWorkingRecoveryPrompt(work,
         episode.snapshot.managerBootId === this.managerBootId && episode.snapshot.reason !== "before_stop" ? "unknown_interruption" : this.workingRecoveryCause, advisory), advisory),
       log: (episode, outcome, reason, sessions) => {
         const requestedAction = this.workingRecoveryCause === "unknown_interruption" ? null : this.workingRecoveryCause;
+        // A request alone does not prove how an agent ended. The record an earlier run wrote as it stopped the agent does (M-5442).
+        const observedCause = episode.snapshot.reason === "before_stop" && episode.snapshot.managerBootId !== this.managerBootId
+          ? this.workingRecoveryCause : "unknown_interruption";
         this.logger.info({ name: episode.instance, episode: episode.key, outcome, reason, ...sessions,
-          observedCause: "unknown_interruption", requestedAction }, "Interrupted work recovery decision");
+          observedCause, requestedAction }, "Interrupted work recovery decision");
         this.eventLog?.insert(episode.instance, "working_state", {
-          message: `Interrupted work: ${outcome} (${reason}); observed cause unknown_interruption${requestedAction ? `; prior requested action ${requestedAction}` : ""}.`,
-          reason, outcome, ...sessions, observedCause: "unknown_interruption", requestedAction });
+          message: `Interrupted work: ${outcome} (${reason}); observed cause ${observedCause}${requestedAction && requestedAction !== observedCause ? `; prior requested action ${requestedAction}` : ""}.`,
+          reason, outcome, ...sessions, observedCause, requestedAction });
       },
+    });
+    this.endedWork = new EndedWorkNotices({
+      daemons: () => [...this.daemons].map(([name, daemon]): [string, string] => [name, daemon.bootId]),
+      read: name => readEndedIdleWork(this.getInstanceDir(name)),
+      settle: (name, at) => settleEndedIdleWork(this.getInstanceDir(name), at),
+      live, enabled: name => this.recoveryEnabled(name), stable: () => recovery.stable(), now: () => performance.now(),
+      laneFree: name => laneFree(name) && !outbox.admissionsRefused() && store.get(name)?.outcome !== "deferred",
+      admit: (name, key) => { outbox.admitSystemNotice(name, key, buildEndedWorkNotice()); return true; },
+      log: (name, outcome, reason) => this.logger.info({ name, outcome, reason }, "Background work ended by a restart: decision"),
     });
     if (this.workingRecoveryTimer) clearInterval(this.workingRecoveryTimer);
     this.workingRecoveryTimer = setInterval(() => {
       if (!outbox.isOpen || this.shuttingDown) return;
-      try { this.workingRecovery?.tick(); this.scheduleDeliveryOutboxPump(); }
+      try { this.workingRecovery?.tick(); this.endedWork?.tick(); this.scheduleDeliveryOutboxPump(); }
       catch { this.logger.warn("Working recovery deferred: prerequisites or durable store unavailable"); }
     }, 1_000);
     this.workingRecoveryTimer.unref?.();
@@ -8386,6 +8405,8 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   private readonly guestAccountRevokes = new Map<string, number>();
   /** #1570: browsers that may ask the sign-in page for a fresh code, and how often they may. */
   private returningDevices: ReturningDevices | null = null;
+  /** M-5444: the key of the chat copies browsers may keep (web-api). */
+  chatCopy: ChatCopyKeys | null = null;
   private readonly codeRequestLimiter = new CodeRequestLimiter();
   /** #1920 step 4b: guests' device code requests, limited apart — guests never use up the admins' fleet-wide budget. */
   private readonly guestCodeRequestLimiter = new CodeRequestLimiter();
@@ -11648,7 +11669,6 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     return this.lastActivity.get(name) ?? 0;
   }
 
-  /** How a `/steer` to an ACP instance would be delivered now (see `AcpRunner.interruptMode`); undefined: not an ACP instance. */
   /**
    * How an interruption from `meta`'s sender would go on an ACP instance now (`InterruptPlan`), undefined when it does not run over ACP.
    * `admin`: the sender is a fleet admin (the cancel form may then cut someone else's turn short, #3731 review must-fix 3).
@@ -11665,7 +11685,6 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     if (!origin || origin.platform === "web" || !origin.adapter_id || !origin.user_id) return false;
     try { return this.isFleetAdmin(origin.user_id, origin.adapter_id); } catch { return false; }   // an admin list that cannot be read grants nothing
   }
-
   /** The context an ACP agent reports itself, for the places that otherwise read it off a screen (/ctx, /status, the dashboard). */
   reportedContext(name: string): { context: number; tokenRatio: import("./context-percent.js").TokenContextRatio | null } | null {
     const runner = this.daemons.get(name);
@@ -11822,6 +11841,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     if (peopleBefore) { this.personRemoval?.configChanged(peopleBefore, loaded); this.testRoomSwitchesChanged(); }   // #4567: an edited fleet.yaml too
     this.warnAboutRemovedLoginMode(loaded);
     this.enforceGuestSwitch();
+    this.enforceChatCopySwitch();
     this.observeWebAuthority();                      // #2453 review: a reload's web-authority switches are seen at once
     this.observeRuntimeSwitches();                   // M-2255: so are the Windows runtimes' switches
     this.observeHubSwitches();                       // S-51: and the Hub's (no-op until the fleet has started)
@@ -12848,6 +12868,9 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
 
   /** #1218: GET /ui/steps — an instance's steps, read on demand (null: no such instance). */
   logSteps(name: string, q: LogQuery): Promise<LogAnswer | null> { return this.log.steps(name, q); }
+
+  /** #3731: GET /ui/steps for a local fleet admin — includes ACP permission options (and thinking when web.log_thinking is on). */
+  logStepsAsAdmin(name: string, q: LogQuery): Promise<LogAnswer | null> { return this.log.steps(name, { ...q, admin: true }); }
 
   /**
    * #3731: POST /ui/permission — a fleet admin answers an ACP instance's waiting permission request, named by the step id AgEnD gave it
@@ -16244,6 +16267,12 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   noteStoppedByPerson(name: string): void {
     clearInFlightTurnMarker(this.getInstanceDir(name));
     try {
+      this.endedWork?.drop(name);
+      settleEndedIdleWork(this.getInstanceDir(name));
+      const key = `${ENDED_WORK_KEY}${name}:`;
+      this.deliveryOutbox?.withdrawWaitingNotices(key, () => true, "a person stopped the agent");
+    } catch (err) { this.logger.warn({ err, name }, "Could not record that a person stopped this agent"); }
+    try {
       const queued = this.deliveryOutbox?.workingRecovery.stoppedByPerson(name);
       if (queued) this.deliveryOutbox?.withdrawWorkingRecovery(queued, "a person stopped the agent");
     } catch (err) { this.logger.warn({ err, name }, "Could not record that a person stopped this agent"); }
@@ -16682,6 +16711,10 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     if (!this.returningDevices) {
       this.returningDevices = new ReturningDevices({ dataDir: this.dataDir, onWarn: message => this.logger.warn(message) });
       this.enforceGuestSwitch();                     // #1920: guests' devices too, if guests went off while down
+    }
+    if (!this.chatCopy) {
+      this.chatCopy = new ChatCopyKeys({ dataDir: this.dataDir, onWarn: message => this.logger.warn(message) });
+      this.enforceChatCopySwitch();                  // turned off while the fleet was down
     }
     if (!this.webLoginCodes) {
       this.webLoginCodes = new WebLoginCodes({
@@ -17371,6 +17404,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     this.guestRevokes++;                              // and every guest /web still on its way
     // #1570: no browser may ask the sign-in page for a code any more.
     const devices = this.returningDevices!.revokeAll();
+    this.chatCopy?.renew();                           // M-5444: and no chat copy left in any of them can be read
     const sessions = this.webSessions!.revokeAll();
     // #1939 §10: and every web authority given so far (its receipts read as none).
     const authority = this.revokeWebAuthority();
@@ -18437,6 +18471,8 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
     // #3009: the event-loop watch runs on the main thread; this one does not, so a stall that never ends is still named.
     this.stallReporter?.stop();
     this.stallReporter = startStallReporter({ logFile: join(this.dataDir, "daemon.log") });
+    const lowered = loweredFleetWarning();   // M-5434
+    if (lowered) this.logger.warn(lowered);
     // M-3916: opt-in (AGEND_SQLITE_SYNC_TRACE=1): label synchronous SQLite writes in the stall log's slow sync work.
     try { if (installSqliteSyncTrace()) this.logger.info({ env: SQLITE_SYNC_TRACE_ENV }, "SQLite write attribution is on for the stall log"); }
     catch (err) { this.logger.warn({ err: (err as Error).message }, "SQLite write attribution could not be installed"); }
@@ -24307,6 +24343,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       && (p.path[1] === "enabled" ? p.value !== true || p.remove : p.path.length === 1))) this.invalidateHubCompanyJoin();
     this.publicWebLink?.refresh();
     this.enforceGuestSwitch();                       // #1920: a Settings save turning guests off ends their sessions
+    this.enforceChatCopySwitch();
     this.observeWebAuthority();                      // #2453 review: so is a web-authority switch (off is always seen)
     if (!this.fleetConfig || !this.configPath) return;
     if (this.savedFleetConfigSnapshot && JSON.stringify(this.localWindowsPaneWorkspaces(this.savedFleetConfigSnapshot))
@@ -35077,8 +35114,7 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
       // re-arm the current binding, unless its answer or flight is already present.
       if (previous && signature(previous, name) === signature(this.fleetConfig, name)
           && (!binding.scoped || this.webModelEnv(backend, name) || this.webModelRefreshes.has(binding.key))) {
-        // AGEND-276: moving to another way of running the same CLI (tmux ↔ ACP) changes neither its account nor its list, but a list
-        // that is empty or stale is read now, as for any other move — only then (a fresh list is left alone).
+        // Switching how the same CLI runs (tmux ↔ ACP) keeps its account, so only refresh if the catalog is empty or stale.
         if (modeOf(previous, name) !== modeOf(this.fleetConfig, name)) void this.ensureModelCatalog(backend, name);
         continue;
       }
@@ -40386,6 +40422,9 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
   }
   private guestRoomsPass = false;
 
+  /** M-5444: `web.chat_copy: false` makes every copy a browser has kept unreadable, at once and for good: on again, they start anew. */
+  private enforceChatCopySwitch(): void { if (this.fleetConfig?.web?.chat_copy === false || this.chatCopy?.renewPending) this.chatCopy?.renew(); }
+
   /**
    * #1920 §3.5: guest sign-in turned off ends every guest session — checked when the configuration is read or saved
    * and when the sessions are opened, so turning it back on never revives one.
@@ -41246,9 +41285,9 @@ export class FleetManager extends PromptMechanism implements FleetContext, Lifec
         model_source,
         ...(backend === "claude-code" ? { model_observation: this.modelObservationForInstance(name) } : {}),
         backend,
-        // How it runs: the effective cli_adapter, whether it has a terminal pane, and (acp) the approve-all switch.
+        // How it runs: the effective cli_adapter, whether it has a terminal pane, and (acp) the approve-all switch and version state.
         ...adapterUiView(this.daemons.get(name), classic ? undefined : this.fleetConfig?.instances[name], this.fleetConfig?.defaults),
-        // AGEND-279: whether a message sent as an interjection (Ctrl+Enter) can be taken into a running turn: every ACP agent (the
+        // Whether a message sent as an interjection (Ctrl+Enter) can be taken into a running turn: every ACP agent (the
         // CLI's own way, else cancel and send), a terminal agent whose backend steers. Others queue it (the chat says so).
         // "Send now" on a message that waits: only an ACP agent's queue lets one message leave it.
         send_now_supported: (() => { try { return this.instanceRunsAcp(name); } catch { return false; } })(),

@@ -25,6 +25,7 @@ import type { RemoteCardAction, RemoteCardOutcome } from "../../remote-card-answ
 import type { RemoteCardOption, RemoteQuestionCard } from "../../backend/types.js";
 import { cliList, cliText, ownToolName } from "./profiles.js";
 import { clampContextPercent, type TokenContextRatio } from "../../context-percent.js";
+import type { LiveSteps } from "../../log-service.js";
 import { maskSecrets } from "../../log-steps.js";
 import { splitAcpModel } from "./model-id.js";
 import type { AdapterEvent } from "../types.js";
@@ -261,6 +262,13 @@ export class AcpRunner extends EventEmitter {
     return general ? 0 : Math.max(0, minutes) * 60_000;
   }
 
+  /** The chat timeline, for the Log's live source: this boot's own cursor space. */
+  get liveSteps(): LiveSteps {
+    // The page's `key` parameter is `<digits>-<digits>` (a transcript's device-inode): this boot's id, as two numbers.
+    const [a, b] = [this.bootId.slice(0, 8), this.bootId.slice(9, 13) + this.bootId.slice(14, 18)].map(h => parseInt(h, 16));
+    return { key: `${a}-${b}`, snapshot: (after, o) => this.steps.snapshot(after, o), subscribe: l => this.steps.onChange(l) };
+  }
+
 
   private get log(): Logger { return this.opts.logger; }
   get name(): string { return this.opts.name; }
@@ -487,6 +495,7 @@ export class AcpRunner extends EventEmitter {
       configuration: createHash("sha256").update(JSON.stringify([backend, this.config.working_directory, "acp"])).digest("hex"),
       executionState: this.getProcessStatus() === "running" ? this.isPaused ? "paused" : this.stuck ? "stuck" : this.busy ? "working" : "idle" : null,
       processStatus: this.getProcessStatus(), sessionId: this.adapter.sessionId(), backendTurnId: null, backgroundWork: null,
+      workOrigin: "unknown", // M-5450: not tracked here. Left out, it would read as an older version's record.
       turn: t ? { generation: this.turnSeq, deliveryId: t.deliveryId, correlationId: t.item.meta.correlation_id ?? null, messageId: t.item.meta.message_id ?? null, cancelled: t.cancelled, completionDelivered: t.outbound } : null,
     };
   }

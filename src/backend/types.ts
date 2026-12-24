@@ -906,6 +906,12 @@ export interface CliBackend {
   quitBlockedByDialog?(pane: string): boolean;
 
   /**
+   * M-5443: quitBlockedByDialog proves the agent's own background jobs were running, and an agent that was idle then is
+   * told once after the restart that they ended. Opted in per CLI, each with its own run of the real one.
+   */
+  tellsEndedBackgroundWork?(): boolean;
+
+  /**
    * #1717: true while the CLI has background work running that an
    * AgEnD-initiated silent pause must not kill. The pause flow defers that
    * cycle while this holds; explicit stop/restart still proceed (via
@@ -1019,6 +1025,11 @@ export interface CliBackend {
   workingSessionId?(): string | null;
   /** Recovery only, for CLIs without readInputRow. Require a positively empty live composer. */
   emptyRecoveryInput?(pane: string, sessionId: string | null): boolean;
+  /**
+   * M-5441: on this CLI an empty input box, with the continuation's own id on screen, proves that it was sent. Opt in only
+   * after a round with the real CLI: a sent message shows its id, and an unsent one can be nowhere but in the box.
+   */
+  emptyRecoveryInputProvesSent?(): boolean;
   /** #3810: exact UUID passed to this launch, never inferred from newest cwd files. */
   getDeliverySessionId?(): string | null;
   /**
