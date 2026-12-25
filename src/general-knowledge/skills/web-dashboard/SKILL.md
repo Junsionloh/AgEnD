@@ -195,7 +195,7 @@ Agents then see that browser's messages as `@web:v` and check their receipt like
 
 Turn on **Focus** below the chat box to hide tool activity and exchanges between agents. This browser remembers the choice across chats and tabs. **Show all** brings the hidden lines back. While it is on, a **Show only messages for you · N hidden** bar floats at the top of the chat; it appears and fades out together with the ↓ **Latest** button, so it never moves the messages. **Show all** on the bar works while it is shown.
 
-For a local agent outside Windows, a verified administrator can choose **📎 → Send a secret** (the key button when attachments are unavailable). Enter a name and paste the value into the masked field. The agent receives the name and path in chat. The computer user and other agents sharing that folder can read the file.
+For a local agent outside Windows, a verified administrator can choose **📎 → Send a secret** (the key button when attachments are unavailable). Enter a name and paste the value into the masked field. AgEnD saves it encrypted, outside the working folder. The agent is told only the name and level, and uses it as the `secrets` skill says.
 
 **high (default)** means no effort is set for this agent and its CLI reports using high. Your own setting takes precedence. With no setting or reported level, agents that support effort show **auto**.
 
@@ -215,8 +215,12 @@ them load; nothing loads before you get there. Past each agent's newest 500, the
 
 A web message the server accepted but could not deliver shows **Resend** on its failed bubble. Its sender can send it again there: the same bubble keeps its quote and attached files. If a quoted message or file is no longer available, it stays failed and explains how to write a new message. Needs you keeps the failed delivery while it is being resent and clears it when delivery is confirmed.
 
-**Sending.** Type and press Enter. A message sent while the agent works waits its turn; `/steer <text>` goes into
-the current turn, `/btw <question>` asks a side question. **Stop reply** (or Esc) interrupts the reply and drops
+**Sending.** Type and press Enter. A message sent while the agent works waits its turn below the live activity block;
+`Ctrl+Enter` (`⌘+Enter` on Mac) or `/steer <text>` interjects into the current turn (never for guests or over the public
+link; on ACP agents, cancel-and-resend fallback is allowed only for the running turn's author or a fleet admin, and unverified
+CLI releases queue safely), and `/btw <question>` asks a side question. Waiting messages on an ACP agent show **Send now**
+(on the local dashboard, for the message's author or a fleet admin, in both main and sub-topic chats) to promote the message
+into the running turn. **Stop reply** (or Esc) interrupts the reply and drops
 queued messages. While the agent works, "*name* is working…" and **Stop reply** sit in a bar above the message box; the
 bar and the box keep one size as the agent starts and stops, so the conversation does not jump. Text is capped at 16,384 characters; a paste over 4,000 characters becomes a `pasted-….txt`
 attachment (its chip has **As text** to undo that).
